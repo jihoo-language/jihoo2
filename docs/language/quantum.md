@@ -103,6 +103,68 @@ probabilities, renormalizes the selected branch and consumes the token.
 Discard performs the same collapse without returning the result.
 Equal seeds and operation sequences give reproducible results.
 
+## Hardware Vulkan execution
+
+On x86_64 and aarch64 Linux, import `gpu.quantum_gpu` from `lib/gpu/` to
+execute the same `Circuit` on a hardware compute queue. The module loads
+`libvulkan.so.1` at runtime and emits SPIR-V 1.0 in jihoo. Native programs
+can opt in by importing it. The compiler, CPU simulator and freestanding
+and UEFI programs can use their existing modules independently.
+
+```jihoo
+import gpu.quantum_gpu as gpu
+import std.quantum as q
+
+fn bell_on_gpu(inout device: gpu.Gpu) -> Result(gpu.GpuRunResult, gpu.GpuError) {
+    var c = q.Circuit.new()
+    var a = q.alloc_zero(&c)
+    var b = q.alloc_zero(&c)
+    q.h(&c, &a)
+    q.cnot(&c, a, &b)
+    q.finish(&c, move a)
+    q.finish(&c, move b)
+    device.run(c)
+}
+
+fn main() {
+    var device = gpu.Gpu.open(gpu.GpuOptions.from_env().unwrap()).unwrap()
+    let result = bell_on_gpu(&device).unwrap()
+    println(result.probability(3))
+}
+```
+
+Selection prefers a discrete GPU, then an integrated GPU. The loader
+must report one of those two Vulkan device types and a compute queue.
+If no eligible device or loader is available, `Gpu.open` returns
+`GpuError.DeviceUnavailable`. `GpuOptions.from_env()` reads an optional
+hexadecimal vendor and device pair such as `JIHOO_GPU_DEVICE=1002:7590`.
+Set `GpuOptions.device` directly to select an adapter in code.
+
+The default shader and device state use `f32`. Set `GpuOptions.precision`
+to `gpu.Precision.F64` to request `f64` on a device that advertises
+`shaderFloat64`. The state uses one interleaved storage buffer and is
+limited by the selected device's storage-buffer range and available
+memory. Each dispatch updates a gate, and long gate streams are split
+across fenced submissions. A staging buffer transfers the initial and
+final state and reads back each zero-check boundary before a later gate
+can reuse its released wire. The leakage threshold is `1e-10` for `f32`
+and `1e-12` for `f64`.
+
+`Gpu.run(c)` borrows the circuit and returns amplitudes as `q.Complex`
+with `f64` components, the norm, recorded leakage probabilities,
+device and precision information, the gate count, and the state size.
+Use `probability(i)` for one squared magnitude or `probabilities()` to
+materialize them all. Timings cover per-run setup, initialization and
+upload, gate recording and submission, and readback including host
+conversion. Opening the Vulkan device is separate from these timings.
+
+Run `out/jihoo run examples/quantum_gpu.jh` for CPU/GPU comparisons and
+benchmarks. It reports a skip when no hardware GPU is available.
+`scripts/gpu_check.sh` runs the SPIR-V tests and requires hardware GPU
+execution to succeed. It accepts `JIHOO_COMPILER` and passes
+`JIHOO_GPU_DEVICE` through to the example. The benchmark compares CPU
+and GPU at 18 and 20 qubits and runs GPU-only at 22 and 24 qubits.
+
 ## Circuit representation
 
 `wire_count()` gives the number of addressable wires used by the circuit.

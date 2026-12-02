@@ -99,6 +99,7 @@ jihoo run tests/runner.jh                    # the tests
 |------|------|
 | `compiler` | the compiler, in jihoo: parser, type checker, MIR, borrow checker, LLVM IR writer |
 | `lib/std` | the standard library, in jihoo |
+| `lib/gpu` | opt-in Vulkan compute and SPIR-V for quantum circuits on Linux |
 | `bootstrap` | checksum-pinned release archives used as the self-hosting seed |
 | `tests/run`, `tests/fail` | programs and their expected output or error; `tests/runner.jh` runs them |
 | `examples` | example programs, which the website shows |
@@ -134,6 +135,13 @@ inverse. The reversible subset supports integer updates, whole-value
 swaps of owned state, and a `sink` slot threaded through paired calls
 and the result. The compiler checks for surviving drops in both
 directions. [Reversible functions](docs/language/reversible.md)
+
+`std.quantum` records unitary circuits for the threaded CPU simulator and
+the optional hardware Vulkan backend in `lib/gpu/`. The Vulkan backend
+uses `f32` by default and supports `f64` on devices with `shaderFloat64`.
+Run `scripts/gpu_check.sh` on a discrete or integrated GPU to compare
+both simulators and benchmark up to 24 qubits.
+[Quantum circuits and Vulkan execution](docs/language/quantum.md)
 
 `std.pebble` plans clean XOR computations with Bennett reversible chain
 pebbling and reverse adjoint sweeps with Revolve binomial checkpointing.

@@ -111,7 +111,7 @@ step 8 as a bridge rather than a duplicate.
    binomial checkpointing witnesses. Both planners generate slot-assigned
    actions for static or run-time execution.
    [Example](../../examples/pebbling.jh) · [Pebbling documentation](../language/pebbling.md)
-3. **Qubits and automatic uncomputation.**
+3. **Qubits and automatic uncomputation (Done).**
    - **3a. CPU simulator and linear circuits (Done).** Linear `Qubit` tokens
      are consumed by explicit circuit retirement, clean release, seeded
      measurement or discard. `inverse(F)` resolves a named reversible pair
@@ -124,9 +124,15 @@ step 8 as a bridge rather than a duplicate.
      kickback and a five-wire clean-ancilla CCCX despite the four-wire
      parity obstruction.
      [Example](../../examples/quantum.jh) · [Quantum circuit documentation](../language/quantum.md)
-   - **3b. Vulkan GPU backend (Next).** Execute the same circuit gate list
-     and zero-check boundaries on Vulkan, with the CPU executor as the
-     reference for amplitude, probability and leakage comparisons.
+   - **3b. Vulkan GPU backend (Done).**
+     `lib/gpu/` runs `std.quantum.Circuit` on discrete and integrated Vulkan
+     GPUs (rejecting CPU/software devices such as Lavapipe) with pure-jihoo
+     SPIR-V 1.0 shaders, `f32` and optional `f64` state vectors, and readback
+     at recorded zero-check boundaries. Verified on AMD Radeon RX 9060 XT
+     (`1002:7590`, RADV GFX1200) against the CPU `f64` reference across Bell,
+     GHZ, QFT/inverse QFT, Deutsch–Jozsa, Bernstein–Vazirani and five-wire
+     CCCX, with 24-qubit (128 MiB) compute in ~9 ms.
+     [Example](../../examples/quantum_gpu.jh) · [Hardware check](../../scripts/gpu_check.sh) · [Documentation](../language/quantum.md#hardware-vulkan-execution)
 4. **Clifford circuits and stabilizers.** Bit-packed symplectic tableaux over
    𝔽₂ for Gottesman–Knill simulation at thousands of qubits, with Clifford
    equivalence checked by exact tableau comparison and finite Clifford
