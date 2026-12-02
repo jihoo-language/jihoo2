@@ -35,10 +35,10 @@
       # what the seed knows; to use something new there, release the compiler
       # that has it and move the seed here.
       seed = {
-        version = "0.2.1";
+        version = "0.3.0";
         hash = {
-          x86_64-linux = "sha256-vw5qvHgfp5bRzfNAnKEMuyq8dG9ZFvEyssfoJRG3QgU=";
-          aarch64-linux = "sha256-pPhznztgDsJB6ecSIKhkP0SxAmPH+VK/gq7b69/CRQw=";
+          x86_64-linux = "sha256-8T/WlIUIOUAPD+6sWabbTQQraZ04odDSEI01KcjtvDU=";
+          aarch64-linux = "sha256-s7dafGD7D0FtWzV0FhMQghpi971kWoJ3ultKz1r/A0s=";
         };
       };
 
