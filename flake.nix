@@ -73,18 +73,10 @@
       '';
 
       mkPackages = pkgs:
-        let
-          llvm = llvmFor pkgs;
-          seedLlvm = pkgs.llvmPackages_21;
-        in
+        let llvm = llvmFor pkgs; in
         rec {
           # Stage 0: the released compiler, its loader and libgcc_s
-          # patched in for Nix. Seed 0.2.1 accepts only LLVM 21, which it
-          # loads by name (libLLVM-21.so); the compiler it builds loads
-          # libLLVM-23.so. JIHOO_LLVM (LLVM 23 in the dev shell) is unset
-          # for the seed and both libraries are on its LD_LIBRARY_PATH, so
-          # the seed and the compilers that programs it runs start (such as
-          # tests/runner.jh) each find their own.
+          # patched in for Nix.
           jihoo-seed = pkgs.stdenv.mkDerivation {
             pname = "jihoo-seed";
             inherit (seed) version;
@@ -100,9 +92,8 @@
               mkdir -p $out
               cp -r bin share $out/
               wrapProgram $out/bin/jihoo \
-                --unset JIHOO_LLVM \
-                --prefix LD_LIBRARY_PATH : ${seedLlvm.llvm.lib}/lib:${llvm.llvm.lib}/lib \
                 --set-default JIHOO_CC ${llvm.clang}/bin/clang \
+                --set-default JIHOO_LLVM ${llvm.llvm.lib}/lib/libLLVM-23.so \
                 --set-default JIHOO_LD ${llvm.lld}/bin/ld.lld
             '';
             meta = meta // {
