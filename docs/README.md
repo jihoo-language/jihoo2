@@ -31,6 +31,7 @@ same on GitHub.
 - [Compile-time evaluation](language/comptime.md)
 - [Contracts](language/contracts.md)
 - [Reversible functions](language/reversible.md)
+- [Quantum circuits](language/quantum.md)
 - [Pebbling and checkpointing](language/pebbling.md)
 - [Reflection and derive](language/reflection.md)
 - [Closures](language/closures.md)

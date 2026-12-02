@@ -1,0 +1,15 @@
+// error: `scratch` is used here while it is borrowed mutably
+import std.quantum as q
+
+#[reversible(backwards)]
+fn compute(inout c: q.Circuit, ctrl: q.Qubit, inout scratch: q.Qubit) {
+    q.cnot(&c, ctrl, &scratch)
+}
+
+fn main() {
+    var c = q.Circuit.new()
+    let ctrl = q.alloc_zero(&c)
+    let escaped = q.with_ancilla1(&c, ctrl, compute, fn(guard) { guard.parts() })
+    println(escaped.scratch.wire())
+    q.finish(&c, move ctrl)
+}

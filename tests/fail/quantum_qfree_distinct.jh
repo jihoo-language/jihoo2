@@ -1,0 +1,9 @@
+// error: a qfree call needs distinct Qubit operands
+import std.quantum as q
+
+#[reversible(backwards)]
+fn compute(inout c: q.Circuit, ctrl: q.Qubit, inout scratch: q.Qubit) {
+    q.toffoli(&c, ctrl, ctrl, &scratch)
+}
+
+fn main() {}

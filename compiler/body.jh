@@ -3229,6 +3229,7 @@ impl sema.Sema {
                 Bool(b) => Ok(val_op(Operand.Const(Const.Bool(b)), types.BOOL))
                 Type(_) => Err(err(span, ("`" + n + "` is a type, not a value").as_str()))
                 Lambda(_, _) => Err(err(span, "a compile-time closure can only be called"))
+                Function(f) => self.fn_value(f, Vec(CVal).new(), span)
             }
             None => {}
         }
@@ -5788,9 +5789,12 @@ impl sema.Sema {
                     }
                     None => {}
                 }
-                if env.get(n.as_str()).is_some() {
-                    return Err(err(callee.span, ("`" + n.as_str() +
+                match env.get(n.as_str()) {
+                    Some(Function(f)) =>
+                        return self.call_named(&fb, f, args, span, exp)
+                    Some(_) => return Err(err(callee.span, ("`" + n.as_str() +
                         "` is not a function").as_str()))
+                    None => {}
                 }
                 match self.lookup(env.module, n.as_str()) {
                     Some(s) => match s {
@@ -5976,6 +5980,10 @@ impl sema.Sema {
                 v
             }
             _ => {
+                match self.inverse_expr(fb, callee)? {
+                    Some(f) => return self.call_named(&fb, f, args, span, exp)
+                    None => {}
+                }
                 if self.try_expr_ty(callee, env)?.is_some() {
                     let t = self.try_expr_ty(callee, env)?.unwrap()
                     return Err(err(span, ("`" + self.types.show(t).as_str() +
@@ -5985,6 +5993,35 @@ impl sema.Sema {
                 self.call_value(&fb, v, args, span)
             }
         }
+    }
+
+    // Resolve a compile-time callee without turning it into a runtime pointer.
+    pub fn named_callable(inout self, fb: Fb, e: ast.Expr) -> Result(Option(u32), Diag) {
+        match self.inverse_expr(fb, e)? {
+            Some(f) => return Ok(Some(f))
+            None => {}
+        }
+        let Some(path) = sema.expr_path(e) else { return Ok(None) }
+        let head = path[0].as_str()
+        if fb.lookup(head).is_some() { return Ok(None) }
+        match fb.env.get(head) {
+            Some(Function(f)) if path.len() == 1 => return Ok(Some(f))
+            Some(_) => return Ok(None)
+            None => {}
+        }
+        let Some((Fn(f), _)) = self.lookup_path(fb.env.module, path) else { return Ok(None) }
+        let decl = sema.at(self.fns[f as i64].decl)
+        self.expect_use(e.span, decl.name.as_str())
+        self.found_use(decl.name_span)
+        Ok(Some(f))
+    }
+
+    fn inverse_expr(inout self, fb: Fb, e: ast.Expr) -> Result(Option(u32), Diag) {
+        let ast.ExprKind.Call(callee, args) = e.kind else { return Ok(None) }
+        let ast.ExprKind.Name(n) = callee.deref().kind else { return Ok(None) }
+        if n != "inverse" || fb.lookup("inverse").is_some() || fb.env.get("inverse").is_some() ||
+            self.lookup(fb.env.module, "inverse").is_some() { return Ok(None) }
+        Ok(Some(self.inverse_decl(fb, args, e.span)?))
     }
 
     fn prelude_variant(
@@ -6428,7 +6465,14 @@ impl sema.Sema {
         span: Span,
         exp: Option(u32)
     ) -> Result(Val, Diag) {
-        self.call_decl_inner(&fb, fid, iargs, recv, args, Vec(Val).new(), span, exp)
+        self.call_decl_inner(&fb, fid, iargs, recv, args, Vec(Val).new(), span, exp, false)
+    }
+
+    // The scope that resolved the declaration already checked its visibility.
+    fn call_named(
+        inout self, inout fb: Fb, fid: u32, args: Vec(ast.Expr), span: Span, exp: Option(u32)
+    ) -> Result(Val, Diag) {
+        self.call_decl_inner(&fb, fid, Vec(CVal).new(), None, args, Vec(Val).new(), span, exp, true)
     }
 
     pub fn call_decl_vals(
@@ -6441,7 +6485,7 @@ impl sema.Sema {
         span: Span,
         exp: Option(u32)
     ) -> Result(Val, Diag) {
-        self.call_decl_inner(&fb, fid, iargs, recv, Vec(ast.Expr).new(), vargs, span, exp)
+        self.call_decl_inner(&fb, fid, iargs, recv, Vec(ast.Expr).new(), vargs, span, exp, false)
     }
 
     // Follow local reborrows to a Scope parameter whose frame has a join
@@ -6597,7 +6641,8 @@ impl sema.Sema {
         args: Vec(ast.Expr),
         sink vargs: Vec(Val),
         span: Span,
-        exp: Option(u32)
+        exp: Option(u32),
+        visible: bool
     ) -> Result(Val, Diag) {
         let info_module = self.fns[fid as i64].module
         let decl = sema.at(self.fns[fid as i64].decl)
@@ -6605,7 +6650,7 @@ impl sema.Sema {
         if self.module_name(module) == "std.thread" && decl.name == "spawn" {
             return self.scoped_spawn(&fb, recv, args, span, exp)
         }
-        if !self.fns[fid as i64].public && !self.same_package(module, fb.env.module) &&
+        if !visible && !self.fns[fid as i64].public && !self.same_package(module, fb.env.module) &&
             !self.same_owner_module(fid, fb.env.module) {
             return Err(err(span, ("`" + decl.name.as_str() + "` is private").as_str()))
         }
@@ -6743,6 +6788,30 @@ impl sema.Sema {
                 ai += 1
                 let known = self.partial_env_self(env, ct_names, cargs, nimpl, impl_self)
                 let pty = self.resolve_ty(p.ty.clone().unwrap(), known).ok()
+                match self.named_callable(fb, a)? {
+                    Some(f) => {
+                        let id = self.instance(f, Vec(CVal).new(), a.span)?
+                        let sig = self.out[id as i64].sig.clone()
+                        let want = p.ty.clone().unwrap()
+                        let ast.TyKind.Fn(ps, r) = want.kind else {
+                            panic("expected a function type")
+                        }
+                        if !self.match_fn_ty(ps, r, sig, ct_params, known, &cargs)? {
+                            return Err(err(
+                                a.span,
+                                "this named function does not fit the compile-time parameter's type"
+                            ))
+                        }
+                        let cv = CVal.Function(f)
+                        env.push(p.name.as_str(), cv.clone())
+                        cargs[ci] = Some(cv)
+                        vals.push(None)
+                        spans.push(a.span)
+                        ci += 1
+                        continue
+                    }
+                    None => {}
+                }
                 var cv = CVal.Bool(false)
                 var given = false
                 match a.kind {
@@ -8802,12 +8871,97 @@ impl sema.Sema {
         var deps = Map(u32, Vec(u32)).new()
         self.reversible_stack.push(forward)
         let result_slot = fb.replay_sink
-        let r = self.rev_block(&fb, &deps, d.body.clone().unwrap(), result_slot)
+        let b = d.body.clone().unwrap()
+        let r = if self.quantum_reversible.contains(forward) {
+            self.qfree_block(fb, b)
+        } else {
+            self.rev_block(&fb, &deps, b, result_slot)
+        }
         self.reversible_stack.pop()
         let b = Box.new(r?)
         let ptr = &b.deref()
         self.reversible_bodies.insert(forward, b)
         Ok(ptr)
+    }
+
+    fn qfree_block(inout self, fb: Fb, b: ast.Block) -> Result(RevBlock, Diag) {
+        var out = rev_empty(b.span)
+        for s in b.stmts {
+            let ast.StmtKind.Expr(e) = s.kind else {
+                return Err(err(s.span, "a qfree quantum body can only compose qfree calls"))
+            }
+            out.steps.push(RevStep { kind: self.qfree_step(fb, e)?, span: s.span })
+        }
+        match b.tail {
+            Some(e) => out.steps.push(RevStep {
+                kind: self.qfree_step(fb, e.deref())?,
+                span: e.span
+            })
+            None => {}
+        }
+        Ok(out)
+    }
+
+    fn qfree_step(inout self, fb: Fb, e: ast.Expr) -> Result(RevKind, Diag) {
+        let msg = "a qfree quantum body can only call std.quantum.x, cnot, toffoli, or a certified qfree reversible routine"
+        let (callee, args) = match e.kind {
+            Unit => return Ok(RevKind.Block(rev_empty(e.span)))
+            Block(b) => return Ok(RevKind.Block(self.qfree_block(fb, b)?))
+            Call(c, args) => (c.deref().clone(), args.clone())
+            _ => return Err(err(e.span, msg))
+        }
+        let Some(f) = self.named_callable(fb, callee)? else { return Err(err(callee.span, msg)) }
+        let d = sema.at(self.fns[f as i64].decl)
+        let std = sema.at(self.ast).quantum.unwrap()
+        let primitive = (d.name == "x" || d.name == "cnot" || d.name == "toffoli") &&
+            self.fns[f as i64].module == std
+        let partner = if primitive {
+            f
+        } else {
+            let Some((partner, inverse)) = self.fns[f as i64].reversible else {
+                return Err(err(callee.span, msg))
+            }
+            let forward = if inverse { partner } else { f }
+            self.instance(forward, Vec(CVal).new(), callee.span)?
+            if !self.quantum_reversible.contains(forward) { return Err(err(callee.span, msg)) }
+            self.reversible_body(forward, callee.span)?
+            partner
+        }
+        if args.len() != d.params.len() {
+            return Err(err(e.span, "wrong number of arguments in a qfree call"))
+        }
+        let scratch = fb.body.arg_count as u32
+        var operands = Vec(u32).new()
+        var typed = Vec(ast.Expr).new()
+        for i, arg in args {
+            let expected = if i == 0 { 1 as u32 } else { scratch }
+            if i == 0 || i == args.len() - 1 {
+                let message = if i == 0 { "a qfree call needs `&` of its Circuit parameter" }
+                else { "a qfree call can only mutate its scratch Qubit" }
+                let ast.ExprKind.Unary(ast.UnOp.Addr, inner) = arg.kind else {
+                    return Err(err(arg.span, message))
+                }
+                if !rev_names(fb, inner.deref(), expected) { return Err(err(arg.span, message)) }
+                typed.push(ast.Expr {
+                    kind: ast.ExprKind.Unary(
+                        ast.UnOp.Addr,
+                        Box.new(replay_ref(expected, inner.span))
+                    ),
+                    span: arg.span
+                })
+            } else {
+                let message = "a qfree call needs a shared Qubit control parameter"
+                let ast.ExprKind.Name(name) = arg.kind else { return Err(err(arg.span, message)) }
+                let Some(v) = fb.lookup(name.as_str()) else { return Err(err(arg.span, message)) }
+                if v.local <= 1 || v.local >= scratch { return Err(err(arg.span, message)) }
+                if operands.contains(v.local) {
+                    return Err(err(arg.span, "a qfree call needs distinct Qubit operands"))
+                }
+                operands.push(v.local)
+                typed.push(replay_ref(v.local, arg.span))
+            }
+        }
+        Ok(RevKind.Call(f, partner, typed, None))
     }
 
     fn replay_params(self, inout fb: Fb, d: ast.FnDecl) {
@@ -9328,9 +9482,7 @@ impl sema.Sema {
         inout writes: Vec(u32)
     ) -> Result(RevKind, Diag) {
         let msg = "a reversible body can only call a reversible function or std.mem.swap directly"
-        let Some(path) = sema.expr_path(callee) else { return Err(err(callee.span, msg)) }
-        if fb.lookup(path[0].as_str()).is_some() { return Err(err(callee.span, msg)) }
-        let Some((Fn(fid), _)) = self.lookup_path(fb.env.module, path) else {
+        let Some(fid) = self.named_callable(fb, callee)? else {
             return Err(err(callee.span, msg))
         }
         let module = self.fns[fid as i64].module
@@ -9440,8 +9592,6 @@ impl sema.Sema {
             ))
         }
         if !swap { self.reversible_body(forward, callee.span)? }
-        self.expect_use(callee.span, d.name.as_str())
-        self.found_use(d.name_span)
         Ok(RevKind.Call(fid, partner, typed, refill))
     }
 

@@ -45,6 +45,8 @@ pub enum CVal {
     // A closure passed to a `comptime` parameter: its lifted function and
     // its environment's type.
     Lambda(u32, u32)
+    // A named function, independent of any runtime environment.
+    Function(u32)
 }
 
 impl Clone for CVal {
@@ -55,6 +57,7 @@ impl Clone for CVal {
             UintHigh(i) => CVal.UintHigh(i)
             Bool(b) => CVal.Bool(b)
             Lambda(f, t) => CVal.Lambda(f, t)
+            Function(f) => CVal.Function(f)
         }
     }
 }
@@ -91,6 +94,10 @@ pub fn cval_key(c: CVal) -> String {
             f.show(&s)
             s.push(',')
             t.show(&s)
+        }
+        Function(f) => {
+            s.push('f')
+            f.show(&s)
         }
     }
     s
@@ -410,6 +417,7 @@ pub struct Sema {
     inverse_decls: Vec(Box(ast.FnDecl))
     pub reversible_bodies: Map(u32, Box(body.RevBlock))
     pub reversible_stack: Vec(u32)
+    pub quantum_reversible: Set(u32)
     pub impls: Vec(ImplInfo)
     pub traits: Vec(TraitInfo)
     pub consts: Vec(ConstInfo)
@@ -514,6 +522,7 @@ impl Sema {
             inverse_decls: Vec(Box(ast.FnDecl)).new()
             reversible_bodies: Map(u32, Box(body.RevBlock)).new()
             reversible_stack: Vec(u32).new()
+            quantum_reversible: Set(u32).new()
             impls: Vec(ImplInfo).new()
             traits: Vec(TraitInfo).new()
             consts: Vec(ConstInfo).new()
@@ -2282,6 +2291,7 @@ impl Sema {
             Int(i) => i.to_string()
             UintHigh(i) => i.to_string()
             Bool(b) => (if b { "true" } else { "false" }).to_string()
+            Function(f) => at(self.fns[f as i64].decl).name.clone()
             Lambda(f, _) => {
                 var s = String.from("closure#")
                 f.show(&s)
@@ -2890,6 +2900,40 @@ impl Sema {
         Ok(())
     }
 
+    fn quantum_type(self, t: u32, name: str) -> bool {
+        let Some(m) = at(self.ast).quantum else { return false }
+        let Some(a) = self.types.adt_index(t) else { return false }
+        let Some(item) = self.lookup_in_module(m, name, false) else { return false }
+        let Sym.Adt(d) = item.sym else { return false }
+        self.types.adts[a as i64].decl == d
+    }
+
+    fn quantum_signature(inout self, decl: ast.FnDecl, env: Env) -> Result(bool, Diag) {
+        if at(self.ast).quantum.is_none() { return Ok(false) }
+        var quantum = false
+        var valid = decl.params.len() >= 2
+        for i, p in decl.params {
+            let Some(pt) = p.ty else { valid = false; continue }
+            let t = self.resolve_ty(pt, env)?
+            let circuit = self.quantum_type(t, "Circuit")
+            let qubit = self.quantum_type(t, "Qubit")
+            quantum = quantum || circuit || qubit
+            if i == 0 {
+                valid = valid && circuit && p.mode == ast.Mode.Inout
+            } else {
+                let mode = if i == decl.params.len() - 1 { ast.Mode.Inout } else { ast.Mode.Let }
+                valid = valid && qubit && p.mode == mode
+            }
+        }
+        if quantum && !valid {
+            return Err(ty_err(
+                decl.name_span,
+                "a qfree reversible function needs inout Circuit, shared Qubit controls, and inout Qubit scratch"
+            ))
+        }
+        Ok(quantum)
+    }
+
     // The instance of a function for its compile-time arguments; its body
     // is lowered later.
     pub fn instance(inout self, fid: u32, args: Vec(CVal), span: Span) -> Result(u32, Diag) {
@@ -2952,6 +2996,7 @@ impl Sema {
                 used += 1
             }
         }
+        let quantum = reversible.is_some() && self.quantum_signature(decl, env)?
         var params = Vec(u32).new()
         var pass = Vec(mir.ParamPass).new()
         for p in decl.params {
@@ -2978,7 +3023,7 @@ impl Sema {
                 }
             }
             let plain_mode = match p.mode { Let => true, _ => false }
-            if reversible.is_some() {
+            if reversible.is_some() && !quantum {
                 match p.mode {
                     Let => {
                         if !self.types.is_int(t) &&
@@ -3145,6 +3190,7 @@ impl Sema {
         }
         self.inst_info.push(Some(InstInfo { decl: fid, env: env.clone(), at: span, from: from }))
         self.fn_insts.insert(key, id)
+        if quantum { self.quantum_reversible.insert(fid) }
         let is_extern = match decl.kind {
             Extern => true
             _ => false

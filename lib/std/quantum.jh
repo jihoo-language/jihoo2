@@ -1,0 +1,788 @@
+// A circuit of single-target unitary gates, with little-endian wire indices.
+import std.thread
+
+const ZERO_LIMIT: f64 = 1e-12
+const INV_SQRT_2: f64 = 0.7071067811865475244
+
+extern fn sin(x: f64) -> f64
+extern fn cos(x: f64) -> f64
+
+// A circuit ID remains unique even after the circuit is moved or dropped.
+static NEXT_CIRCUIT_ID: u64 = 0
+
+pub struct Complex {
+    pub re: f64
+    pub im: f64
+}
+
+impl Complex {
+    pub fn new(re: f64, im: f64) -> Complex { Complex { re: re, im: im } }
+
+    pub fn abs2(self) -> f64 { self.re * self.re + self.im * self.im }
+
+    fn add(self, other: Complex) -> Complex {
+        Complex.new(self.re + other.re, self.im + other.im)
+    }
+
+    fn mul(self, other: Complex) -> Complex {
+        Complex.new(self.re * other.re - self.im * other.im,
+            self.re * other.im + self.im * other.re)
+    }
+
+    fn conj(self) -> Complex { Complex.new(self.re, -self.im) }
+
+    fn scale(self, factor: f64) -> Complex {
+        Complex.new(self.re * factor, self.im * factor)
+    }
+}
+
+pub struct Matrix {
+    pub u00: Complex
+    pub u01: Complex
+    pub u10: Complex
+    pub u11: Complex
+}
+
+fn real(x: f64) -> Complex { Complex.new(x, 0.0) }
+
+fn diagonal(a: Complex, b: Complex) -> Matrix {
+    Matrix { u00: a, u01: real(0.0), u10: real(0.0), u11: b }
+}
+
+fn rotation(angle: f64) -> Complex {
+    assert((angle - angle) == 0.0, "a quantum gate angle must be finite")
+    unsafe { Complex.new(cos(angle), sin(angle)) }
+}
+
+fn x_matrix() -> Matrix {
+    Matrix { u00: real(0.0), u01: real(1.0), u10: real(1.0), u11: real(0.0) }
+}
+
+pub struct Gate {
+    pub matrix: Matrix
+    pub target: u32
+    pub control_mask: u64
+    pub control_value: u64
+}
+
+pub struct ZeroCheck {
+    // Check after this many gates, before any subsequent gate.
+    pub after_gate: i64
+    pub wire: u32
+}
+
+#[linear]
+pub struct Qubit {
+    owner: u64
+    wire: u32
+    generation: u64
+}
+
+impl Qubit {
+    pub fn wire(self) -> u32 { self.wire }
+}
+
+struct Wire {
+    live: bool
+    generation: u64
+}
+
+pub struct Circuit {
+    id: u64
+    gates: Vec(Gate)
+    checks: Vec(ZeroCheck)
+    wires: Vec(Wire)
+    reusable: Vec(u32)
+}
+
+impl Circuit {
+    pub fn new() -> Circuit {
+        let id = unsafe { atomic_add(&NEXT_CIRCUIT_ID, 1) }
+        assert(id != 0xffffffffffffffff, "circuit IDs exhausted")
+        Circuit { id: id, gates: Vec(Gate).new(), checks: Vec(ZeroCheck).new(),
+            wires: Vec(Wire).new(), reusable: Vec(u32).new() }
+    }
+
+    pub fn wire_count(self) -> u32 { self.wires.len() as u32 }
+
+    pub fn gates(self) -> [Gate] { self.gates.as_slice() }
+
+    pub fn zero_checks(self) -> [ZeroCheck] { self.checks.as_slice() }
+
+    fn wire_of(self, q: Qubit) -> u32 {
+        assert(q.owner == self.id, "qubit belongs to a different circuit")
+        let wire = self.wires[q.wire as i64]
+        assert(wire.live && wire.generation == q.generation, "qubit is no longer live")
+        q.wire
+    }
+
+    fn retire(inout self, q: Qubit, check_zero: bool) {
+        let wire = self.wire_of(q)
+        self.wires[wire as i64].live = false
+        if check_zero {
+            self.checks.push(ZeroCheck { after_gate: self.gates.len(), wire: wire })
+            self.reusable.push(wire)
+        }
+    }
+
+    fn record(inout self, target: u32, mask: u64, value: u64, matrix: Matrix) {
+        assert((mask & wire_bit(target)) == 0, "a gate target cannot also be a control")
+        self.gates.push(Gate { matrix: matrix, target: target, control_mask: mask,
+            control_value: value })
+    }
+}
+
+fn wire_bit(wire: u32) -> u64 { 1 << wire }
+
+pub fn alloc_zero(inout c: Circuit) -> Qubit {
+    let wire = match c.reusable.pop() {
+        Some(wire) => {
+            c.wires[wire as i64].generation += 1
+            c.wires[wire as i64].live = true
+            wire
+        }
+        None => {
+            let wire = c.wire_count()
+            assert(wire < 64, "a circuit can address at most 64 wires")
+            c.wires.push(Wire { generation: 0, live: true })
+            wire
+        }
+    }
+    Qubit { owner: c.id, wire: wire, generation: c.wires[wire as i64].generation }
+}
+
+pub fn finish(inout c: Circuit, sink q: Qubit) {
+    c.retire(q, false)
+    let Qubit { owner, wire, generation } = move q
+}
+
+pub fn release_zero(inout c: Circuit, sink q: Qubit) {
+    c.retire(q, true)
+    let Qubit { owner, wire, generation } = move q
+}
+
+pub fn x(inout c: Circuit, inout target: Qubit) {
+    c.record(c.wire_of(target), 0, 0, x_matrix())
+}
+
+pub fn y(inout c: Circuit, inout target: Qubit) {
+    let matrix = Matrix { u00: real(0.0), u01: Complex.new(0.0, -1.0),
+        u10: Complex.new(0.0, 1.0), u11: real(0.0) }
+    c.record(c.wire_of(target), 0, 0, matrix)
+}
+
+pub fn z(inout c: Circuit, inout target: Qubit) {
+    c.record(c.wire_of(target), 0, 0, diagonal(real(1.0), real(-1.0)))
+}
+
+pub fn h(inout c: Circuit, inout target: Qubit) {
+    let a = real(INV_SQRT_2)
+    c.record(c.wire_of(target), 0, 0, Matrix { u00: a, u01: a, u10: a, u11: real(-INV_SQRT_2) })
+}
+
+pub fn s(inout c: Circuit, inout target: Qubit) {
+    c.record(c.wire_of(target), 0, 0, diagonal(real(1.0), Complex.new(0.0, 1.0)))
+}
+
+pub fn sdg(inout c: Circuit, inout target: Qubit) {
+    c.record(c.wire_of(target), 0, 0, diagonal(real(1.0), Complex.new(0.0, -1.0)))
+}
+
+pub fn t(inout c: Circuit, inout target: Qubit) {
+    c.record(c.wire_of(target), 0, 0, diagonal(real(1.0), Complex.new(INV_SQRT_2, INV_SQRT_2)))
+}
+
+pub fn tdg(inout c: Circuit, inout target: Qubit) {
+    c.record(c.wire_of(target), 0, 0, diagonal(real(1.0), Complex.new(INV_SQRT_2, -INV_SQRT_2)))
+}
+
+pub fn rx(inout c: Circuit, angle: f64, inout target: Qubit) {
+    let f = rotation(angle * 0.5)
+    let a = real(f.re)
+    let b = Complex.new(0.0, -f.im)
+    c.record(c.wire_of(target), 0, 0, Matrix { u00: a, u01: b, u10: b, u11: a })
+}
+
+pub fn ry(inout c: Circuit, angle: f64, inout target: Qubit) {
+    let f = rotation(angle * 0.5)
+    let a = real(f.re)
+    c.record(c.wire_of(target), 0, 0, Matrix { u00: a, u01: real(-f.im), u10: real(f.im), u11: a })
+}
+
+pub fn rz(inout c: Circuit, angle: f64, inout target: Qubit) {
+    let f = rotation(angle * 0.5)
+    c.record(c.wire_of(target), 0, 0, diagonal(f.conj(), f))
+}
+
+pub fn p(inout c: Circuit, angle: f64, inout target: Qubit) {
+    c.record(c.wire_of(target), 0, 0, diagonal(real(1.0), rotation(angle)))
+}
+
+pub fn cnot(inout c: Circuit, ctrl: Qubit, inout target: Qubit) {
+    let bit = wire_bit(c.wire_of(ctrl))
+    c.record(c.wire_of(target), bit, bit, x_matrix())
+}
+
+pub fn cx(inout c: Circuit, ctrl: Qubit, inout target: Qubit) { cnot(&c, ctrl, &target) }
+
+pub fn cz(inout c: Circuit, ctrl: Qubit, inout target: Qubit) {
+    let bit = wire_bit(c.wire_of(ctrl))
+    c.record(c.wire_of(target), bit, bit, diagonal(real(1.0), real(-1.0)))
+}
+
+pub fn cp(inout c: Circuit, ctrl: Qubit, angle: f64, inout target: Qubit) {
+    let bit = wire_bit(c.wire_of(ctrl))
+    c.record(c.wire_of(target), bit, bit, diagonal(real(1.0), rotation(angle)))
+}
+
+pub fn swap(inout c: Circuit, inout a: Qubit, inout b: Qubit) {
+    cnot(&c, a, &b)
+    cnot(&c, b, &a)
+    cnot(&c, a, &b)
+}
+
+pub fn toffoli(inout c: Circuit, first: Qubit, second: Qubit, inout target: Qubit) {
+    let a = wire_bit(c.wire_of(first))
+    let b = wire_bit(c.wire_of(second))
+    assert(a != b, "gate controls must be distinct")
+    c.record(c.wire_of(target), a | b, a | b, x_matrix())
+}
+
+pub fn ccx(inout c: Circuit, first: Qubit, second: Qubit, inout target: Qubit) {
+    toffoli(&c, first, second, &target)
+}
+
+#[view]
+pub struct Control {
+    q: ref Qubit
+    on: bool
+}
+
+pub fn control(q: Qubit, on: bool) -> Control { Control { q: q, on: on } }
+
+fn control_bits(c: Circuit, controls: [Control]) -> (u64, u64) {
+    var mask: u64 = 0
+    var value: u64 = 0
+    for ctrl in controls {
+        let bit = wire_bit(c.wire_of(ctrl.q))
+        assert((mask & bit) == 0, "gate controls must be distinct")
+        mask |= bit
+        if ctrl.on { value |= bit }
+    }
+    (mask, value)
+}
+
+pub fn mcx(inout c: Circuit, controls: [Control], inout target: Qubit) {
+    let (mask, value) = control_bits(c, controls)
+    c.record(c.wire_of(target), mask, value, x_matrix())
+}
+
+pub fn controlled(inout c: Circuit, controls: [Control], matrix: Matrix, inout target: Qubit) {
+    let n0 = matrix.u00.abs2() + matrix.u10.abs2()
+    let n1 = matrix.u01.abs2() + matrix.u11.abs2()
+    let dot = matrix.u00.conj().mul(matrix.u01).add(matrix.u10.conj().mul(matrix.u11))
+    assert(abs(n0 - 1.0) < ZERO_LIMIT && abs(n1 - 1.0) < ZERO_LIMIT &&
+        dot.abs2() < ZERO_LIMIT * ZERO_LIMIT, "quantum gate matrix must be unitary")
+    let (mask, value) = control_bits(c, controls)
+    c.record(c.wire_of(target), mask, value, matrix)
+}
+
+#[view]
+pub struct AncillaParts {
+    pub circuit: inout Circuit
+    pub scratch: ref Qubit
+}
+
+#[view]
+pub struct Ancilla {
+    c: inout Circuit
+    scratch: inout Qubit
+    first: ref Qubit
+    second: ref Qubit
+    undo: fnptr(inout Circuit, Qubit, Qubit, inout Qubit)
+    armed: bool
+}
+
+impl Ancilla {
+    // Return both projections together so their loans can be used at once.
+    pub fn parts(inout self) -> AncillaParts {
+        let Ancilla { c, scratch, .. } = self
+        AncillaParts { circuit: c, scratch: scratch }
+    }
+}
+
+impl Drop for Ancilla {
+    fn drop(inout self) {
+        if self.armed {
+            self.armed = false
+            let Ancilla { c, first, second, scratch, undo, .. } = self
+            undo(&c, first, second, &scratch)
+            c.retire(scratch, true)
+        }
+    }
+}
+
+pub fn with_ancilla1(comptime R: type, inout c: Circuit, ctrl: Qubit,
+    comptime compute: fn(inout Circuit, Qubit, inout Qubit),
+    comptime body: fn(inout Ancilla) -> R) -> R {
+        var scratch = alloc_zero(&c)
+        compute(&c, ctrl, &scratch)
+        let result = {
+            var a = Ancilla { c: c, scratch: scratch, first: ctrl, second: ctrl, armed: true,
+                undo: fn(c, first, second, scratch) { inverse(compute)(&c, first, &scratch) } }
+            body(&a)
+        }
+        let Qubit { owner, wire, generation } = move scratch
+        result
+    }
+
+pub fn with_ancilla2(comptime R: type, inout c: Circuit, first: Qubit, second: Qubit,
+    comptime compute: fn(inout Circuit, Qubit, Qubit, inout Qubit),
+    comptime body: fn(inout Ancilla) -> R) -> R {
+        assert(c.wire_of(first) != c.wire_of(second), "ancilla controls must be distinct")
+        var scratch = alloc_zero(&c)
+        compute(&c, first, second, &scratch)
+        let result = {
+            var a = Ancilla {
+                c: c,
+                scratch: scratch,
+                first: first,
+                second: second,
+                armed: true,
+                undo: fn(c, first, second, scratch) {
+                    inverse(compute)(&c, first, second, &scratch)
+                }
+            }
+            body(&a)
+        }
+        let Qubit { owner, wire, generation } = move scratch
+        result
+    }
+
+// Each pair index has an implicit zero in the target bit. Inserting that
+// bit and then setting it produces exactly two slots, neither of which can
+// occur in any other pair. Workers get disjoint pair ranges and join before
+// the next gate or any resize of the state vector.
+unsafe fn apply_pairs(state: *Complex, gate: Gate, lo: i64, hi: i64) {
+    let bit = 1 as i64 << gate.target
+    let low = bit - 1
+    let u = gate.matrix
+    for pair in lo..hi {
+        let i = ((pair & !low) << 1) | (pair & low)
+        if (i as u64 & gate.control_mask) == gate.control_value {
+            let j = i | bit
+            let a = state[i]
+            let b = state[j]
+            state[i] = u.u00.mul(a).add(u.u01.mul(b))
+            state[j] = u.u10.mul(a).add(u.u11.mul(b))
+        }
+    }
+}
+
+fn apply(inout state: Vec(Complex), gate: Gate) {
+    let pairs = state.len() / 2
+    let ptr = unsafe { &state[0] as *Complex }
+    if pairs <= 2048 {
+        unsafe { apply_pairs(ptr, gate, 0, pairs) }
+    } else {
+        let chunk = 1024
+        thread.each(0, (pairs + chunk - 1) / chunk, fn(i) {
+            let lo = i * chunk
+            unsafe { apply_pairs(ptr, gate, lo, min(lo + chunk, pairs)) }
+        })
+    }
+}
+
+pub struct CpuSim {
+    recording: Circuit
+    id: u64
+    state: Vec(Complex)
+    rng: u64
+    applied: i64
+    leakage: Vec(f64)
+}
+
+impl CpuSim {
+    pub fn new(seed: u64) -> CpuSim { CpuSim.run(Circuit.new(), seed) }
+
+    // Take an entire recording and execute it from the all-zero state.
+    pub fn run(sink c: Circuit, seed: u64) -> CpuSim {
+        let id = c.id
+        var state = Vec(Complex).new()
+        state.push(real(1.0))
+        var sim = CpuSim { recording: c, id: id, state: state, rng: seed, applied: 0,
+            leakage: Vec(f64).new() }
+        sim.execute()
+        sim
+    }
+
+    // Append gates or allocate wires for the next interactive step.
+    pub fn circuit(inout self) -> inout Circuit { self.recording }
+
+    // Apply only new gates and check each release at its recorded boundary.
+    pub fn execute(inout self) {
+        assert(self.recording.id == self.id, "cannot replace a simulator's circuit")
+        let wires = self.recording.wire_count()
+        assert(wires <= 58, "CPU state vector size overflows i64")
+        self.state.resize(1 << wires, real(0.0))
+        let gates = self.recording.gates()
+        let checks = self.recording.zero_checks()
+        var next = self.leakage.len()
+        while true {
+            while next < checks.len && checks[next].after_gate == self.applied {
+                let leakage = self.wire_weights(checks[next].wire).1
+                assert(leakage < ZERO_LIMIT, "released ancilla has nonzero |1> probability")
+                self.leakage.push(leakage)
+                next += 1
+            }
+            if self.applied == gates.len { break }
+            apply(&self.state, gates[self.applied])
+            self.applied += 1
+        }
+    }
+
+    pub fn amplitudes(self) -> [Complex] { self.state.as_slice() }
+
+    pub fn amplitude(self, basis: u64) -> Complex {
+        assert(basis < self.state.len() as u64, "basis index out of range")
+        self.state[basis as i64]
+    }
+
+    pub fn probability(self, basis: u64) -> f64 { self.amplitude(basis).abs2() }
+
+    pub fn probability_one(self, wire: u32) -> f64 {
+        assert(wire < 64 && wire_bit(wire) < self.state.len() as u64, "wire out of range")
+        self.wire_weights(wire).1
+    }
+
+    pub fn norm(self) -> f64 {
+        var norm = 0.0
+        for a in self.state.as_slice() { norm += a.abs2() }
+        norm
+    }
+
+    pub fn zero_leakages(self) -> [f64] { self.leakage.as_slice() }
+
+    fn wire_weights(self, wire: u32) -> (f64, f64) {
+        let bit = wire_bit(wire)
+        var off = 0.0
+        var on = 0.0
+        for i in 0..self.state.len() {
+            let weight = self.state[i].abs2()
+            if (i as u64 & bit) == 0 { off += weight }
+            else { on += weight }
+        }
+        (off, on)
+    }
+
+    // SplitMix64, taking the top 53 bits for a uniform value in [0, 1).
+    fn uniform(inout self) -> f64 {
+        self.rng +%= 0x9e3779b97f4a7c15
+        var z = self.rng
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+        ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / 9007199254740992.0)
+    }
+
+    pub fn sample(inout self) -> u64 {
+        self.execute()
+        let threshold = self.uniform() * self.norm()
+        var total = 0.0
+        var last = 0
+        for i in 0..self.state.len() {
+            let weight = self.state[i].abs2()
+            if weight > 0.0 { last = i }
+            total += weight
+            if threshold < total { return i as u64 }
+        }
+        last as u64
+    }
+
+    pub fn measure_all(inout self) -> u64 {
+        let basis = self.sample()
+        let hit = self.state[basis as i64]
+        for i in 0..self.state.len() {
+            self.state[i] = real(0.0)
+        }
+        self.state[basis as i64] = hit.scale(1.0 / sqrt(hit.abs2()))
+        basis
+    }
+}
+
+pub fn measure(inout sim: CpuSim, sink q: Qubit) -> bool {
+    let wire = sim.recording.wire_of(q)
+    sim.execute()
+    let (off, on) = sim.wire_weights(wire)
+    let draw = sim.uniform()
+    let one = on > 0.0 && (off == 0.0 || draw * (off + on) < on)
+    let scale = 1.0 / sqrt(if one { on } else { off })
+    let bit = wire_bit(wire)
+    for i in 0..sim.state.len() {
+        if ((i as u64 & bit) != 0) == one {
+            sim.state[i] = sim.state[i].scale(scale)
+        } else {
+            sim.state[i] = real(0.0)
+        }
+    }
+    finish(&sim.recording, move q)
+    one
+}
+
+pub fn discard(inout sim: CpuSim, sink q: Qubit) {
+    measure(&sim, move q)
+}
+
+fn expect_amplitude(sim: CpuSim, basis: u64, re: f64, im: f64) {
+    let a = sim.amplitude(basis)
+    assert(abs(a.re - re) < ZERO_LIMIT && abs(a.im - im) < ZERO_LIMIT, "unexpected amplitude")
+}
+
+#[test]
+fn bell_and_ghz() {
+    var sim = CpuSim.new(0)
+    inout c = &sim.circuit()
+    var a = alloc_zero(&c)
+    var b = alloc_zero(&c)
+    h(&c, &a)
+    cnot(&c, a, &b)
+    sim.execute()
+    expect_amplitude(sim, 0, INV_SQRT_2, 0.0)
+    expect_amplitude(sim, 3, INV_SQRT_2, 0.0)
+    assert(sim.probability(1) == 0.0 && sim.probability(2) == 0.0, "Bell correlations")
+
+    inout c = &sim.circuit()
+    var d = alloc_zero(&c)
+    cnot(&c, b, &d)
+    z(&c, &d)
+    finish(&c, move a)
+    finish(&c, move b)
+    finish(&c, move d)
+    sim.execute()
+    expect_amplitude(sim, 0, INV_SQRT_2, 0.0)
+    expect_amplitude(sim, 7, -INV_SQRT_2, 0.0)
+    assert(abs(sim.norm() - 1.0) < ZERO_LIMIT, "GHZ norm")
+    for i in 1..7 { assert(sim.probability(i as u64) == 0.0, "GHZ correlations") }
+}
+
+#[test]
+fn qft_and_inverse() {
+    let half_pi = 1.5707963267948966192
+    var sim = CpuSim.new(7)
+    inout c = &sim.circuit()
+    var low = alloc_zero(&c)
+    var high = alloc_zero(&c)
+    x(&c, &low)
+    h(&c, &high)
+    cp(&c, high, half_pi, &low)
+    h(&c, &low)
+    swap(&c, &low, &high)
+    sim.execute()
+    expect_amplitude(sim, 0, 0.5, 0.0)
+    expect_amplitude(sim, 1, 0.0, 0.5)
+    expect_amplitude(sim, 2, -0.5, 0.0)
+    expect_amplitude(sim, 3, 0.0, -0.5)
+
+    inout c = &sim.circuit()
+    swap(&c, &low, &high)
+    h(&c, &low)
+    cp(&c, high, -half_pi, &low)
+    h(&c, &high)
+    finish(&c, move low)
+    finish(&c, move high)
+    sim.execute()
+    for basis in 0..4 {
+        expect_amplitude(sim, basis as u64, if basis == 1 { 1.0 } else { 0.0 }, 0.0)
+    }
+}
+
+fn phase_query(mask: u64, bias: bool) -> u64 {
+    var c = Circuit.new()
+    var a = alloc_zero(&c)
+    var b = alloc_zero(&c)
+    var out = alloc_zero(&c)
+    x(&c, &out)
+    h(&c, &out)
+    h(&c, &a)
+    h(&c, &b)
+    if bias { x(&c, &out) }
+    if (mask & 1) != 0 { cnot(&c, a, &out) }
+    if (mask & 2) != 0 { cnot(&c, b, &out) }
+    h(&c, &a)
+    h(&c, &b)
+    finish(&c, move a)
+    finish(&c, move b)
+    finish(&c, move out)
+    var sim = CpuSim.run(move c, 0)
+    let sign = if bias { -1.0 } else { 1.0 }
+    expect_amplitude(sim, mask, sign * INV_SQRT_2, 0.0)
+    expect_amplitude(sim, mask | 4, -sign * INV_SQRT_2, 0.0)
+    sim.sample() & 3
+}
+
+#[test]
+fn phase_kickback() {
+    assert(phase_query(0, false) == 0 && phase_query(0, true) == 0, "constant Deutsch–Jozsa")
+    assert(phase_query(1, true) != 0, "balanced Deutsch–Jozsa")
+    assert(phase_query(3, false) == 3, "Bernstein–Vazirani")
+}
+
+fn transpositions(gate: Gate, wires: u32) -> i64 {
+    // Distinct amplitude labels recover the gate's permutation in one pass.
+    var labels = Vec(Complex).new()
+    for i in 0..1 << wires { labels.push(real(i as f64)) }
+    apply(&labels, gate)
+    var count = 0
+    for i in 0..labels.len() {
+        let j = labels[i].re as i64
+        assert(labels[j].re == i as f64, "gate is an involution")
+        if i < j { count += 1 }
+    }
+    count
+}
+
+#[test]
+fn toffoli_parity() {
+    var c = Circuit.new()
+    let first = alloc_zero(&c)
+    let second = alloc_zero(&c)
+    var target = alloc_zero(&c)
+    x(&c, &target)
+    cnot(&c, first, &target)
+    toffoli(&c, first, second, &target)
+    finish(&c, move first)
+    finish(&c, move second)
+    finish(&c, move target)
+    let gates = c.gates()
+    assert((transpositions(gates[0], 3), transpositions(gates[1], 3),
+        transpositions(gates[2], 3)) == (4, 2, 1), "three-wire transpositions")
+    assert((transpositions(gates[0], 4), transpositions(gates[1], 4),
+        transpositions(gates[2], 4)) == (8, 4, 2), "four-wire transpositions")
+}
+
+#[reversible(uncompute_test_pair)]
+fn compute_test_pair(inout c: Circuit, first: Qubit, second: Qubit, inout a: Qubit) {
+    toffoli(&c, first, second, &a)
+}
+
+#[test]
+fn clean_ancilla_and_reuse() {
+    var c = Circuit.new()
+    var first = alloc_zero(&c)
+    var second = alloc_zero(&c)
+    var third = alloc_zero(&c)
+    var target = alloc_zero(&c)
+    h(&c, &first)
+    s(&c, &first)
+    x(&c, &second)
+    x(&c, &third)
+    let wire = with_ancilla2(&c, first, second, compute_test_pair, fn(guard) -> u32 {
+        let AncillaParts { circuit, scratch } = guard.parts()
+        toffoli(&circuit, scratch, third, &target)
+        return scratch.wire()
+    })
+    var reuse = alloc_zero(&c)
+    assert(c.wire_count() == 5 && reuse.wire() == wire, "a clean wire is reusable")
+    assert(c.zero_checks().len == 1 && c.zero_checks()[0].after_gate == 7, "release boundary")
+    x(&c, &reuse)
+    finish(&c, move first)
+    finish(&c, move second)
+    finish(&c, move third)
+    finish(&c, move target)
+    finish(&c, move reuse)
+    let sim = CpuSim.run(move c, 0)
+    assert(sim.zero_leakages()[0] == 0.0, "scratch was clean before reuse")
+    for basis in 0..32 {
+        expect_amplitude(sim, basis as u64, if basis == 22 { INV_SQRT_2 } else { 0.0 },
+            if basis == 31 { INV_SQRT_2 } else { 0.0 })
+    }
+}
+
+#[test]
+fn rotations_and_control_values() {
+    var c = Circuit.new()
+    let zero = alloc_zero(&c)
+    var target = alloc_zero(&c)
+    mcx(&c, [control(zero, false)], &target)
+    y(&c, &target)
+    p(&c, 0.4, &target)
+    rx(&c, 0.6, &target)
+    ry(&c, -0.7, &target)
+    rz(&c, 1.2, &target)
+    rz(&c, -1.2, &target)
+    ry(&c, 0.7, &target)
+    rx(&c, -0.6, &target)
+    p(&c, -0.4, &target)
+    s(&c, &target)
+    sdg(&c, &target)
+    t(&c, &target)
+    tdg(&c, &target)
+    controlled(&c, [control(zero, false)], x_matrix(), &target)
+    finish(&c, move zero)
+    finish(&c, move target)
+    let sim = CpuSim.run(move c, 0)
+    expect_amplitude(sim, 2, 0.0, -1.0)
+    assert(abs(sim.norm() - 1.0) < ZERO_LIMIT, "unitary norm")
+}
+
+#[test]
+fn parallel_pairs() {
+    var c = Circuit.new()
+    var low = alloc_zero(&c)
+    for _ in 1..12 { finish(&c, alloc_zero(&c)) }
+    var high = alloc_zero(&c)
+    h(&c, &low)
+    cnot(&c, low, &high)
+    cz(&c, high, &low)
+    finish(&c, move low)
+    finish(&c, move high)
+    let sim = CpuSim.run(move c, 0)
+    for i in 0..8192 {
+        let re = if i == 0 { INV_SQRT_2 } else if i == 4097 { -INV_SQRT_2 } else { 0.0 }
+        expect_amplitude(sim, i as u64, re, 0.0)
+    }
+}
+
+#[test]
+fn seeded_measurements() {
+    var ones = 0
+    for seed in 0..64 {
+        var sim = CpuSim.new(seed as u64)
+        inout c = &sim.circuit()
+        var a = alloc_zero(&c)
+        var b = alloc_zero(&c)
+        h(&c, &a)
+        cnot(&c, a, &b)
+        let sampled = measure(&sim, move a)
+        if sampled { ones += 1 }
+        assert(measure(&sim, move b) == sampled, "correlated Bell measurement")
+        let basis = if sampled { 3 as u64 } else { 0 as u64 }
+        assert(sim.measure_all() == basis && sim.sample() == basis, "collapsed basis")
+        assert(abs(sim.norm() - 1.0) < ZERO_LIMIT, "measurement renormalizes")
+    }
+    assert(ones == 24, "seeded Born-rule outcomes")
+
+    var sim = CpuSim.new(3)
+    inout c = &sim.circuit()
+    var a = alloc_zero(&c)
+    var b = alloc_zero(&c)
+    h(&c, &a)
+    cnot(&c, a, &b)
+    discard(&sim, move a)
+    assert(measure(&sim, move b), "discard uses the same seeded collapse")
+}
+
+#[test]
+fn biased_born_weights() {
+    var ones = 0
+    for seed in 0..64 {
+        var sim = CpuSim.new(seed as u64)
+        inout c = &sim.circuit()
+        var bit = alloc_zero(&c)
+        ry(&c, 1.0471975511965977462, &bit)
+        sim.execute()
+        assert(abs(sim.probability(1) - 0.25) < ZERO_LIMIT, "one-quarter Born weight")
+        if measure(&sim, move bit) { ones += 1 }
+        assert(abs(sim.norm() - 1.0) < ZERO_LIMIT, "biased measurement renormalizes")
+    }
+    assert(ones == 12, "seeded outcomes follow unequal weights")
+}

@@ -1,0 +1,14 @@
+// error: cannot move `guard`: it is borrowed
+import std.quantum as q
+
+#[reversible(backwards)]
+fn compute(inout c: q.Circuit, ctrl: q.Qubit, inout scratch: q.Qubit) {
+    q.cnot(&c, ctrl, &scratch)
+}
+
+fn main() {
+    var c = q.Circuit.new()
+    let ctrl = q.alloc_zero(&c)
+    q.with_ancilla1(&c, ctrl, compute, fn(guard) { forget(move guard) })
+    q.finish(&c, move ctrl)
+}

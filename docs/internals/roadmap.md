@@ -111,25 +111,22 @@ step 8 as a bridge rather than a duplicate.
    binomial checkpointing witnesses. Both planners generate slot-assigned
    actions for static or run-time execution.
    [Example](../../examples/pebbling.jh) · [Pebbling documentation](../language/pebbling.md)
-3. **Qubits and automatic uncomputation.** Add a linear type marker so any
-   `Drop` of a type containing it that survives `elab` is a compile error
-   ("dropped without being measured or uncomputed"); panics do not unwind and
-   generics are checked per instance, so `Vec(Qubit)` enforces this without
-   extra type-system machinery. Measurement and explicit discard are ordinary
-   `sink` functions (`fn measure(inout sim: Sim, sink q: Qubit) -> bool`). Add
-   an `inverse(F)` builtin on comptime function parameters and an `Ancilla(F)`
-   `#[view]` type whose `Drop` runs `inverse(F)` on its borrowed inputs:
-   `check.jh`'s existing loan liveness enforces Silq's `const` rule (rejecting
-   mutation of a control while an ancilla is live), `#[reversible]` supplies
-   Silq's `qfree` rule (computational-basis-preserving maps), and `elab` places
-   the uncomputation at scope end. Read-only `x: Qubit` means
-   computational-basis-preserving (allowing phase kickback in the X basis), and
-   `cnot(&sim, q, &q)` is rejected for free by `check.jh`'s borrow exclusivity.
-   Pair this with a threaded CPU state-vector simulator in jihoo as the
-   portable reference and CI backend, with an optional GPU compute backend
-   (Vulkan/SPIR-V or an LLVM GPU target) for large state vectors. Artifact:
-   Toffoli-only synthesis over `n` bits hitting the parity obstruction on odd
-   permutations without an ancilla.
+3. **Qubits and automatic uncomputation.**
+   - **3a. CPU simulator and linear circuits (Done).** Linear `Qubit` tokens
+     are consumed by explicit circuit retirement, clean release, seeded
+     measurement or discard. `inverse(F)` resolves a named reversible pair
+     in direct calls and compile-time function arguments. The compiler
+     certifies `qfree` compute routines over `std.quantum` X, CNOT and
+     Toffoli. An ancilla guard borrows the circuit and controls while the
+     body runs, then records the inverse and a zero check. The threaded
+     CPU executor runs the recorded complex gates and checks scratch
+     leakage at each release boundary. The examples demonstrate phase
+     kickback and a five-wire clean-ancilla CCCX despite the four-wire
+     parity obstruction.
+     [Example](../../examples/quantum.jh) · [Quantum circuit documentation](../language/quantum.md)
+   - **3b. Vulkan GPU backend (Next).** Execute the same circuit gate list
+     and zero-check boundaries on Vulkan, with the CPU executor as the
+     reference for amplitude, probability and leakage comparisons.
 4. **Clifford circuits and stabilizers.** Bit-packed symplectic tableaux over
    𝔽₂ for Gottesman–Knill simulation at thousands of qubits, with Clifford
    equivalence checked by exact tableau comparison and finite Clifford

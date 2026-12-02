@@ -69,6 +69,18 @@ fn ops3(sink a: Operand, sink b: Operand, sink c: Operand) -> Vec(Operand) {
 }
 
 impl sema.Sema {
+    pub fn inverse_decl(inout self, fb: Fb, args: Vec(ast.Expr), span: Span) -> Result(u32, Diag) {
+        arity(args, 1, "inverse", span)?
+        let a = args[0]
+        let Some(f) = self.named_callable(fb, a)? else {
+            return Err(Diag.new(a.span, "`inverse` requires a named reversible function"))
+        }
+        let Some((partner, _)) = self.fns[f as i64].reversible else {
+            return Err(Diag.new(a.span, "`inverse` requires a function paired by `#[reversible]`"))
+        }
+        Ok(partner)
+    }
+
     // The pointee of a raw pointer type.
     fn raw_pointee(self, t: u32) -> Option(u32) {
         if self.types.is_ptr(t) { self.types.pointee(t) } else { None }
@@ -90,6 +102,10 @@ impl sema.Sema {
         exp: Option(u32),
         span: Span
     ) -> Result(Option(Val), Diag) {
+        if n == "inverse" {
+            let f = self.inverse_decl(fb, args, span)?
+            return Ok(Some(self.fn_value(f, Vec(CVal).new(), span)?))
+        }
         let env = fb.env.clone()
         match self.reflect_const(n, args, env, exp, span)? {
             Some(r) => return Ok(Some(body.val_op(Operand.Const(r.c.clone()), r.ty)))
@@ -685,6 +701,7 @@ impl sema.Sema {
         }
         let envt = match env.get(name.as_str()) {
             Some(Lambda(_, t)) => t
+            Some(Function(_)) => return Ok(false)
             _ => return Err(Diag.new(e.span, bad))
         }
         let tuple = self.types.pointee(envt).unwrap_or(envt)

@@ -112,7 +112,11 @@ def reversible_symbols(compiler, directory):
         "    var x: u8 = 42\n"
         "    s.step(&x, 42)\n"
         "    s.undo_step(&x, 42)\n"
+        "    inverse(s.step)(&x, 42)\n"
+        "    inverse(inverse(local_step))(&x)\n"
         "}\n"
+        "#[reversible(undo_local_step)]\n"
+        "fn local_step(inout x: u8) { x ^= 1 }\n"
     )
     helper.write_text(declaration)
     main.write_text(source)
@@ -139,6 +143,21 @@ def reversible_symbols(compiler, directory):
     }}, location
     assert label in client.request("textDocument/hover", use)["contents"]["value"]
     assert label in client.request("textDocument/hover", declared)["contents"]["value"]
+
+    for written, file, text, target, signature in [
+        (b"inverse(s.step)", helper, declaration, b"pub fn step", "pub fn step(inout x: u8, key: u8)"),
+        (b"inverse(local_step)", main, source, b"fn local_step", "fn local_step(inout x: u8)"),
+    ]:
+        name = written.split(b"(")[1][:-1].split(b".")[-1]
+        use_position = source.encode().index(written) + len(written) - len(name)
+        declaration_position = text.encode().index(target) + len(target) - len(name)
+        params = at(main, source, use_position)
+        found = client.request("textDocument/definition", params)
+        assert found == {"uri": uri(file), "range": {
+            "start": position(text, declaration_position, False),
+            "end": position(text, declaration_position + len(name), False),
+        }}, found
+        assert signature in client.request("textDocument/hover", params)["contents"]["value"]
 
     refs = client.request("textDocument/references", {**declared, "context": {"includeDeclaration": False}})
     assert {(x["uri"], x["range"]["start"]["line"]) for x in refs} == {

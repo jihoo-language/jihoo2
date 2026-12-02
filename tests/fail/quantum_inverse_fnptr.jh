@@ -1,0 +1,12 @@
+// error: `inverse` requires a named reversible function
+#[reversible(unstep)]
+fn step(inout x: i64) { x += 1 }
+
+fn backwards(f: fnptr(inout i64), inout x: i64) {
+    inverse(f)(&x)
+}
+
+fn main() {
+    var x = 0
+    backwards(step, &x)
+}

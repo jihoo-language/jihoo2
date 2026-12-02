@@ -2030,11 +2030,9 @@ fn word_at(sources: diag.Sources, a: load.Ast, offset: i64) -> Option((String, S
     None
 }
 
-// The member at `offset`, in `x.name` or `x.name(...)` with any
-// receiver (`value.f.g.name`, `f().name`, `v[i].name`): the fields and
-// methods the compiler resolved it to, in every instance, as far as the
-// program could be lowered. Empty when it is not one, so that resolving
-// by name takes over.
+// Declarations recorded during lowering, including fields, methods and
+// named compile-time function arguments such as `inverse(step)`.
+// The caller falls back to scope resolution for other names.
 fn typed_members(
     a: load.Ast,
     sources: diag.Sources,
@@ -2055,7 +2053,7 @@ fn typed_members(
             at = i
         }
     }
-    if at < 1 || toks[at - 1].tok != lex.Tok.Dot { return out }
+    if at < 0 { return out }
     let name = toks[at].span
     for u in uses {
         if u.0.file != name.file || u.0.lo != name.lo || u.0.hi != name.hi { continue }

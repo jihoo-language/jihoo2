@@ -1,0 +1,14 @@
+// exit: 134
+import std.quantum as q
+
+fn main() {
+    var c = q.Circuit.new()
+    var dirty = q.alloc_zero(&c)
+    q.x(&c, &dirty)
+    q.release_zero(&c, move dirty)
+
+    var reuse = q.alloc_zero(&c)
+    q.x(&c, &reuse)
+    q.finish(&c, move reuse)
+    q.CpuSim.run(move c, 0)
+}

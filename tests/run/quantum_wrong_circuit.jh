@@ -1,0 +1,12 @@
+// exit: 134
+import std.quantum as q
+
+fn main() {
+    var first = q.Circuit.new()
+    var second = q.Circuit.new()
+    let a = q.alloc_zero(&first)
+    var b = q.alloc_zero(&second)
+    q.cnot(&second, a, &b)
+    q.finish(&second, move b)
+    q.finish(&first, move a)
+}

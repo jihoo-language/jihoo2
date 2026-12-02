@@ -43,6 +43,8 @@ pub struct Ast {
     pub divisor: Option(u32)
     // The standard memory module, identified by its loaded file.
     pub mem: Option(u32)
+    // Loaded only on explicit import or when it is the root.
+    pub quantum: Option(u32)
     // std.derive, loaded with the prelude: `#[derive(...)]` and tuples'
     // `Eq`, `Ord`, `Hash`, `Show` and `Clone` use its bodies.
     pub derive: Option(u32)
@@ -229,6 +231,7 @@ fn load_all(
     let history = l.standard_module("std/history")
     let divisor = l.standard_module("std/divisor")
     let mem = l.standard_module("std/mem")
+    let quantum = l.standard_module("std/quantum")
     match l {
         Loader { modules, .. } => Ok(Ast {
             modules: modules,
@@ -237,6 +240,7 @@ fn load_all(
             history: history,
             divisor: divisor,
             mem: mem,
+            quantum: quantum,
             derive: derive,
             entry: entry,
             tests: names
