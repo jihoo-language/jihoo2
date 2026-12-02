@@ -310,8 +310,8 @@ fn drive() {
             "--sanitize needs a native program: the sanitizers' runtime is built on libc"
         )
     }
-    // A check must always validate moves and borrows, even when the debug
-    // switch for dumping unelaborated MIR is set in the environment.
+    // A check always validates moves, reversible erasure and borrows, even
+    // when the environment requests unelaborated MIR for debugging.
     if cmd == "check" || env.get("JIHOO_NO_ELAB").is_none() {
         match check.program(&prog, &timer) {
             Ok(_) => {}

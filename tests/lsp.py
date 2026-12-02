@@ -103,6 +103,8 @@ def reversible_symbols(compiler, directory):
         "#[reversible(hidden_inverse)]\n"
         "fn hidden(inout x: u8) { x ^= 1 }\n"
         "fn local(inout x: u8) { undo_step(&x, 42) }\n"
+        "#[reversible(unexchange)]\n"
+        "pub fn exchange(inout x: String, sink cargo: String) -> String { move cargo }\n"
     )
     source = (
         "import steps as s\n"
@@ -162,12 +164,20 @@ def reversible_symbols(compiler, directory):
 
     completed = request_in_edit("completion", "s.", 2)
     by_name = {c["label"]: c for c in completed}
-    assert set(by_name) == {"step", "undo_step"} and by_name["undo_step"]["detail"] == label, completed
+    assert set(by_name) == {"step", "undo_step", "exchange", "unexchange"}, completed
+    assert by_name["undo_step"]["detail"] == label
+    owned_label = "pub fn unexchange(inout x: String, sink cargo: String) -> String"
+    assert by_name["unexchange"]["detail"] == owned_label
     signature = request_in_edit("signatureHelp", "s.undo_step(&x, ", 3)
     assert signature["activeParameter"] == 1, signature
     assert signature["signatures"] == [{"label": label, "parameters": [
         {"label": "inout x: u8"}, {"label": "key: u8"},
     ]}], signature
+    signature = request_in_edit("signatureHelp", "s.unexchange(", 4)
+    assert signature["signatures"] == [{"label": owned_label, "parameters": [
+        {"label": "inout x: String"}, {"label": "sink cargo: String"},
+    ]}], signature
+
     client.close()
 
 

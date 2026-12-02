@@ -1,0 +1,8 @@
+// error: early return is not allowed in a reversible body
+
+#[reversible(back)]
+fn forward(inout x: String, sink cargo: String) -> String {
+    return move cargo
+}
+
+fn main() {}

@@ -1,0 +1,21 @@
+// error: a reversible sink call must move and immediately refill the same sink slot
+
+import std.mem
+
+#[reversible(unexchange)]
+fn exchange(inout x: String, sink cargo: String) -> String {
+    mem.swap(&x, &cargo)
+    move cargo
+}
+
+#[reversible(back)]
+fn forward(inout x: String, sink cargo: String, branch: u8) -> String {
+    if branch != 0 {
+        cargo = exchange(&x, move cargo)
+    } else {
+        exchange(&x, move cargo)
+    }
+    move cargo
+}
+
+fn main() {}

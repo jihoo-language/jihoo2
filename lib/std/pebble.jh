@@ -1,0 +1,606 @@
+// Offline plans for a chain with permanent input at vertex 0.
+
+pub enum Action {
+    Toggle(i64, i64) // node, work slot
+    XorOutput(i64, i64) // node, work slot (-1 for the permanent input)
+    Advance(i64) // new primal cursor, after one or more forward steps
+    Save(i64)
+    Restore(i64)
+    Turn(i64) // node: one forward step and its adjoint
+    Release(i64)
+}
+
+pub enum PlanError {
+    InvalidSize
+    Unreachable
+    SearchLimit
+    Overflow
+    InvalidPlan
+}
+
+pub struct BennettPlan {
+    pub actions: Vec(Action)
+    pub toggles: i64
+    pub peak_slots: i64
+    pub steps: i64
+}
+
+impl BennettPlan {
+    pub fn into_actions(sink self) -> Vec(Action) {
+        match self { BennettPlan { actions, .. } => actions }
+    }
+}
+
+// Reach saturates at the largest representable chain length.
+pub fn max_visit(slots: i64) -> i64 {
+    if slots <= 0 { return 0 }
+    if slots >= 63 { return 0x7fff_ffff_ffff_ffff }
+    (1 << slots) - 1
+}
+
+pub fn max_singleton(slots: i64) -> i64 {
+    if slots <= 0 { return 0 }
+    if slots >= 64 { return 0x7fff_ffff_ffff_ffff }
+    1 << (slots - 1)
+}
+
+pub const BFS_LIMIT: i64 = 9
+pub const KNILL_LIMIT: i64 = 512
+
+struct Builder {
+    actions: Vec(Action)
+    nodes: Vec(i64)
+    used: i64
+    peak: i64
+}
+
+impl Builder {
+    fn new(slots: i64) -> Builder {
+        Builder { actions: Vec(Action).new(), nodes: Vec(i64).filled(slots, 0), used: 0, peak: 0 }
+    }
+
+    fn toggle(inout self, node: i64) {
+        let occupied = slot_of(self.nodes, node)
+        if occupied >= 0 {
+            self.actions.push(Action.Toggle(node, occupied))
+            self.nodes[occupied] = 0
+            self.used -= 1
+        } else {
+            let free = slot_of(self.nodes, 0)
+            assert(free >= 0, "pebble schedule exceeds its slot budget")
+            self.actions.push(Action.Toggle(node, free))
+            self.nodes[free] = node
+            self.used += 1
+            self.peak = max(self.peak, self.used)
+        }
+    }
+
+    fn finish(sink self, toggles: i64) -> BennettPlan {
+        let steps = self.actions.len()
+        match self { Builder { actions, peak, .. } =>
+            BennettPlan { actions, toggles, peak_slots: peak, steps } }
+    }
+}
+
+fn slot_of(nodes: Vec(i64), node: i64) -> i64 {
+    for i, n in nodes {
+        if n == node { return i }
+    }
+    -1
+}
+
+// Exact shortest path to any occupancy containing length, or to {length}.
+// Vertices above length cannot help: omit all their toggles from any witness.
+fn bfs(length: i64, slots: i64, only_target: bool) -> Result(Builder, PlanError) {
+    if length > BFS_LIMIT { return Err(PlanError.SearchLimit) }
+    var plan = Builder.new(slots)
+    if length == 0 { return Ok(plan) }
+
+    let states: i64 = 1 << length
+    let target = states >> 1
+    var pred = Vec(i64).filled(states, -1)
+    var queue = Vec((i64, i64)).filled(states, (0, 0))
+    pred[0] = 0
+    var head = 0
+    var tail = 1
+    var goal = 0
+    while head < tail {
+        let (mask, count) = queue[head]
+        head += 1
+        if mask & target != 0 && (!only_target || mask == target) {
+            goal = mask
+            break
+        }
+        // A bit is eligible exactly when its predecessor is present.
+        var eligible = ((mask << 1) | 1) & (states - 1)
+        if count == slots { eligible &= mask }
+        while eligible != 0 {
+            let bit = eligible & (0 -% eligible)
+            eligible ^= bit
+            let next = mask ^ bit
+            if pred[next] < 0 {
+                pred[next] = mask
+                let delta = if mask & bit == 0 { 1 } else { -1 }
+                queue[tail] = (next, count + delta)
+                tail += 1
+            }
+        }
+    }
+    if goal == 0 { return Err(PlanError.Unreachable) }
+
+    var path = Vec(i64).new()
+    while goal != 0 {
+        let prev = pred[goal]
+        var changed = goal ^ prev
+        var node = 1
+        while changed > 1 {
+            changed >>= 1
+            node += 1
+        }
+        path.push(node)
+        goal = prev
+    }
+    while !path.is_empty() { plan.toggle(path.pop().unwrap()) }
+    Ok(plan)
+}
+
+pub fn visit_and_clear(length: i64, slots: i64) -> Result(BennettPlan, PlanError) {
+    if length < 0 || slots < 0 { return Err(PlanError.InvalidSize) }
+    if length > max_visit(slots) { return Err(PlanError.Unreachable) }
+    var plan = bfs(length, min(slots, length), false)?
+    let visit = plan.actions.len()
+    plan.actions.push(Action.XorOutput(length, slot_of(plan.nodes, length)))
+    var i = visit
+    while i > 0 {
+        i -= 1
+        let action = plan.actions[i]
+        plan.actions.push(action)
+    }
+    Ok(plan.finish(2 * visit))
+}
+
+pub fn singleton(length: i64, slots: i64) -> Result(BennettPlan, PlanError) {
+    if length < 0 || slots < 0 { return Err(PlanError.InvalidSize) }
+    if length > max_singleton(slots) { return Err(PlanError.Unreachable) }
+    let slots = min(slots, length)
+    var plan = if length <= BFS_LIMIT {
+        bfs(length, slots, true)?
+    } else {
+        var plan = Builder.new(slots)
+        let table = knill_table(length, slots)?
+        emit_knill(&plan, table, length + 1, 0, length, slots, false)
+        plan
+    }
+    let toggles = plan.actions.len()
+    Ok(plan.finish(toggles))
+}
+
+// Knill's F(n,k). Each table entry records the optimal cost and split.
+// An entry of cost 0 is infeasible except for the empty chain.
+fn knill_table(length: i64, slots: i64) -> Result(Vec((i64, i64)), PlanError) {
+    if length > KNILL_LIMIT { return Err(PlanError.SearchLimit) }
+    let stride = length + 1
+    var table = Vec((i64, i64)).filled((slots + 1) * stride, (0, 0))
+    for k in 1..slots + 1 {
+        let row = k * stride
+        let less = row - stride
+        let reach = max_singleton(k - 1)
+        table[row + 1] = (1, 0)
+        for n in 2..min(length, max_singleton(k)) + 1 {
+            if k >= n {
+                table[row + n] = (2 * n - 1, n - 1)
+                continue
+            }
+            var best = 0x7fff_ffff_ffff_ffff
+            var split = 0
+            for m in max(1, n - reach)..min(n - 1, reach) + 1 {
+                let cost = table[row + m].0 + table[less + m].0 + table[less + n - m].0
+                if cost < best {
+                    best = cost
+                    split = m
+                }
+            }
+            table[row + n] = (best, split)
+        }
+    }
+    Ok(table)
+}
+
+pub fn knill_cost(length: i64, slots: i64) -> Result(i64, PlanError) {
+    if length < 0 || slots < 0 { return Err(PlanError.InvalidSize) }
+    if length > max_singleton(slots) { return Err(PlanError.Unreachable) }
+    if length == 0 { return Ok(0) }
+    let slots = min(length, slots)
+    let table = knill_table(length, slots)?
+    Ok(table[slots * (length + 1) + length].0)
+}
+
+fn emit_knill(inout plan: Builder, table: Vec((i64, i64)), stride: i64,
+    start: i64, length: i64, slots: i64, reverse: bool) {
+        if slots >= length {
+            let add = if reverse { length - 1 } else { length }
+            let remove = 2 * length - 1 - add
+            for i in 1..add + 1 { plan.toggle(start + i) }
+            for i in 0..remove { plan.toggle(start + remove - i) }
+            return
+        }
+        let split = table[slots * stride + length].1
+        // Keep the split vertex live while walking the suffix. Reverse the
+        // order and direction of the three legs when uncomputing.
+        let first = if reverse { slots - 1 } else { slots }
+        let last = if reverse { slots } else { slots - 1 }
+        emit_knill(&plan, table, stride, start, split, first, false)
+        emit_knill(&plan, table, stride, start + split, length - split, slots - 1, reverse)
+        emit_knill(&plan, table, stride, start, split, last, true)
+    }
+
+// Execute a visit-and-clear plan with zeroed caller-supplied work registers.
+// On success every register is zero and only the output accumulator changes.
+pub fn run_bennett(actions: [Action], input: u64, inout scratch: Vec(u64), inout output: u64,
+    comptime step: fn(i64, u64) -> u64) -> Result((), PlanError) {
+        for x in scratch { if x != 0 { return Err(PlanError.InvalidPlan) } }
+        var nodes = Vec(i64).filled(scratch.len(), 0)
+        var copied = false
+        for action in actions {
+            match action {
+                Toggle(node, slot) => {
+                    if node <= 0 || slot < 0 || slot >= scratch.len() {
+                        return Err(PlanError.InvalidPlan)
+                    }
+                    let old_slot = slot_of(nodes, node)
+                    if old_slot >= 0 && old_slot != slot { return Err(PlanError.InvalidPlan) }
+                    if nodes[slot] != 0 && nodes[slot] != node { return Err(PlanError.InvalidPlan) }
+                    var prev = input
+                    if node > 1 {
+                        let p = slot_of(nodes, node - 1)
+                        if p < 0 { return Err(PlanError.InvalidPlan) }
+                        prev = scratch[p]
+                    }
+                    scratch[slot] ^= step(node, prev)
+                    nodes[slot] = if old_slot < 0 { node } else { 0 }
+                }
+                XorOutput(node, slot) => {
+                    if copied { return Err(PlanError.InvalidPlan) }
+                    if node == 0 && slot == -1 {
+                        output ^= input
+                    } else {
+                        if node <= 0 || slot < 0 || slot >= scratch.len() || nodes[slot] != node {
+                            return Err(PlanError.InvalidPlan)
+                        }
+                        output ^= scratch[slot]
+                    }
+                    copied = true
+                }
+                _ => return Err(PlanError.InvalidPlan)
+            }
+        }
+        for i, x in scratch {
+            if x != 0 || nodes[i] != 0 { return Err(PlanError.InvalidPlan) }
+        }
+        if !copied { return Err(PlanError.InvalidPlan) }
+        Ok(())
+    }
+
+pub struct RevolveCost {
+    pub repetition: i64
+    pub capacity: u128
+    pub extra_forward: u128
+    pub total_forward: u128
+    pub turns: i64
+}
+
+// C(c+t,c) with an early stop at limit. Split the product before dividing;
+// the remainder product fits u128 for all nonnegative i64 arguments.
+fn choose(c: i64, t: i64, limit: u128) -> Option(u128) {
+    let k = min(c, t)
+    let base = max(c, t) as u128
+    var value: u128 = 1
+    for j in 0..k {
+        let denominator = j as u128 + 1
+        let numerator = base + denominator
+        let tail = (value % denominator) * numerator / denominator
+        if tail > limit || value / denominator > (limit - tail) / numerator { return None }
+        value = (value / denominator) * numerator + tail
+    }
+    Some(value)
+}
+
+pub fn binomial_capacity(checkpoints: i64, repetition: i64) -> Result(u128, PlanError) {
+    if checkpoints < 0 || repetition < 0 { return Err(PlanError.InvalidSize) }
+    match choose(checkpoints, repetition, !(0 as u128)) {
+        Some(n) => Ok(n)
+        None => Err(PlanError.Overflow)
+    }
+}
+
+fn repetition(length: i64, checkpoints: i64) -> i64 {
+    var lo = 0
+    var hi = max(0, length - 1)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cap = choose(checkpoints, mid, length as u128).unwrap_or(length as u128)
+        if cap >= length as u128 { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+pub fn revolve_cost(length: i64, checkpoints: i64) -> Result(RevolveCost, PlanError) {
+    if length < 0 || checkpoints < 1 { return Err(PlanError.InvalidSize) }
+    let t = repetition(length, checkpoints)
+    let capacity = binomial_capacity(checkpoints, t)?
+    // C(c+t,t-1) = B(c,t) * t / (c+1). Minimal t gives
+    // B(c,t) * t = B(c,t-1) * (c+t) < L * (c+t).
+    let extra = t as u128 * length as u128 - capacity * t as u128 / (checkpoints as u128 + 1)
+    Ok(RevolveCost { repetition: t, capacity, extra_forward: extra,
+        total_forward: length as u128 + extra, turns: length })
+}
+
+pub struct RevolvePlan {
+    pub actions: Vec(Action)
+    pub cost: RevolveCost
+    pub peak_slots: i64
+}
+
+impl RevolvePlan {
+    pub fn into_actions(sink self) -> Vec(Action) {
+        match self { RevolvePlan { actions, .. } => actions }
+    }
+}
+
+pub const REVOLVE_LIMIT: i64 = 1000000
+
+enum Segment {
+    Walk(i64, i64, i64) // start, length, slot of the start checkpoint
+    Resume(i64, i64, i64) // release the suffix checkpoint, then walk the prefix
+}
+
+pub fn revolve(length: i64, checkpoints: i64) -> Result(RevolvePlan, PlanError) {
+    let cost = revolve_cost(length, checkpoints)?
+    if length > REVOLVE_LIMIT { return Err(PlanError.SearchLimit) }
+    var actions = Vec(Action).new()
+    if length == 0 { return Ok(RevolvePlan { actions, cost, peak_slots: 0 }) }
+
+    var peak = 1
+    var todo = Vec(Segment).new()
+    actions.push(Action.Save(0))
+    todo.push(Segment.Walk(0, length, 0))
+    while !todo.is_empty() {
+        let (start, n, slot) = match todo.pop().unwrap() {
+            Walk(start, n, slot) => (start, n, slot)
+            Resume(start, n, slot) => {
+                actions.push(Action.Release(slot + 1))
+                actions.push(Action.Restore(slot))
+                (start, n, slot)
+            }
+        }
+        let c = checkpoints - slot
+        if n == 1 {
+            actions.push(Action.Turn(start + 1))
+        } else if c == 1 {
+            var i = n
+            while i > 0 {
+                if i != n { actions.push(Action.Restore(slot)) }
+                if i > 1 { actions.push(Action.Advance(start + i - 1)) }
+                actions.push(Action.Turn(start + i))
+                i -= 1
+            }
+        } else {
+            let t = repetition(n, c)
+            // The marginal cost of one more prefix step is 1+t(prefix,c).
+            // The suffix has marginal cost t(suffix,c-1). Fill the levels
+            // below t first. At level t put as much as possible in the suffix.
+            let prefix = choose(c, max(0, t - 2), n as u128).unwrap() as i64
+            let suffix = choose(c - 1, t, n as u128).unwrap_or(n as u128) as i64
+            let split = max(prefix, n - suffix)
+            actions.push(Action.Advance(start + split))
+            actions.push(Action.Save(slot + 1))
+            peak = max(peak, slot + 2)
+            todo.push(Segment.Resume(start, split, slot))
+            todo.push(Segment.Walk(start + split, n - split, slot + 1))
+        }
+    }
+    actions.push(Action.Release(0))
+    Ok(RevolvePlan { actions, cost, peak_slots: peak })
+}
+
+// Turn evaluates primal(i, x_(i-1)) once and passes both endpoints and the
+// incoming adjoint to adjoint(i, x_(i-1), x_i, bar_x_i).
+pub fn run_revolve(actions: [Action], checkpoints: i64, input: u64, seed: u64,
+    comptime primal: fn(i64, u64) -> u64,
+    comptime adjoint: fn(i64, u64, u64, u64) -> u64) -> Result((u64, u64), PlanError) {
+        if checkpoints < 0 { return Err(PlanError.InvalidSize) }
+        var saved = Vec((i64, u64)).filled(min(checkpoints, actions.len), (-1, 0))
+        var pos = 0
+        var state = input
+        var result = input
+        var bar = seed
+        var next_turn = -1
+        for action in actions {
+            match action {
+                Advance(to) => {
+                    if to <= pos || (next_turn >= 0 && to >= next_turn) {
+                        return Err(PlanError.InvalidPlan)
+                    }
+                    while pos < to {
+                        pos += 1
+                        state = primal(pos, state)
+                    }
+                }
+                Turn(node) => {
+                    if node <= 0 || pos != node - 1 || (next_turn >= 0 && node != next_turn) {
+                        return Err(PlanError.InvalidPlan)
+                    }
+                    let after = primal(node, state)
+                    if next_turn < 0 { result = after }
+                    bar = adjoint(node, state, after, bar)
+                    pos = node
+                    state = after
+                    next_turn = node - 1
+                }
+                Save(slot) => {
+                    if slot < 0 || slot >= saved.len() || saved[slot].0 != -1 {
+                        return Err(PlanError.InvalidPlan)
+                    }
+                    saved[slot] = (pos, state)
+                }
+                Restore(slot) => {
+                    if slot < 0 || slot >= saved.len() || saved[slot].0 == -1 {
+                        return Err(PlanError.InvalidPlan)
+                    }
+                    let (at, value) = saved[slot]
+                    pos = at
+                    state = value
+                }
+                Release(slot) => {
+                    if slot < 0 || slot >= saved.len() || saved[slot].0 == -1 {
+                        return Err(PlanError.InvalidPlan)
+                    }
+                    saved[slot] = (-1, 0)
+                }
+                _ => return Err(PlanError.InvalidPlan)
+            }
+        }
+        if actions.len != 0 && next_turn != 0 { return Err(PlanError.InvalidPlan) }
+        for (at, _) in saved { if at != -1 { return Err(PlanError.InvalidPlan) } }
+        Ok((result, bar))
+    }
+
+#[test]
+fn bennett_bfs_and_knill_agree() {
+    for n in 0..BFS_LIMIT + 1 {
+        for k in 0..BFS_LIMIT + 1 {
+            if n <= max_singleton(k) {
+                let plan = singleton(n, k).unwrap()
+                assert(plan.peak_slots <= k, "singleton space bound")
+                assert(plan.toggles == knill_cost(n, k).unwrap(), "BFS and Knill cost")
+                assert(plan.steps == plan.toggles, "singleton uses only toggles")
+            } else {
+                assert(singleton(n, k).is_err(), "singleton reach bound")
+            }
+            if n <= max_visit(k) {
+                let plan = visit_and_clear(n, k).unwrap()
+                assert(
+                    plan.peak_slots <= k && plan.steps == plan.toggles + 1,
+                    "clean plan metadata"
+                )
+            } else {
+                assert(visit_and_clear(n, k).is_err(), "visit reach bound")
+            }
+        }
+    }
+    let visit = visit_and_clear(7, 3).unwrap()
+    assert(visit.toggles == 26 && visit.steps == 27 && visit.peak_slots == 3, "Bennett's 3^3")
+    let finish = singleton(7, 4).unwrap()
+    assert(finish.toggles == 19, "first feasible singleton")
+    assert(visit_and_clear(BFS_LIMIT + 1, 8).is_err(), "bounded visit search")
+    assert(knill_cost(KNILL_LIMIT + 1, 16).is_err(), "bounded Knill table")
+}
+
+fn square(i: i64, prev: u64) -> u64 {
+    prev *% prev +% (2 * i + 1) as u64
+}
+
+#[test]
+fn knill_witness_and_clean_execution() {
+    let n = BFS_LIMIT + 5
+    let plan = singleton(n, 5).unwrap()
+    assert(plan.toggles == knill_cost(n, 5).unwrap() && plan.peak_slots <= 5, "Knill witness cost")
+    var actions = plan.actions.clone()
+    var nodes = Vec(i64).filled(5, 0)
+    var target_slot = -1
+    for action in actions {
+        let Action.Toggle(node, slot) = action else { panic("expected a toggle") }
+        assert(nodes[slot] == 0 || nodes[slot] == node, "slot is reused only after clearing")
+        nodes[slot] ^= node
+        if node == n { target_slot = slot }
+    }
+    for i, node in nodes {
+        assert(node == (if i == target_slot { n } else { 0 }), "only the target remains")
+    }
+    actions.push(Action.XorOutput(n, target_slot))
+    var i = plan.steps
+    while i > 0 {
+        i -= 1
+        actions.push(plan.actions[i])
+    }
+    var expected: u64 = 13
+    for j in 1..n + 1 { expected = square(j, expected) }
+    var scratch = Vec(u64).filled(5, 0)
+    var output: u64 = 101
+    run_bennett(actions.as_slice(), 13, &scratch, &output, fn(i, prev) { square(i, prev) }).unwrap()
+    assert(output == 101 ^ expected, "copied final primal by XOR")
+    for x in scratch { assert(x == 0, "work register is zero") }
+    run_bennett(actions.as_slice(), 13, &scratch, &output, fn(i, prev) { square(i, prev) }).unwrap()
+    assert(output == 101, "a second execution restores a nonzero accumulator")
+
+    // Matching occupancy is insufficient when the actual register fails
+    // to uncompute. Change the result on the removal of a single pebble.
+    let clean = visit_and_clear(1, 1).unwrap()
+    var calls: u64 = 0
+    var scratch = Vec(u64).filled(1, 0)
+    assert(run_bennett(clean.actions.as_slice(), 0, &scratch, &output, fn(_, _) {
+        calls += 1
+        calls
+    }).is_err(), "executor checks register bits as well as occupancy")
+}
+
+fn memoized_extra(inout memo: Vec(i64), length: i64, checkpoints: i64) -> i64 {
+    if length <= 1 { return 0 }
+    if checkpoints == 1 { return length * (length - 1) / 2 }
+    let index = 41 * checkpoints + length
+    if memo[index] >= 0 { return memo[index] }
+    var best = 0x7fff_ffff_ffff_ffff
+    for m in 1..length {
+        let left = memoized_extra(&memo, m, checkpoints)
+        let right = memoized_extra(&memo, length - m, checkpoints - 1)
+        best = min(best, m + left + right)
+    }
+    memo[index] = best
+    best
+}
+
+#[test]
+fn revolve_formula_and_witness_agree_with_exact_dp() {
+    var memo = Vec(i64).filled(41 * 6, -1)
+    assert(binomial_capacity(3, 3).unwrap() == 20, "binomial capacity")
+    assert(binomial_capacity(1000, 1000).is_err(), "capacity overflow")
+    for n in 0..41 {
+        for c in 1..6 {
+            let plan = revolve(n, c).unwrap()
+            let expected = memoized_extra(&memo, n, c) as u128
+            assert(plan.cost.extra_forward == expected, "binomial cost and exact DP")
+            assert(plan.cost.total_forward == n as u128 + expected, "total forward cost")
+            assert(plan.cost.turns == n && plan.peak_slots <= c, "turn and slot budgets")
+            assert(plan.cost.capacity >= n as u128, "capacity covers the chain")
+            let t = plan.cost.repetition
+            if t > 0 {
+                assert(binomial_capacity(c, t - 1).unwrap() < n as u128, "minimal repetition")
+            }
+
+            var tape = Vec(u64).filled(n + 1, 0)
+            tape[0] = 13
+            for i in 1..n + 1 { tape[i] = square(i, tape[i - 1]) }
+            var want_bar: u64 = 7
+            for i in 0..n { want_bar *%= 2 *% tape[n - i - 1] }
+            var forwards: u128 = 0
+            var next_turn = n
+            let (value, bar) = run_revolve(plan.actions.as_slice(), c, 13, 7, fn(i, prev) {
+                forwards += 1
+                square(i, prev)
+            }, fn(i, prev, after, bar) {
+                assert(i == next_turn, "turns must run in descending order")
+                assert(
+                    prev == tape[i - 1] && after == tape[i],
+                    "turn uses the correct primal values"
+                )
+                next_turn -= 1
+                bar *% (2 *% prev)
+            }).unwrap()
+            assert(
+                forwards == plan.cost.total_forward && next_turn == 0,
+                "witness realizes exact cost"
+            )
+            assert(value == tape[n] && bar == want_bar, "full tape primal and formal adjoint")
+        }
+    }
+}

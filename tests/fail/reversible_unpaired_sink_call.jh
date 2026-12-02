@@ -1,0 +1,11 @@
+// error: can only call a reversible function or std.mem.swap directly
+
+fn take(inout x: String, sink cargo: String) -> String { move cargo }
+
+#[reversible(back)]
+fn forward(inout x: String, sink cargo: String) -> String {
+    cargo = take(&x, move cargo)
+    move cargo
+}
+
+fn main() {}

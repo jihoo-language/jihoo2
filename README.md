@@ -129,13 +129,16 @@ freestanding (no libc, static) programs for x86_64 and aarch64 Linux, and
 [UEFI applications](docs/language/profiles.md#uefi) (PE32+ images) for
 both machines.
 
-Reversible integer functions marked `#[reversible(inv)]` synthesize an
-ordinary callable inverse function alongside the original. Bijective updates
-such as odd wrapping multiplies, XOR-shifts, rotations, `std.mem.swap`,
-replayable `let` bindings, branches and `for` loops invert automatically so
-hash finalizers such as `fmix64`, `xorshift64` and `splitmix64` compile and
-run in both directions at compile time and at run time.
-[Reversible functions](docs/language/reversible.md)
+Functions marked `#[reversible(inv)]` synthesize an ordinary callable
+inverse. The reversible subset supports integer updates, whole-value
+swaps of owned state, and a `sink` slot threaded through paired calls
+and the result. The compiler checks for surviving drops in both
+directions. [Reversible functions](docs/language/reversible.md)
+
+`std.pebble` plans clean XOR computations with Bennett reversible chain
+pebbling and reverse adjoint sweeps with Revolve binomial checkpointing.
+Plans can be built at run time or materialized as static action slices at
+compile time. [Pebbling and checkpointing](docs/language/pebbling.md)
 
 Experimental observer-indexed history types ask how two resource schedules
 can be told apart. `history.Observe(H, S)` computes the final observation

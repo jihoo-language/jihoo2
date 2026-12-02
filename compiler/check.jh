@@ -293,7 +293,7 @@ struct Elaborated {
     index: i64
     cost: i64
     f: mir.Function
-    result: Result((), Diag)
+    result: Result((), elab.Failure)
 }
 
 // Elaborates moves and drops in every function of a program, then checks
@@ -320,14 +320,15 @@ pub fn program(inout prog: mir.Program, inout timer: timing.Timer) -> Result((),
         }
     }
     sort.sort_by(&jobs, fn(a, b) { a.index < b.index })
-    var errors = Vec(Diag).new()
-    for Elaborated { index: _, cost: _, f, result } in jobs.into_iter() {
+    var failures = Vec((i64, elab.Failure)).new()
+    for Elaborated { index, cost: _, f, result } in jobs.into_iter() {
         match result {
             Ok(_) => {}
-            Err(d) => errors.push(d)
+            Err(failure) => failures.push((index, failure))
         }
         prog.fns.push(f)
     }
+    var errors = elab.diagnostics(prog.fns, failures)
     timer.lap("elaboration")
     let effects = infer_effects(prog.types, prog.fns)
     timer.lap("effects")

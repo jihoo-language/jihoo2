@@ -106,8 +106,10 @@ pub struct Fb {
     pub root: u32
     // The results of `match`es that are views of the parts their arms give.
     pub match_views: Vec(u32)
-    // Constants found during type checking of a reversible expression.
     replay: bool
+    // The owned slot threaded through the reversible body and its inverse.
+    replay_sink: Option(u32)
+    // Constants found during type checking of a reversible expression.
     replay_constants: Map(u32, Const)
     replay_masks: Map(u32, u128)
 }
@@ -380,6 +382,7 @@ impl Fb {
             root: id
             match_views: Vec(u32).new(),
             replay: false,
+            replay_sink: None,
             replay_constants: Map(u32, Const).new(),
             replay_masks: Map(u32, u128).new()
         }
@@ -2582,6 +2585,7 @@ impl sema.Sema {
             linkage: mir.Linkage.Internal
             variadic: false
             returns_ref: false
+            reversible: None
             span: span
         })
         self.inst_info.push(None)
@@ -2634,6 +2638,7 @@ impl sema.Sema {
             linkage: mir.Linkage.Internal
             variadic: false
             returns_ref: false
+            reversible: None
             span: sp
         })
         self.inst_info.push(None)
@@ -5552,6 +5557,7 @@ impl sema.Sema {
             linkage: mir.Linkage.Internal
             variadic: false
             returns_ref: false
+            reversible: None
             span: span
         }
         if reused {
@@ -8094,6 +8100,7 @@ impl sema.Sema {
             linkage: mir.Linkage.Internal
             variadic: false
             returns_ref: false
+            reversible: None
             span: span
         }
         Ok((root, buffer))
@@ -8122,6 +8129,13 @@ impl sema.Sema {
             if seen.contains(id) { continue }
             seen.insert(id, true)
             self.prepare_const_fn(id, span)?
+            // Include the forward declaration when a snapshot reaches
+            // its inverse, so erasure errors can be attributed to the pair.
+            match self.out[id as i64].reversible.clone() {
+                Some(rev) if rev.inverse =>
+                    ids.push(self.instance(rev.forward, Vec(CVal).new(), rev.span)?)
+                _ => {}
+            }
             let lowered = self.out[id as i64].body.clone()
             match lowered {
                 Some(body) => {
@@ -8134,10 +8148,14 @@ impl sema.Sema {
         // Check snapshots: the normal compilation pipeline must still see
         // the original MIR, including when JIHOO_NO_ELAB is requested.
         var functions = Vec(mir.Function).new()
+        var failures = Vec((i64, elab.Failure)).new()
         for id, f in self.out {
             if seen.contains(id as u32) {
                 var copy = f.clone()
-                elab.run(&copy)?
+                match elab.run(&copy) {
+                    Ok(_) => {}
+                    Err(failure) => failures.push((id, failure))
+                }
                 functions.push(copy)
             } else {
                 // Unprepared functions may still be under construction.
@@ -8151,10 +8169,13 @@ impl sema.Sema {
                     linkage: f.linkage
                     variadic: f.variadic
                     returns_ref: f.returns_ref
+                    reversible: f.reversible.clone()
                     span: f.span
                 })
             }
         }
+        let errors = elab.diagnostics(functions, failures)
+        if errors.len() > 0 { return Err(Diag.several(errors)) }
         let effects = check.infer_effects(self.types, functions)
         for f in functions {
             check.run_with_effects(self.types, f, effects)?
@@ -8176,7 +8197,10 @@ impl sema.Sema {
         span: Span
     ) -> Result(sema.TypedConst, Diag) {
         var root = root
-        elab.run(&root)?
+        match elab.run(&root) {
+            Ok(_) => {}
+            Err(elab.Failure { diagnostic, .. }) => return Err(diagnostic)
+        }
         check.run_with_effects(self.types, root, fns.effects)?
         var drops = Map(u32, u32).new()
         for (t, f) in fns.drops {
@@ -8469,6 +8493,7 @@ impl sema.Sema {
             linkage: mir.Linkage.Internal
             variadic: false
             returns_ref: false
+            reversible: None
             span: span
         })
         self.inst_info.push(None)
@@ -8629,7 +8654,7 @@ enum RevKind {
     Block(RevBlock)
     If(RevValue, RevBlock, RevBlock)
     For(Option(RevBinding), RevValue, RevValue, RevBlock)
-    Call(u32, u32, Vec(ast.Expr))
+    Call(u32, u32, Vec(ast.Expr), Option(u32))
 }
 
 struct RevBinding {
@@ -8806,7 +8831,8 @@ impl sema.Sema {
         self.replay_params(&fb, d)
         var deps = Map(u32, Vec(u32)).new()
         self.reversible_stack.push(forward)
-        let r = self.rev_block(&fb, &deps, d.body.clone().unwrap())
+        let result_slot = fb.replay_sink
+        let r = self.rev_block(&fb, &deps, d.body.clone().unwrap(), result_slot)
         self.reversible_stack.pop()
         let b = Box.new(r?)
         let ptr = &b.deref()
@@ -8817,7 +8843,9 @@ impl sema.Sema {
     fn replay_params(self, inout fb: Fb, d: ast.FnDecl) {
         for i, p in d.params {
             let local = (i + 1) as u32
-            let kind = if p.mode == ast.Mode.Inout { VarKind.Borrow } else { VarKind.Owned }
+            let borrow = self.out[fb.id as i64].pass[i] == mir.ParamPass.Borrow
+            let kind = if borrow { VarKind.Borrow } else { VarKind.Owned }
+            if p.mode == ast.Mode.Sink { fb.replay_sink = Some(local) }
             fb.bind_var(replay_name(local).as_str(), Var { local: local, kind: kind })
         }
     }
@@ -8837,6 +8865,17 @@ impl sema.Sema {
             Name(n) => {
                 match fb.lookup(n.as_str()) {
                     Some(v) => {
+                        let local_ty = fb.ty_of(v.local)
+                        let ty = match v.kind {
+                            Borrow => self.types.pointee(local_ty).unwrap()
+                            _ => local_ty
+                        }
+                        if !self.replay_scalar(ty) {
+                            return Err(err(
+                                e.span,
+                                "expected an integer or bool in a replayed expression"
+                            ))
+                        }
                         if !reads.contains(v.local) { reads.push(v.local) }
                         match deps.get(v.local) {
                             Some(ds) => rev_extend(&reads, ds)
@@ -8920,7 +8959,8 @@ impl sema.Sema {
         inout self,
         inout fb: Fb,
         inout deps: Map(u32, Vec(u32)),
-        b: ast.Block
+        b: ast.Block,
+        result_slot: Option(u32)
     ) -> Result(RevBlock, Diag) {
         fb.push_block(b.span.hi)
         var block = rev_empty(b.span)
@@ -8929,7 +8969,18 @@ impl sema.Sema {
             var writes = Vec(u32).new()
             let kind = match s.kind {
                 Let(l) => self.rev_let(&fb, &deps, l, s.span)?
-                Assign(p, e) => self.rev_update(&fb, deps, None, p, e, &writes)?
+                Assign(p, e) => match fb.replay_sink {
+                    Some(id) if rev_names(fb, p, id) => {
+                        let ast.ExprKind.Call(c, args) = e.kind else {
+                            return Err(err(
+                                e.span,
+                                "a reversible sink refill must call a reversible pair"
+                            ))
+                        }
+                        self.rev_call(&fb, deps, c.deref(), args, e.span, Some(id), &writes)?
+                    }
+                    _ => self.rev_update(&fb, deps, None, p, e, &writes)?
+                }
                 OpAssign(op, p, e) => self.rev_update(&fb, deps, Some(op), p, e, &writes)?
                 Expr(e) => self.rev_expr_stmt(&fb, &deps, e, &writes)?
                 _ => return Err(err(s.span, "unsupported statement in a reversible body"))
@@ -8937,14 +8988,28 @@ impl sema.Sema {
             block.steps.push(RevStep { kind: kind, span: s.span })
             effects.push(writes)
         }
-        match b.tail {
-            Some(e) => {
-                var writes = Vec(u32).new()
-                let kind = self.rev_expr_stmt(&fb, &deps, e.deref(), &writes)?
-                block.steps.push(RevStep { kind: kind, span: e.span })
-                effects.push(writes)
+        match result_slot {
+            Some(id) => {
+                let msg = "a reversible result must end with `move` of its sink slot"
+                let Some(e) = b.tail else { return Err(err(b.span, msg)) }
+                match e.kind {
+                    Move(inner) if rev_names(fb, inner.deref(), id) => {}
+                    Return(_) => return Err(err(
+                        e.span,
+                        "early return is not allowed in a reversible body"
+                    ))
+                    _ => return Err(err(e.span, msg))
+                }
             }
-            None => {}
+            None => match b.tail {
+                Some(e) => {
+                    var writes = Vec(u32).new()
+                    let kind = self.rev_expr_stmt(&fb, &deps, e.deref(), &writes)?
+                    block.steps.push(RevStep { kind: kind, span: e.span })
+                    effects.push(writes)
+                }
+                None => {}
+            }
         }
         var i = block.steps.len()
         while i > 0 {
@@ -9011,7 +9076,9 @@ impl sema.Sema {
         let ast.ExprKind.Name(name) = e.kind else { return Err(err(e.span, msg)) }
         let Some(v) = fb.lookup(name.as_str()) else { return Err(err(e.span, msg)) }
         if v.local as i64 > fb.body.arg_count { return Err(err(e.span, msg)) }
-        let Some(ty) = self.types.pointee(fb.ty_of(v.local)) else { return Err(err(e.span, msg)) }
+        let types.TyKind.RefMut(ty) = self.types.kind(fb.ty_of(v.local)) else {
+            return Err(err(e.span, msg))
+        }
         Ok((v.local, ty))
     }
 
@@ -9043,7 +9110,11 @@ impl sema.Sema {
     ) -> Result(RevKind, Diag) {
         let (id, ty) = self.rev_target(fb, p)?
         writes.push(id)
-        let integer = self.types.int(ty).unwrap()
+        let Some(integer) = self.types.int(ty) else {
+            let msg = if op.is_none() { "assignment erases information in a reversible body" }
+            else { "a reversible arithmetic update needs an integer target" }
+            return Err(err(e.span, msg))
+        }
         let update = match op {
             None => self.rev_assignment(&fb, deps, id, integer, e)?
             Some(Mul) => return Err(err(
@@ -9201,7 +9272,7 @@ impl sema.Sema {
         match e.kind {
             Unit => Ok(RevKind.Block(rev_empty(e.span)))
             Block(b) => {
-                let b = self.rev_block(&fb, &deps, b)?
+                let b = self.rev_block(&fb, &deps, b, None)?
                 rev_extend(&writes, b.writes)
                 Ok(RevKind.Block(b))
             }
@@ -9210,13 +9281,13 @@ impl sema.Sema {
                 if cond.ty != types.BOOL {
                     return Err(err(c.span, "a reversible condition must be bool"))
                 }
-                let a = self.rev_block(&fb, &deps, yes)?
+                let a = self.rev_block(&fb, &deps, yes, None)?
                 let mutates_condition = "a reversible branch writes a binding read by its condition"
                 rev_extend(&writes, a.writes)
                 var b = rev_empty(e.span)
                 match no {
                     Some(other) => match other.kind {
-                        Block(block) => b = self.rev_block(&fb, &deps, block)?
+                        Block(block) => b = self.rev_block(&fb, &deps, block, None)?
                         _ => {
                             b.span = other.span
                             let k = self.rev_expr_stmt(&fb, &deps, other.deref(), &b.writes)?
@@ -9259,7 +9330,7 @@ impl sema.Sema {
                     Wild => None
                     _ => return Err(err(pat.span, msg))
                 }
-                let body = self.rev_block(&fb, &deps, body)?
+                let body = self.rev_block(&fb, &deps, body, None)?
                 fb.scopes.pop()
                 if rev_intersects(a.reads, body.writes) || rev_intersects(b.reads, body.writes) {
                     return Err(err(
@@ -9270,7 +9341,8 @@ impl sema.Sema {
                 rev_extend(&writes, body.writes)
                 Ok(RevKind.For(binding, a, b, body))
             }
-            Call(c, args) => self.rev_call(&fb, deps, c.deref(), args, e.span, &writes)
+            Call(c, args) => self.rev_call(&fb, deps, c.deref(), args, e.span, None, &writes)
+            Return(_) => Err(err(e.span, "early return is not allowed in a reversible body"))
             _ => Err(err(e.span, "unsupported expression statement in a reversible body"))
         }
     }
@@ -9282,6 +9354,7 @@ impl sema.Sema {
         callee: ast.Expr,
         args: Vec(ast.Expr),
         span: Span,
+        refill: Option(u32),
         inout writes: Vec(u32)
     ) -> Result(RevKind, Diag) {
         let msg = "a reversible body can only call a reversible function or std.mem.swap directly"
@@ -9304,6 +9377,19 @@ impl sema.Sema {
         if args.len() != (if swap { 2 } else { d.params.len() }) {
             return Err(err(span, "wrong number of arguments in a reversible call"))
         }
+        var sink_param = false
+        if !swap {
+            for p in d.params {
+                if p.mode == ast.Mode.Sink { sink_param = true }
+            }
+        }
+        if sink_param != refill.is_some() {
+            return Err(err(
+                span,
+                "a reversible sink call must move and immediately refill the same sink slot"
+            ))
+        }
+        match refill { Some(id) => writes.push(id), None => {} }
         var typed = Vec(ast.Expr).new()
         var reads = Vec(u32).new()
         var swap_ty: Option(u32) = None
@@ -9312,7 +9398,10 @@ impl sema.Sema {
                 let ast.ExprKind.Unary(ast.UnOp.Addr, inner) = a.kind else {
                     return Err(err(a.span, "a reversible call needs `&name` for an inout argument"))
                 }
-                let (id, ty) = self.rev_target(fb, inner.deref())?
+                let (id, ty) = match fb.replay_sink {
+                    Some(id) if rev_names(fb, inner.deref(), id) => (id, fb.ty_of(id))
+                    _ => self.rev_target(fb, inner.deref())?
+                }
                 if writes.contains(id) {
                     return Err(err(a.span, "a reversible call needs distinct inout arguments"))
                 }
@@ -9331,10 +9420,47 @@ impl sema.Sema {
                 })
             } else {
                 let ty = self.resolve_ty(d.params[i].ty.clone().unwrap(), Env.new(module))?
-                let v = self.rev_value(&fb, deps, a, Some(ty))?
-                if v.ty != ty { return Err(err(a.span, self.expected_found(ty, v.ty).as_str())) }
-                rev_extend(&reads, v.reads)
-                typed.push(v.expr.clone())
+                if d.params[i].mode == ast.Mode.Sink {
+                    let id = refill.unwrap()
+                    let ast.ExprKind.Move(inner) = a.kind else {
+                        return Err(err(
+                            a.span,
+                            "a reversible sink call needs `move` of the slot it refills"
+                        ))
+                    }
+                    if !rev_names(fb, inner.deref(), id) {
+                        return Err(err(
+                            a.span,
+                            "a reversible sink call needs `move` of the slot it refills"
+                        ))
+                    }
+                    let actual = fb.ty_of(id)
+                    if actual != ty {
+                        return Err(err(a.span, self.expected_found(ty, actual).as_str()))
+                    }
+                    typed.push(ast.Expr {
+                        kind: ast.ExprKind.Move(Box.new(replay_ref(id, inner.span))),
+                        span: a.span
+                    })
+                } else if self.types.is_int(ty) {
+                    let v = self.rev_value(&fb, deps, a, Some(ty))?
+                    if v.ty != ty {
+                        return Err(err(a.span, self.expected_found(ty, v.ty).as_str()))
+                    }
+                    rev_extend(&reads, v.reads)
+                    typed.push(v.expr.clone())
+                } else {
+                    let msg = "a read-only aggregate argument must be a bare name"
+                    let ast.ExprKind.Name(name) = a.kind else { return Err(err(a.span, msg)) }
+                    let Some(v) = fb.lookup(name.as_str()) else { return Err(err(a.span, msg)) }
+                    let expr = replay_ref(v.local, a.span)
+                    let actual = self.expr(&fb, expr, Some(ty))?.ty
+                    if actual != ty {
+                        return Err(err(a.span, self.expected_found(ty, actual).as_str()))
+                    }
+                    reads.push(v.local)
+                    typed.push(expr)
+                }
             }
         }
         if rev_intersects(reads, writes) {
@@ -9346,7 +9472,7 @@ impl sema.Sema {
         if !swap { self.reversible_body(forward, callee.span)? }
         self.expect_use(callee.span, d.name.as_str())
         self.found_use(d.name_span)
-        Ok(RevKind.Call(fid, partner, typed))
+        Ok(RevKind.Call(fid, partner, typed, refill))
     }
 
     fn lower_reversible(
@@ -9361,7 +9487,14 @@ impl sema.Sema {
             None => panic("expected a reversible instance")
         }
         self.emit_rev_block(&fb, b, inverse)?
-        self.write_return(&fb, val_unit(), types.UNIT, b.span)?
+        match fb.replay_sink {
+            Some(id) => fb.assign(
+                Place.local(mir.RET),
+                Rvalue.Use(Operand.Move(Place.local(id))),
+                b.span
+            )
+            None => self.write_return(&fb, val_unit(), types.UNIT, b.span)?
+        }
         self.exit_to(&fb, 0)
         fb.term(Term.Return)
         Ok(())
@@ -9414,8 +9547,8 @@ impl sema.Sema {
             }
             Update(id, ty, u) => self.emit_rev_update(&fb, id, ty, u, s.span, inverse)?
             Block(b) => self.emit_rev_block(&fb, b, inverse)?
-            Call(f, r, args) => {
-                self.call_decl(
+            Call(f, r, args, refill) => {
+                let value = self.call_decl(
                     &fb,
                     if inverse { r } else { f },
                     Vec(CVal).new(),
@@ -9424,6 +9557,19 @@ impl sema.Sema {
                     s.span,
                     None
                 )?
+                match refill {
+                    Some(id) => {
+                        let place = Place.local(id)
+                        let operand = self.operand(&fb, value, s.span)?
+                        // Lower as an ordinary overwrite. The incoming
+                        // move must make this drop disappear in elab.
+                        if self.types.needs_drop(fb.ty_of(id)) {
+                            fb.push(Stmt.Drop(place.clone(), s.span))
+                        }
+                        fb.assign(place, Rvalue.Use(operand), s.span)
+                    }
+                    None => {}
+                }
             }
             If(c, a, b) => {
                 let v = self.expr(&fb, c.expr, c.expected)?

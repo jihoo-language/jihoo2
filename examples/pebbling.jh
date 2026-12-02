@@ -1,0 +1,86 @@
+// jihoo run examples/pebbling.jh --comptime-report /tmp/pebbling.json
+
+import std.fmt
+import std.pebble
+
+const LENGTH: i64 = 7
+const INPUT: u64 = 13
+const BENNETT: [pebble.Action] = comptime pebble.visit_and_clear(LENGTH, 3).unwrap().into_actions()
+const REVOLVE: [pebble.Action] = comptime pebble.revolve(LENGTH, 3).unwrap().into_actions()
+
+fn square(i: i64, prev: u64) -> u64 {
+    prev *% prev +% (2 * i + 1) as u64
+}
+
+fn full_tape() -> (u64, u64) {
+    var tape = Vec(u64).filled(LENGTH + 1, 0)
+    tape[0] = INPUT
+    for i in 1..LENGTH + 1 { tape[i] = square(i, tape[i - 1]) }
+    var bar: u64 = 1
+    for j in 0..LENGTH { bar *%= 2 *% tape[LENGTH - j - 1] }
+    (tape[LENGTH], bar)
+}
+
+fn table() {
+    println("L = 7, reversible chain pebbling and binomial checkpointing")
+    println("k/c | max visit | first visit | singleton | Bennett toggles + XOR | t | capacity | extra/total forward")
+    for k in 1..8 {
+        let visit = pebble.visit_and_clear(LENGTH, k)
+        let singleton = pebble.singleton(LENGTH, k)
+        let revolve = pebble.revolve_cost(LENGTH, k).unwrap()
+        let (first, clean) = match visit {
+            Ok(p) => ((p.toggles / 2).to_string(), fmt.format("{} + 1", p.toggles))
+            Err(_) => (String.from("—"), String.from("—"))
+        }
+        let finish = match singleton {
+            Ok(p) => p.toggles.to_string()
+            Err(_) => String.from("—")
+        }
+        fmt.println("{} | {} | {} | {} | {} | {} | {} | {}/{}",
+            (k, pebble.max_visit(k), first, finish, clean, revolve.repetition, revolve.capacity,
+                revolve.extra_forward, revolve.total_forward))
+    }
+}
+
+fn run_clean(actions: [pebble.Action], slots: i64, expected: u64) {
+    var scratch = Vec(u64).filled(slots, 0)
+    let original: u64 = 0x1234_5678_9abc_def0
+    var output = original
+    pebble.run_bennett(actions, INPUT, &scratch, &output, fn(i, prev) { square(i, prev) }).unwrap()
+    assert(output == original ^ expected, "Bennett primal")
+    for x in scratch { assert(x == 0, "Bennett zero scratch") }
+    pebble.run_bennett(actions, INPUT, &scratch, &output, fn(i, prev) { square(i, prev) }).unwrap()
+    assert(output == original, "Bennett restored the nonzero accumulator")
+    for x in scratch { assert(x == 0, "Bennett zero scratch after second run") }
+    fmt.println("Bennett k = {}: zero scratch and double-run restoration", slots)
+}
+
+fn run_adjoint(actions: [pebble.Action], checkpoints: i64, expected: (u64, u64)) {
+    let (value, bar) = pebble.run_revolve(actions, checkpoints, INPUT, 1,
+        fn(i, prev) { square(i, prev) },
+        fn(_, prev, _, bar) { bar *% (2 *% prev) }).unwrap()
+    assert(value == expected.0 && bar == expected.1, "Revolve agrees with a full tape")
+    fmt.println("Revolve c = {}: adjoint {} matches full tape", (checkpoints, bar))
+}
+
+fn main() {
+    table()
+    let expected = full_tape()
+    assert(expected.0 == 5675873914096352600, "squaring chain reference")
+    fmt.println("primal from {}: {}", (INPUT, expected.0))
+
+    run_clean(BENNETT, 3, expected.0)
+    for k in 4..8 {
+        let plan = pebble.visit_and_clear(LENGTH, k).unwrap()
+        run_clean(plan.actions.as_slice(), k, expected.0)
+    }
+
+    for c in 1..8 {
+        if c == 3 {
+            run_adjoint(REVOLVE, c, expected)
+        } else {
+            let plan = pebble.revolve(LENGTH, c).unwrap()
+            run_adjoint(plan.actions.as_slice(), c, expected)
+        }
+    }
+}

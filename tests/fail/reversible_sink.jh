@@ -1,4 +1,4 @@
-// error: a reversible function cannot have a `sink` parameter
+// error: a reversible `sink` parameter requires a same-type by-value result
 
 #[reversible(back)]
 fn forward(inout x: u8, sink y: u8) { x ^= y }

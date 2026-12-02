@@ -475,6 +475,19 @@ pub enum Linkage {
     Extern
 }
 
+pub struct Reversible {
+    // Declaration ID (shared by both partners), and its source location.
+    pub forward: u32
+    pub span: Span
+    pub inverse: bool
+}
+
+impl Clone for Reversible {
+    fn clone(self) -> Reversible {
+        Reversible { forward: self.forward, span: self.span, inverse: self.inverse }
+    }
+}
+
 pub struct Function {
     // The symbol: unique, mangled for instances.
     pub symbol: String
@@ -488,6 +501,7 @@ pub struct Function {
     pub variadic: bool
     // The function returns a borrow of its first parameter.
     pub returns_ref: bool
+    pub reversible: Option(Reversible)
     pub span: Span
 }
 
@@ -529,9 +543,14 @@ pub struct Program {
 // ---- printing ----
 
 pub fn show_place(inout s: String, p: Place) {
-    // the projections wrap the local from the inside out
-    var out = String.from("_")
-    p.local.show(&out)
+    var base = String.from("_")
+    p.local.show(&base)
+    show_place_from(&s, p, base)
+}
+
+pub fn show_place_from(inout s: String, p: Place, sink base: String) {
+    // The projections wrap the local from the inside out.
+    var out = base
     for pr in p.proj {
         match pr {
             Field(i) => {
@@ -1145,6 +1164,7 @@ impl Clone for Function {
             linkage: self.linkage.clone()
             variadic: self.variadic
             returns_ref: self.returns_ref
+            reversible: self.reversible.clone()
             span: self.span
         }
     }

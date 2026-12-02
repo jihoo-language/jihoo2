@@ -2679,7 +2679,18 @@ impl Sema {
         self.fn_self_ty(fid, &env)?
         let decl = at(self.fns[fid as i64].decl)
         let module = self.fns[fid as i64].module
-        let reversible = self.fns[fid as i64].reversible.is_some()
+        let reversible = match self.fns[fid as i64].reversible {
+            Some((partner, inverse)) => {
+                let forward = if inverse { partner } else { fid }
+                Some(mir.Reversible {
+                    forward: forward,
+                    span: self.fns[forward as i64].span,
+                    inverse: inverse
+                })
+            }
+            None => None
+        }
+        var sink_ty: Option(u32) = None
         // std.rt's i128 arithmetic helpers implement LLVM's libcall ABI,
         // which is the internal one on Linux and the C one on Win64.
         let uefi = match self.profile { Uefi => true, _ => false }
@@ -2723,8 +2734,32 @@ impl Sema {
                 }
             }
             let plain_mode = match p.mode { Let => true, _ => false }
-            if reversible && !self.types.is_int(t) {
-                return Err(ty_err(p.span, "a reversible function's parameters must be integers"))
+            if reversible.is_some() {
+                match p.mode {
+                    Let => {
+                        if !self.types.is_int(t) &&
+                            (
+                            self.types.is_scalar(t) || self.types.is_view(t) ||
+                                !self.types.is_plain(
+                                t
+                            )
+                        ) {
+                            return Err(ty_err(
+                                p.span,
+                                "a reversible function's read-only parameters must be integers or Copy aggregates"
+                            ))
+                        }
+                    }
+                    _ => {
+                        if self.types.is_view(t) {
+                            return Err(ty_err(
+                                p.span,
+                                "a reversible state parameter cannot be a view"
+                            ))
+                        }
+                        if p.mode == ast.Mode.Sink { sink_ty = Some(t) }
+                    }
+                }
             }
             if c_signature && (!plain_mode || !self.c_type(t)) {
                 return Err(ty_err(
@@ -2767,9 +2802,16 @@ impl Sema {
             }
         }
         let value_ret = match decl.ret_mode { Value => true, _ => false }
-        if reversible && (!value_ret || ret_t != types.UNIT || opaque.is_some()) {
-            return Err(ty_err(decl.name_span, "a reversible function must return unit"))
-        }
+        if reversible.is_some() &&
+            (!value_ret || ret_t != sink_ty.unwrap_or(types.UNIT) || opaque.is_some() ||
+            (sink_ty.is_some() && decl.ret.is_none())) {
+                let msg = if sink_ty.is_some() {
+                    "a reversible `sink` parameter requires a same-type by-value result"
+                } else {
+                    "a reversible function without a `sink` parameter must return unit"
+                }
+                return Err(ty_err(decl.name_span, msg))
+            }
         if c_signature && (!value_ret ||
             !(ret_t == types.UNIT || ret_t == types.NEVER || self.c_type(ret_t))) {
                 return Err(ty_err(
@@ -2849,6 +2891,7 @@ impl Sema {
             linkage: linkage
             variadic: decl.variadic
             returns_ref: returns_ref
+            reversible: reversible
             span: decl.name_span
         })
         let from: Option(u32) = if self.stack.len() > 0 {
@@ -3745,13 +3788,19 @@ pub fn reversible_attr(item: ast.Item, free: bool) -> Result(Option((String, Spa
             return Err(ty_err(a.span, "a reversible function cannot have contracts"))
         }
         var mutable = false
+        var cargo = false
         for p in f.params {
             match p.mode {
                 Comptime => return Err(ty_err(p.span, "a generic function cannot be reversible"))
-                Sink => return Err(ty_err(
-                    p.span,
-                    "a reversible function cannot have a `sink` parameter"
-                ))
+                Sink => {
+                    if cargo {
+                        return Err(ty_err(
+                            p.span,
+                            "a reversible function allows only one `sink` parameter"
+                        ))
+                    }
+                    cargo = true
+                }
                 Inout => mutable = true
                 Let => {}
             }

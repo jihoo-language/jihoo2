@@ -1,4 +1,4 @@
-// error: a reversible function must return unit
+// error: a reversible function without a `sink` parameter must return unit
 
 #[reversible(back)]
 fn forward(inout x: u8) -> u8 { x }

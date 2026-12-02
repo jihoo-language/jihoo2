@@ -1,0 +1,9 @@
+// error: a reversible result must end with `move` of its sink slot
+
+#[reversible(back)]
+fn forward(inout x: String, sink cargo: String) -> String {
+    let cargo = 0
+    move cargo
+}
+
+fn main() {}

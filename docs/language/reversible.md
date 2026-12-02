@@ -30,16 +30,45 @@ value can overflow.
 
 ## Declarations
 
-A reversible function is a safe free function with a body, a unit result,
-integer parameters and at least one `inout` parameter. It can use any of
-`i8` through `i128` and `u8` through `u128`. Methods, trait items, generic
-functions, `extern fn`, `export fn`, `sink` parameters and contracts are
-excluded. The inverse name must be unused in the module. Both functions
-are available at compile time and at run time.
+A reversible function is a safe free function with a body and at least
+one `inout` parameter. An `inout` slot can hold any concrete non-view type,
+including `String`, `Vec`, `Box` and aggregates that contain them.
+Read-only parameters can be integers or non-view Copy aggregates
+(types that satisfy `Plain`). A function returns unit unless it has a `sink` slot.
+Methods, trait items, generic functions, `extern fn`, `export fn` and
+contracts are excluded. The inverse name must be unused in the module.
+Both functions are available at compile time and at run time.
+
+### Owned state and sink slots
+
+A reversible function can have one `sink T` slot and a matching
+by-value result `-> T`. The last expression must be `move` of that exact
+slot. The inverse receives the forward result in its own sink slot.
+For example, each direction of this pair exchanges two owned strings.
+
+```jihoo
+import std.mem
+
+#[reversible(unexchange)]
+fn exchange(inout stored: String, sink cargo: String) -> String {
+    mem.swap(&stored, &cargo)
+    move cargo
+}
+```
+
+A paired call that consumes a sink slot must put its result back in the
+same slot immediately, as in `cargo = exchange(&stored, move cargo)`.
+The assignment can appear in branches and loops that preserve an
+initialized slot on every continuing path. Early returns, discarding
+owned values, assigning fresh values, projections, indexing and arbitrary
+methods are outside the reversible subset. After move and drop
+elaboration, the compiler rejects any surviving drop in either member of
+a reversible pair, including drops guarded by a flag.
 
 ## Updates
 
-The target of an update must be a bare `inout` integer parameter.
+An arithmetic or bitwise update targets a bare `inout` integer parameter.
+A swap works on two whole, distinct, same-type mutable slots.
 
 | Forward update | Inverse |
 | --- | --- |
@@ -52,7 +81,7 @@ The target of an update must be a bare `inout` integer parameter.
 | `x +%= x << k` | Wrapping multiply by the inverse of `1 + 2^k` modulo 2 to the integer width |
 | `x = !x`, `x = 0 -% x` | The same update |
 | `x = (x << k) \| (x >> (n - k))` on an unsigned `n`-bit integer | Rotate in the other direction |
-| `mem.swap(&a, &b)` from `std.mem` | Swap the same two distinct, same-type parameters |
+| `mem.swap(&a, &b)` from `std.mem` | Swap the same two whole slots |
 
 The ordinary operands `r` cannot read `x`. Each special shift or rotation
 uses a constant `k` with `0 < k < n`. A rotation also accepts the two sides
@@ -80,8 +109,12 @@ excluded.
   and visits the same indices in descending order. Empty and descending
   ranges execute zero iterations in either direction.
 - A direct call to either member of a reversible pair is inverted by calling
-  its partner. Each inout argument must be a distinct `&name` naming an
-  inout parameter of the caller. Read-only arguments must be independent of
-  all inout arguments of that call. Reversible calls cannot form a cycle.
+  its partner. Each `inout` argument must be a distinct `&name` naming a
+  mutable slot of the caller. A read-only aggregate argument must be a
+  bare name. Read-only arguments must be independent of all mutable
+  arguments of that call, including its sink slot. Reversible calls
+  cannot form a cycle.
 
 [Runnable hash and xorshift examples](../../examples/reversible.jh)
+
+[Reversible chain pebbling and checkpointing](pebbling.md)

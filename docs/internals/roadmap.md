@@ -101,13 +101,16 @@ step 8 as a bridge rather than a duplicate.
    LSP and formatter tests, `examples/`, `docs/language/reversible.md` (listed
    in `docs/README.md`), `docs/reference/grammar.md` and `from-rust.md`. Usable
    immediately in user programs and tests without bumping the seed.
-2. **Pebbling and garbage-free reversal.** Compile irreversible code without
-   garbage via Bennett's trick, using a compile-time search over Black-White
-   pebble schedules to choose the space/time tradeoff. Extend erasure checking
-   to run after `elab` so owned values and surviving `Stmt.Drop`s are handled.
-   Artifact: print the `2^k - 1` step reach for `k` pebbles and the time/space
-   tradeoff curve, with Revolve binomial checkpointing emerging as the same
-   object.
+2. **Pebbling and garbage-free reversal (Done).** Whole-value owned `inout`
+   slots can be swapped and passed through reversible pairs. One `sink T` slot
+   can be moved into another reversible call that immediately refills it,
+   then returned by value. The shared post-`elab` check rejects surviving
+   drops in both compiled functions and compile-time snapshots.
+   `std.pebble` provides exact bounded search and Knill's singleton
+   recurrence for Bennett reversible chain pebbling, plus optimal Revolve
+   binomial checkpointing witnesses. Both planners generate slot-assigned
+   actions for static or run-time execution.
+   [Example](../../examples/pebbling.jh) · [Pebbling documentation](../language/pebbling.md)
 3. **Qubits and automatic uncomputation.** Add a linear type marker so any
    `Drop` of a type containing it that survives `elab` is a compile error
    ("dropped without being measured or uncomputed"); panics do not unwind and

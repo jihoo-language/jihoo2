@@ -1,0 +1,123 @@
+import std.mem
+
+#[reversible(unswap_owned)]
+fn swap_owned(inout a: String, inout b: String, inout x: Vec(u64), inout y: Vec(u64),
+    inout p: Box(String), inout q: Box(String)) {
+        mem.swap(&a, &b)
+        mem.swap(&x, &y)
+        mem.swap(&p, &q)
+    }
+
+struct Counted { counter: *i64 }
+
+impl Drop for Counted {
+    fn drop(inout self) {
+        unsafe { *self.counter += 1 }
+    }
+}
+
+struct Nested {
+    payload: (String, Vec(Box(String)))
+    counter: Option(Counted)
+}
+
+fn nested(label: str, value: str, sink counter: Option(Counted)) -> Nested {
+    var v = Vec(Box(String)).new()
+    v.push(Box.new(String.from(value)))
+    Nested { payload: (String.from(label), v), counter }
+}
+
+#[reversible(unexchange)]
+fn exchange(inout state: Nested, sink cargo: Nested) -> Nested {
+    mem.swap(&state, &cargo)
+    move cargo
+}
+
+#[reversible(unroute)]
+fn route(inout a: Nested, inout b: Nested, sink cargo: Nested, branch: u8, repeats: i64) -> Nested {
+    if branch != 0 {
+        cargo = exchange(&a, move cargo)
+    } else {
+        cargo = unexchange(&b, move cargo)
+    }
+    for _ in 0..repeats {
+        cargo = exchange(&a, move cargo)
+        cargo = exchange(&b, move cargo)
+    }
+    move cargo
+}
+
+#[reversible(unparcel)]
+fn parcel(inout state: String, sink cargo: String) -> String {
+    mem.swap(&state, &cargo)
+    move cargo
+}
+
+struct Control { marker: u64 }
+
+#[reversible(unswap_copy)]
+fn swap_copy(inout a: Control, inout b: Control, independent: Control) {
+    mem.swap(&a, &b)
+}
+
+#[reversible(unswap_via_pair)]
+fn swap_via_pair(inout a: Control, inout b: Control, independent: Control) {
+    swap_copy(&a, &b, independent)
+}
+
+fn main() {
+    var a = String.from("a")
+    var b = String.from("bb")
+    var x = Vec(u64).filled(1, 1)
+    var y = Vec(u64).filled(2, 2)
+    var p = Box.new(String.from("p"))
+    var q = Box.new(String.from("qq"))
+    swap_owned(&a, &b, &x, &y, &p, &q)
+    assert(a == "bb" && b == "a" && x.len() == 2 && y[0] == 1, "owned swap")
+    assert(p.deref() == "qq" && q.deref() == "p", "box swap")
+    unswap_owned(&a, &b, &x, &y, &p, &q)
+    assert(a == "a" && b == "bb" && x[0] == 1 && y.len() == 2, "owned round trip")
+    assert(p.deref() == "p" && q.deref() == "qq", "box round trip")
+
+    for branch in 0..2 {
+        var drops = 0
+        {
+            var left = nested("left", "one", None)
+            var right = nested("right", "two", None)
+            let cargo = nested("cargo", "three", Some(Counted { counter: &drops as *i64 }))
+            let routed = route(&left, &right, cargo, branch as u8, 2)
+            assert(
+                left.payload.0 != "left" || right.payload.0 != "right",
+                "nontrivial forward permutation"
+            )
+            let cargo = unroute(&left, &right, routed, branch as u8, 2)
+            assert(left.payload.0 == "left" && right.payload.0 == "right", "restored slots")
+            assert(
+                cargo.payload.0 == "cargo" && cargo.payload.1[0].deref() == "three",
+                "restored cargo"
+            )
+            assert(drops == 0, "the reversible pair preserved the destructor")
+            drop(move cargo)
+            assert(drops == 1, "caller destroyed exactly one value")
+        }
+        assert(drops == 1, "no second destruction at scope exit")
+    }
+
+    let at_compile_time = comptime {
+        var channel = String.from("left")
+        let cargo = String.from("right")
+        let cargo = unparcel(&channel, cargo)
+        let swapped_len = channel.len()
+        let cargo = parcel(&channel, cargo)
+        100 * swapped_len + 10 * channel.len() + cargo.len()
+    }
+    assert(at_compile_time == 545, "owned reversal in the interpreter")
+
+    var c = Control { marker: 1 }
+    var d = Control { marker: 2 }
+    let read_only = Control { marker: 3 }
+    swap_via_pair(&c, &d, read_only)
+    assert(c.marker == 2 && d.marker == 1, "independent Copy value")
+    unswap_via_pair(&c, &d, read_only)
+    assert(c.marker == 1 && d.marker == 2, "Copy round trip")
+}
