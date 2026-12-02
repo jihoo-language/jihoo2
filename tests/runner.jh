@@ -1643,8 +1643,10 @@ fn runs_on_uefi(path: str) -> bool {
         "float_libc",
         "freestanding",
         "files_args",
+        "gridsynth",
         "os_io",
         "process",
+        "qec",
         "quantum_circuit",
         "quantum_dirty_release",
         "quantum_wrong_circuit",
@@ -1652,7 +1654,9 @@ fn runs_on_uefi(path: str) -> bool {
         "stabilizer",
         "sync",
         "sync_stress",
-        "threads"
+        "tcount",
+        "threads",
+        "zx"
     ] {
         if name == n {
             return false
