@@ -33,6 +33,7 @@ same on GitHub.
 - [Reversible functions](language/reversible.md)
 - [Quantum circuits](language/quantum.md)
 - [Clifford circuits and stabilizers](language/stabilizer.md)
+- [Phase polynomials and T-count optimization](language/tcount.md)
 - [Pebbling and checkpointing](language/pebbling.md)
 - [Reflection and derive](language/reflection.md)
 - [Closures](language/closures.md)

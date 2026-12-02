@@ -148,6 +148,11 @@ bit-packed tableaux. It checks projective Clifford equivalence exactly,
 canonicalizes stabilizer states, and enumerates the one- and two-qubit
 Clifford groups. [Clifford circuits and stabilizers](docs/language/stabilizer.md)
 
+`std.tcount` extracts and synthesizes phase-polynomial blocks of Clifford+T
+circuits. It minimizes the T-count of blocks on up to five wires with exact
+punctured Reed–Muller decoding and uses TODD on larger blocks.
+[Phase polynomials and T-count optimization](docs/language/tcount.md)
+
 `std.pebble` plans clean XOR computations with Bennett reversible chain
 pebbling and reverse adjoint sweeps with Revolve binomial checkpointing.
 Plans can be built at run time or materialized as static action slices at

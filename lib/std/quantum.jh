@@ -407,9 +407,26 @@ impl CpuSim {
 
     // Take an entire recording and execute it from the all-zero state.
     pub fn run(sink c: Circuit, seed: u64) -> CpuSim {
-        let id = c.id
         var state = Vec(Complex).new()
         state.push(real(1.0))
+        CpuSim.run_with_state(move c, seed, move state)
+    }
+
+    // Take a complete recording and start it in the given normalized state.
+    pub fn run_from_state(sink c: Circuit, seed: u64, initial: [Complex]) -> CpuSim {
+        let n = c.wire_count()
+        assert(
+            n <= 58 && initial.len == (1 as i64) << n,
+            "initial state size must match the circuit"
+        )
+        var norm = 0.0
+        for amplitude in initial { norm += amplitude.abs2() }
+        assert(abs(norm - 1.0) < ZERO_LIMIT, "initial state must be normalized")
+        CpuSim.run_with_state(move c, seed, initial.to_vec())
+    }
+
+    fn run_with_state(sink c: Circuit, seed: u64, sink state: Vec(Complex)) -> CpuSim {
+        let id = c.id
         var sim = CpuSim { recording: c, id: id, state: state, rng: seed, applied: 0,
             leakage: Vec(f64).new() }
         sim.execute()

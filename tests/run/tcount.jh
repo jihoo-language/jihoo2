@@ -1,0 +1,70 @@
+import std.quantum as q
+import std.tcount as tc
+
+fn equivalent(original: q.Circuit, actual: q.Circuit) {
+    assert(original.wire_count() == actual.wire_count(), "wire count")
+    let size = (1 as i64) << original.wire_count()
+    var initial = Vec(q.Complex).filled(size, q.Complex.new(0.0, 0.0))
+    initial[0] = q.Complex.new(0.5, 0.0)
+    initial[1] = q.Complex.new(0.0, 0.5)
+    initial[size - 2] = q.Complex.new(-0.5, 0.0)
+    initial[size - 1] = q.Complex.new(0.0, -0.5)
+    let before = q.CpuSim.run_from_state(tc.decompose(original).unwrap(), 0, initial.as_slice())
+    let after = q.CpuSim.run_from_state(tc.decompose(actual).unwrap(), 0, initial.as_slice())
+    for i in 0..size {
+        let a = before.amplitude(i as u64)
+        let b = after.amplitude(i as u64)
+        let difference = q.Complex.new(a.re - b.re, a.im - b.im)
+        assert(difference.abs2() < 1e-24, "amplitude equivalence")
+    }
+}
+
+fn reject_unsupported_circuits() {
+    var c = q.Circuit.new()
+    var a = q.alloc_zero(&c)
+    q.rz(&c, 0.5, &a)
+    q.finish(&c, move a)
+    assert(tc.optimize(c).is_err(), "unsupported rotation")
+
+    c = q.Circuit.new()
+    a = q.alloc_zero(&c)
+    q.release_zero(&c, move a)
+    assert(tc.optimize(c).is_err(), "clean-release boundary cannot be discarded")
+}
+
+fn main() {
+    var small = tc.SegmentedCircuit.new(4)
+    small.h(0)
+    small.h(1)
+    small.toffoli(0, 1, 2)
+    inout block = &small.phase_block()
+    block.cnot(2, 3)
+    block.sdg(3)
+    block.cz(0, 3)
+    block.tdg(2)
+    let circuit = small.to_circuit()
+    assert(tc.t_count(circuit) == 8, "expanded Toffoli and T dagger")
+    equivalent(circuit, tc.optimize(circuit).unwrap())
+
+    var wide = tc.SegmentedCircuit.new(6)
+    wide.h(5)
+    inout block = &wide.phase_block()
+    for parity in 1..16 { block.add_phase(parity as u64, 1) }
+    block.ccz(2, 3, 4)
+    block.cz(1, 3)
+    block.cnot(2, 0)
+    let circuit = wide.to_circuit()
+    let optimized = tc.optimize(circuit).unwrap()
+    assert(tc.t_count(optimized) < tc.t_count(circuit), "packed TODD applied to a real circuit")
+    equivalent(circuit, optimized)
+
+    var edge = tc.PhasePoly.new(64)
+    edge.t(63)
+    edge.cnot(63, 0)
+    assert(edge.phase(1 as u64 << 63) == 1 && edge.output(1 as u64 << 63) == (1 as u64 << 63) | 1,
+        "wire 63 participates in parity and the linear map")
+    assert(tc.t_count(tc.decode_todd(edge).to_circuit()) == 1, "64-wire synthesis")
+    reject_unsupported_circuits()
+    println("verified phase synthesis, exact decoding, and TODD")
+}
+//> verified phase synthesis, exact decoding, and TODD

@@ -1,0 +1,1055 @@
+// Phase-polynomial synthesis, punctured Reed–Muller decoding, and TODD.
+import std.quantum as q
+import std.sort
+import std.mem
+
+fn bit(i: i64) -> u64 { (1 as u64) << i }
+
+fn popcount(word: u64) -> i64 {
+    let pairs = word - ((word >> 1) & 0x5555555555555555)
+    let quads = (pairs & 0x3333333333333333) + ((pairs >> 2) & 0x3333333333333333)
+    let bytes = (quads + (quads >> 4)) & 0x0f0f0f0f0f0f0f0f
+    ((bytes *% 0x0101010101010101) >> 56) as i64
+}
+
+fn first_bit(word: u64) -> i64 { popcount((word & (0 -% word)) - 1) }
+
+fn wire_mask(n: i64) -> u64 { if n == 64 { !0 } else { bit(n) - 1 } }
+
+pub struct PhasePoly {
+    // Linear map rows and nonzero coefficients in the input parity basis.
+    rows: Vec(u64)
+    terms: Map(u64, i64)
+}
+
+impl Clone for PhasePoly {
+    fn clone(self) -> PhasePoly { PhasePoly { rows: self.rows.clone(), terms: self.terms.clone() } }
+}
+
+impl PhasePoly {
+    pub fn new(n: i64) -> PhasePoly {
+        assert(n >= 0 && n <= 64, "phase polynomials support 0 to 64 wires")
+        var rows = Vec(u64).with_capacity(n)
+        for i in 0..n { rows.push(bit(i)) }
+        PhasePoly { rows: move rows, terms: Map(u64, i64).new() }
+    }
+
+    pub fn qubit_count(self) -> i64 { self.rows.len() }
+
+    pub fn linear_rows(self) -> [u64] { self.rows.as_slice() }
+
+    pub fn coefficient(
+        self,
+        parity: u64
+    ) -> i64 { match self.terms.get(parity) { Some(value) => value, None => 0 } }
+
+    pub fn add_phase(inout self, parity: u64, coefficient: i64) {
+        assert(
+            parity != 0 && (parity & !wire_mask(self.qubit_count())) == 0,
+            "invalid phase parity"
+        )
+        let next = (self.coefficient(parity) + (coefficient & 7)) & 7
+        if next == 0 { self.terms.remove(parity) }
+        else { self.terms.insert(parity, next) }
+    }
+
+    pub fn cnot(inout self, control: i64, target: i64) {
+        assert(control != target, "CNOT wires must be distinct")
+        self.rows[target] ^= self.rows[control]
+    }
+
+    fn wire_phase(inout self, wire: i64, power: i64) {
+        let mask = self.rows[wire]
+        self.add_phase(mask, power)
+    }
+
+    pub fn t(inout self, wire: i64) { self.wire_phase(wire, 1) }
+    pub fn tdg(inout self, wire: i64) { self.wire_phase(wire, 7) }
+    pub fn s(inout self, wire: i64) { self.wire_phase(wire, 2) }
+    pub fn sdg(inout self, wire: i64) { self.wire_phase(wire, 6) }
+    pub fn z(inout self, wire: i64) { self.wire_phase(wire, 4) }
+
+    pub fn cz(inout self, a: i64, b: i64) {
+        assert(a != b, "CZ wires must be distinct")
+        let x = self.rows[a]
+        let y = self.rows[b]
+        self.add_phase(x, 2)
+        self.add_phase(y, 2)
+        self.add_phase(x ^ y, 6)
+    }
+
+    pub fn ccz(inout self, a: i64, b: i64, c: i64) {
+        assert(a != b && a != c && b != c, "CCZ wires must be distinct")
+        let x = self.rows[a]
+        let y = self.rows[b]
+        let z = self.rows[c]
+        self.add_phase(x, 1)
+        self.add_phase(y, 1)
+        self.add_phase(z, 1)
+        self.add_phase(x ^ y, 7)
+        self.add_phase(x ^ z, 7)
+        self.add_phase(y ^ z, 7)
+        self.add_phase(x ^ y ^ z, 1)
+    }
+
+    pub fn phase(self, input: u64) -> i64 {
+        assert((input & !wire_mask(self.qubit_count())) == 0, "input exceeds wire count")
+        var value = 0
+        for (parity, coefficient) in self.terms {
+            value = (value + coefficient * (popcount(parity & input) & 1)) & 7
+        }
+        value
+    }
+
+    pub fn output(self, input: u64) -> u64 {
+        assert((input & !wire_mask(self.qubit_count())) == 0, "input exceeds wire count")
+        var value: u64 = 0
+        for i in 0..self.rows.len() { value |= ((popcount(self.rows[i] & input) & 1) as u64) << i }
+        value
+    }
+
+    pub fn odd_parities(self) -> Vec(u64) {
+        var result = Vec(u64).new()
+        for (parity, coefficient) in self.terms {
+            if (coefficient & 1) != 0 { result.push(parity) }
+        }
+        sort.sort(u64, &result)
+        result
+    }
+
+    pub fn t_count(self) -> i64 { self.odd_parities().len() }
+
+    pub fn signature(self) -> Signature {
+        let n = self.qubit_count()
+        let odd = self.odd_parities()
+        Signature { linear: moments(odd.as_slice(), monomials(n, 1).as_slice()),
+            quadratic: moments(odd.as_slice(), monomials(n, 2).as_slice()),
+            cubic: moments(odd.as_slice(), monomials(n, 3).as_slice()) }
+    }
+
+    pub fn from_circuit(circuit: q.Circuit) -> Result(PhasePoly, String) {
+        let gates = read_gates(circuit)?
+        var poly = PhasePoly.new(circuit.wire_count() as i64)
+        for gate in gates.as_slice() {
+            if !absorb(&poly, gate) {
+                return Err(String.from("phase polynomial requires a CNOT and diagonal region"))
+            }
+        }
+        Ok(move poly)
+    }
+
+    pub fn to_circuit(self) -> q.Circuit {
+        var circuit = q.Circuit.new()
+        var wires = allocate(&circuit, self.qubit_count())
+        emit_poly(&circuit, &wires, self, false)
+        finish(&circuit, move wires)
+        circuit
+    }
+}
+
+pub struct Signature {
+    // Entries use increasing wire tuples in lexicographic order.
+    pub linear: Vec(u8)
+    pub quadratic: Vec(u8)
+    pub cubic: Vec(u8)
+}
+
+impl Eq for Signature {
+    fn eq(self, other: Signature) -> bool {
+        self.linear == other.linear && self.quadratic == other.quadratic &&
+            self.cubic == other.cubic
+    }
+}
+
+fn monomials(n: i64, degree: i64) -> Vec(u64) {
+    var result = Vec(u64).new()
+    for i in 0..n {
+        if degree == 1 { result.push(bit(i)) }
+        else {
+            for j in i + 1..n {
+                if degree == 2 { result.push(bit(i) | bit(j)) }
+                else {
+                    for k in j + 1..n { result.push(bit(i) | bit(j) | bit(k)) }
+                }
+            }
+        }
+    }
+    result
+}
+
+fn moments(parities: [u64], masks: [u64]) -> Vec(u8) {
+    var result = Vec(u8).with_capacity(masks.len)
+    for mask in masks {
+        var entry: u8 = 0
+        for parity in parities { entry ^= ((parity & mask) == mask) as u8 }
+        result.push(entry)
+    }
+    result
+}
+
+fn allocate(inout circuit: q.Circuit, n: i64) -> Vec(q.Qubit) {
+    var wires = Vec(q.Qubit).with_capacity(n)
+    for _ in 0..n { wires.push(q.alloc_zero(&circuit)) }
+    wires
+}
+
+fn finish(inout circuit: q.Circuit, sink wires: Vec(q.Qubit)) {
+    var live = move wires
+    while live.len() != 0 { q.finish(&circuit, live.pop().unwrap()) }
+    live.into_empty()
+}
+
+fn emit_phase(inout c: q.Circuit, inout wire: q.Qubit, coefficient: i64) {
+    match coefficient {
+        0 => {}
+        1 => q.t(&c, &wire)
+        2 => q.s(&c, &wire)
+        3 => { q.z(&c, &wire); q.tdg(&c, &wire) }
+        4 => q.z(&c, &wire)
+        5 => { q.z(&c, &wire); q.t(&c, &wire) }
+        6 => q.sdg(&c, &wire)
+        7 => q.tdg(&c, &wire)
+        _ => assert(false, "invalid phase coefficient")
+    }
+}
+
+fn emit_controlled(inout c: q.Circuit, inout wires: Vec(q.Qubit), ctrl: i64, target: i64, z: bool) {
+    assert(ctrl >= 0 && ctrl < wires.len() && target >= 0 && target < wires.len() && ctrl != target,
+        "a controlled gate needs two distinct wires")
+    // Both indices are in the same allocation and address distinct live qubits.
+    unsafe {
+        let ptr = &wires[0] as *q.Qubit
+        if z { q.cz(&c, ptr[ctrl], &ptr[target]) }
+        else { q.cnot(&c, ptr[ctrl], &ptr[target]) }
+    }
+}
+
+fn toggle_wires(inout c: q.Circuit, inout wires: Vec(q.Qubit), changes: u64, target: i64) {
+    var mask = changes
+    while mask != 0 {
+        let control = first_bit(mask)
+        emit_controlled(&c, &wires, control, target, false)
+        mask &= mask - 1
+    }
+}
+
+fn emit_poly(inout c: q.Circuit, inout wires: Vec(q.Qubit), poly: PhasePoly, direct_cz: bool) {
+    let n = poly.qubit_count()
+    var masks = Vec(u64).with_capacity(poly.terms.len())
+    for (mask, coefficient) in poly.terms {
+        if !direct_cz || (coefficient & 1) != 0 { masks.push(mask) }
+    }
+    // Group by the lowest set bit so every other wire in a group still
+    // holds its input value. Toggle only the changes between requested parities.
+    sort.sort_by(u64, &masks, fn(a, b) {
+        let a_wire = first_bit(a)
+        let b_wire = first_bit(b)
+        a_wire < b_wire || (a_wire == b_wire && gray_index(a) < gray_index(b))
+    })
+    var current_mask: u64 = 0
+    var target = 0
+    for mask in masks.as_slice() {
+        let next_target = first_bit(mask)
+        if next_target != target {
+            if current_mask != 0 { toggle_wires(&c, &wires, current_mask ^ bit(target), target) }
+            current_mask = bit(next_target)
+            target = next_target
+        }
+        if current_mask == 0 { current_mask = bit(target) }
+        toggle_wires(&c, &wires, current_mask ^ mask, target)
+        let coefficient = poly.coefficient(mask)
+        emit_phase(&c, &wires[target], if direct_cz { coefficient & 1 } else { coefficient })
+        current_mask = mask
+    }
+    if current_mask != 0 { toggle_wires(&c, &wires, current_mask ^ bit(target), target) }
+    if direct_cz {
+        var even = PhasePoly.new(n)
+        for (mask, coefficient) in poly.terms {
+            if (coefficient & 6) != 0 { even.add_phase(mask, coefficient & 6) }
+        }
+        for i in 0..n {
+            let a = even.phase(bit(i))
+            emit_phase(&c, &wires[i], a)
+            for j in i + 1..n {
+                let ij = (even.phase(bit(i) | bit(j)) - a - even.phase(bit(j))) & 7
+                if ij != 0 { emit_controlled(&c, &wires, i, j, true) }
+            }
+        }
+    }
+
+    // Row addition reduces A to I. Reverse those self-inverse operations
+    // to implement A after the phase network has restored the inputs.
+    var rows = poly.rows.clone()
+    var gates = Vec((i64, i64)).new()
+    for i in 0..n {
+        if (rows[i] & bit(i)) == 0 {
+            var pivot = i + 1
+            while (rows[pivot] & bit(i)) == 0 { pivot += 1 }
+            rows[i] ^= rows[pivot]
+            gates.push((pivot, i))
+        }
+        for j in 0..n {
+            if j != i && (rows[j] & bit(i)) != 0 {
+                rows[j] ^= rows[i]
+                gates.push((i, j))
+            }
+        }
+    }
+    loop {
+        let Some((control, target)) = gates.pop() else { break }
+        emit_controlled(&c, &wires, control, target, false)
+    }
+}
+
+fn gray_index(mask: u64) -> u64 {
+    var index = mask
+    index ^= index >> 1
+    index ^= index >> 2
+    index ^= index >> 4
+    index ^= index >> 8
+    index ^= index >> 16
+    index ^ (index >> 32)
+}
+
+// Substitute the odd support and restore the exact phase using the
+// degree-one and degree-two Möbius coefficients of the residual.
+fn restore_phase(poly: PhasePoly, odd: [u64]) -> PhasePoly {
+    let n = poly.qubit_count()
+    var residual = poly.clone()
+    var result = PhasePoly { rows: poly.rows.clone(), terms: Map(u64, i64).new() }
+    for mask in odd {
+        result.add_phase(mask, 1)
+        residual.add_phase(mask, -1)
+    }
+    for i in 0..n {
+        let a = residual.phase(bit(i))
+        assert((a & 1) == 0, "changed linear signature")
+        if a != 0 { result.add_phase(bit(i), a) }
+        for j in i + 1..n {
+            let ij = (residual.phase(bit(i) | bit(j)) - a - residual.phase(bit(j))) & 7
+            assert((ij & 3) == 0, "changed quadratic signature")
+            if ij != 0 {
+                result.add_phase(bit(i), 2)
+                result.add_phase(bit(j), 2)
+                result.add_phase(bit(i) | bit(j), 6)
+            }
+        }
+    }
+    result
+}
+
+fn packed_words(length: i64) -> i64 { length / 64 + ((length % 64) != 0) as i64 }
+fn packed_bit(row: [u64], index: i64) -> bool { (row[index / 64] & bit(index % 64)) != 0 }
+
+fn packed_set(inout row: Vec(u64), index: i64) { row[index / 64] |= bit(index % 64) }
+
+fn dot(a: [u64], b: [u64]) -> bool {
+    var parity: u64 = 0
+    for i in 0..a.len { parity ^= a[i] & b[i] }
+    (popcount(parity) & 1) != 0
+}
+
+// Echelon rows indexed by their first nonzero column. Empty rows mark free variables.
+struct BinaryBasis {
+    rows: Vec(Vec(u64))
+    rank: i64
+}
+
+impl BinaryBasis {
+    fn new(columns: i64) -> BinaryBasis {
+        BinaryBasis { rows: Vec(Vec(u64)).filled(columns, Vec(u64).new()), rank: 0 }
+    }
+
+    fn reduce(self, inout row: Vec(u64)) -> i64 {
+        for i in 0..self.rows.len() {
+            if packed_bit(row.as_slice(), i) {
+                if self.rows[i].is_empty() { return i }
+                for w in i / 64..row.len() { row[w] ^= self.rows[i][w] }
+            }
+        }
+        -1
+    }
+
+    fn add(inout self, sink row: Vec(u64)) {
+        var next = move row
+        let pivot = self.reduce(&next)
+        if pivot >= 0 {
+            self.rows[pivot] = move next
+            self.rank += 1
+        }
+    }
+
+    // Find y in the right kernel with y[a] XOR y[b] = 1. Reducing the
+    // pair constraint detects feasibility and picks one free variable.
+    fn duplicate(self, a: i64, b: i64) -> Option(Vec(u64)) {
+        let count = self.rows.len()
+        var y = Vec(u64).filled(packed_words(count), 0)
+        packed_set(&y, a)
+        packed_set(&y, b)
+        let free = self.reduce(&y)
+        if free < 0 { return None }
+        y = Vec(u64).filled(packed_words(count), 0)
+        packed_set(&y, free)
+        var i = free
+        while i > 0 {
+            i -= 1
+            if !self.rows[i].is_empty() && dot(self.rows[i].as_slice(), y.as_slice()) {
+                packed_set(&y, i)
+            }
+        }
+        Some(move y)
+    }
+}
+
+pub struct PuncturedRM {
+    pub n: i64
+    pub order: i64
+    pub length: i64
+    // Rows evaluate Boolean monomials on inputs 1 through 2^n - 1.
+    pub generator: Vec(Vec(u64))
+    pub min_dist: Option(i64)
+}
+
+impl PuncturedRM {
+    pub fn new(order: i64, n: i64) -> PuncturedRM {
+        assert(n >= 0 && n <= 62, "Reed–Muller length must fit in i64")
+        let length = bit(n) as i64 - 1
+        var generator = Vec(Vec(u64)).new()
+        if order >= 0 {
+            for mask in 0..length {
+                if popcount(mask as u64) <= order {
+                    generator.push(evaluation(length, mask as u64))
+                }
+            }
+        }
+        let min_dist: Option(i64) = if generator.is_empty() { None }
+        else { Some(bit(n - min(order, n)) as i64 - if order < n { 1 } else { 0 }) }
+        PuncturedRM {
+            n: n,
+            order: order,
+            length: length,
+            generator: move generator,
+            min_dist: min_dist
+        }
+    }
+
+    pub fn dim(self) -> i64 { self.generator.len() }
+}
+
+fn evaluation(length: i64, monomial: u64) -> Vec(u64) {
+    var row = Vec(u64).filled(packed_words(length), 0)
+    for j in 0..length {
+        if ((j + 1) as u64 & monomial) == monomial { packed_set(&row, j) }
+    }
+    row
+}
+
+pub fn signature_matrix(n: i64) -> Vec(Vec(u64)) {
+    assert(n >= 0 && n <= 62, "signature matrix length must fit in i64")
+    let length = bit(n) as i64 - 1
+    var rows = Vec(Vec(u64)).new()
+    for degree in 1..4 {
+        for mask in monomials(n, degree).as_slice() { rows.push(evaluation(length, mask)) }
+    }
+    rows
+}
+
+pub fn syndrome_rank(n: i64) -> i64 {
+    let rows = signature_matrix(n)
+    var basis = BinaryBasis.new(bit(n) as i64 - 1)
+    for row in rows.as_slice() { basis.add(row.clone()) }
+    basis.rank
+}
+
+pub fn is_signature_kernel(code: PuncturedRM) -> bool {
+    let rows = signature_matrix(code.n)
+    var basis = BinaryBasis.new(code.length)
+    for row in rows.as_slice() { basis.add(row.clone()) }
+    if basis.rank + code.dim() != code.length { return false }
+    for check in rows.as_slice() {
+        for generator in code.generator.as_slice() {
+            if dot(check.as_slice(), generator.as_slice()) { return false }
+        }
+    }
+    true
+}
+
+pub fn decode_rm_exact(poly: PhasePoly) -> PhasePoly {
+    let n = poly.qubit_count()
+    assert(n <= 5, "exact decoding supports at most five wires")
+    let code = PuncturedRM.new(n - 4, n)
+    var current: u64 = 0
+    for mask in poly.odd_parities().as_slice() { current |= bit(mask as i64 - 1) }
+    var best = current
+    // Following reflected Gray code changes only one generator per candidate.
+    for i in 1..bit(code.dim()) as i64 {
+        current ^= code.generator[first_bit(i as u64)][0]
+        if popcount(current) < popcount(best) { best = current }
+    }
+    var odd = Vec(u64).new()
+    for j in 0..code.length {
+        if (best & bit(j)) != 0 { odd.push((j + 1) as u64) }
+    }
+    restore_phase(poly, odd.as_slice())
+}
+
+fn todd_step(n: i64, columns: [u64]) -> Option(Vec(u64)) {
+    let width = packed_words(columns.len)
+    var rows = Vec(Vec(u64)).new()
+    var linear = BinaryBasis.new(columns.len)
+    for i in 0..n {
+        var row = Vec(u64).filled(width, 0)
+        for j in 0..columns.len {
+            if (columns[j] & bit(i)) != 0 { packed_set(&row, j) }
+        }
+        linear.add(row.clone())
+        rows.push(move row)
+    }
+    for a in 0..columns.len {
+        for b in a + 1..columns.len {
+            let z = columns[a] ^ columns[b]
+            var basis = BinaryBasis { rows: linear.rows.clone(), rank: linear.rank }
+            for i in 0..n {
+                let zi = 0 -% ((z >> i) & 1)
+                for j in i + 1..n {
+                    let zj = 0 -% ((z >> j) & 1)
+                    for k in j + 1..n {
+                        let zk = 0 -% ((z >> k) & 1)
+                        if (zi | zj | zk) == 0 { continue }
+                        var chi = Vec(u64).filled(width, 0)
+                        for w in 0..width {
+                            let x = rows[i][w]
+                            let y = rows[j][w]
+                            let v = rows[k][w]
+                            chi[w] = (zi & y & v) ^ (zj & x & v) ^ (zk & x & y)
+                        }
+                        basis.add(move chi)
+                    }
+                }
+            }
+            let Some(y) = basis.duplicate(a, b) else { continue }
+            var support = Set(u64).new()
+            var odd = false
+            for j in 0..columns.len {
+                let update = packed_bit(y.as_slice(), j)
+                odd ^= update
+                let mask = columns[j] ^ if update { z } else { 0 }
+                if mask != 0 && !support.remove(mask) { support.insert(mask) }
+            }
+            // An odd y is extended by one bit on a zero column.
+            if odd && !support.remove(z) { support.insert(z) }
+            var result = Vec(u64).new()
+            for mask in support { result.push(mask) }
+            sort.sort(u64, &result)
+            assert(result.len() < columns.len, "TODD must remove the duplicated pair")
+            return Some(move result)
+        }
+    }
+    None
+}
+
+pub fn decode_todd(poly: PhasePoly) -> PhasePoly {
+    var odd = poly.odd_parities()
+    loop {
+        let Some(next) = todd_step(poly.qubit_count(), odd.as_slice()) else { break }
+        odd = move next
+    }
+    restore_phase(poly, odd.as_slice())
+}
+
+enum Op {
+    H(i64)
+    X(i64)
+    Cnot(i64, i64)
+    Phase(i64, i64)
+    Cz(i64, i64)
+    Ccz(i64, i64, i64)
+    Toffoli(i64, i64, i64)
+}
+
+fn is_complex(z: q.Complex, re: f64, im: f64) -> bool { z.re == re && z.im == im }
+
+fn read_gates(circuit: q.Circuit) -> Result(Vec(Op), String) {
+    if circuit.zero_checks().len != 0 {
+        return Err(String.from(
+            "T-count synthesis requires a unitary recording without zero releases"
+        ))
+    }
+    let root = 0.7071067811865475244
+    var gates = Vec(Op).new()
+    for gate in circuit.gates() {
+        let target = gate.target as i64
+        let mask = gate.control_mask
+        let controls = popcount(mask)
+        let u = gate.matrix
+        let diagonal = is_complex(u.u01, 0.0, 0.0) && is_complex(u.u10, 0.0, 0.0)
+        if diagonal && is_complex(u.u00, 1.0, 0.0) {
+            let v = u.u11
+            if is_complex(v, 1.0, 0.0) { continue }
+            if gate.control_value == mask && is_complex(v, -1.0, 0.0) && controls <= 2 {
+                if controls == 0 { gates.push(Phase(target, 4)) }
+                else {
+                    let a = first_bit(mask)
+                    if controls == 1 { gates.push(Cz(a, target)) }
+                    else { gates.push(Ccz(a, first_bit(mask & (mask - 1)), target)) }
+                }
+                continue
+            }
+            if mask == 0 {
+                let power = if is_complex(v, root, root) { 1 }
+                else if is_complex(v, 0.0, 1.0) { 2 }
+                else if is_complex(v, -root, root) { 3 }
+                else if is_complex(v, -root, -root) { 5 }
+                else if is_complex(v, 0.0, -1.0) { 6 }
+                else if is_complex(v, root, -root) { 7 }
+                else { 0 }
+                if power != 0 { gates.push(Phase(target, power)); continue }
+            }
+        }
+        if is_complex(u.u00, 0.0, 0.0) && is_complex(u.u11, 0.0, 0.0) {
+            if gate.control_value == mask && controls <= 2 &&
+                is_complex(u.u01, 1.0, 0.0) && is_complex(u.u10, 1.0, 0.0) {
+                if controls == 0 { gates.push(X(target)) }
+                else {
+                    let a = first_bit(mask)
+                    if controls == 1 { gates.push(Cnot(a, target)) }
+                    else { gates.push(Toffoli(a, first_bit(mask & (mask - 1)), target)) }
+                }
+                continue
+            }
+            if mask == 0 && is_complex(u.u01, 0.0, -1.0) && is_complex(u.u10, 0.0, 1.0) {
+                gates.push(Phase(target, 6))
+                gates.push(X(target))
+                gates.push(Phase(target, 2))
+                continue
+            }
+        }
+        if mask == 0 && is_complex(u.u00, root, 0.0) && is_complex(u.u01, root, 0.0) &&
+            is_complex(u.u10, root, 0.0) && is_complex(u.u11, -root, 0.0) {
+            gates.push(H(target))
+            continue
+        }
+        return Err("unsupported Clifford+T gate on wire " + target.to_string().as_str())
+    }
+    Ok(move gates)
+}
+
+fn absorb(inout poly: PhasePoly, gate: Op) -> bool {
+    match gate {
+        Cnot(a, b) => poly.cnot(a, b)
+        Phase(wire, power) => poly.wire_phase(wire, power)
+        Cz(a, b) => poly.cz(a, b)
+        Ccz(a, b, c) => poly.ccz(a, b, c)
+        _ => return false
+    }
+    true
+}
+
+enum Segment {
+    Block(PhasePoly)
+    Hadamard(i64)
+    BitFlip(i64)
+}
+
+pub struct SegmentedCircuit {
+    segments: Vec(Segment)
+    tail: PhasePoly
+}
+
+impl SegmentedCircuit {
+    pub fn new(n: i64) -> SegmentedCircuit {
+        SegmentedCircuit { segments: Vec(Segment).new(), tail: PhasePoly.new(n) }
+    }
+
+    pub fn qubit_count(self) -> i64 { self.tail.qubit_count() }
+
+    pub fn phase_block(inout self) -> inout PhasePoly { self.tail }
+
+    fn flush(inout self) {
+        let n = self.qubit_count()
+        let block = mem.replace(&self.tail, PhasePoly.new(n))
+        self.segments.push(Block(move block))
+    }
+
+    pub fn h(inout self, wire: i64) {
+        assert(wire >= 0 && wire < self.qubit_count(), "Hadamard wire out of range")
+        self.flush()
+        self.segments.push(Hadamard(wire))
+    }
+
+    pub fn x(inout self, wire: i64) {
+        assert(wire >= 0 && wire < self.qubit_count(), "X wire out of range")
+        self.flush()
+        self.segments.push(BitFlip(wire))
+    }
+
+    // The Hadamards turn the phase block's CCZ into a Toffoli.
+    pub fn toffoli(inout self, a: i64, b: i64, target: i64) {
+        self.h(target)
+        self.tail.ccz(a, b, target)
+        self.h(target)
+    }
+
+    pub fn from_circuit(circuit: q.Circuit) -> Result(SegmentedCircuit, String) {
+        let gates = read_gates(circuit)?
+        var result = SegmentedCircuit.new(circuit.wire_count() as i64)
+        for gate in gates.as_slice() {
+            match gate {
+                H(wire) => result.h(wire)
+                X(wire) => result.x(wire)
+                Toffoli(a, b, target) => result.toffoli(a, b, target)
+                _ => absorb(&result.tail, gate)
+            }
+        }
+        Ok(move result)
+    }
+
+    fn emit(self, decode: bool) -> q.Circuit {
+        var circuit = q.Circuit.new()
+        var wires = allocate(&circuit, self.qubit_count())
+        for segment in self.segments.as_slice() {
+            match segment {
+                Block(poly) => emit_block(&circuit, &wires, poly, decode)
+                Hadamard(wire) => q.h(&circuit, &wires[wire])
+                BitFlip(wire) => q.x(&circuit, &wires[wire])
+            }
+        }
+        emit_block(&circuit, &wires, self.tail, decode)
+        finish(&circuit, move wires)
+        circuit
+    }
+
+    pub fn to_circuit(self) -> q.Circuit { self.emit(false) }
+
+    pub fn optimize(self) -> q.Circuit { self.emit(true) }
+}
+
+fn emit_block(inout circuit: q.Circuit, inout wires: Vec(q.Qubit), poly: PhasePoly, decode: bool) {
+    if !decode { emit_poly(&circuit, &wires, poly, false); return }
+    let optimized = if poly.qubit_count() <= 5 { decode_rm_exact(poly) } else { decode_todd(poly) }
+    emit_poly(&circuit, &wires, optimized, true)
+}
+
+// Expand each primitive separately to measure the input T-count before folding.
+pub fn decompose(circuit: q.Circuit) -> Result(q.Circuit, String) {
+    let gates = read_gates(circuit)?
+    let n = circuit.wire_count() as i64
+    var result = q.Circuit.new()
+    var wires = allocate(&result, n)
+    for gate in gates.as_slice() {
+        match gate {
+            H(wire) => q.h(&result, &wires[wire])
+            X(wire) => q.x(&result, &wires[wire])
+            Toffoli(a, b, target) => {
+                var poly = PhasePoly.new(n)
+                poly.ccz(a, b, target)
+                q.h(&result, &wires[target])
+                emit_poly(&result, &wires, poly, false)
+                q.h(&result, &wires[target])
+            }
+            Cnot(a, b) => emit_controlled(&result, &wires, a, b, false)
+            Phase(wire, power) => emit_phase(&result, &wires[wire], power)
+            Cz(a, b) => emit_controlled(&result, &wires, a, b, true)
+            Ccz(a, b, c) => {
+                var poly = PhasePoly.new(n)
+                poly.ccz(a, b, c)
+                emit_poly(&result, &wires, poly, false)
+            }
+        }
+    }
+    finish(&result, move wires)
+    Ok(move result)
+}
+
+// Count actual T and T† gates in an expanded recording.
+pub fn t_count(circuit: q.Circuit) -> i64 {
+    let root = 0.7071067811865475244
+    var count = 0
+    for gate in circuit.gates() {
+        let u = gate.matrix
+        if gate.control_mask == 0 && is_complex(u.u00, 1.0, 0.0) &&
+            is_complex(u.u01, 0.0, 0.0) && is_complex(u.u10, 0.0, 0.0) &&
+            u.u11.re == root && abs(u.u11.im) == root { count += 1 }
+    }
+    count
+}
+
+// Recognize H–CCZ–H even if all three-wire diagonal gates have already
+// been expanded into a CNOT/phase network. Check the exact integer phase.
+fn recognize_toffoli(poly: PhasePoly, target: i64) -> Option(Op) {
+    for i in 0..poly.qubit_count() {
+        if poly.rows[i] != bit(i) { return None }
+    }
+    var support: u64 = 0
+    for (mask, _) in poly.terms { support |= mask }
+    let target_bit = bit(target)
+    if popcount(support) != 3 || (support & target_bit) == 0 { return None }
+    var input = support
+    loop {
+        if poly.phase(input) != (if input == support { 4 } else { 0 }) { return None }
+        if input == 0 { break }
+        input = (input - 1) & support
+    }
+    let controls = support ^ target_bit
+    Some(Toffoli(first_bit(controls), first_bit(controls & (controls - 1)), target))
+}
+
+fn recover_toffolis(gates: [Op], n: i64) -> Vec(Op) {
+    var result = Vec(Op).new()
+    var i = 0
+    while i < gates.len {
+        let gate = gates[i]
+        match gate {
+            H(target) => {
+                var poly = PhasePoly.new(n)
+                var j = i + 1
+                while j < gates.len && absorb(&poly, gates[j]) { j += 1 }
+                if j < gates.len {
+                    match gates[j] {
+                        H(other) => {
+                            if target == other {
+                                match recognize_toffoli(poly, target) {
+                                    Some(toffoli) => {
+                                        result.push(toffoli)
+                                        i = j + 1
+                                        continue
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        result.push(gate)
+        i += 1
+    }
+    result
+}
+
+// A Toffoli can use four T gates with a controlled-S phase on its controls.
+// Pair opposite phases when the intervening operations preserve those bits.
+fn relative_pairs(gates: [Op]) -> Vec(i64) {
+    var signs = Vec(i64).filled(gates.len, 0)
+    for i in 0..gates.len {
+        let Toffoli(a, b, target) = gates[i] else { continue }
+        if signs[i] != 0 { continue }
+        let controls = bit(a) | bit(b)
+        for j in i + 1..gates.len {
+            match gates[j] {
+                Toffoli(c, d, out) => {
+                    if (controls & bit(out)) != 0 { break }
+                    if a == c && b == d && target == out && signs[j] == 0 {
+                        signs[i] = 1
+                        signs[j] = -1
+                        break
+                    }
+                }
+                Cnot(_, out) | X(out) | H(out) => { if (controls & bit(out)) != 0 { break } }
+                _ => {}
+            }
+        }
+    }
+    signs
+}
+
+fn flush_h(inout result: SegmentedCircuit, inout pending: u64, wires: u64) {
+    var flush = pending & wires
+    pending ^= flush
+    while flush != 0 {
+        result.h(first_bit(flush))
+        flush &= flush - 1
+    }
+}
+
+fn partition(circuit: q.Circuit) -> Result(SegmentedCircuit, String) {
+    let raw = read_gates(circuit)?
+    let n = circuit.wire_count() as i64
+    let gates = recover_toffolis(raw.as_slice(), n)
+    let signs = relative_pairs(gates.as_slice())
+    var result = SegmentedCircuit.new(n)
+    // A pending Hadamard acts after the emitted prefix. Conjugate gates
+    // through that frame when they stay in the phase-polynomial gate set.
+    var pending: u64 = 0
+    for i in 0..gates.len() {
+        match gates[i] {
+            H(w) => { pending ^= bit(w) }
+            X(w) => {
+                if (pending & bit(w)) != 0 { result.tail.z(w) }
+                else { result.x(w) }
+            }
+            Phase(w, power) => {
+                if (pending & bit(w)) != 0 && power == 4 { result.x(w) }
+                else {
+                    flush_h(&result, &pending, bit(w))
+                    result.tail.wire_phase(w, power)
+                }
+            }
+            Cnot(a, b) => {
+                let flipped = pending & (bit(a) | bit(b))
+                if flipped == bit(b) { result.tail.cz(a, b) }
+                else if flipped == (bit(a) | bit(b)) { result.tail.cnot(b, a) }
+                else {
+                    flush_h(&result, &pending, bit(a))
+                    result.tail.cnot(a, b)
+                }
+            }
+            Cz(a, b) => {
+                let flipped = pending & (bit(a) | bit(b))
+                if flipped == bit(a) { result.tail.cnot(b, a) }
+                else if flipped == bit(b) { result.tail.cnot(a, b) }
+                else {
+                    flush_h(&result, &pending, bit(a) | bit(b))
+                    result.tail.cz(a, b)
+                }
+            }
+            Ccz(a, b, c) => {
+                flush_h(&result, &pending, bit(a) | bit(b) | bit(c))
+                result.tail.ccz(a, b, c)
+            }
+            Toffoli(a, b, target) => {
+                flush_h(&result, &pending, bit(a) | bit(b))
+                if (pending & bit(target)) == 0 {
+                    result.h(target)
+                    pending ^= bit(target)
+                }
+                let sign = signs[i]
+                if sign == 0 { result.tail.ccz(a, b, target) }
+                else {
+                    let x = result.tail.rows[a]
+                    let y = result.tail.rows[b]
+                    let z = result.tail.rows[target]
+                    result.tail.add_phase(z, sign)
+                    result.tail.add_phase(x ^ z, -sign)
+                    result.tail.add_phase(y ^ z, -sign)
+                    result.tail.add_phase(x ^ y ^ z, sign)
+                }
+            }
+        }
+    }
+    flush_h(&result, &pending, !0)
+    Ok(move result)
+}
+
+pub fn fold(circuit: q.Circuit) -> Result(q.Circuit, String) {
+    let segments = partition(circuit)?
+    Ok(segments.to_circuit())
+}
+
+pub fn optimize(circuit: q.Circuit) -> Result(q.Circuit, String) {
+    let segments = partition(circuit)?
+    Ok(segments.optimize())
+}
+
+#[test]
+fn punctured_codes() {
+    let dims = [0, 1, 6, 22]
+    let ranks = [7, 14, 25, 41]
+    for n in 3..7 {
+        let code = PuncturedRM.new(n - 4, n)
+        assert(code.length == (1 << n) - 1 && code.dim() == dims[n - 3], "code parameters")
+        assert(
+            syndrome_rank(n) == ranks[n - 3] && is_signature_kernel(code),
+            "exact signature kernel"
+        )
+        if n == 3 { assert(!code.min_dist.is_some(), "zero code has no nonzero word") }
+        else { assert(code.min_dist.unwrap() == 15, "minimum distance after puncturing") }
+    }
+}
+
+#[test]
+fn exact_cosets() {
+    var poly = PhasePoly.new(4)
+    for mask in 1..16 { poly.add_phase(mask as u64, 1) }
+    assert(poly.t_count() == 15, "all parity phases")
+    let decoded = decode_rm_exact(poly)
+    assert(
+        decoded.t_count() == 0 && decoded.to_circuit().gates().len == 0,
+        "15 T gates implement identity"
+    )
+
+    var ccz = PhasePoly.new(5)
+    ccz.ccz(0, 1, 2)
+    let code = PuncturedRM.new(1, 5)
+    // The complement of the optimum requires the constant generator.
+    for mask in 1..32 { ccz.add_phase(mask as u64, 1) }
+    ccz.cnot(1, 0)
+    ccz.cnot(0, 2)
+    ccz.cz(0, 1)
+    let best = decode_rm_exact(ccz)
+    assert(code.dim() == 6 && best.t_count() == 7, "all 64 words participate in decoding")
+    assert(
+        best.signature() == ccz.signature() && best.linear_rows() == ccz.linear_rows(),
+        "same signature and map"
+    )
+    for input in 0..32 {
+        assert(best.phase(input as u64) == ccz.phase(input as u64), "exact residual phase")
+    }
+}
+
+#[test]
+fn todd_multiword_kernel() {
+    var poly = PhasePoly.new(9)
+    // The columns include a four-dimensional identity coset and span two
+    // packed words. The nontrivial phase and linear map must survive.
+    for mask in 1..16 { poly.add_phase(mask as u64, 1) }
+    for mask in 0..64 { poly.add_phase(256 | (mask as u64) << 2, 1) }
+    poly.ccz(4, 5, 6)
+    poly.cnot(8, 0)
+    let reduced = decode_todd(poly)
+    assert(
+        reduced.t_count() < poly.t_count() && reduced.signature() == poly.signature(),
+        "TODD removes columns"
+    )
+    assert(reduced.linear_rows() == poly.linear_rows(), "same output map")
+    for input in 0..512 {
+        assert(reduced.phase(input as u64) == poly.phase(input as u64), "same phase")
+    }
+}
+
+#[test]
+fn phase_synthesis() {
+    var poly = PhasePoly.new(4)
+    poly.cnot(1, 0)
+    poly.cnot(0, 1)
+    poly.cnot(1, 0)
+    poly.cz(0, 1)
+    poly.ccz(0, 2, 3)
+    poly.t(0)
+    poly.tdg(1)
+    poly.s(2)
+    poly.sdg(3)
+    poly.z(2)
+    let circuit = poly.to_circuit()
+    let extracted = PhasePoly.from_circuit(circuit).unwrap()
+    assert(poly.signature() == extracted.signature(), "exact signature")
+    for input in 0..16 {
+        let x = input as u64
+        assert(
+            poly.phase(x) == extracted.phase(x) && poly.output(x) == extracted.output(x),
+            "exact synthesis"
+        )
+    }
+}
+
+#[test]
+fn segmented_synthesis() {
+    var segmented = SegmentedCircuit.new(3)
+    segmented.h(0)
+    segmented.h(1)
+    segmented.toffoli(0, 1, 2)
+    let circuit = segmented.to_circuit()
+    assert(
+        t_count(circuit) == 7 && PhasePoly.from_circuit(circuit).is_err(),
+        "Hadamards bound the phase block"
+    )
+    let optimized = optimize(circuit).unwrap()
+    assert(t_count(optimized) == 7, "three-wire CCZ phase block is already minimal")
+    let sim = q.CpuSim.run(move optimized, 0)
+    for index in [0 as u64, 1, 2, 7] {
+        assert(abs(sim.amplitude(index).re - 0.5) < 1e-12, "Toffoli on superposition")
+    }
+}

@@ -142,9 +142,12 @@ step 8 as a bridge rather than a duplicate.
    a 2,048-qubit GHZ state. Differential tests cover Bell, GHZ, a 2D cluster,
    teleportation, and a five-qubit code syndrome against `CpuSim`.
    [Example](../../examples/stabilizer.jh) · [Stabilizer documentation](../language/stabilizer.md)
-5. **T-count optimization.** Phase-polynomial compilation turning T-count
-   minimization into decoding punctured Reed–Muller codes, measured against
-   published T-counts for adders and multipliers.
+5. **T-count optimization (Done).** `std.tcount` extracts and synthesizes
+   phase polynomials, decodes punctured Reed–Muller cosets exactly through
+   five wires, and applies TODD to larger Hadamard-separated blocks. The
+   example measures T-counts for published reversible circuits and a
+   two-bit ripple-carry adder, and verifies each unitary on `CpuSim`.
+   [Example](../../examples/tcount.jh) · [T-count documentation](../language/tcount.md)
 6. **Exact single-qubit synthesis.** Rotations over ℤ[1/√2, i] (gridsynth):
    grid problems, norm equations and factoring emitting gate sequences,
    verified by simulation.
