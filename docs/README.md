@@ -34,6 +34,7 @@ same on GitHub.
 - [Quantum circuits](language/quantum.md)
 - [Clifford circuits and stabilizers](language/stabilizer.md)
 - [Phase polynomials and T-count optimization](language/tcount.md)
+- [Exact single-qubit synthesis and Z rotations](language/gridsynth.md)
 - [Pebbling and checkpointing](language/pebbling.md)
 - [Reflection and derive](language/reflection.md)
 - [Closures](language/closures.md)

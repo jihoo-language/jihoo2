@@ -153,6 +153,11 @@ circuits. It minimizes the T-count of blocks on up to five wires with exact
 punctured Reed–Muller decoding and uses TODD on larger blocks.
 [Phase polynomials and T-count optimization](docs/language/tcount.md)
 
+`std.gridsynth` synthesizes exact one-qubit Clifford+T circuits with minimum
+T-count. It also approximates Z rotations through `1e-8` using Ross–Selinger
+grid search, with exact matrix and `CpuSim` verification.
+[Exact single-qubit synthesis and Z rotations](docs/language/gridsynth.md)
+
 `std.pebble` plans clean XOR computations with Bennett reversible chain
 pebbling and reverse adjoint sweeps with Revolve binomial checkpointing.
 Plans can be built at run time or materialized as static action slices at

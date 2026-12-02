@@ -1,0 +1,1431 @@
+// Exact Clifford+T synthesis and Ross–Selinger synthesis of Z rotations.
+import std.quantum as q
+
+extern fn sqrt(x: f64) -> f64
+extern fn sin(x: f64) -> f64
+extern fn cos(x: f64) -> f64
+extern fn log(x: f64) -> f64
+extern fn exp(x: f64) -> f64
+extern fn floor(x: f64) -> f64
+extern fn ldexp(x: f64, power: i32) -> f64
+extern fn fma(x: f64, y: f64, z: f64) -> f64
+
+const SQRT2: f64 = 1.4142135623730951
+const INV_SQRT2: f64 = 0.7071067811865476
+const LOG_LAMBDA: f64 = 0.881373587019543
+const MAX_EXACT_K: i64 = 60
+const MAX_GRID_K: i64 = 52
+const MAX_INTEGER_NORM: i128 = 1 << 60
+
+// Raw ring operations keep overflow checks in release builds too.
+fn add_int(a: i128, b: i128) -> i128 {
+    let (result, overflow) = overflowing_add(a, b)
+    assert(!overflow, "gridsynth integer sum out of range")
+    result
+}
+
+fn sub_int(a: i128, b: i128) -> i128 {
+    let (result, overflow) = overflowing_sub(a, b)
+    assert(!overflow, "gridsynth integer difference out of range")
+    result
+}
+
+fn mul_int(a: i128, b: i128) -> i128 {
+    let (result, overflow) = overflowing_mul(a, b)
+    assert(!overflow, "gridsynth integer product out of range")
+    result
+}
+
+// Round a rational to the nearest integer, with ties toward zero.
+fn nearest(a: i128, b: i128) -> i128 {
+    let q = a / b
+    let r = a % b
+    if abs(r) > abs(b) / 2 {
+        return q + (if (a < 0) == (b < 0) { 1 } else { -1 })
+    }
+    q
+}
+
+pub struct ZSqrt2 {
+    pub a: i128
+    pub b: i128
+}
+
+impl ZSqrt2 {
+    pub fn new(a: i128, b: i128) -> ZSqrt2 { ZSqrt2 { a: a, b: b } }
+    pub fn integer(a: i128) -> ZSqrt2 { ZSqrt2.new(a, 0) }
+    pub fn add(self, o: ZSqrt2) -> ZSqrt2 { ZSqrt2.new(add_int(self.a, o.a), add_int(self.b, o.b)) }
+    pub fn neg(self) -> ZSqrt2 { ZSqrt2.new(sub_int(0, self.a), sub_int(0, self.b)) }
+    pub fn sub(self, o: ZSqrt2) -> ZSqrt2 { ZSqrt2.new(sub_int(self.a, o.a), sub_int(self.b, o.b)) }
+    pub fn mul(self, o: ZSqrt2) -> ZSqrt2 {
+        let a = add_int(mul_int(self.a, o.a), mul_int(2, mul_int(self.b, o.b)))
+        let b = add_int(mul_int(self.a, o.b), mul_int(self.b, o.a))
+        ZSqrt2.new(a, b)
+    }
+    pub fn bullet(self) -> ZSqrt2 { ZSqrt2.new(self.a, sub_int(0, self.b)) }
+    pub fn norm(
+        self
+    ) -> i128 { sub_int(mul_int(self.a, self.a), mul_int(2, mul_int(self.b, self.b))) }
+
+    pub fn div_sqrt2(self) -> Option(ZSqrt2) {
+        if self.a % 2 != 0 { None } else { Some(ZSqrt2.new(self.b, self.a / 2)) }
+    }
+
+    pub fn sign(self) -> i64 {
+        quadratic_sign(self.a < 0, magnitude(self.a), self.b < 0, magnitude(self.b))
+    }
+
+    pub fn scale_lambda(self, power: i64) -> ZSqrt2 {
+        if self == ZSqrt2.integer(0) { return self }
+        var x = self
+        let unit = ZSqrt2.new(if power < 0 { -1 } else { 1 }, 1)
+        let step = if power < 0 { 1 } else { -1 }
+        var remaining = power
+        while remaining != 0 { x = x.mul(unit); remaining += step }
+        x
+    }
+
+    pub fn div_exact(self, o: ZSqrt2) -> Option(ZSqrt2) {
+        if o == ZSqrt2.integer(0) { return None }
+        let n = o.norm()
+        let x = self.mul(o.bullet())
+        if x.a % n != 0 || x.b % n != 0 { return None }
+        Some(ZSqrt2.new(x.a / n, x.b / n))
+    }
+
+    pub fn div_rem(self, o: ZSqrt2) -> (ZSqrt2, ZSqrt2) {
+        let n = o.norm()
+        assert(n != 0, "division by zero in ZSqrt2")
+        let x = self.mul(o.bullet())
+        let q = ZSqrt2.new(nearest(x.a, n), nearest(x.b, n))
+        (q, self.sub(o.mul(q)))
+    }
+
+    pub fn gcd(self, o: ZSqrt2) -> ZSqrt2 {
+        var x = self
+        var y = o
+        while y != ZSqrt2.integer(0) {
+            let r = x.div_rem(y).1
+            x = y
+            y = r.balanced()
+        }
+        x.balanced()
+    }
+
+    // Keep both embeddings of a nonzero associate within a factor lambda.
+    fn balanced(self) -> ZSqrt2 { self.scale_lambda(self.balance_power(1)) }
+
+    fn balance_power(self, step: i64) -> i64 {
+        if self.b == 0 { return 0 }
+        let conjugate = self.bullet()
+        var first = if self.sign() < 0 { self.neg() } else { self }
+        var second = if conjugate.sign() < 0 { conjugate.neg() } else { conjugate }
+        var power = 0
+        while first > second.scale_lambda(step) {
+            first = first.scale_lambda(-step)
+            second = second.scale_lambda(step)
+            power -= 1
+        }
+        while second > first.scale_lambda(step) {
+            first = first.scale_lambda(step)
+            second = second.scale_lambda(-step)
+            power += 1
+        }
+        power
+    }
+}
+
+fn magnitude(x: i128) -> u128 {
+    if x < 0 { 0 -% (x as u128) } else { x as u128 }
+}
+
+// High and low halves of an exact 256-bit square.
+fn wide_square(x: u128) -> (u128, u128) {
+    let a = x >> 64
+    let b = (x as u64) as u128
+    let cross = a * b
+    let low = b * b
+    let sum = low +% (cross << 65)
+    (a * a + (cross >> 63) + (sum < low) as u128, sum)
+}
+
+fn quadratic_sign(a_negative: bool, a: u128, b_negative: bool, b: u128) -> i64 {
+    let a_sign = if a_negative { -1 } else { 1 }
+    let b_sign = if b_negative { -1 } else { 1 }
+    if a == 0 { return if b == 0 { 0 } else { b_sign } }
+    if b == 0 || a_negative == b_negative { return a_sign }
+    let a_larger = if a <= (1 as u128) << 62 && b <= (1 as u128) << 62 {
+        a * a > 2 * b * b
+    } else {
+        let (hi_a, lo_a) = wide_square(a)
+        let (hi_b, lo_b) = wide_square(b)
+        let hi_twice_b = hi_b << 1 | lo_b >> 127
+        hi_b >> 127 == 0 && (hi_a > hi_twice_b || (hi_a == hi_twice_b && lo_a > lo_b << 1))
+    }
+    if a_larger { a_sign } else { b_sign }
+}
+
+impl Eq for ZSqrt2 {
+    fn eq(self, o: ZSqrt2) -> bool { self.a == o.a && self.b == o.b }
+}
+
+impl Ord for ZSqrt2 {
+    fn compare(self, o: ZSqrt2) -> Ordering {
+        let sign_bit = (1 as u128) << 127
+        let a = self.a as u128 ^ sign_bit
+        let b = self.b as u128 ^ sign_bit
+        let x = o.a as u128 ^ sign_bit
+        let y = o.b as u128 ^ sign_bit
+        let sign = quadratic_sign(a < x, max(a, x) - min(a, x), b < y, max(b, y) - min(b, y))
+        if sign < 0 { Ordering.Less } else if sign > 0 { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+pub struct ZOmega {
+    pub a: i128
+    pub b: i128
+    pub c: i128
+    pub d: i128
+}
+
+impl ZOmega {
+    // a omega^3 + b omega^2 + c omega + d
+    pub fn new(a: i128, b: i128, c: i128, d: i128) -> ZOmega { ZOmega { a: a, b: b, c: c, d: d } }
+    pub fn integer(d: i128) -> ZOmega { ZOmega.new(0, 0, 0, d) }
+    pub fn real(x: ZSqrt2) -> ZOmega { ZOmega.new(sub_int(0, x.b), 0, x.b, x.a) }
+    pub fn omega(power: i64) -> ZOmega {
+        var z = ZOmega.integer(1)
+        for _ in 0..(power % 8 + 8) % 8 { z = ZOmega.new(z.b, z.c, z.d, -z.a) }
+        z
+    }
+
+    pub fn add(self, o: ZOmega) -> ZOmega {
+        ZOmega.new(
+            add_int(self.a, o.a),
+            add_int(self.b, o.b),
+            add_int(self.c, o.c),
+            add_int(self.d, o.d)
+        )
+    }
+    pub fn neg(self) -> ZOmega { ZOmega.integer(0).sub(self) }
+    pub fn sub(self, o: ZOmega) -> ZOmega {
+        ZOmega.new(
+            sub_int(self.a, o.a),
+            sub_int(self.b, o.b),
+            sub_int(self.c, o.c),
+            sub_int(self.d, o.d)
+        )
+    }
+
+    pub fn mul(self, o: ZOmega) -> ZOmega {
+        // Convolve the coefficients and reduce higher powers by omega^4 = -1.
+        let left = [self.d, self.c, self.b, self.a]
+        let right = [o.d, o.c, o.b, o.a]
+        var result: [i128; 4] = [0; 4]
+        for i in 0..4 {
+            if left[i] == 0 { continue }
+            for j in 0..4 {
+                let term = mul_int(left[i], right[j])
+                let degree = i + j
+                if degree < 4 {
+                    result[degree] = add_int(result[degree], term)
+                } else {
+                    result[degree - 4] = sub_int(result[degree - 4], term)
+                }
+            }
+        }
+        ZOmega.new(result[3], result[2], result[1], result[0])
+    }
+
+    pub fn adj(
+        self
+    ) -> ZOmega { ZOmega.new(sub_int(0, self.c), sub_int(0, self.b), sub_int(0, self.a), self.d) }
+    pub fn bullet(
+        self
+    ) -> ZOmega { ZOmega.new(sub_int(0, self.a), self.b, sub_int(0, self.c), self.d) }
+
+    pub fn norm_squared(self) -> ZSqrt2 {
+        let even = add_int(mul_int(self.a, self.a), mul_int(self.b, self.b))
+        let odd = add_int(mul_int(self.c, self.c), mul_int(self.d, self.d))
+        let b = add_int(
+            mul_int(self.c, add_int(self.d, self.b)),
+            mul_int(self.a, sub_int(self.b, self.d))
+        )
+        ZSqrt2.new(add_int(even, odd), b)
+    }
+
+    pub fn norm(self) -> i128 { self.norm_squared().norm() }
+
+    pub fn residue_delta(self) -> i128 { (self.a ^ self.b ^ self.c ^ self.d) & 1 }
+
+    // sqrt(2) divisibility is equivalent to these two parities vanishing.
+    pub fn residue_sqrt2(self) -> (i128, i128) { ((self.a ^ self.c) & 1, (self.b ^ self.d) & 1) }
+
+    pub fn div_sqrt2(self) -> Option(ZOmega) {
+        if self.residue_sqrt2() != (0 as i128, 0 as i128) { return None }
+        // Multiply by sqrt(2)/2. Matching parities let us halve before
+        // combining the coefficients, so the unreduced sums cannot overflow.
+        let a = self.a >> 1
+        let b = self.b >> 1
+        let c = self.c >> 1
+        let d = self.d >> 1
+        Some(ZOmega.new(b - d, a + c + (self.a & 1), b + d + (self.b & 1), c - a))
+    }
+
+    pub fn div_rem(self, o: ZOmega) -> (ZOmega, ZOmega) {
+        let n = o.norm_squared()
+        assert(n.a != 0, "division by zero in ZOmega")
+        var x = self.mul(o.adj())
+        var divisor = n.a
+        if n.b != 0 {
+            x = x.mul(ZOmega.real(n.bullet()))
+            divisor = n.norm()
+        }
+        let q = ZOmega.new(nearest(x.a, divisor), nearest(x.b, divisor),
+            nearest(x.c, divisor), nearest(x.d, divisor))
+        (q, self.sub(o.mul(q)))
+    }
+
+    pub fn gcd(self, o: ZOmega) -> ZOmega {
+        var x = self
+        var y = o
+        while y != ZOmega.integer(0) {
+            let r = x.div_rem(y).1
+            x = y
+            y = r.balanced()
+        }
+        x.balanced()
+    }
+
+    fn balanced(self) -> ZOmega {
+        // Scaling by lambda changes the squared magnitudes by lambda^2.
+        let power = self.norm_squared().balance_power(2)
+        if power == 0 { return self }
+        self.mul(ZOmega.real(ZSqrt2.integer(1).scale_lambda(power)))
+    }
+
+    fn twice_re(self) -> ZSqrt2 { ZSqrt2.new(mul_int(2, self.d), sub_int(self.c, self.a)) }
+    fn twice_im(self) -> ZSqrt2 { ZSqrt2.new(mul_int(2, self.b), add_int(self.c, self.a)) }
+}
+
+impl Eq for ZOmega {
+    fn eq(
+        self,
+        o: ZOmega
+    ) -> bool { self.a == o.a && self.b == o.b && self.c == o.c && self.d == o.d }
+}
+
+fn round_float(x: f64) -> i64 { (unsafe { floor(x + 0.5) }) as i64 }
+
+fn embedding_shift(a: f64, b: f64) -> i64 {
+    round_float(unsafe { (log(b) - log(a)) / (2.0 * LOG_LAMBDA) })
+}
+
+pub struct DOmega {
+    numerator: ZOmega
+    k: i64
+}
+
+impl DOmega {
+    pub fn new(numerator: ZOmega, k: i64) -> DOmega {
+        assert(k >= 0, "negative denominator exponent")
+        if numerator == ZOmega.integer(0) { return DOmega { numerator: numerator, k: 0 } }
+        var n = numerator
+        var power = k
+        while power > 0 {
+            match n.div_sqrt2() {
+                Some(next) => { n = next; power -= 1 }
+                None => break
+            }
+        }
+        DOmega { numerator: n, k: power }
+    }
+
+    pub fn sde(self) -> i64 { self.k }
+    pub fn numerator(self) -> ZOmega { self.numerator }
+    pub fn adj(self) -> DOmega { DOmega.new(self.numerator.adj(), self.k) }
+    pub fn mul(self, o: DOmega) -> DOmega {
+        let (power, overflow) = overflowing_add(self.k, o.k)
+        assert(!overflow, "denominator exponent out of range")
+        DOmega.new(self.numerator.mul(o.numerator), power)
+    }
+    pub fn add(self, o: DOmega) -> DOmega {
+        let k = max(self.k, o.k)
+        DOmega.new(raise_sqrt2(self.numerator, k - self.k).add(
+            raise_sqrt2(o.numerator, k - o.k)), k)
+    }
+    pub fn to_complex(self) -> q.Complex {
+        let value = self.components()
+        q.Complex.new(value.x.value(), value.y.value())
+    }
+
+    fn components(self) -> Point {
+        let n = self.numerator
+        let a = Double.from_int(n.a)
+        let c = Double.from_int(n.c)
+        let root_half = Double.sqrt2().scale(0.5)
+        let re = Double.from_int(n.d).add(c.sub(a).mul(root_half))
+        let im = Double.from_int(n.b).add(c.add(a).mul(root_half))
+        Point.new(re.scale_sqrt2(-self.k), im.scale_sqrt2(-self.k))
+    }
+}
+
+impl Eq for DOmega {
+    fn eq(self, o: DOmega) -> bool { self.k == o.k && self.numerator == o.numerator }
+}
+
+fn raise_sqrt2(x: ZOmega, k: i64) -> ZOmega {
+    var n = x
+    if n == ZOmega.integer(0) { return n }
+    for _ in 0..k { n = n.mul(ZOmega.real(ZSqrt2.new(0, 1))) }
+    n
+}
+
+pub enum SynthesisError {
+    InvalidUnitary
+    OutOfRange
+    InvalidAccuracy
+    GridReduction
+    SearchExhausted
+}
+
+pub struct ExactMatrix {
+    // All four numerators share a denominator and are in row-major order.
+    entries: [ZOmega; 4]
+    k: i64
+}
+
+impl ExactMatrix {
+    fn normalized(entries: [ZOmega; 4], k: i64) -> ExactMatrix {
+        var e = entries
+        var power = k
+        while power > 0 {
+            if e[0].residue_sqrt2() != (0 as i128, 0 as i128) ||
+                e[1].residue_sqrt2() != (0 as i128, 0 as i128) ||
+                e[2].residue_sqrt2() != (0 as i128, 0 as i128) ||
+                e[3].residue_sqrt2() != (0 as i128, 0 as i128) { break }
+            for i in 0..4 { e[i] = e[i].div_sqrt2().unwrap() }
+            power -= 1
+        }
+        ExactMatrix { entries: e, k: power }
+    }
+
+    pub fn from_column(u: ZOmega, v: ZOmega, k: i64, determinant: i64)
+    -> Result(ExactMatrix, SynthesisError) {
+        if k < 0 || k > MAX_EXACT_K { return Err(SynthesisError.OutOfRange) }
+        let bound = (1 as i128) << ((k + 1) / 2)
+        if !omega_in_bounds(u, bound) || !omega_in_bounds(v, bound) ||
+            u.norm_squared().add(v.norm_squared()) != ZSqrt2.integer((1 as i128) << k) {
+            return Err(SynthesisError.InvalidUnitary)
+        }
+        let w = ZOmega.omega(determinant)
+        Ok(ExactMatrix.normalized([u, v.adj().neg().mul(w), v, u.adj().mul(w)], k))
+    }
+
+    pub fn from_entries(entries: [ZOmega; 4], k: i64) -> Result(ExactMatrix, SynthesisError) {
+        if k < 0 || k > MAX_EXACT_K { return Err(SynthesisError.OutOfRange) }
+        let bound = (1 as i128) << ((k + 1) / 2)
+        for e in entries {
+            if !omega_in_bounds(e, bound) { return Err(SynthesisError.InvalidUnitary) }
+        }
+        let m = ExactMatrix.normalized(entries, k)
+        if m.adj().mul(m) != ExactMatrix.identity() { return Err(SynthesisError.InvalidUnitary) }
+        Ok(m)
+    }
+
+    pub fn identity() -> ExactMatrix { diagonal(ZOmega.integer(1), ZOmega.integer(1)) }
+    pub fn sde(self) -> i64 { self.k }
+    pub fn numerator(self, row: i64, col: i64) -> ZOmega { self.entries[row * 2 + col] }
+    pub fn entry(self, row: i64, col: i64) -> DOmega {
+        DOmega.new(self.numerator(row, col), self.k)
+    }
+
+    pub fn adj(self) -> ExactMatrix {
+        let e = self.entries
+        ExactMatrix { entries: [e[0].adj(), e[2].adj(), e[1].adj(), e[3].adj()], k: self.k }
+    }
+
+    pub fn mul(self, o: ExactMatrix) -> ExactMatrix {
+        let x = self.entries
+        let y = o.entries
+        ExactMatrix.normalized([
+            x[0].mul(y[0]).add(x[1].mul(y[2])), x[0].mul(y[1]).add(x[1].mul(y[3])),
+            x[2].mul(y[0]).add(x[3].mul(y[2])), x[2].mul(y[1]).add(x[3].mul(y[3])),
+        ], self.k + o.k)
+    }
+
+    pub fn to_matrix(self) -> q.Matrix {
+        q.Matrix { u00: self.entry(0, 0).to_complex(), u01: self.entry(0, 1).to_complex(),
+            u10: self.entry(1, 0).to_complex(), u11: self.entry(1, 1).to_complex() }
+    }
+}
+
+fn omega_in_bounds(z: ZOmega, bound: i128) -> bool {
+    z.a >= -bound && z.a <= bound && z.b >= -bound && z.b <= bound &&
+        z.c >= -bound && z.c <= bound && z.d >= -bound && z.d <= bound
+}
+
+impl Eq for ExactMatrix {
+    fn eq(self, o: ExactMatrix) -> bool {
+        self.k == o.k && self.entries[0] == o.entries[0] && self.entries[1] == o.entries[1] &&
+            self.entries[2] == o.entries[2] && self.entries[3] == o.entries[3]
+    }
+}
+
+fn diagonal(a: ZOmega, b: ZOmega) -> ExactMatrix {
+    let zero = ZOmega.integer(0)
+    ExactMatrix { entries: [a, zero, zero, b], k: 0 }
+}
+
+pub enum Gate { H, S, Sdg, T, Tdg, X, Y, Z, W(i64) }
+
+impl Gate {
+    pub fn matrix(self) -> ExactMatrix {
+        let zero = ZOmega.integer(0)
+        let one = ZOmega.integer(1)
+        match self {
+            H => ExactMatrix { entries: [one, one, one, one.neg()], k: 1 }
+            S => diagonal(one, ZOmega.omega(2))
+            Sdg => diagonal(one, ZOmega.omega(-2))
+            T => diagonal(one, ZOmega.omega(1))
+            Tdg => diagonal(one, ZOmega.omega(-1))
+            X => ExactMatrix { entries: [zero, one, one, zero], k: 0 }
+            Y => ExactMatrix { entries: [zero, ZOmega.omega(-2), ZOmega.omega(2), zero], k: 0 }
+            Z => diagonal(one, one.neg())
+            W(power) => { let w = ZOmega.omega(power); diagonal(w, w) }
+        }
+    }
+}
+
+pub fn gate_matrix(gates: [Gate]) -> ExactMatrix {
+    var m = ExactMatrix.identity()
+    for gate in gates { m = gate.matrix().mul(m) }
+    m
+}
+
+pub fn verify_exact_matrix(gates: [Gate], target: ExactMatrix) -> bool {
+    gate_matrix(gates) == target
+}
+
+pub fn t_count(gates: [Gate]) -> i64 {
+    var n = 0
+    for gate in gates {
+        match gate { T => n += 1; Tdg => n += 1; _ => () }
+    }
+    n
+}
+
+pub fn to_circuit(gates: [Gate]) -> q.Circuit {
+    var c = q.Circuit.new()
+    var wire = q.alloc_zero(&c)
+    for gate in gates {
+        match gate {
+            H => q.h(&c, &wire)
+            S => q.s(&c, &wire)
+            Sdg => q.sdg(&c, &wire)
+            T => q.t(&c, &wire)
+            Tdg => q.tdg(&c, &wire)
+            X => q.x(&c, &wire)
+            Y => q.y(&c, &wire)
+            Z => q.z(&c, &wire)
+            W(_) => q.controlled(&c, [], gate.matrix().to_matrix(), &wire)
+        }
+    }
+    q.finish(&c, move wire)
+    c
+}
+
+// The three columns are the coefficients of U P U^dagger for P = X,Y,Z.
+fn bloch_parity(m: ExactMatrix) -> (i64, i64) {
+    let mut_x = m.mul(Gate.X.matrix()).mul(m.adj())
+    let mut_y = m.mul(Gate.Y.matrix()).mul(m.adj())
+    let mut_z = m.mul(Gate.Z.matrix()).mul(m.adj())
+    let columns = [mut_x, mut_y, mut_z]
+    var k = 0
+    for col in columns { k = max(k, col.k + 2) }
+    var entries: [ZSqrt2; 9] = [ZSqrt2.integer(0); 9]
+    for i in 0..3 {
+        let col = columns[i]
+        let lower = raise_sqrt2(col.entries[2], k - col.k - 2)
+        let upper = raise_sqrt2(col.entries[0], k - col.k - 2)
+        entries[i] = lower.twice_re()
+        entries[3 + i] = lower.twice_im()
+        entries[6 + i] = upper.twice_re()
+    }
+    while k > 0 {
+        for row in 0..3 {
+            if (entries[3 * row].a | entries[3 * row + 1].a | entries[3 * row + 2].a) & 1 != 0 {
+                for r in 0..3 {
+                    if (entries[3 * r].a | entries[3 * r + 1].a | entries[3 * r + 2].a) & 1 == 0 {
+                        return (k, r)
+                    }
+                }
+                assert(false, "invalid Bloch parity")
+            }
+        }
+        for i in 0..9 { entries[i] = entries[i].div_sqrt2().unwrap() }
+        k -= 1
+    }
+    (0, 0)
+}
+
+// Representatives of the six Pauli permutations, in execution order.
+// Each composed with I, X, Y or Z gives one of the 24 projective Cliffords.
+const CLIFFORD_PERMUTATIONS: [[Gate; 3]; 6] = [
+    [Gate.W(0), Gate.W(0), Gate.W(0)], [Gate.H, Gate.W(0), Gate.W(0)],
+    [Gate.S, Gate.W(0), Gate.W(0)], [Gate.S, Gate.H, Gate.W(0)],
+    [Gate.H, Gate.S, Gate.W(0)], [Gate.H, Gate.S, Gate.H],
+]
+const CLIFFORD_WORD_LENGTHS: [i64; 6] = [0, 1, 1, 2, 2, 3]
+
+pub fn synthesize_exact(target: ExactMatrix) -> Result(Vec(Gate), SynthesisError) {
+    if target.k > MAX_EXACT_K { return Err(SynthesisError.OutOfRange) }
+    var remaining = target
+    var removed = Vec(Gate).new()
+    var parity = bloch_parity(remaining)
+    let optimal = parity.0
+    while parity.0 > 0 {
+        // Remove T, HT or SHT on the left, as specified by the zero row.
+        if parity.1 == 1 {
+            remaining = Gate.Sdg.matrix().mul(remaining)
+            removed.push(Gate.S)
+        }
+        if parity.1 != 2 {
+            remaining = Gate.H.matrix().mul(remaining)
+            removed.push(Gate.H)
+        }
+        remaining = Gate.Tdg.matrix().mul(remaining)
+        removed.push(Gate.T)
+        let next = bloch_parity(remaining)
+        assert(next.0 == parity.0 - 1, "each exact synthesis step removes one T")
+        parity = next
+    }
+
+    let paulis = [Gate.W(0), Gate.X, Gate.Y, Gate.Z]
+    for j in 0..6 {
+        let storage = CLIFFORD_PERMUTATIONS[j]
+        let word = storage[..CLIFFORD_WORD_LENGTHS[j]]
+        let permutation = gate_matrix(word)
+        for p in 0..4 {
+            let clifford = permutation.mul(paulis[p].matrix())
+            for phase in 0..8 {
+                if Gate.W(phase).matrix().mul(clifford) == remaining {
+                    var gates = Vec(Gate).new()
+                    if p > 0 { gates.push(paulis[p]) }
+                    for gate in word { gates.push(gate) }
+                    if phase != 0 { gates.push(Gate.W(phase)) }
+                    var i = removed.len()
+                    while i > 0 { i -= 1; gates.push(removed[i]) }
+                    assert(t_count(gates.as_slice()) == optimal &&
+                        verify_exact_matrix(gates.as_slice(), target), "exact Clifford+T synthesis")
+                    return Ok(gates)
+                }
+            }
+        }
+    }
+    Err(SynthesisError.InvalidUnitary)
+}
+
+pub enum NormError {
+    NoSolution
+    OutOfRange
+    Unfactored
+}
+
+fn mod_mul(a: u64, b: u64, m: u64) -> u64 { (a as u128 * b as u128 % m as u128) as u64 }
+
+fn mod_pow(a: u64, power: u64, m: u64) -> u64 {
+    var result: u64 = 1
+    var base = a % m
+    var e = power
+    while e > 0 {
+        if e % 2 != 0 { result = mod_mul(result, base, m) }
+        e /= 2
+        if e > 0 { base = mod_mul(base, base, m) }
+    }
+    result
+}
+
+fn is_prime(n: u64) -> bool {
+    if n < 2 || n % 2 == 0 { return n == 2 }
+    var odd = n - 1
+    var twos = 0
+    while odd % 2 == 0 { odd /= 2; twos += 1 }
+    // These seven Miller–Rabin bases are deterministic for 64-bit inputs.
+    for base in [2 as u64, 325, 9375, 28178, 450775, 9780504, 1795265022] {
+        if base % n == 0 { continue }
+        var x = mod_pow(base, odd, n)
+        if x == 1 { continue }
+        var r = 1
+        while x != n - 1 && r < twos { x = mod_mul(x, x, n); r += 1 }
+        if x != n - 1 { return false }
+    }
+    true
+}
+
+fn gcd_u64(a: u64, b: u64) -> u64 {
+    var x = a
+    var y = b
+    while y != 0 { let r = x % y; x = y; y = r }
+    x
+}
+
+fn rho_step(x: u64, c: u64, n: u64) -> u64 { (mod_mul(x, x, n) + c) % n }
+
+// A fixed work budget per candidate keeps hard composites out of the grid search.
+fn rho(n: u64, inout budget: i64) -> Option(u64) {
+    for c in 1..5 {
+        var x: u64 = 2
+        var y: u64 = 2
+        for _ in 0..2048 {
+            if budget == 0 { return None }
+            budget -= 1
+            x = rho_step(x, c as u64, n)
+            y = rho_step(rho_step(y, c as u64, n), c as u64, n)
+            let g = gcd_u64(if x > y { x - y } else { y - x }, n)
+            if g == n { break }
+            if g > 1 { return Some(g) }
+        }
+    }
+    None
+}
+
+fn factor(n: u64) -> Result(Vec(u64), NormError) {
+    var primes = Vec(u64).new()
+    var remaining = n
+    for p in [2 as u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
+        71, 73, 79, 83, 89, 97] {
+            var count = 0
+            while remaining % p == 0 { remaining /= p; primes.push(p); count += 1 }
+            if p % 8 == 7 && count % 2 != 0 { return Err(NormError.NoSolution) }
+        }
+    var pending = Vec(u64).new()
+    if remaining > 1 { pending.push(remaining) }
+    var budget = 8192
+    while pending.len() > 0 {
+        let m = pending.pop().unwrap()
+        if is_prime(m) {
+            primes.push(m)
+        } else {
+            match rho(m, &budget) {
+                Some(p) => { pending.push(p); pending.push(m / p) }
+                None => return Err(NormError.Unfactored)
+            }
+        }
+    }
+    Ok(primes)
+}
+
+// Tonelli–Shanks for an odd prime p and a nonzero quadratic residue.
+fn mod_sqrt(a: u64, p: u64) -> u64 {
+    if p % 4 == 3 { return mod_pow(a, (p + 1) / 4, p) }
+    var odd = p - 1
+    var m = 0
+    while odd % 2 == 0 { odd /= 2; m += 1 }
+    var z: u64 = 2
+    while mod_pow(z, (p - 1) / 2, p) != p - 1 { z += 1 }
+    var c = mod_pow(z, odd, p)
+    var t = mod_pow(a, odd, p)
+    var r = mod_pow(a, (odd + 1) / 2, p)
+    while t != 1 {
+        var i = 1
+        var x = mod_mul(t, t, p)
+        while x != 1 && i < m { x = mod_mul(x, x, p); i += 1 }
+        assert(i < m, "Tonelli–Shanks requires a square")
+        let b = mod_pow(c, (1 as u64) << (m - i - 1), p)
+        c = mod_mul(b, b, p)
+        r = mod_mul(r, b, p)
+        t = mod_mul(t, c, p)
+        m = i
+    }
+    r
+}
+
+fn real_valuation(inout x: ZSqrt2, prime: ZSqrt2) -> i64 {
+    var count = 0
+    while true {
+        match x.div_exact(prime) {
+            Some(rest) => { x = rest; count += 1 }
+            None => break
+        }
+    }
+    count
+}
+
+pub fn solve_norm(xi: ZSqrt2) -> Result(ZOmega, NormError) {
+    let limit = (1 as i128) << 61
+    if xi.a < -limit || xi.a > limit || xi.b < -limit || xi.b > limit {
+        return Err(NormError.OutOfRange)
+    }
+    if xi.sign() < 0 || xi.bullet().sign() < 0 { return Err(NormError.NoSolution) }
+    if xi.a == 0 { return Ok(ZOmega.integer(0)) }
+    var remaining = xi
+    var result = ZOmega.integer(1)
+    let delta = ZOmega.omega(1).add(ZOmega.integer(1))
+    // sqrt(2) is associated to delta^dagger delta.
+    while remaining.a % 2 == 0 {
+        remaining = remaining.div_sqrt2().unwrap()
+        result = result.mul(delta).balanced()
+    }
+    let n = abs(remaining.norm())
+    if n > MAX_INTEGER_NORM { return Err(NormError.OutOfRange) }
+    let primes = match factor(n as u64) {
+        Ok(xs) => xs
+        Err(error) => return Err(error)
+    }
+    for p in primes.as_slice() {
+        if remaining.norm() % p as i128 != 0 { continue }
+        let residue = p % 8
+        let integer = ZSqrt2.integer(p as i128)
+        if residue == 3 || residue == 5 {
+            let count = real_valuation(&remaining, integer)
+            let lift = if residue == 3 {
+                let h = mod_sqrt(p - 2, p) as i128
+                ZOmega.new(1, 0, 1, h) // h + i sqrt(2)
+            } else {
+                let h = mod_sqrt(p - 1, p) as i128
+                ZOmega.new(0, 1, 0, h) // h + i
+            }
+            let prime = ZOmega.integer(p as i128).gcd(lift)
+            for _ in 0..count { result = result.mul(prime).balanced() }
+        } else {
+            let s = mod_sqrt(2, p) as i128
+            let prime = integer.gcd(ZSqrt2.new(s, 1))
+            // Treat the two real primes separately, including their valuations.
+            for alpha in [prime, prime.bullet()] {
+                let count = real_valuation(&remaining, alpha)
+                if count == 0 { continue }
+                if residue == 7 {
+                    if count % 2 != 0 { return Err(NormError.NoSolution) }
+                    for _ in 0..count / 2 { result = result.mul(ZOmega.real(alpha)).balanced() }
+                } else {
+                    let h = ZSqrt2.integer(mod_sqrt(p - 1, p) as i128)
+                    // Reduce the real part first to keep both GCD inputs O(sqrt(p)).
+                    let lift = ZOmega.real(h.div_rem(alpha).1).add(ZOmega.omega(2))
+                    let pi = ZOmega.real(alpha).gcd(lift.balanced())
+                    for _ in 0..count { result = result.mul(pi).balanced() }
+                }
+            }
+        }
+    }
+    assert(abs(remaining.norm()) == 1, "complete real prime factorization")
+
+    // The residual is a totally positive unit, hence an even power of lambda.
+    let one = ZSqrt2.integer(1)
+    var unit = xi.div_exact(result.norm_squared()).unwrap()
+    assert(unit.norm() == 1 && unit.sign() > 0, "positive residual unit")
+    while unit != one {
+        let step = if unit > one { 1 } else { -1 }
+        unit = unit.scale_lambda(-2 * step)
+        result = result.mul(ZOmega.real(one.scale_lambda(step)))
+    }
+    assert(result.norm_squared() == xi, "exact relative norm")
+    Ok(result)
+}
+
+// Two f64 components preserve the thin cap and its translated grid intervals.
+// All lattice coordinates and acceptance in either unit disk are tested exactly.
+struct Double {
+    hi: f64
+    lo: f64
+}
+
+impl Double {
+    fn of(hi: f64) -> Double { Double { hi: hi, lo: 0.0 } }
+
+    fn from_int(x: i128) -> Double {
+        let hi = x as f64
+        Double { hi: hi, lo: (x - hi as i128) as f64 }
+    }
+
+    fn sqrt2() -> Double { Double { hi: SQRT2, lo: -9.667293313452913e-17 } }
+
+    fn sum(a: f64, b: f64) -> Double {
+        let hi = a + b
+        let carry = hi - a
+        let lo = (a - (hi - carry)) + (b - carry)
+        Double { hi: hi, lo: lo }
+    }
+
+    fn add(self, o: Double) -> Double {
+        let sum = Double.sum(self.hi, o.hi)
+        Double.sum(sum.hi, sum.lo + self.lo + o.lo)
+    }
+
+    fn neg(self) -> Double { Double { hi: -self.hi, lo: -self.lo } }
+    fn sub(self, o: Double) -> Double { self.add(o.neg()) }
+
+    fn mul(self, o: Double) -> Double {
+        let hi = self.hi * o.hi
+        let err = unsafe { fma(self.hi, o.hi, -hi) }
+        Double.sum(hi, err + self.hi * o.lo + self.lo * o.hi)
+    }
+
+    fn scale(self, f: f64) -> Double { self.mul(Double.of(f)) }
+
+    fn scale_sqrt2(self, power: i64) -> Double {
+        let odd = power & 1
+        let half = (power - odd) / 2
+        if half < -1210 { return Double.of(0.0) }
+        let x = if odd == 0 { self } else { self.mul(Double.sqrt2()) }
+        unsafe { Double { hi: ldexp(x.hi, half as i32), lo: ldexp(x.lo, half as i32) } }
+    }
+
+    fn value(self) -> f64 { self.hi + self.lo }
+
+    fn floor_int(self) -> i128 {
+        let hi = unsafe { floor(self.hi) }
+        hi as i128 + (unsafe { floor((self.hi - hi) + self.lo) }) as i128
+    }
+
+    fn ceil_int(self) -> i128 { -self.neg().floor_int() }
+}
+
+impl ZSqrt2 {
+    fn eval(
+        self
+    ) -> Double { Double.from_int(self.a).add(Double.sqrt2().mul(Double.from_int(self.b))) }
+}
+
+// The Ross–Selinger grid operators preserve Z[omega] as a lattice in both
+// embeddings. R and K have entries in (1/sqrt(2)) Z[sqrt(2)].
+struct GridOp {
+    entries: [ZSqrt2; 4]
+}
+
+impl GridOp {
+    fn new(a: ZSqrt2, b: ZSqrt2, c: ZSqrt2, d: ZSqrt2) -> GridOp {
+        GridOp { entries: [a, b, c, d] }
+    }
+
+    fn diagonal(a: i128, d: i128) -> GridOp {
+        let zero = ZSqrt2.integer(0)
+        GridOp.new(ZSqrt2.new(0, a), zero, zero, ZSqrt2.new(0, d))
+    }
+
+    fn mul(self, o: GridOp) -> GridOp {
+        let x = self.entries
+        let y = o.entries
+        GridOp.new(
+            x[0].mul(y[0]).add(x[1].mul(y[2])).div_sqrt2().unwrap(),
+            x[0].mul(y[1]).add(x[1].mul(y[3])).div_sqrt2().unwrap(),
+            x[2].mul(y[0]).add(x[3].mul(y[2])).div_sqrt2().unwrap(),
+            x[2].mul(y[1]).add(x[3].mul(y[3])).div_sqrt2().unwrap(),
+        )
+    }
+
+    fn inverse(self) -> GridOp {
+        let e = self.entries
+        let det = e[0].mul(e[3]).sub(e[1].mul(e[2]))
+        assert(det.b == 0 && abs(det.a) == 2, "unimodular grid operator")
+        if det.a == 2 {
+            GridOp.new(e[3], e[1].neg(), e[2].neg(), e[0])
+        } else {
+            GridOp.new(e[3].neg(), e[1], e[2], e[0].neg())
+        }
+    }
+
+    fn bullet(self) -> GridOp {
+        let e = self.entries
+        GridOp.new(
+            e[0].bullet().neg(),
+            e[1].bullet().neg(),
+            e[2].bullet().neg(),
+            e[3].bullet().neg()
+        )
+    }
+
+    fn eval(self) -> [Double; 4] {
+        let e = self.entries
+        let scale = Double.sqrt2().scale(0.5)
+        [e[0].eval().mul(scale), e[1].eval().mul(scale),
+            e[2].eval().mul(scale), e[3].eval().mul(scale)]
+    }
+
+    fn apply(self, u: ZOmega) -> ZOmega {
+        let e = self.entries
+        let x = u.twice_re()
+        let y = u.twice_im()
+        let re = e[0].mul(x).add(e[1].mul(y)).div_sqrt2().unwrap()
+        let im = e[2].mul(x).add(e[3].mul(y)).div_sqrt2().unwrap()
+        assert(re.a % 2 == 0 && im.a % 2 == 0 && (re.b ^ im.b) & 1 == 0, "grid lattice")
+        ZOmega.new((im.b - re.b) / 2, im.a / 2, (im.b + re.b) / 2, re.a / 2)
+    }
+}
+
+struct Point {
+    x: Double
+    y: Double
+}
+
+impl Point {
+    fn new(x: Double, y: Double) -> Point { Point { x: x, y: y } }
+    fn scale(self, f: f64) -> Point { Point.new(self.x.scale(f), self.y.scale(f)) }
+    fn dot(self, o: Point) -> Double { self.x.mul(o.x).add(self.y.mul(o.y)) }
+    fn map(self, g: [Double; 4]) -> Point {
+        Point.new(self.dot(Point.new(g[0], g[1])), self.dot(Point.new(g[2], g[3])))
+    }
+}
+
+fn direction(theta: f64) -> Point {
+    let half = -0.5 * theta
+    let direction = unsafe { Point.new(Double.of(cos(half)), Double.of(sin(half))) }
+    // Normalize the rounded trig results before constructing a cap of width eps^2.
+    let correction = direction.dot(direction).sub(Double.of(1.0)).scale(-0.5)
+    let scale = Double.of(1.0).add(correction)
+    Point.new(direction.x.mul(scale), direction.y.mul(scale))
+}
+
+struct Ellipse {
+    center: Point
+    axis: Point
+    tangent: Point
+    radial_radius: f64
+    tangential_radius: f64
+}
+
+struct Shape {
+    a: f64
+    b: f64
+    d: f64
+}
+
+impl Shape {
+    fn z(self) -> f64 { unsafe { log(self.d / self.a) / (2.0 * LOG_LAMBDA) } }
+}
+
+// Compute G^T D G via the two axes of the original ellipse. Keeping D
+// factored avoids taking the determinant of a nearly rank-one f64 matrix.
+impl Ellipse {
+    fn shape(self, operator: GridOp) -> Shape {
+        let g = operator.eval()
+        let x = Point.new(g[0], g[2])
+        let y = Point.new(g[1], g[3])
+        let scale = unsafe { sqrt(self.tangential_radius / self.radial_radius) }
+        let ux = self.axis.dot(x).value() * scale
+        let uy = self.axis.dot(y).value() * scale
+        let vx = self.tangent.dot(x).value() / scale
+        let vy = self.tangent.dot(y).value() / scale
+        Shape { a: ux * ux + vx * vx, b: ux * uy + vx * vy, d: uy * uy + vy * vy }
+    }
+
+    fn bounds(self, operator: GridOp) -> [Interval; 2] {
+        let g = operator.eval()
+        let center = self.center.map(g)
+        let a = self.axis.map(g).scale(self.radial_radius)
+        let b = self.tangent.map(g).scale(self.tangential_radius)
+        [
+            Interval {
+                center: center.x,
+                radius: unsafe { sqrt(a.x.value() * a.x.value() + b.x.value() * b.x.value()) }
+            },
+            Interval {
+                center: center.y,
+                radius: unsafe { sqrt(a.y.value() * a.y.value() + b.y.value() * b.y.value()) }
+            },
+        ]
+    }
+}
+
+fn cap_ellipse(dir: Point, eps: f64) -> Ellipse {
+    let depth = 0.5 * eps * eps
+    // An ellipse circumscribing the rectangle [1-depth, 1] x [-eps, eps]
+    // in the frame of the target direction.
+    let center = Double.of(1.0).sub(Double.of(0.5 * depth))
+    Ellipse {
+        center: Point.new(dir.x.mul(center), dir.y.mul(center)),
+        axis: dir, tangent: Point.new(dir.y.neg(), dir.x),
+        radial_radius: depth * INV_SQRT2, tangential_radius: eps * SQRT2,
+    }
+}
+
+fn unit_disk() -> Ellipse {
+    let zero = Double.of(0.0)
+    let one = Double.of(1.0)
+    Ellipse { center: Point.new(zero, zero), axis: Point.new(one, zero),
+        tangent: Point.new(zero, one), radial_radius: 1.0, tangential_radius: 1.0 }
+}
+
+// The Step Lemma (Ross–Selinger, Appendix A). Shift to bias in [-1, 1],
+// use X and Z to choose the strip with z+zeta >= 0 and beta >= 0, then
+// select R, A^n, B^n, K or K^bullet and undo the shift of the state.
+fn reduce_grid(a: Ellipse, b: Ellipse) -> Result(GridOp, SynthesisError) {
+    let zero = ZSqrt2.integer(0)
+    let one = ZSqrt2.integer(1)
+    let root = ZSqrt2.new(0, 1)
+    let swap = GridOp.new(zero, root, root, zero)
+    let reflect = GridOp.diagonal(1, -1)
+    let rotate = GridOp.new(one, one.neg(), one, one)
+    let k_op = GridOp.new(ZSqrt2.new(1, -1), one.neg(), ZSqrt2.new(1, 1), one)
+    var g = GridOp.diagonal(1, 1)
+    for _ in 0..512 {
+        let d = a.shape(g)
+        let delta = b.shape(g.bullet())
+        let skew = d.b * d.b + delta.b * delta.b
+        if skew <= 15.0 { return Ok(g) }
+        let z = d.z()
+        let zeta = delta.z()
+        let shift = (unsafe { floor((1.0 - (zeta - z)) * 0.5) }) as i64
+        var x = z - shift as f64
+        var y = zeta + shift as f64
+        var off_diagonal = d.b
+        let beta = if shift % 2 == 0 { delta.b } else { -delta.b }
+        var sym = GridOp.diagonal(1, 1)
+        if x + y < 0.0 {
+            x = -x
+            y = -y
+            sym = sym.mul(swap)
+        }
+        if beta < 0.0 {
+            off_diagonal = -off_diagonal
+            sym = sym.mul(reflect)
+        }
+
+        let step = if abs(x) <= 0.8 && abs(y) <= 0.8 {
+            rotate
+        } else if off_diagonal <= 0.0 {
+            let n = max(1, (unsafe { floor(exp(LOG_LAMBDA * min(x, y)) * INV_SQRT2) }) as i64)
+            GridOp.new(root, ZSqrt2.integer(2 * n as i128), zero, root)
+        } else if x <= 0.3 {
+            k_op
+        } else if y <= 0.3 {
+            k_op.bullet()
+        } else {
+            let n = max(1, (unsafe { floor(exp(LOG_LAMBDA * min(x, y)) * 0.5) }) as i64)
+            GridOp.new(root, ZSqrt2.new(0, -2 * n as i128), zero, root)
+        }
+        var e = sym.mul(step).entries
+        e[0] = e[0].scale_lambda(shift)
+        e[3] = e[3].scale_lambda(-shift)
+        g = g.mul(GridOp { entries: e })
+    }
+    Err(SynthesisError.GridReduction)
+}
+
+struct Interval {
+    center: Double
+    radius: f64
+}
+
+// The one-dimensional grid problem (Ross–Selinger, §4). Multiplication
+// by a unit balances the interval widths in the two embeddings, so the
+// enumeration cost depends on their product.
+fn grid_line(a: Interval, b: Interval, k: i64, coset: i64)
+-> Result(Vec(ZSqrt2), SynthesisError) {
+    let q = Double.sqrt2().scale(0.5)
+    let offset = q.scale(coset as f64)
+    let scale = Double.of(1.0).scale_sqrt2(k)
+    let power = embedding_shift(a.radius, b.radius)
+    let unit = ZSqrt2.integer(1).scale_lambda(power)
+    let undo = ZSqrt2.integer(1).scale_lambda(-power)
+    let first = unit.eval()
+    let second = unit.bullet().eval()
+    let ac = a.center.mul(scale).sub(offset).mul(first)
+    let bc = b.center.mul(scale).add(offset).mul(second)
+    let ar = a.radius * scale.value() * abs(first.value())
+    let br = b.radius * scale.value() * abs(second.value())
+    // Outward padding covers rounding in the ellipse geometry. The cap
+    // and both disks are checked again on the reconstructed grid point.
+    let ra = Double.of(ar * (1.0 + 1e-9) + 1e-8)
+    let rb = Double.of(br * (1.0 + 1e-9) + 1e-8)
+    let spread = ra.add(rb)
+    let middle = ac.sub(bc)
+    let lower = middle.sub(spread).mul(q.scale(0.5)).ceil_int()
+    let upper = middle.add(spread).mul(q.scale(0.5)).floor_int()
+    var points = Vec(ZSqrt2).new()
+    if upper - lower > 100000 { return Err(SynthesisError.SearchExhausted) }
+    var j = lower
+    while j <= upper {
+        let j_root = Double.from_int(j).mul(Double.sqrt2())
+        let a_mid = ac.sub(j_root)
+        let b_mid = bc.add(j_root)
+        var i = max(a_mid.sub(ra).ceil_int(), b_mid.sub(rb).ceil_int())
+        let end = min(a_mid.add(ra).floor_int(), b_mid.add(rb).floor_int())
+        while i <= end {
+            if points.len() == 100000 { return Err(SynthesisError.SearchExhausted) }
+            points.push(ZSqrt2.new(i, j).mul(undo))
+            i += 1
+        }
+        j += 1
+    }
+    Ok(points)
+}
+
+pub fn rz_matrix(theta: f64) -> q.Matrix {
+    let dir = direction(theta)
+    let zero = q.Complex.new(0.0, 0.0)
+    q.Matrix { u00: q.Complex.new(dir.x.value(), dir.y.value()), u01: zero,
+        u10: zero, u11: q.Complex.new(dir.x.value(), -dir.y.value()) }
+}
+
+pub fn cpu_matrix(gates: [Gate]) -> q.Matrix {
+    let zero = q.Complex.new(0.0, 0.0)
+    let one = q.Complex.new(1.0, 0.0)
+    let c0 = q.CpuSim.run_from_state(to_circuit(gates), 0, [one, zero])
+    let c1 = q.CpuSim.run_from_state(to_circuit(gates), 0, [zero, one])
+    q.Matrix {
+        u00: c0.amplitude(0),
+        u01: c1.amplitude(0),
+        u10: c0.amplitude(1),
+        u11: c1.amplitude(1)
+    }
+}
+
+fn difference(x: q.Complex, y: q.Complex) -> q.Complex {
+    q.Complex.new(x.re - y.re, x.im - y.im)
+}
+
+pub fn operator_distance(a: q.Matrix, b: q.Matrix) -> f64 {
+    let x0 = difference(a.u00, b.u00)
+    let x1 = difference(a.u10, b.u10)
+    let y0 = difference(a.u01, b.u01)
+    let y1 = difference(a.u11, b.u11)
+    // Largest eigenvalue of (A-B)^dagger (A-B).
+    let x = x0.abs2() + x1.abs2()
+    let y = y0.abs2() + y1.abs2()
+    let re = x0.re * y0.re + x0.im * y0.im + x1.re * y1.re + x1.im * y1.im
+    let im = x0.re * y0.im - x0.im * y0.re + x1.re * y1.im - x1.im * y1.re
+    unsafe { sqrt(0.5 * (x + y + sqrt((x - y) * (x - y) + 4.0 * (re * re + im * im)))) }
+}
+
+pub struct RotationSolution {
+    pub target: ExactMatrix
+    pub gates: Vec(Gate)
+    pub error: f64
+    pub cpu_error: f64
+}
+
+fn cap_error_squared(u: ZOmega, xi: ZSqrt2, dir: Point, k: i64) -> f64 {
+    let value = DOmega.new(u, k).components()
+    let dx = value.x.sub(dir.x).value()
+    let dy = value.y.sub(dir.y).value()
+    // Rationalize the exact slack if its real embedding cancels.
+    let slack = if xi.b < 0 {
+        xi.norm() as f64 / xi.bullet().eval().value()
+    } else {
+        xi.eval().value()
+    }
+    dx * dx + dy * dy + slack / ((1 as i128) << k) as f64
+}
+
+pub fn synthesize_rz(theta: f64, eps: f64) -> Result(RotationSolution, SynthesisError) {
+    if theta - theta != 0.0 || eps - eps != 0.0 || eps < 1e-8 {
+        return Err(SynthesisError.InvalidAccuracy)
+    }
+    // Leave room for rounding in libm's target angle and the error estimate.
+    let tolerance = min(eps - 2e-15, 1.0)
+    let dir = direction(theta)
+    let cap = cap_ellipse(dir, tolerance)
+    let disk = unit_disk()
+    let g = reduce_grid(cap, disk)?
+    let inverse = g.inverse()
+    let bounds = cap.bounds(inverse)
+    let conjugate = disk.bounds(inverse.bullet())
+    let rotation = rz_matrix(theta)
+
+    // At k=0 the only candidates in both disks are 0 and the eight roots
+    // of unity. Starting here includes rotations with an exact solution
+    // and preserves denominator order even at exceptional angles.
+    var inspected = 0
+    for k in 0..MAX_GRID_K + 1 {
+        let radius2 = ZSqrt2.integer((1 as i128) << k)
+        for coset in 0..2 {
+            let xs = grid_line(bounds[0], conjugate[0], k, coset)?
+            let ys = grid_line(bounds[1], conjugate[1], k, coset)?
+            for x in xs.as_slice() {
+                for y in ys.as_slice() {
+                    inspected += 1
+                    if inspected > 100000 { return Err(SynthesisError.SearchExhausted) }
+                    let z = ZOmega.new(y.b - x.b, y.a, y.b + x.b + coset as i128, x.a)
+                    let u = g.apply(z)
+                    if k > 0 && u.div_sqrt2().is_some() { continue }
+                    let xi = radius2.sub(u.norm_squared())
+                    if xi.sign() < 0 || xi.bullet().sign() < 0 { continue }
+                    let error_squared = cap_error_squared(u, xi, dir, k)
+                    if error_squared > tolerance * tolerance { continue }
+                    let t = match solve_norm(xi) {
+                        Ok(t) => t
+                        Err(_) => continue
+                    }
+                    // The two equivalent phase choices for the off-diagonal
+                    // entry can differ by two T gates (Ross–Selinger §7.3).
+                    var target = ExactMatrix.from_column(u, t, k, 0)?
+                    let other = ExactMatrix.from_column(u, t.mul(ZOmega.omega(1)), k, 0)?
+                    if bloch_parity(other).0 < bloch_parity(target).0 { target = other }
+                    let gates = synthesize_exact(target)?
+                    let error = unsafe { sqrt(error_squared) }
+                    let cpu_error = operator_distance(cpu_matrix(gates.as_slice()), rotation)
+                    if cpu_error <= eps {
+                        return Ok(RotationSolution { target: target, gates: gates,
+                            error: error, cpu_error: cpu_error })
+                    }
+                }
+            }
+        }
+    }
+    Err(SynthesisError.SearchExhausted)
+}
+
+#[test]
+fn quadratic_ring() {
+    let x = ZSqrt2.new(7, -4)
+    let y = ZSqrt2.new(-3, 5)
+    let root = ZSqrt2.new(0, 1)
+    assert(x.mul(y).bullet() == x.bullet().mul(y.bullet()), "quadratic conjugation")
+    assert(x.mul(y).norm() == x.norm() * y.norm(), "multiplicative norm")
+    assert(x.add(y).mul(root) == x.mul(root).add(y.mul(root)), "distributivity")
+    assert(x.mul(root).div_sqrt2().unwrap() == x, "quadratic division by sqrt(2)")
+    assert(x.scale_lambda(8).scale_lambda(-8) == x, "lambda has an integral inverse")
+    let (quotient, remainder) = x.div_rem(y)
+    assert(x == quotient.mul(y).add(remainder) && abs(remainder.norm()) < abs(y.norm()),
+        "quadratic Euclidean division")
+    let common = ZSqrt2.new(5, 2)
+    let gcd = x.mul(common).gcd(common.mul(y))
+    assert(abs(gcd.norm()) == 17 && common.div_exact(gcd).is_some(), "quadratic GCD")
+    let big = (1 as i128) << 126
+    assert(ZSqrt2.new(big, -big).sign() == -1 && ZSqrt2.new(big, -(big / 2)).sign() == 1,
+        "exact sign beyond the range of i128 squares")
+    assert(
+        ZSqrt2.new(big, -big) < ZSqrt2.new(-big, big),
+        "wide comparison without subtraction overflow"
+    )
+}
+
+#[test]
+fn cyclotomic_ring() {
+    let x = ZOmega.new(7, -3, 4, 2)
+    let y = ZOmega.new(-2, 8, 2, 5)
+    let omega = ZOmega.omega(1)
+    let root = ZOmega.real(ZSqrt2.new(0, 1))
+    assert(omega.mul(ZOmega.omega(3)) == ZOmega.integer(-1) &&
+        omega.mul(ZOmega.omega(-1)) == ZOmega.integer(1), "eighth root of unity")
+    assert(
+        omega.adj() == ZOmega.omega(-1) && omega.bullet() == omega.neg() &&
+            root.bullet() == root.neg() && ZOmega.omega(2).bullet() == ZOmega.omega(2),
+        "independent conjugations"
+    )
+    assert(
+        x.mul(y).adj() == x.adj().mul(y.adj()) && x.mul(y).bullet() == x.bullet().mul(y.bullet()),
+        "conjugations preserve multiplication"
+    )
+    assert(
+        x.mul(x.adj()) == ZOmega.real(x.norm_squared()) && x.mul(y).norm() == x.norm() * y.norm(),
+        "relative and absolute norms"
+    )
+    assert(x.mul(root).div_sqrt2().unwrap() == x && x.div_sqrt2().is_none(), "sqrt(2) residue")
+    assert(omega.add(ZOmega.integer(1)).residue_delta() == 0 && omega.residue_delta() == 1,
+        "delta residue")
+    let (quotient, remainder) = x.div_rem(y)
+    assert(
+        quotient.mul(y).add(remainder) == x && remainder.norm() < y.norm(),
+        "cyclotomic Euclidean division"
+    )
+    let common = omega.add(ZOmega.integer(2))
+    let divisor = common.mul(x).gcd(common.mul(y))
+    assert(common.div_rem(divisor).1 == ZOmega.integer(0) && divisor.norm() == common.norm(),
+        "cyclotomic GCD up to a unit")
+    let half = DOmega.new(ZOmega.integer(1), 2)
+    let one = DOmega.new(ZOmega.integer(1), 0)
+    assert(half.add(half) == one && half.mul(half).sde() == 4 &&
+        DOmega.new(x.mul(root), 2) == DOmega.new(x, 1), "dyadic normalization")
+}
+
+#[test]
+fn relative_norm_equations() {
+    for xi in [ZSqrt2.integer(0), ZSqrt2.integer(2), ZSqrt2.new(2, 1), ZSqrt2.integer(3),
+        ZSqrt2.integer(5), ZSqrt2.integer(17), ZSqrt2.new(5, 2), ZSqrt2.new(5, -2),
+        ZSqrt2.integer(49), ZSqrt2.new(11, 6), ZSqrt2.integer(1).scale_lambda(48),
+        ZSqrt2.new(1073741823, 40493150)] {
+            let t = solve_norm(xi).unwrap()
+            assert(t.mul(t.adj()) == ZOmega.real(xi), "exact norm equation across prime classes")
+        }
+    for xi in [ZSqrt2.integer(7), ZSqrt2.new(3, 1), ZSqrt2.new(3, -1), ZSqrt2.new(1, 2)] {
+        match solve_norm(xi) {
+            Err(NormError.NoSolution) => ()
+            _ => assert(false, "inert odd valuations or negative embedding"),
+        }
+    }
+    let primes = factor(1009 * 1033).unwrap()
+    assert(primes.len() == 2 && primes.as_slice().contains(1009) &&
+        primes.as_slice().contains(1033), "Pollard rho splits a semiprime after trial division")
+    assert(!is_prime(341550071728321) && is_prime(2305843009213693951), "deterministic primality")
+    assert(solve_norm(ZSqrt2.integer((1 as i128) << 62)).is_err(), "checked norm solver range")
+}
+
+#[test]
+fn exact_clifford_t() {
+    let one = ExactMatrix.identity()
+    assert(Gate.H.matrix().mul(Gate.H.matrix()) == one &&
+        Gate.Y.matrix().mul(Gate.Y.matrix()) == one &&
+        Gate.T.matrix().mul(Gate.T.matrix()) == Gate.S.matrix(), "exact gate matrices")
+    assert(ExactMatrix.from_column(ZOmega.integer(1), ZOmega.integer(1), 0, 0).is_err(),
+        "invalid unitary rejected")
+    assert(ExactMatrix.from_entries([ZOmega.integer(0); 4], 0).is_err(),
+        "invalid matrix rejected")
+    var representatives = Vec(ExactMatrix).new()
+    for j in 0..6 {
+        let storage = CLIFFORD_PERMUTATIONS[j]
+        let word = storage[..CLIFFORD_WORD_LENGTHS[j]]
+        for p in [Gate.W(0), Gate.X, Gate.Y, Gate.Z] {
+            let clifford = gate_matrix(word).mul(p.matrix())
+            for phase in 0..8 {
+                let target = Gate.W(phase).matrix().mul(clifford)
+                assert(!representatives.as_slice().contains(target), "distinct Clifford lifts")
+                representatives.push(target)
+                let gates = synthesize_exact(target).unwrap()
+                assert(
+                    t_count(gates.as_slice()) == 0 && verify_exact_matrix(gates.as_slice(), target),
+                    "all 24 Cliffords and their exact phases"
+                )
+            }
+        }
+    }
+    var target = Gate.W(3).matrix()
+    for n in 0..36 {
+        if n > 0 { target = Gate.H.matrix().mul(Gate.T.matrix()).mul(target) }
+        let gates = synthesize_exact(target).unwrap()
+        assert(t_count(gates.as_slice()) == n && verify_exact_matrix(gates.as_slice(), target),
+            "repeated HT has optimal T-count n")
+        assert(operator_distance(cpu_matrix(gates.as_slice()), target.to_matrix()) < 2e-14,
+            "exact synthesis on both basis states")
+    }
+    let cancellations = [Gate.T, Gate.S, Gate.Tdg, Gate.H, Gate.H, Gate.Z, Gate.Z]
+    let gates = synthesize_exact(gate_matrix(cancellations)).unwrap()
+    assert(t_count(gates.as_slice()) == 0, "cancel nonoptimal input T gates")
+}
+
+#[test]
+fn upright_grids() {
+    for theta in [0.0, 0.39269908169872414, -1.0, 2.3, 3.7, 5.1] {
+        let a = cap_ellipse(direction(theta), 1e-8)
+        let b = unit_disk()
+        let g = reduce_grid(a, b).unwrap()
+        let d = a.shape(g)
+        let delta = b.shape(g.bullet())
+        assert(d.b * d.b + delta.b * delta.b <= 15.0, "bounded reduced skew")
+        let point = ZOmega.new(-7, 9, 2, -1)
+        assert(g.inverse().apply(g.apply(point)) == point &&
+            g.bullet().apply(point.bullet()) == g.apply(point).bullet(), "exact grid action")
+    }
+}
+
+#[test]
+fn rotation_accuracy() {
+    for theta in [0.39269908169872414, 0.02454369260617026, -1.0, 1.0] {
+        for eps in [1e-3, 1e-6, 1e-8] {
+            let rz = synthesize_rz(theta, eps).unwrap()
+            let gates = rz.gates.as_slice()
+            assert(verify_exact_matrix(gates, rz.target), "exact rotation unitary")
+            assert(rz.error <= eps && rz.cpu_error <= eps &&
+                operator_distance(rz.target.to_matrix(), rz_matrix(theta)) <= eps,
+                "operator norm within tolerance")
+            let ideal = unsafe { -3.0 * log(eps) / log(2.0) }
+            assert(abs(t_count(gates) as f64 - ideal) < 10.0, "logarithmic T-count")
+        }
+    }
+    let exact = synthesize_rz(1.5707963267948966, 1e-8).unwrap()
+    assert(exact.target.sde() == 0 && t_count(exact.gates.as_slice()) == 0,
+        "exact root-of-unity rotation")
+    assert(synthesize_rz(0.0, 0.0).is_err() && synthesize_rz(0.0, 1e-9).is_err(),
+        "invalid or unsupported tolerance")
+}

@@ -148,9 +148,12 @@ step 8 as a bridge rather than a duplicate.
    example measures T-counts for published reversible circuits and a
    two-bit ripple-carry adder, and verifies each unitary on `CpuSim`.
    [Example](../../examples/tcount.jh) · [T-count documentation](../language/tcount.md)
-6. **Exact single-qubit synthesis.** Rotations over ℤ[1/√2, i] (gridsynth):
-   grid problems, norm equations and factoring emitting gate sequences,
-   verified by simulation.
+6. **Exact single-qubit synthesis (Done).** `std.gridsynth` decomposes
+   unitaries over ℤ[1/√2, i] with an exact minimum T-count. Ross–Selinger
+   grid reduction, integer factorization and relative norm equations
+   approximate Z rotations through `1e-8`. Exact matrix multiplication and
+   `CpuSim` verify the emitted circuits.
+   [Example](../../examples/gridsynth.jh) · [Synthesis documentation](../language/gridsynth.md)
 7. **ZX-calculus rewriting.** Graph rewriting of circuits extracted from MIR
    (spider fusion, phase gadgets, local complementation) and e-graph /
    Ruler-style rewrite discovery checked by simulation, operating in a domain
