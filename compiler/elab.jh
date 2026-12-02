@@ -78,7 +78,7 @@ pub struct Failure {
     pub erasure: bool
 }
 
-pub fn run(inout f: mir.Function) -> Result((), Failure) {
+pub fn run(inout f: mir.Function, t: types.Types) -> Result((), Failure) {
     let rev = f.reversible.clone()
     let at = f.span
     match &f.body {
@@ -86,6 +86,12 @@ pub fn run(inout f: mir.Function) -> Result((), Failure) {
             let first_guard = match run_body(&body) {
                 Ok(b) => b
                 Err(d) => return Err(Failure { diagnostic: d, erasure: false })
+            }
+            if t.has_linear_decls {
+                match linear_drop(body, t, first_guard) {
+                    Some(d) => return Err(Failure { diagnostic: d, erasure: false })
+                    None => {}
+                }
             }
             match rev {
                 Some(rev) => match erasure(body, rev, at, first_guard) {
@@ -98,6 +104,39 @@ pub fn run(inout f: mir.Function) -> Result((), Failure) {
         None => {}
     }
     Ok(())
+}
+
+fn linear_drop(body: Body, t: types.Types, first_guard: i64) -> Option(Diag) {
+    var reached = Vec(bool).filled(body.blocks.len(), false)
+    var work = Vec(i64).new()
+    work.push(0)
+    while work.len() > 0 {
+        let i = work.pop().unwrap()
+        if reached[i] { continue }
+        reached[i] = true
+        for s in succs(body.blocks[i].term) { work.push(s) }
+    }
+    for i, block in body.blocks {
+        if !reached[i] { continue }
+        for stmt in block.stmts {
+            let Stmt.Drop(place, span) = stmt else { continue }
+            let ty = place.ty(t, body.locals[place.local as i64].ty)
+            if !t.is_linear(ty) { continue }
+            let guarded = i >= first_guard && (i - first_guard) % 2 == 1
+            var msg = String.from("linear value of type `")
+            msg.push_str(t.show(ty).as_str())
+            msg.push_str("` would be dropped")
+            if guarded { msg.push_str(" after a move on only some paths") }
+            var detail = if guarded {
+                String.from("a drop flag guards the drop of ")
+            } else {
+                String.from("unconditional drop of ")
+            }
+            mir.show_place_from(&detail, place, local_name(body, place.local))
+            return Some(Diag.new(span, msg.as_str()).note(None, detail.as_str()))
+        }
+    }
+    None
 }
 
 // The forward declaration owns any user-facing erasure error for the pair.
@@ -867,9 +906,10 @@ fn erasure_fn(inverse: bool, conditional: bool, projected: bool, moves: bool) ->
 #[test]
 fn reversible_drops_after_elaboration() {
     var moved = erasure_fn(false, false, false, true)
-    assert(run(&moved).is_ok(), "elaboration removes a moved slot's drop")
+    let t = types.Types.new()
+    assert(run(&moved, t).is_ok(), "elaboration removes a moved slot's drop")
     var projected = erasure_fn(false, false, true, false)
-    let failure = run(&projected).unwrap_err()
+    let failure = run(&projected, t).unwrap_err()
     assert(
         failure.erasure && failure.diagnostic.span.lo == 1,
         "erasure is anchored at the forward declaration"
@@ -877,11 +917,11 @@ fn reversible_drops_after_elaboration() {
     assert(failure.diagnostic.notes[0].msg == "unconditional drop of `cargo`.0", "projected drop")
 
     var inverse = erasure_fn(true, false, false, false)
-    let failure = run(&inverse).unwrap_err()
+    let failure = run(&inverse, t).unwrap_err()
     assert(failure.diagnostic.msg.starts_with("internal compiler error"), "unmatched inverse drop")
 
     var guarded = erasure_fn(false, true, false, false)
-    let forward = run(&guarded).unwrap_err()
+    let forward = run(&guarded, t).unwrap_err()
     assert(forward.diagnostic.notes[0].msg.contains("drop flag"), "partial-path drop")
     var failures = Vec((i64, Failure)).new()
     failures.push((0, failure))

@@ -1,0 +1,25 @@
+// error: cannot implement `Drop` for linear type `Wrapper(Token)`
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn consume(sink token: Token) -> i64 {
+    let Token { id } = move token
+    id
+}
+
+struct Wrapper(T: type) { q: T }
+
+impl(T: type) Drop for Wrapper(T) {
+    fn drop(inout self) {}
+}
+
+fn main() {
+    let w = Wrapper(Token) { q: make() }
+    let Wrapper { q } = move w
+    println(consume(move q))
+}

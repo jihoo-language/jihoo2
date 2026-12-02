@@ -99,6 +99,14 @@ impl(T: type) Vec(T) {
         unsafe { Some(read(self.ptr + self.len)) }
     }
 
+    // Releases the buffer after all elements have been removed. A linear
+    // Vec uses this runtime emptiness check to finish without dropping elements.
+    pub fn into_empty(sink self) {
+        assert(self.len == 0, "Vec.into_empty requires an empty Vec")
+        unsafe { mem.dealloc(T, self.ptr, self.cap) }
+        forget(move self)
+    }
+
     pub fn index(self, i: i64) -> ref T {
         // One unsigned comparison checks both ends.
         if (i as u64) >= (self.len as u64) {

@@ -1,0 +1,10 @@
+// error: `Map(u32, Token)` cannot hold a linear type argument
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() { let m = Map(u32, Token).new() }

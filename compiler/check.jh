@@ -311,7 +311,8 @@ pub fn program(inout prog: mir.Program, inout timer: timing.Timer) -> Result((),
         jobs.push(Elaborated { index: index, cost: c, f: f, result: Ok(()) })
     }
     sort.sort_by(&jobs, fn(a, b) { a.cost > b.cost })
-    thread.each_mut_uneven(&jobs, fn(j) { j.result = elab.run(&j.f) })
+    let t = prog.types
+    thread.each_mut_uneven(&jobs, fn(j) { j.result = elab.run(&j.f, t) })
     // The functions that elaborated, costliest first.
     var order = Vec(i64).new()
     for j in jobs {
@@ -332,7 +333,6 @@ pub fn program(inout prog: mir.Program, inout timer: timing.Timer) -> Result((),
     timer.lap("elaboration")
     let effects = infer_effects(prog.types, prog.fns)
     timer.lap("effects")
-    let t = prog.types
     let fns = prog.fns
     var checked = thread.map_uneven(
         order.as_slice(),

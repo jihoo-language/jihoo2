@@ -1,0 +1,13 @@
+// error: cannot implement `Clone` for linear type `Wrapper(Token)`
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+#[derive(Clone)]
+struct Wrapper(T: type) { value: T }
+
+fn main() { let w = Wrapper(Token) { value: make() } }

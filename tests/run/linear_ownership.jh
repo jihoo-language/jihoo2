@@ -1,0 +1,94 @@
+#[linear]
+struct Token {
+    id: i64
+}
+
+#[linear]
+enum Tagged(T: type) {
+    Value(T)
+    Empty
+}
+
+struct Wrapper(T: type) {
+    item: T
+    label: String
+}
+
+struct Borrowed(T: type) {
+    values: [T]
+}
+
+fn make(id: i64) -> Token { Token { id } }
+
+fn consume(sink token: Token) -> i64 {
+    let Token { id } = move token
+    id
+}
+
+fn pass(sink token: Token) -> Token { move token }
+
+fn from_option(sink token: Option(Token)) -> i64 {
+    match move token {
+        Some(t) => consume(move t)
+        None => 0
+    }
+}
+
+fn from_result(sink token: Result(Token, Token)) -> i64 {
+    match move token {
+        Ok(t) => consume(move t)
+        Err(t) => -consume(move t)
+    }
+}
+
+fn from_tag(sink token: Tagged(Token)) -> i64 {
+    match move token {
+        Value(t) => consume(move t)
+        Empty => 0
+    }
+}
+
+fn count(values: Borrowed(Token)) -> i64 { values.values.len }
+
+const ANSWER: i64 = comptime {
+    let token = make(42)
+    consume(move token)
+}
+
+fn main() {
+    let pair = (pass(make(1)), Some(make(2)))
+    let (a, b) = move pair
+    println(consume(move a) + from_option(move b))
+    //> 3
+    println(from_option(None))
+    //> 0
+    println(from_result(Ok(make(4))))
+    //> 4
+    println(from_result(Err(make(5))))
+    //> -5
+    println(from_tag(Tagged.Value(make(6))))
+    //> 6
+    println(from_tag(Tagged(Token).Empty))
+    //> 0
+    let w = Wrapper(Token) { item: make(7), label: String.from("sibling") }
+    let Wrapper { item, .. } = move w
+    println(consume(move item))
+    //> 7
+    let b = Box.new(make(8)).map(fn(t) { pass(move t) })
+    println(consume(b.unbox()))
+    //> 8
+    var v = Vec(Token).new()
+    v.push(make(9))
+    println(count(Borrowed(Token) { values: v.as_slice() }))
+    //> 1
+    println(from_option(v.pop()))
+    //> 9
+    var other = Vec(Token).new()
+    other.push(make(10))
+    v.extend(move other)
+    println(from_option(v.pop()))
+    //> 10
+    v.into_empty()
+    println(ANSWER)
+    //> 42
+}

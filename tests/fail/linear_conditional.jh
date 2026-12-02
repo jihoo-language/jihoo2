@@ -1,0 +1,20 @@
+// error: would be dropped after a move on only some paths
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn consume(sink token: Token) -> i64 {
+    let Token { id } = move token
+    id
+}
+
+fn maybe(cond: bool) {
+    let q = make()
+    if cond { println(consume(move q)) }
+}
+
+fn main() { maybe(false) }

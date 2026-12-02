@@ -1,0 +1,6 @@
+// error: `#[linear]` is only allowed on structs and enums
+
+#[linear]
+fn f() {}
+
+fn main() {}

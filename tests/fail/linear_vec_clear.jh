@@ -1,0 +1,14 @@
+// error: Vec.clear can discard linear elements
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() {
+    var v = Vec(Token).new()
+    v.push(make())
+    v.clear()
+}

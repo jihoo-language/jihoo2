@@ -81,10 +81,14 @@ fn parse_with_layout(
         clause: false }
     var attrs = Vec(String).new()
     while p.at(Tok.HashBang) {
-        p.bump()
+        let start = p.bump()
         p.expect(Tok.LBracket)?
-        attrs.push(p.ident()?)
-        p.expect(Tok.RBracket)?
+        let name = p.ident()?
+        let end = p.expect(Tok.RBracket)?
+        if name == "linear" {
+            return Err(Diag.new(start.to(end), "`#[linear]` is only allowed on structs and enums"))
+        }
+        attrs.push(name)
     }
     var items = Vec(Item).new()
     while !p.at(Tok.Eof) {
@@ -367,7 +371,8 @@ impl Parser {
             let name = self.ident()?
             var args = Vec(String).new()
             var arg_spans = Vec(Span).new()
-            if self.eat(Tok.LParen) {
+            let parenthesized = self.eat(Tok.LParen)
+            if parenthesized {
                 while !self.at(Tok.RParen) {
                     args.push(self.ident()?)
                     arg_spans.push(self.prev_span())
@@ -378,7 +383,9 @@ impl Parser {
                 self.expect(Tok.RParen)?
             }
             let end = self.expect(Tok.RBracket)?
-            out.push(Attr { name: name, args: args, arg_spans: arg_spans, span: start.to(end) })
+            out.push(Attr {
+                name, parenthesized, args, arg_spans, span: start.to(end)
+            })
         }
         Ok(out)
     }

@@ -632,60 +632,7 @@ impl sema.Sema {
 
     // The type of a place.
     pub fn place_ty(self, fb: Fb, p: Place) -> u32 {
-        var t = fb.ty_of(p.local)
-        var variant: Option(u32) = None
-        for pr in p.proj {
-            match pr {
-                Deref => t = self.types.pointee(t).expect("deref of a non-pointer")
-                Variant(v) => variant = Some(v)
-                Field(i) => {
-                    match variant {
-                        Some(v) => {
-                            t = self.types.variants(t).unwrap()[v as i64].fields[i as i64]
-                            variant = None
-                        }
-                        None => {
-                            match self.types.kind(t) {
-                                Slice(e) => {
-                                    if i == 0 {
-                                        return self.types_ptr_lookup(e)
-                                    }
-                                    t = types.I64
-                                }
-                                Str => {
-                                    if i == 0 {
-                                        return self.types_ptr_lookup(types.U8)
-                                    }
-                                    t = types.I64
-                                }
-                                _ => t = self.types.field_tys(t)[i as i64]
-                            }
-                        }
-                    }
-                }
-                Index(_) => match self.types.kind(t) {
-                    Array(e, _) => t = e
-                    _ => panic("index of a non-array")
-                }
-            }
-        }
-        t
-    }
-
-    fn types_ptr_lookup(self, e: u32) -> u32 {
-        // Pointer types of views' elements are interned when the view type
-        // is made (see `view_ty`).
-        for i, k in self.types.kinds {
-            match k {
-                Ptr(x) => {
-                    if x == e {
-                        return i as u32
-                    }
-                }
-                _ => {}
-            }
-        }
-        panic("pointer type interned")
+        p.ty(self.types, fb.ty_of(p.local))
     }
 
     pub fn view_ty(inout self, sink k: TyKind) -> u32 {
@@ -1720,12 +1667,12 @@ impl sema.Sema {
     // Evaluates and throws away a value (an expression statement).
     fn discard(inout self, inout fb: Fb, sink v: Val, span: Span) -> Result((), Diag) {
         match v.vk {
-            Op(o) => match o {
-                Move(_) => {
+            Op(o) => {
+                let moving = match o { Move(_) => true, _ => false }
+                if moving || self.types.is_linear(v.ty) {
                     let t = fb.temp(v.ty, span)
                     fb.assign(Place.local(t), Rvalue.Use(o.clone()), span)
                 }
-                _ => {}
             }
             _ => {}
         }
@@ -2070,6 +2017,7 @@ impl sema.Sema {
         if at < path.len() {
             match self.types.adt_index(ty) {
                 Some(a) => {
+                    self.check_linear_destructure(ty, fb.env.module, span)?
                     if self.types.adts[a as i64].has_drop {
                         return Err(err(span, ("cannot move a part out of a `" +
                             self.types.show(ty).as_str() + "`: it has a `Drop` impl").as_str()))
@@ -2394,6 +2342,9 @@ impl sema.Sema {
         // A value where a `dyn Trait` is expected: moved to the heap.
         match tk.clone() {
             Dyn(tr) => {
+                if self.types.is_linear(from) {
+                    return Err(err(span, "`dyn Trait` cannot erase a linear value"))
+                }
                 let is_dyn = match self.types.kind(from) {
                     Dyn(_) | DynFn(_) => true
                     _ => false
@@ -2413,6 +2364,9 @@ impl sema.Sema {
                 ))
                 // A `move fn` moves to the heap.
                 Lambda(f, _, fsig) => {
+                    if self.types.is_linear(from) {
+                        return Err(err(span, "`dyn fn` cannot erase a linear capture"))
+                    }
                     if fsig.params == sig.params && fsig.ret == sig.ret {
                         let data = self.box_dyn(&fb, v, span)?
                         var fns = Vec(u32).new()
@@ -2999,6 +2953,9 @@ impl sema.Sema {
                 let v = match ee {
                     Some(t) => self.coerce(&fb, v, t, el.span)?
                     None => v
+                }
+                if self.types.is_linear(v.ty) {
+                    return Err(err(el.span, "an array repeat cannot copy a linear value"))
                 }
                 if !self.types.is_plain(v.ty) {
                     return Err(err(
@@ -5465,6 +5422,9 @@ impl sema.Sema {
                     ))
                 }
             if owned || static_owned {
+                if owned && self.types.is_linear(c.ty) {
+                    return Err(err(span, "`dyn fn` cannot erase a linear capture"))
+                }
                 if self.types.is_view(c.ty) {
                     let kind = if owned { "a `dyn fn`" } else { "a `move fn`" }
                     let m = kind + " owns what it captures, so it cannot capture `" +
@@ -8082,6 +8042,9 @@ impl sema.Sema {
         span: Span
     ) -> Result((mir.Function, Option(interp.Buffer)), Diag) {
         var fb = fb
+        if self.types.is_linear(v.ty) {
+            return Err(err(span, "a constant cannot have a linear type"))
+        }
         // A `String` or `Vec(T)` result becomes a `str` or `[T]` constant.
         let buffer = self.const_buffer(v.ty)
         var view: Option(u32) = None
@@ -8159,7 +8122,7 @@ impl sema.Sema {
         for id, f in self.out {
             if seen.contains(id as u32) {
                 var copy = f.clone()
-                match elab.run(&copy) {
+                match elab.run(&copy, self.types) {
                     Ok(_) => {}
                     Err(failure) => failures.push((id, failure))
                 }
@@ -8204,7 +8167,7 @@ impl sema.Sema {
         span: Span
     ) -> Result(sema.TypedConst, Diag) {
         var root = root
-        match elab.run(&root) {
+        match elab.run(&root, self.types) {
             Ok(_) => {}
             Err(elab.Failure { diagnostic, .. }) => return Err(diagnostic)
         }

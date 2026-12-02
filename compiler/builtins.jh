@@ -307,6 +307,9 @@ impl sema.Sema {
             arity(args, 1, n, span)?
             let v = self.expr(&fb, args[0], None)?
             let t = v.ty
+            if self.types.is_linear(t) && !self.may_forget_linear_storage(fb.id, t) {
+                return Err(Diag.new(span, "`forget` cannot discard a linear value"))
+            }
             let o = self.operand(&fb, v, span)?
             let tmp = fb.temp(t, span)
             fb.assign(Place.local(tmp), Rvalue.Use(o), span)

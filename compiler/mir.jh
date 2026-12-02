@@ -79,6 +79,33 @@ impl Place {
         p.proj.push(Proj.Deref)
         p
     }
+
+    pub fn ty(self, t: Types, root: u32) -> u32 {
+        var ty = root
+        var variant: Option(u32) = None
+        for pr in self.proj {
+            match pr {
+                Deref => ty = t.pointee(ty).expect("deref of a non-pointer")
+                Variant(v) => variant = Some(v)
+                Field(i) => match variant {
+                    Some(v) => {
+                        ty = t.variants(ty).unwrap()[v as i64].fields[i as i64]
+                        variant = None
+                    }
+                    None => match t.kind(ty) {
+                        Slice(e) => ty = if i == 0 { t.pointer_to(e) } else { types.I64 }
+                        Str => ty = if i == 0 { t.pointer_to(types.U8) } else { types.I64 }
+                        _ => ty = t.field_tys(ty)[i as i64]
+                    }
+                }
+                Index(_) => match t.kind(ty) {
+                    Array(e, _) => ty = e
+                    _ => panic("index of a non-array")
+                }
+            }
+        }
+        ty
+    }
 }
 
 impl Clone for Place {

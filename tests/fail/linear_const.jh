@@ -1,0 +1,12 @@
+// error: a constant cannot have a linear type
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+const Q: Option(Token) = None
+
+fn main() {}

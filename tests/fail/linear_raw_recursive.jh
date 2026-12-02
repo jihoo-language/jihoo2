@@ -1,0 +1,17 @@
+// error: `Raw(Chain)` cannot hold a linear type argument
+
+#[linear]
+struct Token {}
+
+struct Raw(T: type) {
+    ptr: *T
+}
+
+enum Chain {
+    Link(Raw(Chain))
+    End(Token)
+}
+
+fn inspect(chain: Chain) -> i64 { variant_of(chain) }
+
+fn main() {}

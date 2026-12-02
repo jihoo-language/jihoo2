@@ -1,0 +1,10 @@
+// error: linear value of type `Box(Token)` would be dropped
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() { let b = Box.new(make()) }

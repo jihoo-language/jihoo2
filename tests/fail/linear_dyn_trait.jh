@@ -1,0 +1,16 @@
+// error: `dyn Trait` cannot erase a linear value
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+trait Inspect { fn inspect(self) -> i64 }
+
+impl Inspect for Token {
+    fn inspect(self) -> i64 { self.id }
+}
+
+fn main() { let q: dyn Inspect = make() }

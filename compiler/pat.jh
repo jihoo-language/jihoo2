@@ -1257,7 +1257,11 @@ impl sema.Sema {
             }
             Name(n, _) => {
                 if self.names_variant(fb, n.as_str(), ty) {
-                    fb.push(Stmt.Drop(place, span))
+                    if self.types.is_linear(ty) {
+                        self.check_linear_destructure(ty, fb.env.module, span)?
+                    } else {
+                        fb.push(Stmt.Drop(place, span))
+                    }
                 }
                 Ok(())
             }
@@ -1274,6 +1278,7 @@ impl sema.Sema {
                 Ok(())
             }
             Struct(path, fields, _) => {
+                self.check_linear_destructure(ty, fb.env.module, span)?
                 if self.adt_has_drop(ty) {
                     return Err(err(span, ("cannot take apart a `" +
                         self.types.show(ty).as_str() + "`: it has a `Drop` impl").as_str()))
@@ -1300,6 +1305,7 @@ impl sema.Sema {
                 Ok(())
             }
             Variant(path, ps) => {
+                self.check_linear_destructure(ty, fb.env.module, span)?
                 if self.adt_has_drop(ty) {
                     return Err(err(span, ("cannot take apart a `" +
                         self.types.show(ty).as_str() + "`: it has a `Drop` impl").as_str()))

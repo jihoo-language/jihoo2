@@ -18,6 +18,7 @@ pub struct Module {
 
 pub struct Attr {
     pub name: String
+    pub parenthesized: bool
     pub args: Vec(String)
     pub arg_spans: Vec(Span)
     pub span: Span
@@ -383,6 +384,7 @@ impl Clone for Attr {
     fn clone(self) -> Attr {
         Attr {
             name: self.name.clone(),
+            parenthesized: self.parenthesized,
             args: self.args.clone(),
             arg_spans: self.arg_spans.clone(),
             span: self.span

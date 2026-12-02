@@ -1,0 +1,9 @@
+#[linear]
+struct Token {}
+
+fn main() {
+    var v = Vec(Token).new()
+    v.push(Token {})
+    v.into_empty()
+}
+// exit: 134

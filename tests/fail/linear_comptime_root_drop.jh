@@ -1,0 +1,15 @@
+// error: linear value of type `Token` would be dropped
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+const BAD: i64 = comptime {
+    make()
+    1
+}
+
+fn main() { println(BAD) }

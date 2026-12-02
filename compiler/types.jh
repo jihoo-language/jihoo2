@@ -241,6 +241,10 @@ pub struct AdtDef {
     pub body: AdtBody
     // Whether the type has a `Drop` impl (filled in by sema).
     pub has_drop: bool
+    // A declaration marked `#[linear]`.
+    pub linear: bool
+    // The owned element of a standard Vec or Box, whose fields use raw pointers.
+    pub owned_element: Option(u32)
     // Marked `#[view]`, or has a view as an argument: it may hold borrows.
     pub view: bool
     // Marked `#[interior]`: unsafe code changes it behind shared borrows.
@@ -265,6 +269,7 @@ pub struct Types {
     layouts: Map(u32, Layout)
     pub ptr_size: u64
     needs_drop_cache: Map(u32, bool)
+    pub has_linear_decls: bool
     // The names of the traits of `dyn` types, for messages.
     pub trait_names: Map(u32, String)
 }
@@ -310,7 +315,7 @@ impl Types {
             Array(e, _) => field && self.c_value(e, true, seen)
             Adt(i) => {
                 let d = self.adts[i as i64]
-                if d.has_drop || d.view || d.interior { return false }
+                if d.has_drop || d.view || d.interior || self.is_linear(t) { return false }
                 match d.body {
                     Struct(fs) => {
                         for f in fs {
@@ -343,6 +348,7 @@ impl Types {
             layouts: Map(u32, Layout).new()
             ptr_size: 8
             needs_drop_cache: Map(u32, bool).new()
+            has_linear_decls: false
             trait_names: Map(u32, String).new()
         }
         t.intern(TyKind.Bool)
@@ -405,6 +411,8 @@ impl Types {
             decl: decl,
             body: AdtBody.Pending,
             has_drop: false,
+            linear: false,
+            owned_element: None,
             view: false,
             interior: false
         })
@@ -460,6 +468,15 @@ impl Types {
         }
     }
 
+    pub fn pointer_to(self, e: u32) -> u32 {
+        // The element's pointer type is interned when a view is made.
+        for i, k in self.kinds {
+            let Ptr(x) = k else { continue }
+            if x == e { return i as u32 }
+        }
+        panic("pointer type interned")
+    }
+
     // A value kept in one register: numbers, pointers, borrows.
     pub fn is_scalar(self, t: u32) -> bool {
         match self.kind(t) {
@@ -472,6 +489,67 @@ impl Types {
         self.layout(t).size == 0
     }
 
+    // Follow ownership edges only. A recursive Box or Vec can lead back to
+    // the same type, including while its fields are still being resolved.
+    pub fn is_linear(self, t: u32) -> bool {
+        if !self.has_linear_decls { return false }
+        match self.kind(t) {
+            Adt(_) | Tuple(_) | Array(_, _) | Lambda(_, _, _) =>
+                self.walk_storage(t, false, Vec(u32).new())
+            _ => false
+        }
+    }
+
+    // Generic storage with a linear argument must not own through raw pointers.
+    // The argument itself and standard Box/Vec storage are already checked.
+    pub fn has_raw_storage(self, t: u32, linear_args: Vec(u32)) -> bool {
+        self.walk_storage(t, true, linear_args)
+    }
+
+    fn walk_storage(self, t: u32, raw: bool, skip: Vec(u32)) -> bool {
+        var pending = Vec(u32).new()
+        var seen = Map(u32, bool).new()
+        pending.push(t)
+        while pending.len() > 0 {
+            let x = pending.pop().unwrap()
+            if seen.contains(x) || skip.contains(x) { continue }
+            match self.kind(x) {
+                Ptr(_) if raw => return true
+                Tuple(ts) => {
+                    seen.insert(x, true)
+                    for y in ts { pending.push(y) }
+                }
+                Array(e, n) if n > 0 => {
+                    seen.insert(x, true)
+                    pending.push(e)
+                }
+                Lambda(_, e, _) => {
+                    seen.insert(x, true)
+                    pending.push(e)
+                }
+                Adt(i) => {
+                    let d = self.adts[i as i64]
+                    if !raw && d.linear { return true }
+                    seen.insert(x, true)
+                    match d.owned_element {
+                        Some(e) => {
+                            if !raw { pending.push(e) }
+                        }
+                        None => match d.body {
+                            Struct(fs) => for f in fs { pending.push(f.ty) }
+                            Enum(vs) => for v in vs {
+                                for f in v.fields { pending.push(f) }
+                            }
+                            Pending => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     // Whether a value of this type must be dropped: it owns memory or has a
     // `Drop` impl. Values that need no drop copy implicitly ("plain").
     pub fn needs_drop(inout self, t: u32) -> bool {
@@ -482,7 +560,7 @@ impl Types {
         // recursion through pointers stops here
         self.needs_drop_cache.insert(t, false)
         let k = self.kind(t).clone()
-        let b = match k {
+        let b = self.is_linear(t) || match k {
             Dyn(_) | DynFn(_) => true
             Tuple(ts) => self.any_needs_drop(ts)
             Lambda(_, e, _) => self.needs_drop(e)

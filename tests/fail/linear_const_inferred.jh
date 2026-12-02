@@ -1,0 +1,10 @@
+// error: a constant cannot have a linear type
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+const Q = Token { id: 7 }
+
+fn main() {}

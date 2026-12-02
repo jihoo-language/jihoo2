@@ -1,0 +1,14 @@
+// error: would be dropped
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() {
+    let q = make()
+    let f = move fn() { q.id }
+    println(f())
+}

@@ -167,6 +167,7 @@ pub struct AdtDecl {
     pub is_view: bool
     // `#[interior]`.
     pub is_interior: bool
+    pub is_linear: bool
 }
 
 impl AdtDecl {
@@ -334,10 +335,12 @@ pub struct InstInfo {
 pub struct Lang {
     pub drop: Option(u32)
     pub clone: Option(u32)
+    pub plain: Option(u32)
     pub option: Option(u32)
     pub result: Option(u32)
     pub string: Option(u32)
     pub vec: Option(u32)
+    pub boxed: Option(u32)
     pub iterator: Option(u32)
     pub eq: Option(u32)
     pub ord: Option(u32)
@@ -421,6 +424,8 @@ pub struct Sema {
     pub other_impls: Vec(u32)
     computed_impls: Vec(u32)
     adt_insts: Map(String, u32)
+    linear_instances: Vec((u32, Span))
+    linear_forbidden_adts: Vec(u32)
     fn_insts: Map(String, u32)
     // The `export fn` defining each C symbol.
     exports: Map(String, u32)
@@ -522,6 +527,8 @@ impl Sema {
             other_impls: Vec(u32).new()
             computed_impls: Vec(u32).new()
             adt_insts: Map(String, u32).new()
+            linear_instances: Vec((u32, Span)).new()
+            linear_forbidden_adts: Vec(u32).new()
             fn_insts: Map(String, u32).new()
             exports: Map(String, u32).new()
             impl_cache: Map(String, Option(ImplHit)).new()
@@ -538,10 +545,12 @@ impl Sema {
             lang: Lang {
                 drop: None,
                 clone: None,
+                plain: None,
                 option: None,
                 result: None,
                 string: None,
                 vec: None,
+                boxed: None,
                 iterator: None,
                 eq: None,
                 ord: None,
@@ -686,6 +695,18 @@ impl Sema {
             self.traits[t].impls = first
         }
         self.find_lang()
+        if self.types.has_linear_decls {
+            for i, d in self.adts {
+                let name = d.name.as_str()
+                let denied = match self.module_name(d.module) {
+                    "std.map" => name == "Map" || name == "Set"
+                    "std.sync" => name == "Channel" || name == "Mutex" || name == "Once"
+                    "std.arena" => name == "Arena" || name == "Soa"
+                    _ => false
+                }
+                if denied { self.linear_forbidden_adts.push(i as u32) }
+            }
+        }
         self.check_family_patterns()?
         Ok(())
     }
@@ -694,6 +715,7 @@ impl Sema {
         let Some(p) = at(self.ast).prelude else { return }
         self.lang.drop = self.lang_trait(p, "Drop")
         self.lang.clone = self.lang_trait(p, "Clone")
+        self.lang.plain = self.lang_trait(p, "Plain")
         self.lang.iterator = self.lang_trait(p, "Iterator")
         self.lang.eq = self.lang_trait(p, "Eq")
         self.lang.ord = self.lang_trait(p, "Ord")
@@ -703,6 +725,7 @@ impl Sema {
         self.lang.result = self.lang_adt(p, "Result")
         self.lang.string = self.lang_adt(p, "String")
         self.lang.vec = self.lang_adt(p, "Vec")
+        self.lang.boxed = self.lang_adt(p, "Box")
         self.lang.dyn_box = self.lang_fn(p, "dyn_box")
         self.lang.dyn_drop = self.lang_fn(p, "dyn_drop")
         match self.lookup(p, "panic") {
@@ -934,6 +957,16 @@ impl Sema {
     fn collect_item(inout self, module: u32, item: ref ast.Item) -> Result((), Diag) {
         test_attr(item, true)?
         let handler = panic_handler_attr(item, true)?
+        let linear = linear_attr(item)?
+        if linear {
+            self.types.has_linear_decls = true
+            for name in derives(item) {
+                if name == "Clone" || name == "Plain" || name == "Drop" {
+                    return Err(ty_err(item.span,
+                        ("cannot derive `" + name.as_str() + "` for a linear type").as_str()))
+                }
+            }
+        }
         match item.kind {
             Import(_) => {}
             Fn(f) => {
@@ -964,6 +997,7 @@ impl Sema {
                     impls: Vec(u32).new()
                     is_view: has_attr(item, "view")
                     is_interior: has_attr(item, "interior")
+                    is_linear: linear
                 })
                 self.define(module, s.name.as_str(), Sym.Adt(id), item.public, item.span)?
             }
@@ -978,6 +1012,7 @@ impl Sema {
                     impls: Vec(u32).new()
                     is_view: has_attr(item, "view")
                     is_interior: has_attr(item, "interior")
+                    is_linear: linear
                 })
                 self.define(module, e.name.as_str(), Sym.Adt(id), item.public, item.span)?
             }
@@ -1024,6 +1059,7 @@ impl Sema {
                 var fns = Map(String, u32).new()
                 for sub in t.items {
                     reversible_attr(sub, false)?
+                    linear_attr(sub)?
                     match sub.kind {
                         Fn(f) => {
                             let fid = self.fns.len() as u32
@@ -1063,6 +1099,7 @@ impl Sema {
                 var assoc = Map(String, *ast.Ty).new()
                 for sub in im.items {
                     reversible_attr(sub, false)?
+                    linear_attr(sub)?
                     match sub.kind {
                         Fn(f) => {
                             let fid = self.fns.len() as u32
@@ -1222,6 +1259,9 @@ impl Sema {
         let t = match decl.ty {
             Some(tyx) => self.resolve_ty(tyx, env)?
             None => types.UNIT
+        }
+        if self.types.is_linear(t) {
+            return Err(ty_err(decl.value.span, "a static cannot have a linear type"))
         }
         var c = Const.Zeroed(t)
         if !is_zeroed_call(decl.value) {
@@ -1901,6 +1941,14 @@ impl Sema {
             name = n
         }
         let t = self.types.new_adt(name, decl)
+        let idx = self.types.adt_index(t).unwrap() as i64
+        self.types.adts[idx].linear = self.adts[decl as i64].is_linear
+        if self.lang.vec == Some(decl) || self.lang.boxed == Some(decl) {
+            match args.first() {
+                Some(Type(e)) => self.types.adts[idx].owned_element = Some(e)
+                _ => {}
+            }
+        }
         self.adt_insts.insert(key.clone(), t)
         self.adt_args_of.insert(t, args.clone())
         // Fields belong to the nominal declaration. A family used in a
@@ -1910,7 +1958,10 @@ impl Sema {
         let result = self.finish_adt_instance(t, decl, args, span)
         self.family_floor = previous_floor
         match result {
-            Ok(()) => Ok(t)
+            Ok(()) => {
+                if self.types.has_linear_decls { self.linear_instances.push((t, span)) }
+                Ok(t)
+            }
             Err(e) => {
                 self.adt_insts.remove(key)
                 self.adt_args_of.remove(t)
@@ -1952,6 +2003,7 @@ impl Sema {
                 "` contains itself; put the inner one in a `Box`").as_str()))
         }
         if self.family_stack.len() > 0 { self.check_family_type_size(t, span)? }
+        self.check_linear_args(t, decl, args, span)?
         var marked = self.adts[decl as i64].is_view
         for d in self.adts[decl as i64].derives {
             if d == "view" {
@@ -1984,6 +2036,164 @@ impl Sema {
             None => {}
         }
         self.types.reset_drop_cache()
+        Ok(())
+    }
+
+    fn check_linear_args(self, t: u32, decl: u32, args: Vec(CVal), span: Span) -> Result((), Diag) {
+        if !self.types.has_linear_decls || args.len() == 0 || self.lang.option == Some(decl) ||
+            self.lang.result == Some(decl) || self.lang.vec == Some(decl) ||
+            self.lang.boxed == Some(decl) {
+            return Ok(())
+        }
+        var linear = Vec(u32).new()
+        for arg in args {
+            let Type(x) = arg else { continue }
+            if self.types.is_linear(x) { linear.push(x) }
+        }
+        if linear.len() == 0 { return Ok(()) }
+        if self.linear_forbidden_adts.contains(decl) || self.types.has_raw_storage(t, linear) {
+            return Err(ty_err(span, ("`" + self.types.show(t).as_str() +
+                "` cannot hold a linear type argument").as_str()))
+        }
+        Ok(())
+    }
+
+    // Instances built through a recursive pointer can encounter a pending
+    // body. Recheck linear containment after those bodies have been filled in.
+    fn check_linear_instances(inout self) -> Result((), Diag) {
+        var i = 0
+        while i < self.linear_instances.len() {
+            let (t, span) = self.linear_instances[i]
+            i += 1
+            let a = self.types.adt_index(t).unwrap() as i64
+            let decl = self.types.adts[a].decl
+            let args = self.adt_args_of.get(t)
+            match args {
+                Some(args) => self.check_linear_args(t, decl, args, span)?
+                None => {}
+            }
+            if !self.types.is_linear(t) { continue }
+            for name in self.adts[decl as i64].derives {
+                if name == "Clone" || name == "Plain" || name == "Drop" {
+                    return Err(self.linear_impl_error(
+                        t,
+                        name.as_str(),
+                        self.adts[decl as i64].span
+                    ))
+                }
+            }
+            for tr in [self.lang.drop, self.lang.clone, self.lang.plain] {
+                let Some(tr) = tr else { continue }
+                let impls = self.traits[tr as i64].impls.clone()
+                for imp in impls {
+                    if self.linear_impl_allowed(imp, t) { continue }
+                    if self.match_impl(imp, t)?.is_some() {
+                        return Err(self.linear_impl_error(
+                            t, self.traits[tr as i64].name.as_str(), self.impls[imp as i64].span
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_linear_declarations(inout self) -> Result((), Diag) {
+        for i in 0..self.impls.len() {
+            let Some(tr) = self.impls[i].trait_id else { continue }
+            if self.lang.drop != Some(tr) && self.lang.clone != Some(tr) &&
+                self.lang.plain != Some(tr) { continue }
+            let module = self.impls[i].module
+            let decl = at(self.impls[i].decl)
+            if decl.params.len() > 0 {
+                let Some(a) = self.impl_head(module, decl.self_ty, decl.params) else { continue }
+                if self.adts[a as i64].is_linear {
+                    return Err(ty_err(
+                        self.impls[i].span,
+                        (
+                            "cannot implement `" + self.traits[tr as i64].name.as_str() +
+                                "` for linear type `" + self.adts[a as i64].name.as_str() + "`"
+                        ).as_str()
+                    ))
+                }
+                continue
+            }
+            let t = self.resolve_ty(decl.self_ty, Env.new(module))?
+            if self.types.is_linear(t) && !self.linear_impl_allowed(i as u32, t) {
+                return Err(self.linear_impl_error(
+                    t, self.traits[tr as i64].name.as_str(), self.impls[i].span
+                ))
+            }
+        }
+        for i in 0..self.consts.len() {
+            let module = self.consts[i].module
+            let decl = at(self.consts[i].decl)
+            match decl.ty {
+                Some(ty) => {
+                    let t = self.resolve_ty(ty, Env.new(module))?
+                    if self.types.is_linear(t) {
+                        return Err(ty_err(decl.value.span, "a constant cannot have a linear type"))
+                    }
+                }
+                None => { self.const_value(i as u32)? }
+            }
+        }
+        for i in 0..self.statics.len() {
+            let module = self.statics[i].module
+            let decl = at(self.statics[i].decl)
+            let Some(ty) = decl.ty else { continue }
+            let t = self.resolve_ty(ty, Env.new(module))?
+            if self.types.is_linear(t) {
+                return Err(ty_err(decl.value.span, "a static cannot have a linear type"))
+            }
+        }
+        Ok(())
+    }
+
+    fn linear_impl_allowed(self, imp: u32, t: u32) -> bool {
+        let module = self.impls[imp as i64].module
+        // Box and Vec have Drop for ordinary elements.
+        self.impls[imp as i64].trait_id == self.lang.drop && self.is_linear_storage(t, module)
+    }
+
+    pub fn is_linear_storage(self, t: u32, module: u32) -> bool {
+        let Some(a) = self.types.adt_index(t) else { return false }
+        let d = self.types.adts[a as i64].decl
+        (self.lang.vec == Some(d) || self.lang.boxed == Some(d)) &&
+            self.adts[d as i64].module == module
+    }
+
+    pub fn may_forget_linear_storage(self, id: u32, t: u32) -> bool {
+        if id as i64 >= self.inst_info.len() { return false }
+        let Some(info) = self.inst_info[id as i64] else { return false }
+        let f = self.fns[info.decl as i64]
+        if !self.is_linear_storage(t, f.module) || info.env.self_ty != Some(t) { return false }
+        let Owner.Impl(imp) = f.owner else { return false }
+        if self.impls[imp as i64].trait_id.is_some() { return false }
+        let a = self.types.adt_index(t).unwrap() as i64
+        let d = self.types.adts[a].decl
+        let name = at(f.decl).name.as_str()
+        // These methods transfer the elements, or check that there are
+        // none, before relinquishing the old container.
+        if self.lang.vec == Some(d) {
+            name == "into_empty" || name == "extend"
+        } else {
+            name == "unbox" || name == "map"
+        }
+    }
+
+    fn linear_impl_error(self, t: u32, trait_name: str, span: Span) -> Diag {
+        ty_err(span, ("cannot implement `" + trait_name + "` for linear type `" +
+            self.types.show(t).as_str() + "`").as_str())
+    }
+
+    pub fn check_linear_destructure(self, t: u32, module: u32, span: Span) -> Result((), Diag) {
+        let Some(a) = self.types.adt_index(t) else { return Ok(()) }
+        let d = self.types.adts[a as i64]
+        if d.linear && self.adts[d.decl as i64].module != module {
+            return Err(ty_err(span, ("linear type `" + d.name.as_str() +
+                "` can only be taken apart in its defining module").as_str()))
+        }
         Ok(())
     }
 
@@ -2371,6 +2581,10 @@ impl Sema {
 
     // The impl of a trait for a type, with the impl's arguments.
     pub fn find_impl(inout self, tr: u32, t: u32) -> Result(Option(ImplHit), Diag) {
+        if (self.lang.drop == Some(tr) || self.lang.clone == Some(tr) ||
+            self.lang.plain == Some(tr)) && self.types.is_linear(t) {
+                return Ok(None)
+            }
         var key = String.new()
         tr.show(&key)
         key.push(',')
@@ -2646,6 +2860,29 @@ impl Sema {
             Impl(imp) => {
                 let t = at(self.impls[imp as i64].decl).self_ty
                 let st = self.resolve_ty(t, env)?
+                if self.types.is_linear(st) && self.is_linear_storage(
+                    st,
+                    self.fns[fid as i64].module
+                ) {
+                    let a = self.types.adt_index(st).unwrap() as i64
+                    let name = at(self.fns[fid as i64].decl).name.as_str()
+                    if self.lang.vec == Some(self.types.adts[a].decl) &&
+                        (name == "clear" || name == "truncate" || name == "retain" ||
+                        name == "resize" || name == "dedup" || name == "into_iter") {
+                            return Err(ty_err(at(self.fns[fid as i64].decl).name_span,
+                                ("Vec." + name + " can discard linear elements").as_str()))
+                        }
+                }
+                match self.impls[imp as i64].trait_id {
+                    Some(tr) if (self.lang.drop == Some(tr) || self.lang.clone == Some(tr) ||
+                        self.lang.plain == Some(tr)) && self.types.is_linear(st) &&
+                        !self.linear_impl_allowed(imp, st) => {
+                        return Err(self.linear_impl_error(
+                            st, self.traits[tr as i64].name.as_str(), self.impls[imp as i64].span
+                        ))
+                    }
+                    _ => {}
+                }
                 env.self_ty = Some(st)
             }
             _ => {}
@@ -2677,6 +2914,13 @@ impl Sema {
         }
         let (var env, var used) = self.fn_env(fid, args)
         self.fn_self_ty(fid, &env)?
+        if self.lang.dyn_box == Some(fid) {
+            match args.first() {
+                Some(Type(t)) if self.types.is_linear(t) =>
+                    return Err(ty_err(span, "`dyn_box` cannot erase a linear value"))
+                _ => {}
+            }
+        }
         let decl = at(self.fns[fid as i64].decl)
         let module = self.fns[fid as i64].module
         let reversible = match self.fns[fid as i64].reversible {
@@ -3232,7 +3476,16 @@ impl Sema {
             Some(t) => exp = Some(self.resolve_ty(t, env)?)
             None => {}
         }
+        match exp {
+            Some(t) if self.types.is_linear(t) => {
+                return Err(ty_err(decl.value.span, "a constant cannot have a linear type"))
+            }
+            _ => {}
+        }
         let v = self.const_expr(decl.value, env, exp)?
+        if self.types.is_linear(v.ty) {
+            return Err(ty_err(decl.value.span, "a constant cannot have a linear type"))
+        }
         match exp {
             Some(t) => {
                 if v.ty != t {
@@ -3756,6 +4009,24 @@ pub fn is_reflect_ty(n: str) -> bool {
     n == "field_type" || n == "variant_field_type"
 }
 
+fn linear_attr(item: ast.Item) -> Result(bool, Diag) {
+    var found = false
+    for a in item.attrs {
+        if a.name != "linear" { continue }
+        if found { return Err(ty_err(a.span, "duplicate `#[linear]` attribute")) }
+        if a.parenthesized {
+            return Err(ty_err(a.span, "`#[linear]` must be written without arguments"))
+        }
+        match item.kind {
+            Struct(_) | Enum(_) => found = true
+            _ => return Err(ty_err(
+                a.span, "`#[linear]` is only allowed on structs and enums"
+            ))
+        }
+    }
+    Ok(found)
+}
+
 // Also used by the editor to locate the generated declaration in source.
 pub fn reversible_attr(item: ast.Item, free: bool) -> Result(Option((String, Span)), Diag) {
     var found: Option((String, Span)) = None
@@ -4096,6 +4367,9 @@ fn compile_inner(
         }
     }
     s.run()?
+    if s.types.has_linear_decls {
+        s.check_linear_declarations()?
+    }
     // Destructors of every type that has one, until no new types appear.
     var drop_impls = Map(u32, u32).new()
     match s.lang.drop {
@@ -4147,6 +4421,7 @@ fn compile_inner(
         }
     }
     s.run()?
+    s.check_linear_instances()?
     // Literal checks run last, so that the functions they need, and only
     // those, are the ones made from here on; the program leaves them out.
     let lowered = s.out.len()
