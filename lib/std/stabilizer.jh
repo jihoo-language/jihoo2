@@ -1,0 +1,812 @@
+// Aaronson–Gottesman tableaux for Clifford circuits and Pauli measurements.
+import std.quantum
+
+pub enum ZExpectation {
+    Zero
+    One
+    Random
+}
+
+impl Eq for ZExpectation {
+    fn eq(self, other: ZExpectation) -> bool { variant_of(self) == variant_of(other) }
+}
+
+// A signed tensor product of I, X, Z and Y. Bit zero is wire zero.
+pub struct Pauli {
+    x: Vec(u64)
+    z: Vec(u64)
+    negative: bool
+}
+
+impl Eq for Pauli {
+    fn eq(self, other: Pauli) -> bool {
+        self.negative == other.negative && self.x == other.x && self.z == other.z
+    }
+}
+
+impl Pauli {
+    fn identity(words: i64) -> Pauli {
+        Pauli { x: Vec(u64).filled(words, 0), z: Vec(u64).filled(words, 0), negative: false }
+    }
+
+    pub fn x_words(self) -> [u64] { self.x.as_slice() }
+    pub fn z_words(self) -> [u64] { self.z.as_slice() }
+    pub fn is_negative(self) -> bool { self.negative }
+
+    fn bit(self, n: i64, column: i64) -> bool {
+        if column < n { (self.x[column / 64] & bit(column)) != 0 }
+        else { (self.z[(column - n) / 64] & bit(column - n)) != 0 }
+    }
+
+    fn anticommutes(self, other: Pauli) -> bool {
+        var overlap: u64 = 0
+        for j in 0..self.x.len() {
+            overlap ^= (self.x[j] & other.z[j]) ^ (self.z[j] & other.x[j])
+        }
+        (popcount(overlap) & 1) != 0
+    }
+
+    // CHP rowsum(h, i): left-multiply h by the commuting row i.
+    fn rowsum(inout self, source: Pauli) {
+        var phase = ((self.negative as i64) ^ (source.negative as i64)) * 2
+        for j in 0..self.x.len() {
+            let ax = source.x[j]
+            let az = source.z[j]
+            let bx = self.x[j]
+            let bz = self.z[j]
+            // g is nonzero for distinct nonidentity Paulis. Its +1 cases
+            // are XY, YZ and ZX, with -1 for the reverse products.
+            let active = (ax | az) & (bx | bz) & ((ax ^ bx) | (az ^ bz))
+            let positive = (ax & !az & bx & bz) | (ax & az & !bx & bz) | (!ax & az & bx & !bz)
+            phase = (phase + 2 * popcount(positive) - popcount(active)) & 3
+            self.x[j] = ax ^ bx
+            self.z[j] = az ^ bz
+        }
+        assert((phase & 1) == 0, "rowsum requires commuting Pauli rows")
+        self.negative = phase == 2
+    }
+}
+
+fn bit(index: i64) -> u64 { (1 as u64) << (index & 63) }
+
+fn popcount(value: u64) -> i64 {
+    let pairs = value - ((value >> 1) & 0x5555555555555555)
+    let quads = (pairs & 0x3333333333333333) + ((pairs >> 2) & 0x3333333333333333)
+    let bytes = (quads + (quads >> 4)) & 0x0f0f0f0f0f0f0f0f
+    ((bytes *% 0x0101010101010101) >> 56) as i64
+}
+
+fn first_bit(word: u64) -> i64 {
+    popcount((word & (0 -% word)) - 1)
+}
+
+pub struct CanonicalStabilizers {
+    n: i64
+    rows: Vec(Pauli)
+}
+
+impl Eq for CanonicalStabilizers {
+    fn eq(self, other: CanonicalStabilizers) -> bool {
+        self.n == other.n && self.rows == other.rows
+    }
+}
+
+impl CanonicalStabilizers {
+    pub fn rows(self) -> [Pauli] { self.rows.as_slice() }
+}
+
+pub struct Tableau {
+    n: i64
+    // The 2n logical rows are stored transposed. Each word holds bits
+    // for 64 consecutive rows, so a gate touches only a few columns.
+    // Columns are X, Z, then the signs. Padding bits are always zero.
+    stride: i64
+    data: Vec(u64)
+    rng: u64
+    unitary: bool
+}
+
+impl Clone for Tableau {
+    fn clone(self) -> Tableau {
+        Tableau { n: self.n, stride: self.stride, data: self.data.clone(),
+            rng: self.rng, unitary: self.unitary }
+    }
+}
+
+impl Tableau {
+    pub fn new(n: i64, seed: u64) -> Tableau {
+        assert(n >= 0 && n <= 0x7fffffff, "tableau qubit count out of range")
+        let stride = (2 * n + 63) / 64
+        var data = Vec(u64).filled((2 * n + 1) * stride, 0)
+        for row in 0..2 * n { data[row * stride + row / 64] = bit(row) }
+        Tableau { n: n, stride: stride, data: move data, rng: seed, unitary: true }
+    }
+
+    pub fn qubit_count(self) -> i64 { self.n }
+
+    fn wire(self, q: i64) -> i64 {
+        assert(q >= 0 && q < self.n, "tableau qubit out of range")
+        q * self.stride
+    }
+
+    fn row(self, row: i64) -> Pauli {
+        var result = Pauli.identity((self.n + 63) / 64)
+        let lane = row / 64
+        let shift = row & 63
+        let z = self.n * self.stride
+        // All column offsets are in the allocation and row is a valid
+        // private index. Gather directly into packed X and Z row words.
+        unsafe {
+            let data = &self.data[0] as *u64
+            for word in 0..result.x.len() {
+                let base = 64 * word
+                var x_word: u64 = 0
+                var z_word: u64 = 0
+                for j in 0..min(64, self.n - base) {
+                    let col = (base + j) * self.stride + lane
+                    x_word |= ((data[col] >> shift) & 1) << j
+                    z_word |= ((data[col + z] >> shift) & 1) << j
+                }
+                result.x[word] = x_word
+                result.z[word] = z_word
+            }
+            result.negative = ((data[2 * z + lane] >> shift) & 1) != 0
+        }
+        result
+    }
+
+    fn write_row(inout self, row: i64, pauli: Pauli) {
+        let lane = row / 64
+        let mask = bit(row)
+        let shift = row & 63
+        let z = self.n * self.stride
+        // Scatter a packed row, preserving all other lanes.
+        unsafe {
+            let data = &self.data[0] as *u64
+            for word in 0..pauli.x.len() {
+                let base = 64 * word
+                let x_word = pauli.x[word]
+                let z_word = pauli.z[word]
+                for j in 0..min(64, self.n - base) {
+                    let col = (base + j) * self.stride + lane
+                    data[col] = (data[col] & !mask) | (((x_word >> j) & 1) << shift)
+                    data[col + z] = (data[col + z] & !mask) | (((z_word >> j) & 1) << shift)
+                }
+            }
+            data[2 * z + lane] = (data[2 * z + lane] & !mask) | ((pauli.negative as u64) << shift)
+        }
+    }
+
+    pub fn stabilizer(self, generator: i64) -> Pauli {
+        assert(generator >= 0 && generator < self.n, "stabilizer generator out of range")
+        self.row(self.n + generator)
+    }
+
+    fn single(inout self, q: i64, image_x: i64, image_z: i64) {
+        let x = self.wire(q)
+        let z = x + self.n * self.stride
+        let phase = 2 * self.n * self.stride
+        let xx = 0 -% ((image_x & 1) as u64)
+        let xz = 0 -% (((image_x >> 1) & 1) as u64)
+        let zx = 0 -% ((image_z & 1) as u64)
+        let zz = 0 -% (((image_z >> 1) & 1) as u64)
+        let rx = 0 -% ((image_x >> 2) as u64)
+        let rz = 0 -% ((image_z >> 2) as u64)
+        let ry = 0 -% ((image_y(image_x, image_z) >> 2) as u64)
+        // wire() validates all columns and all blocks have stride words.
+        unsafe {
+            let data = &self.data[0] as *u64
+            for j in 0..self.stride {
+                let a = data[x + j]
+                let b = data[z + j]
+                data[x + j] = (a & xx) ^ (b & zx)
+                data[z + j] = (a & xz) ^ (b & zz)
+                data[phase + j] ^= (a & !b & rx) | (!a & b & rz) | (a & b & ry)
+            }
+        }
+    }
+
+    pub fn h(inout self, q: i64) { self.single(q, 2, 1) }
+    pub fn s(inout self, q: i64) { self.single(q, 3, 2) }
+    pub fn sdg(inout self, q: i64) { self.single(q, 7, 2) }
+    pub fn x(inout self, q: i64) { self.single(q, 1, 6) }
+    pub fn y(inout self, q: i64) { self.single(q, 5, 6) }
+    pub fn z(inout self, q: i64) { self.single(q, 5, 2) }
+
+    pub fn cnot(inout self, ctrl: i64, target: i64) {
+        let a = self.wire(ctrl)
+        let b = self.wire(target)
+        assert(a != b, "CNOT needs distinct wires")
+        let z = self.n * self.stride
+        unsafe {
+            let data = &self.data[0] as *u64
+            for j in 0..self.stride {
+                let ax = data[a + j]
+                let bx = data[b + j]
+                let az = data[a + z + j]
+                let bz = data[b + z + j]
+                data[2 * z + j] ^= ax & bz & !(bx ^ az)
+                data[b + j] = bx ^ ax
+                data[a + z + j] = az ^ bz
+            }
+        }
+    }
+
+    pub fn cz(inout self, first: i64, second: i64) {
+        let a = self.wire(first)
+        let b = self.wire(second)
+        assert(a != b, "CZ needs distinct wires")
+        let z = self.n * self.stride
+        unsafe {
+            let data = &self.data[0] as *u64
+            for j in 0..self.stride {
+                let ax = data[a + j]
+                let bx = data[b + j]
+                let az = data[a + z + j]
+                let bz = data[b + z + j]
+                data[2 * z + j] ^= ax & bx & (az ^ bz)
+                data[a + z + j] = az ^ bx
+                data[b + z + j] = bz ^ ax
+            }
+        }
+    }
+
+    pub fn swap(inout self, first: i64, second: i64) {
+        let a = self.wire(first)
+        let b = self.wire(second)
+        let z = self.n * self.stride
+        for j in 0..self.stride {
+            self.data.swap(a + j, b + j)
+            self.data.swap(a + z + j, b + z + j)
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        var rows = Vec(Pauli).with_capacity(2 * self.n)
+        for i in 0..2 * self.n { rows.push(self.row(i)) }
+        // The symplectic product is symmetric and has a zero diagonal.
+        for i in 0..2 * self.n {
+            for j in i + 1..2 * self.n {
+                if rows[i].anticommutes(rows[j]) != (j - i == self.n) { return false }
+            }
+        }
+        true
+    }
+
+    fn measurement_pivot(self, x: i64) -> Option(i64) {
+        let first = self.n / 64
+        for j in first..self.stride {
+            let mask = if j == first { !(bit(self.n) - 1) } else { !(0 as u64) }
+            let candidates = self.data[x + j] & mask
+            if candidates != 0 { return Some(64 * j + first_bit(candidates)) }
+        }
+        None
+    }
+
+    fn deterministic_one(self, x: i64) -> bool {
+        let blocks = (self.n + 63) / 64
+        var first = -1
+        var scratch = Pauli.identity(0)
+        for j in 0..blocks {
+            let width = min(64, self.n - 64 * j)
+            let mask = if width == 64 { !(0 as u64) } else { bit(width) - 1 }
+            var selected = self.data[x + j] & mask
+            while selected != 0 {
+                let row = self.n + 64 * j + first_bit(selected)
+                selected &= selected - 1
+                if first < 0 { first = row }
+                else {
+                    if scratch.x.is_empty() { scratch = self.row(first) }
+                    scratch.rowsum(self.row(row))
+                }
+            }
+        }
+        // The common single-generator case already is the scratch product.
+        if !scratch.x.is_empty() { return scratch.negative }
+        assert(first >= 0, "a deterministic measurement has a stabilizer product")
+        (self.data[2 * self.n * self.stride + first / 64] & bit(first)) != 0
+    }
+
+    pub fn measure_expectation_z(self, q: i64) -> ZExpectation {
+        let x = self.wire(q)
+        if self.measurement_pivot(x).is_some() { ZExpectation.Random }
+        else if self.deterministic_one(x) { ZExpectation.One }
+        else { ZExpectation.Zero }
+    }
+
+    pub fn measure(inout self, q: i64) -> bool {
+        let x = self.wire(q)
+        let p = match self.measurement_pivot(x) {
+            Some(row) => row
+            None => return self.deterministic_one(x)
+        }
+        let one = self.coin()
+        let pivot = self.row(p)
+        let paired = p - self.n
+        for j in 0..self.stride {
+            var rows = self.data[x + j]
+            while rows != 0 {
+                let i = 64 * j + first_bit(rows)
+                rows &= rows - 1
+                // The paired row is overwritten and can anticommute with p.
+                if i != p && i != paired {
+                    var product = self.row(i)
+                    product.rowsum(pivot)
+                    self.write_row(i, product)
+                }
+            }
+        }
+        self.write_row(paired, pivot)
+        var measured = Pauli.identity((self.n + 63) / 64)
+        measured.z[q / 64] = bit(q)
+        measured.negative = one
+        self.write_row(p, measured)
+        self.unitary = false
+        one
+    }
+
+    // SplitMix64, using the same half-interval as CpuSim for a fair branch.
+    fn coin(inout self) -> bool {
+        self.rng +%= 0x9e3779b97f4a7c15
+        var z = self.rng
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+        ((z ^ (z >> 31)) >> 63) == 0
+    }
+
+    pub fn clifford_eq(self, other: Tableau) -> bool {
+        self.unitary && other.unitary && self.n == other.n && self.data == other.data
+    }
+
+    pub fn canonical_stabilizers(self) -> CanonicalStabilizers {
+        var rows = Vec(Pauli).with_capacity(self.n)
+        for i in 0..self.n { rows.push(self.stabilizer(i)) }
+        var rank = 0
+        for col in 0..2 * self.n {
+            var pivot = rank
+            while pivot < self.n && !rows[pivot].bit(self.n, col) { pivot += 1 }
+            if pivot == self.n { continue }
+            rows.swap(rank, pivot)
+            // Hold the pivot separately so the remaining rows can be borrowed mutably.
+            let source = rows.remove(rank)
+            for i in 0..rows.len() {
+                if rows[i].bit(self.n, col) { rows[i].rowsum(source) }
+            }
+            rows.insert(rank, move source)
+            rank += 1
+        }
+        CanonicalStabilizers { n: self.n, rows: move rows }
+    }
+}
+
+// A local Pauli is encoded as X|Z<<1|sign<<2. Y = iXZ, and
+// distinct unsigned axes multiply to +iY/+iZ/+iX in cyclic X,Y,Z order.
+fn image_y(x: i64, z: i64) -> i64 {
+    let a = x & 3
+    let b = z & 3
+    let positive = (a == 1 && b == 3) || (a == 3 && b == 2) || (a == 2 && b == 1)
+    x ^ z ^ ((positive as i64) << 2)
+}
+
+// Multiplication by i^turns, using only exact sign changes and swaps.
+fn rotate(a: quantum.Complex, turns: i64) -> quantum.Complex {
+    match turns & 3 {
+        0 => a
+        1 => quantum.Complex.new(-a.im, a.re)
+        2 => quantum.Complex.new(-a.re, -a.im)
+        _ => quantum.Complex.new(a.im, -a.re)
+    }
+}
+
+fn basis_phase(pauli: i64, basis: i64) -> i64 {
+    let y = ((pauli & 3) == 3) as i64
+    y + 2 * ((pauli >> 2) ^ (((pauli >> 1) & 1) & basis))
+}
+
+fn near(a: quantum.Complex, b: quantum.Complex) -> bool {
+    quantum.Complex.new(a.re - b.re, a.im - b.im).abs2() <= 1e-24
+}
+
+fn conjugates(u: [quantum.Complex; 4], input: i64, output: i64) -> bool {
+    // Test U * input = output * U, cancelling any global phase of U.
+    for row in 0..2 {
+        let out_row = row ^ (output & 1)
+        for col in 0..2 {
+            let a = rotate(u[2 * row + (col ^ (input & 1))], basis_phase(input, col))
+            let b = rotate(u[2 * out_row + col], basis_phase(output, out_row))
+            if !near(a, b) { return false }
+        }
+    }
+    true
+}
+
+fn pauli_image(u: [quantum.Complex; 4], input: i64) -> Option(i64) {
+    for candidate in 1..8 {
+        if candidate != 4 && conjugates(u, input, candidate) { return Some(candidate) }
+    }
+    None
+}
+
+fn phased_pauli(u: [quantum.Complex; 4]) -> Option((i64, i64)) {
+    for pauli in 0..4 {
+        let flip = pauli & 1
+        if !near(u[2 * (1 ^ flip)], quantum.Complex.new(0.0, 0.0)) ||
+            !near(u[2 * flip + 1], quantum.Complex.new(0.0, 0.0)) { continue }
+        for phase in 0..4 {
+            let a = quantum.Complex.new(1.0, 0.0)
+            if near(u[2 * flip], rotate(a, phase + basis_phase(pauli, 0))) &&
+                near(u[2 * (1 ^ flip) + 1], rotate(a, phase + basis_phase(pauli, 1))) {
+                return Some((pauli, phase))
+            }
+        }
+    }
+    None
+}
+
+impl Tableau {
+    fn controlled_pauli(inout self, ctrl: i64, target: i64, pauli: i64, phase: i64) {
+        match phase {
+            1 => self.s(ctrl)
+            2 => self.z(ctrl)
+            3 => self.sdg(ctrl)
+            _ => {}
+        }
+        match pauli {
+            1 => self.cnot(ctrl, target)
+            2 => self.cz(ctrl, target)
+            3 => {
+                self.sdg(target)
+                self.cnot(ctrl, target)
+                self.s(target)
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_gate(inout self, gate: quantum.Gate) -> bool {
+        let u = [gate.matrix.u00, gate.matrix.u01, gate.matrix.u10, gate.matrix.u11]
+        let target = gate.target as i64
+        let mask = gate.control_mask
+        if mask == 0 {
+            let x = pauli_image(u, 1)
+            let z = pauli_image(u, 2)
+            match (x, z) {
+                (Some(a), Some(b)) => {
+                    self.single(target, a, b)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        let (pauli, phase) = match phased_pauli(u) {
+            Some(pair) => pair
+            None => return false
+        }
+        if pauli == 0 && phase == 0 { return true }
+        let ctrl = first_bit(mask)
+        let on = (gate.control_value & bit(ctrl)) != 0
+        if popcount(mask) == 1 {
+            if !on { self.x(ctrl) }
+            self.controlled_pauli(ctrl, target, pauli, phase)
+            if !on { self.x(ctrl) }
+            return true
+        }
+        // Applying -I on a branch with two controls is a CZ on those controls.
+        if popcount(mask) == 2 && pauli == 0 && phase == 2 {
+            let other = first_bit(mask & (mask - 1))
+            let other_on = (gate.control_value & bit(other)) != 0
+            if !on { self.x(ctrl) }
+            if !other_on { self.x(other) }
+            self.cz(ctrl, other)
+            if !other_on { self.x(other) }
+            if !on { self.x(ctrl) }
+            return true
+        }
+        false
+    }
+
+    // Replay the complete recording, including clean-release checks. Keep
+    // the caller's tableau intact if any gate or release check fails.
+    pub fn apply_circuit(inout self, circuit: quantum.Circuit) -> Result((), String) {
+        if circuit.wire_count() as i64 > self.n {
+            return Err(String.from("circuit has more wires than the tableau"))
+        }
+        var next = self.clone()
+        let gates = circuit.gates()
+        let checks = circuit.zero_checks()
+        var check = 0
+        for i in 0..gates.len + 1 {
+            while check < checks.len && checks[check].after_gate == i {
+                let wire = checks[check].wire as i64
+                if next.measure_expectation_z(wire) != ZExpectation.Zero {
+                    return Err("zero release failed after " + i.to_string().as_str() +
+                        " gates on wire " + wire.to_string().as_str())
+                }
+                check += 1
+            }
+            if i < gates.len && !next.apply_gate(gates[i]) {
+                return Err("non-Clifford gate at index " + i.to_string().as_str() +
+                    " (target wire " + gates[i].target.to_string().as_str() +
+                    ", control mask " + gates[i].control_mask.to_string().as_str() + ")")
+            }
+        }
+        self = move next
+        Ok(())
+    }
+
+    // Used for n <= 2, where the whole tableau occupies at most 20 bits.
+    fn packed_key(self) -> u64 {
+        let rows = 2 * self.n
+        var key: u64 = 0
+        for col in 0..rows + 1 { key |= self.data[col] << (rows * col) }
+        key
+    }
+
+    fn unpack_key(inout self, key: u64) {
+        let rows = 2 * self.n
+        let mask = bit(rows) - 1
+        for col in 0..rows + 1 { self.data[col] = (key >> (rows * col)) & mask }
+    }
+}
+
+// Exact orders for the range where the corresponding result fits in u128.
+pub fn symplectic_order(n: i64) -> Option(u128) {
+    if n < 0 || n > 7 { return None }
+    var order = (1 as u128) << (n * n)
+    for j in 1..n + 1 { order *= ((1 as u128) << (2 * j)) - 1 }
+    Some(order)
+}
+
+pub fn clifford_order(n: i64) -> Option(u128) {
+    match symplectic_order(n) {
+        Some(order) => Some(order << (2 * n))
+        None => None
+    }
+}
+
+pub struct CliffordEnumeration {
+    pub symplectic: i64
+    pub projective: i64
+    // Present for one qubit. Index zero counts elements of order one.
+    pub order_histogram: Option([i64; 4])
+}
+
+fn map_axis(pauli: i64, x: i64, y: i64, z: i64) -> i64 {
+    let image = match pauli & 3 {
+        1 => x
+        2 => z
+        _ => y
+    }
+    image ^ (pauli & 4)
+}
+
+fn one_qubit_order(key: u64) -> i64 {
+    // At n = 1 the bits are X coordinates, Z coordinates, then signs.
+    let x = ((key & 1) | ((key >> 1) & 2) | ((key >> 2) & 4)) as i64
+    let z = (((key >> 1) & 1) | ((key >> 2) & 2) | ((key >> 3) & 4)) as i64
+    let y = image_y(x, z)
+    var a = x
+    var b = z
+    for order in 1..5 {
+        if a == 1 && b == 2 { return order }
+        a = map_axis(a, x, y, z)
+        b = map_axis(b, x, y, z)
+    }
+    panic("unexpected one-qubit Clifford order")
+}
+
+// Exact BFS on the Cayley graph for one or two qubits.
+pub fn enumerate_cliffords(n: i64) -> CliffordEnumeration {
+    assert(n == 1 || n == 2, "enumeration supports one or two qubits")
+    var work = Tableau.new(n, 0)
+    let identity = work.packed_key()
+    var queue = Vec(u64).new()
+    var visited = Set(u64).new()
+    var symplectic = Set(u64).new()
+    var histogram: [i64; 4] = [0, 0, 0, 0]
+    let symplectic_mask = bit(4 * n * n) - 1
+    queue.push(identity)
+    visited.insert(identity)
+    var head = 0
+    while head < queue.len() {
+        let key = queue[head]
+        head += 1
+        symplectic.insert(key & symplectic_mask)
+        if n == 1 { histogram[one_qubit_order(key) - 1] += 1 }
+        let generators = if n == 1 { 2 } else { 5 }
+        for g in 0..generators {
+            work.unpack_key(key)
+            match g {
+                0 => work.h(0)
+                1 => work.s(0)
+                2 => work.h(1)
+                3 => work.s(1)
+                _ => work.cnot(0, 1)
+            }
+            let next = work.packed_key()
+            if visited.insert(next) { queue.push(next) }
+        }
+    }
+    CliffordEnumeration { symplectic: symplectic.len(), projective: queue.len(),
+        order_histogram: if n == 1 { Some(histogram) } else { None } }
+}
+
+#[test]
+fn signed_pauli_rowsum() {
+    var xx = Pauli.identity(2)
+    xx.x[0] = 1
+    xx.x[1] = 1
+    var yy = Pauli.identity(2)
+    yy.x[0] = 1
+    yy.z[0] = 1
+    yy.x[1] = 1
+    yy.z[1] = 1
+    yy.rowsum(xx)
+    assert(yy.x_words() == [0 as u64, 0] && yy.z_words() == [1 as u64, 1] &&
+        yy.is_negative(), "XX times YY gives -ZZ across a word boundary")
+
+    var xz = Pauli.identity(1)
+    xz.x[0] = 1
+    xz.z[0] = 2
+    var zx = Pauli.identity(1)
+    zx.x[0] = 2
+    zx.z[0] = 1
+    zx.rowsum(xz)
+    assert(zx.x[0] == 3 && zx.z[0] == 3 && !zx.negative, "XZ times ZX gives +YY")
+}
+
+#[test]
+fn symplectic_and_canonical() {
+    let identity = Tableau.new(3, 9)
+    var t = identity.clone()
+    t.x(1)
+    t.cnot(0, 1)
+    t.cnot(1, 2)
+    t.swap(0, 2)
+    assert(t.is_valid(), "composed gates preserve symplectic pairings")
+    assert(t.measure_expectation_z(0) == ZExpectation.One &&
+        t.measure_expectation_z(1) == ZExpectation.One &&
+        t.measure_expectation_z(2) == ZExpectation.Zero, "deterministic product signs")
+    let before = t.clone()
+    assert(t.measure(0) && t.clifford_eq(before) && t.rng == before.rng,
+        "deterministic measurement leaves tableau and seed unchanged")
+    var state = identity.clone()
+    state.x(0)
+    state.x(1)
+    assert(!t.clifford_eq(state), "different Clifford actions")
+    assert(t.canonical_stabilizers() == state.canonical_stabilizers(), "same signed subgroup")
+    state.x(2)
+    assert(t.canonical_stabilizers() != state.canonical_stabilizers(), "signs distinguish states")
+    t.data[0] = 0
+    assert(!t.is_valid(), "missing canonical pairing is detected")
+}
+
+#[test]
+fn word_boundaries_and_collapse() {
+    var t = Tableau.new(65, 0)
+    t.h(63)
+    t.s(63)
+    t.cnot(63, 64)
+    t.cnot(63, 0)
+    t.x(0)
+    assert(t.is_valid(), "packed columns cross qubits 63 and 64")
+    assert(t.measure_expectation_z(64) == ZExpectation.Random, "aligned stabilizer pivot")
+    let one = t.measure(64)
+    assert(t.is_valid(), "measurement preserves symplectic pairings")
+    assert(t.measure(63) == one && t.measure(0) != one && t.measure(64) == one,
+        "collapsed wires carry exact correlations")
+    assert(!t.clifford_eq(t), "a collapse no longer describes a projective unitary")
+    var aligned = Tableau.new(64, 0)
+    aligned.h(0)
+    assert(aligned.measure_expectation_z(0) == ZExpectation.Random, "aligned row boundary")
+    aligned.measure(0)
+    assert(aligned.is_valid(), "collapse at an aligned row boundary")
+    assert(Tableau.new(0, 0).is_valid(), "empty tableau")
+}
+
+#[test]
+fn clifford_group_orders() {
+    let a = enumerate_cliffords(1)
+    assert(a.symplectic == 6 && a.projective == 24, "one-qubit Clifford group")
+    assert(a.order_histogram.unwrap() == [1, 9, 8, 6], "one-qubit element orders")
+    let b = enumerate_cliffords(2)
+    assert(b.symplectic == 720 && b.projective == 11520, "two-qubit Clifford group")
+    for n in 1..3 {
+        let counts = if n == 1 { a } else { b }
+        assert(symplectic_order(n) == Some(counts.symplectic as u128) &&
+            clifford_order(n) == Some(counts.projective as u128), "closed-form orders match BFS")
+    }
+    assert(clifford_order(0) == Some(1 as u128) && clifford_order(7).is_some() &&
+        symplectic_order(8).is_none(), "order formula bounds")
+}
+
+#[test]
+fn circuit_bridge_rejections_and_reuse() {
+    var circuit = quantum.Circuit.new()
+    var a = quantum.alloc_zero(&circuit)
+    var b = quantum.alloc_zero(&circuit)
+    var c = quantum.alloc_zero(&circuit)
+    quantum.h(&circuit, &a)
+    quantum.toffoli(&circuit, a, b, &c)
+    quantum.finish(&circuit, move a)
+    quantum.finish(&circuit, move b)
+    quantum.finish(&circuit, move c)
+    var t = Tableau.new(3, 0)
+    assert(t.apply_circuit(circuit).unwrap_err().as_str().contains("non-Clifford gate at index 1"),
+        "Toffoli rejection identifies the gate")
+    assert(t.clifford_eq(Tableau.new(3, 0)), "failed replay is atomic")
+
+    var circuit = quantum.Circuit.new()
+    var wire = quantum.alloc_zero(&circuit)
+    quantum.t(&circuit, &wire)
+    quantum.finish(&circuit, move wire)
+    assert(t.apply_circuit(circuit).is_err(), "T is non-Clifford")
+
+    var clean = quantum.Circuit.new()
+    var wire = quantum.alloc_zero(&clean)
+    quantum.h(&clean, &wire)
+    quantum.h(&clean, &wire)
+    quantum.release_zero(&clean, move wire)
+    var reused = quantum.alloc_zero(&clean)
+    quantum.x(&clean, &reused)
+    quantum.finish(&clean, move reused)
+    t.apply_circuit(clean).unwrap()
+    assert(t.measure(0), "replay respects a clean release and wire reuse")
+
+    var dirty = quantum.Circuit.new()
+    var wire = quantum.alloc_zero(&dirty)
+    quantum.h(&dirty, &wire)
+    quantum.release_zero(&dirty, move wire)
+    var reused = quantum.alloc_zero(&dirty)
+    quantum.h(&dirty, &reused)
+    quantum.finish(&dirty, move reused)
+    assert(t.apply_circuit(dirty).unwrap_err().as_str().contains("zero release failed after 1"),
+        "zero checks occur before subsequent gates")
+    assert(t.measure(0), "failed zero check preserves state")
+}
+
+#[test]
+fn bridge_resolves_phases_and_controls() {
+    let zero = quantum.Complex.new(0.0, 0.0)
+    let minus = quantum.Complex.new(-1.0, 0.0)
+    let i = quantum.Complex.new(0.0, 1.0)
+    var c = quantum.Circuit.new()
+    var a = quantum.alloc_zero(&c)
+    var b = quantum.alloc_zero(&c)
+    var target = quantum.alloc_zero(&c)
+    quantum.controlled(&c, [], quantum.Matrix { u00: i, u01: zero, u10: zero, u11: i }, &target)
+    quantum.controlled(&c, [quantum.control(a, false)],
+        quantum.Matrix { u00: zero, u01: i, u10: i, u11: zero }, &target)
+    quantum.controlled(&c, [quantum.control(a, true), quantum.control(b, true)],
+        quantum.Matrix { u00: minus, u01: zero, u10: zero, u11: minus }, &target)
+    quantum.cp(&c, b, 3.141592653589793, &target)
+    quantum.controlled(&c, [quantum.control(a, true)],
+        quantum.Matrix { u00: zero, u01: quantum.Complex.new(0.0, -1.0), u10: i, u11: zero },
+        &target)
+    quantum.finish(&c, move a)
+    quantum.finish(&c, move b)
+    quantum.finish(&c, move target)
+    var got = Tableau.new(3, 0)
+    got.apply_circuit(c).unwrap()
+    var expected = Tableau.new(3, 0)
+    expected.x(0)
+    expected.s(0)
+    expected.cnot(0, 2)
+    expected.x(0)
+    expected.cz(0, 1)
+    expected.cz(1, 2)
+    expected.sdg(2)
+    expected.cnot(0, 2)
+    expected.s(2)
+    assert(got.clifford_eq(expected), "controls retain relative phases")
+
+    var ch = quantum.Circuit.new()
+    let a = quantum.alloc_zero(&ch)
+    var b = quantum.alloc_zero(&ch)
+    let h = quantum.Complex.new(0.7071067811865475244, 0.0)
+    quantum.controlled(&ch, [quantum.control(a, true)],
+        quantum.Matrix { u00: h, u01: h, u10: h, u11: quantum.Complex.new(-h.re, 0.0) }, &b)
+    quantum.finish(&ch, move a)
+    quantum.finish(&ch, move b)
+    assert(got.apply_circuit(ch).is_err(), "controlled H is non-Clifford")
+}

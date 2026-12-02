@@ -1649,6 +1649,7 @@ fn runs_on_uefi(path: str) -> bool {
         "quantum_dirty_release",
         "quantum_wrong_circuit",
         "scoped_threads",
+        "stabilizer",
         "sync",
         "sync_stress",
         "threads"

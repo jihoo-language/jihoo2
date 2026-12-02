@@ -143,6 +143,11 @@ Run `scripts/gpu_check.sh` on a discrete or integrated GPU to compare
 both simulators and benchmark up to 24 qubits.
 [Quantum circuits and Vulkan execution](docs/language/quantum.md)
 
+`std.stabilizer` simulates Clifford circuits on thousands of qubits with
+bit-packed tableaux. It checks projective Clifford equivalence exactly,
+canonicalizes stabilizer states, and enumerates the one- and two-qubit
+Clifford groups. [Clifford circuits and stabilizers](docs/language/stabilizer.md)
+
 `std.pebble` plans clean XOR computations with Bennett reversible chain
 pebbling and reverse adjoint sweeps with Revolve binomial checkpointing.
 Plans can be built at run time or materialized as static action slices at

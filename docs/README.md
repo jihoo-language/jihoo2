@@ -32,6 +32,7 @@ same on GitHub.
 - [Contracts](language/contracts.md)
 - [Reversible functions](language/reversible.md)
 - [Quantum circuits](language/quantum.md)
+- [Clifford circuits and stabilizers](language/stabilizer.md)
 - [Pebbling and checkpointing](language/pebbling.md)
 - [Reflection and derive](language/reflection.md)
 - [Closures](language/closures.md)

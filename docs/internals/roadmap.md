@@ -133,10 +133,15 @@ step 8 as a bridge rather than a duplicate.
      GHZ, QFT/inverse QFT, Deutsch–Jozsa, Bernstein–Vazirani and five-wire
      CCCX, with 24-qubit (128 MiB) compute in ~9 ms.
      [Example](../../examples/quantum_gpu.jh) · [Hardware check](../../scripts/gpu_check.sh) · [Documentation](../language/quantum.md#hardware-vulkan-execution)
-4. **Clifford circuits and stabilizers.** Bit-packed symplectic tableaux over
-   𝔽₂ for Gottesman–Knill simulation at thousands of qubits, with Clifford
-   equivalence checked by exact tableau comparison and finite Clifford
-   structure enumeration.
+4. **Clifford circuits and stabilizers (Done).** `std.stabilizer` simulates
+   Clifford circuits with bit-packed symplectic tableaux and seeded Pauli
+   measurement. Signed tableau comparison checks exact projective Clifford
+   equivalence, and signed row reduction gives a canonical stabilizer state.
+   Breadth-first enumeration yields 24 and 11,520 projective Cliffords for
+   one and two qubits. The example checks a 1,024-qubit cluster and measures
+   a 2,048-qubit GHZ state. Differential tests cover Bell, GHZ, a 2D cluster,
+   teleportation, and a five-qubit code syndrome against `CpuSim`.
+   [Example](../../examples/stabilizer.jh) · [Stabilizer documentation](../language/stabilizer.md)
 5. **T-count optimization.** Phase-polynomial compilation turning T-count
    minimization into decoding punctured Reed–Muller codes, measured against
    published T-counts for adders and multipliers.
