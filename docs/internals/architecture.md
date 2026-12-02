@@ -4,7 +4,7 @@
 source.jh ─► lex ─► parse ─► load ─► sema ─► MIR ─► elab ─► check ─► llvm ─► LLVM C API ─► .o ─► linker ─► program
 ```
 
-The compiler writes LLVM IR as text in memory. `backend` loads LLVM 21's
+The compiler writes LLVM IR as text in memory. `backend` loads LLVM 23's
 shared library, verifies and optimizes the module with the new pass manager,
 then emits an object through the target machine C API. A large executable's
 module, once optimized whole, is emitted in up to eight units on separate
@@ -27,7 +27,7 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `elab.jh` | initialization: use after move, drop elaboration and drop flags |
 | `check.jh` | the borrow kernel: exclusivity and the lifetimes of views |
 | `llvm.jh` | MIR to LLVM IR text |
-| `backend.jh` | LLVM 21 C API: verification, optimization and object emission |
+| `backend.jh` | LLVM 23 C API: verification, optimization and object emission |
 | `format.jh` | `jihoo fmt`: layout from tokens and parser list boundaries |
 | `lsp.jh`, `json.jh` | `jihoo lsp`: the language server and the JSON it reads and writes |
 | `main.jh` | the `jihoo` command |

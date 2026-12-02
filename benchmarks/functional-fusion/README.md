@@ -65,7 +65,7 @@ The ordinary program suite also covers streaming line parsing through
 
 Use `--compiler PATH` for another compiler. The script writes artifacts under
 `out/functional-fusion/results`, including raw and optimized LLVM IR,
-disassembly, and `report.json`. It uses jihoo's `emit-llvm`, LLVM 21 `opt`
+disassembly, and `report.json`. It uses jihoo's `emit-llvm`, LLVM 23 `opt`
 with `default<O2>`, and clang for object emission/linking. It does not load
 LLVM into the compiler process. The C reference also passes through the O2
 IR pipeline. The C harness is always built at O2, without LTO.

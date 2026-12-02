@@ -735,7 +735,7 @@ the instrumentation sees it, as it may for C; `-O0` keeps every access.
 
 | variable | |
 |----------|---|
-| `JIHOO_LLVM` | path to LLVM 21's shared library; otherwise search `libLLVM-21.so`, `libLLVM.so.21.1`, `libLLVM.so` |
+| `JIHOO_LLVM` | path to LLVM 23's shared library; otherwise search `libLLVM-23.so`, `libLLVM.so.23.1`, `libLLVM.so` |
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | freestanding and UEFI linker (default `ld.lld`; UEFI images use its COFF linker, `-flavor link`) |
 | `JIHOO_BACKEND` | `llvm` (default), or `clang` for comparison with the previous backend |
@@ -743,7 +743,7 @@ the instrumentation sees it, as it may for C; `-O0` keeps every access.
 | `JIHOO_PATH` | more directories to find modules in, separated by `:` |
 
 The compiler builds LLVM IR in memory, parses and verifies it through LLVM
-21's C API, runs `default<O0>` through `default<O3>`, and emits an object
+23's C API, runs `default<O0>` through `default<O3>`, and emits an object
 with a target machine. Loop and SLP vectorization are enabled at `-O2`
 and `-O3`. It uses portable `x86-64`/`generic` CPUs and PIC code.
 

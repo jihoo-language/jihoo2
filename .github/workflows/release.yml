@@ -1,5 +1,5 @@
 # Package and smoke-test both native Linux archives before publishing either.
-# Archives require glibc and LLVM 21 (libLLVM-21.so, clang, ld.lld).
+# Archives require glibc and LLVM 23 (libLLVM-23.so, clang, ld.lld).
 # Existing release assets are never replaced: flake.nix pins the seed's hash.
 name: Release
 
@@ -132,8 +132,8 @@ jobs:
           # Variables in the quoted scripts expand in their child shells.
           # shellcheck disable=SC2016
           nix shell --inputs-from "$GITHUB_WORKSPACE" \
-            nixpkgs#llvmPackages_21.clang nixpkgs#llvmPackages_21.lld \
-            nixpkgs#llvmPackages_21.llvm.dev -c bash -euo pipefail -c '
+            nixpkgs#llvmPackages_23.clang nixpkgs#llvmPackages_23.lld \
+            nixpkgs#llvmPackages_23.llvm.dev -c bash -euo pipefail -c '
               compiler=$1
               expected=$2
               loader=$3
@@ -142,7 +142,7 @@ jobs:
                 JIHOO_PATH="$(dirname "$compiler")/../share/jihoo/lib" \
                 JIHOO_CC="$(command -v clang)" \
                 JIHOO_LD="$(command -v ld.lld)" \
-                JIHOO_LLVM="$(llvm-config --libdir)/libLLVM-21.so" \
+                JIHOO_LLVM="$(llvm-config --libdir)/libLLVM-23.so" \
                 bash -euo pipefail -c '\''
                   compiler=$1
                   loader=$3

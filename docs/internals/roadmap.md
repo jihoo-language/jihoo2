@@ -642,7 +642,7 @@ Done ([design](redesign.md)):
     Native C FFI includes shared libraries (`std.ffi`), structs by value,
     nested structs and arrays, 128-bit integers, aggregate callbacks and
     variadic function pointers with C default argument promotions and
-    checked C signatures on both targets. LLVM 21's C
+    checked C signatures on both targets. LLVM 23's C
     API handles optimization and object emission in process; clang remains
     an optional comparison backend.
 11. Speed: on the benchmarks (recursion, a sieve, matrix multiplication,

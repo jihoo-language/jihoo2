@@ -71,12 +71,12 @@ nix profile install github:jihoo-language/jihoo2         # install `jihoo`
 
 Without Nix, each [release](https://github.com/jihoo-language/jihoo2/releases)
 has the compiler for x86_64 and aarch64 Linux with its standard library; it
-needs glibc and LLVM 21 (libLLVM, clang, lld).
+needs glibc and LLVM 23 (libLLVM, clang, lld).
 
 ## Build from source
 
 jihoo is written in jihoo. Everything comes from `flake.nix` (libLLVM,
-clang and lld from LLVM 21, and the seed: the compiler of the latest
+clang and lld from LLVM 23, and the seed: the compiler of the latest
 selected release, bundled in `bootstrap/` with pinned hashes). Building does
 not download the seed from GitHub Releases; Nix may still download its other
 dependencies. `nix build` bootstraps the compiler: the seed builds
@@ -248,7 +248,7 @@ stored.
 are inferred, and compile-time closures can be named, captured and forwarded.
 Supported pipelines also run in the compile-time interpreter.
 
-LLVM 21's C API optimizes and emits objects directly, with loop and SLP
+LLVM 23's C API optimizes and emits objects directly, with loop and SLP
 vectorization at `-O2`/`-O3`. Native linking uses a C driver; freestanding
 linking uses lld, and UEFI linking lld's COFF linker. `JIHOO_BACKEND=clang` selects the previous backend for
 comparison. [Backend benchmarks](docs/internals/testing.md#backend-performance)

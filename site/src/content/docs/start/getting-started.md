@@ -40,7 +40,7 @@ jihoo compiles for x86_64 and aarch64 Linux.
 
 Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
 compiler for x86_64 and aarch64 Linux with its standard library. It needs
-glibc and LLVM 21: libLLVM, clang to link native programs and lld for
+glibc and LLVM 23: libLLVM, clang to link native programs and lld for
 freestanding ones. If they are not found under their usual names, set
 `JIHOO_LLVM` to the shared library, `JIHOO_CC` and `JIHOO_LD`.
 

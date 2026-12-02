@@ -57,8 +57,8 @@
       };
 
       # LLVM's C API optimizes IR and emits objects in process. Keep the
-      # shared library at major version 21, as checked by both backends.
-      llvmFor = pkgs: pkgs.llvmPackages_21;
+      # shared library at major version 23, as checked by the backend.
+      llvmFor = pkgs: pkgs.llvmPackages_23;
 
       # Ship the standard library, libLLVM, and native/freestanding linkers.
       wrapCompiler = llvm: ''
@@ -67,16 +67,24 @@
         wrapProgram $out/bin/jihoo \
           --suffix JIHOO_PATH : $out/share/jihoo/lib \
           --set-default JIHOO_CC ${llvm.clang}/bin/clang \
-          --set-default JIHOO_LLVM ${llvm.llvm.lib}/lib/libLLVM-21.so \
+          --set-default JIHOO_LLVM ${llvm.llvm.lib}/lib/libLLVM-23.so \
           --set-default JIHOO_LD ${llvm.lld}/bin/ld.lld \
           --prefix PATH : ${llvm.lld}/bin
       '';
 
       mkPackages = pkgs:
-        let llvm = llvmFor pkgs; in
+        let
+          llvm = llvmFor pkgs;
+          seedLlvm = pkgs.llvmPackages_21;
+        in
         rec {
           # Stage 0: the released compiler, its loader and libgcc_s
-          # patched in for Nix.
+          # patched in for Nix. Seed 0.2.1 accepts only LLVM 21, which it
+          # loads by name (libLLVM-21.so); the compiler it builds loads
+          # libLLVM-23.so. JIHOO_LLVM (LLVM 23 in the dev shell) is unset
+          # for the seed and both libraries are on its LD_LIBRARY_PATH, so
+          # the seed and the compilers that programs it runs start (such as
+          # tests/runner.jh) each find their own.
           jihoo-seed = pkgs.stdenv.mkDerivation {
             pname = "jihoo-seed";
             inherit (seed) version;
@@ -92,8 +100,9 @@
               mkdir -p $out
               cp -r bin share $out/
               wrapProgram $out/bin/jihoo \
+                --unset JIHOO_LLVM \
+                --prefix LD_LIBRARY_PATH : ${seedLlvm.llvm.lib}/lib:${llvm.llvm.lib}/lib \
                 --set-default JIHOO_CC ${llvm.clang}/bin/clang \
-                --set-default JIHOO_LLVM ${llvm.llvm.lib}/lib/libLLVM-21.so \
                 --set-default JIHOO_LD ${llvm.lld}/bin/ld.lld
             '';
             meta = meta // {
@@ -113,7 +122,7 @@
             buildPhase = ''
               runHook preBuild
               export JIHOO_PATH=$PWD/lib JIHOO_CC=${llvm.clang}/bin/clang
-              export JIHOO_LLVM=${llvm.llvm.lib}/lib/libLLVM-21.so
+              export JIHOO_LLVM=${llvm.llvm.lib}/lib/libLLVM-23.so
               export JIHOO_LD=${llvm.lld}/bin/ld.lld
               jihoo build -O2 compiler/main.jh -o stage1
               ./stage1 build -O2 compiler/main.jh -o stage2
@@ -222,7 +231,7 @@
               pkgs.time # peak compiler memory in scripts/benchmark_compile.py
               pkgs.gdb # the backend suite's pretty printer test
             ];
-            JIHOO_LLVM = "${llvm.llvm.lib}/lib/libLLVM-21.so";
+            JIHOO_LLVM = "${llvm.llvm.lib}/lib/libLLVM-23.so";
             JIHOO_LD = "${llvm.lld}/bin/ld.lld";
             # The checkout's standard library, not the seed's.
             shellHook = ''

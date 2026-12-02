@@ -25,7 +25,7 @@ test (`tests/run/from_rust.jh`).
 
 ## Environment and build
 
-Everything comes from `flake.nix` (clang, lld from LLVM 21, and the seed: the
+Everything comes from `flake.nix` (clang, lld from LLVM 23, and the seed: the
 compiler of the latest GitHub release). There is no Rust. Work inside
 `nix develop` (or `direnv allow`), where `jihoo` is the seed and
 `JIHOO_PATH` is the checkout's `lib/`; for tools not in the dev shell use
@@ -50,7 +50,7 @@ nix build                                        # seed → stage 1 → stage 2 
 nix build .#jihoo-seed                           # the seed alone
 ```
 
-The compiler writes LLVM IR text in memory and uses LLVM 21's C API
+The compiler writes LLVM IR text in memory and uses LLVM 23's C API
 (`JIHOO_LLVM`) to optimize and emit objects. `JIHOO_CC` is the native linker
 driver; `JIHOO_LD` is the freestanding linker. `JIHOO_BACKEND=clang` keeps
 the previous pipeline for comparison. `import` searches the importing file's directory, `-I` dirs,

@@ -17,7 +17,7 @@ except those the verifier proves away), with `-O2 --release` (`+ - *`
 wrap) and each C program with `clang -O2` and `gcc -O2`, checks that all
 of them print the same thing, and prints the best wall-clock time of each. Bounds checks stay on in both
 jihoo builds unless they are proved. The C programs are built with clang,
-which shares jihoo's backend (LLVM 21), and with GCC. `JIHOO`, `CLANG`,
+which shares jihoo's backend (LLVM 23), and with GCC. `JIHOO`, `CLANG`,
 `GCC` and `RUNS` choose the compilers and the number of runs. In the dev
 shell `CC` is GCC, so a comparison with "C" must say which compiler.
 

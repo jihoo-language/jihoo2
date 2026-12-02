@@ -1,5 +1,4 @@
-// LLVM 21's C API. Keep the prototypes and options in step with the
-// bootstrap's crates/jihoo/src/backend.rs. No C or C++ shim is needed.
+// LLVM 23's C API. No C or C++ shim is needed.
 import std.env
 import std.ffi
 import std.fs
@@ -8,11 +7,10 @@ import target
 import timing
 
 struct Api {
-    LLVMGetVersion: fnptr(*u32, *u32, *u32)
     LLVMContextCreate: fnptr() -> *u8
     LLVMContextDispose: fnptr(*u8)
     LLVMCreateMemoryBufferWithMemoryRangeCopy: fnptr(*u8, u64, *u8) -> *u8
-    LLVMParseIRInContext: fnptr(*u8, *u8, **u8, **u8) -> i32
+    LLVMParseIRInContext2: fnptr(*u8, *u8, **u8, **u8) -> i32
     LLVMDisposeModule: fnptr(*u8)
     LLVMDisposeMessage: fnptr(*u8)
     LLVMVerifyModule: fnptr(*u8, i32, **u8) -> i32
@@ -57,13 +55,12 @@ struct Api {
 
 unsafe fn load_api(lib: ffi.Library) -> Result(Api, String) {
     Ok(Api {
-        LLVMGetVersion: lib.symbol("LLVMGetVersion")? as fnptr(*u32, *u32, *u32)
         LLVMContextCreate: lib.symbol("LLVMContextCreate")? as fnptr() -> *u8
         LLVMContextDispose: lib.symbol("LLVMContextDispose")? as fnptr(*u8)
         LLVMCreateMemoryBufferWithMemoryRangeCopy:
             lib.symbol("LLVMCreateMemoryBufferWithMemoryRangeCopy")? as fnptr(*u8, u64, *u8) -> *u8
-        LLVMParseIRInContext:
-            lib.symbol("LLVMParseIRInContext")? as fnptr(*u8, *u8, **u8, **u8) -> i32
+        LLVMParseIRInContext2:
+            lib.symbol("LLVMParseIRInContext2")? as fnptr(*u8, *u8, **u8, **u8) -> i32
         LLVMDisposeModule: lib.symbol("LLVMDisposeModule")? as fnptr(*u8)
         LLVMDisposeMessage: lib.symbol("LLVMDisposeMessage")? as fnptr(*u8)
         LLVMVerifyModule: lib.symbol("LLVMVerifyModule")? as fnptr(*u8, i32, **u8) -> i32
@@ -127,13 +124,13 @@ unsafe fn open_llvm() -> Result(ffi.Library, String) {
         None => {}
     }
     var last = String.new()
-    for name in ["libLLVM-21.so", "libLLVM.so.21.1", "libLLVM.so"] {
+    for name in ["libLLVM-23.so", "libLLVM.so.23.1", "libLLVM.so"] {
         match ffi.Library.open(name) {
             Ok(lib) => return Ok(lib)
             Err(e) => last = e
         }
     }
-    Err("cannot load LLVM 21: " + last.as_str() + " (set JIHOO_LLVM to its shared library)")
+    Err("cannot load LLVM 23: " + last.as_str() + " (set JIHOO_LLVM to its shared library)")
 }
 
 // Reverse destruction order: module and machine before context, all before
@@ -225,12 +222,13 @@ unsafe fn emit_objects(
     inout timer: timing.Timer
 ) -> Result(Vec(String), String) {
     let lib = open_llvm()?
-    let api = load_api(lib)?
+    let get_version = lib.symbol("LLVMGetVersion")? as fnptr(*u32, *u32, *u32)
     var major: u32 = 0
-    api.LLVMGetVersion(&major, null, null)
-    if major != 21 {
-        return Err("expected LLVM 21, found LLVM " + major.to_string())
+    get_version(&major, null, null)
+    if major != 23 {
+        return Err("expected LLVM 23, found LLVM " + major.to_string())
     }
+    let api = load_api(lib)?
     let arch = match tgt {
         X86_64 => "X86"
         Aarch64 => "AArch64"
@@ -242,8 +240,9 @@ unsafe fn emit_objects(
     var r = Resources { api: api, ctx: api.LLVMContextCreate(), module: null, machine: null }
     var msg: *u8 = null
     let buffer = api.LLVMCreateMemoryBufferWithMemoryRangeCopy(ir.ptr, ir.len as u64, "jihoo")
-    // LLVMParseIRInContext consumes the buffer, including on failure.
-    if api.LLVMParseIRInContext(r.ctx, buffer, &r.module, &msg) != 0 {
+    let parsed = api.LLVMParseIRInContext2(r.ctx, buffer, &r.module, &msg)
+    api.LLVMDisposeMemoryBuffer(buffer)
+    if parsed != 0 {
         return Err("LLVM IR: " + message(api, msg).as_str())
     }
     if api.LLVMVerifyModule(r.module, 2, &msg) != 0 {

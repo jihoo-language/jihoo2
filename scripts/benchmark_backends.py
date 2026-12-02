@@ -41,7 +41,7 @@ def main():
     env = {**os.environ, "JIHOO_PATH": str(ROOT / "lib")}
     env.setdefault("JIHOO_CC", "clang")  # use the same linker for both paths
     envs = {b: {**env, "JIHOO_BACKEND": b} for b in ("clang", "llvm")}
-    report = {"compiler": compiler, "host": platform.platform(), "llvm_major": 21,
+    report = {"compiler": compiler, "host": platform.platform(), "llvm_major": 23,
               "cc": run([env["JIHOO_CC"], "--version"], env)[1].decode().splitlines()[0],
               "repeats": args.repeats, "results": {}}
     failed = False
