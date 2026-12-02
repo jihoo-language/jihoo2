@@ -11,6 +11,7 @@ import std.mem
 import check
 import interp
 import ast
+import body
 import diag
 import divisor
 import history
@@ -141,6 +142,7 @@ fn sym_parts(s: Sym) -> (i64, u32) {
 pub struct SymEntry {
     pub sym: Sym
     pub public: bool
+    pub span: Span
 }
 
 pub struct ModScope {
@@ -192,6 +194,8 @@ pub struct FnDeclInfo {
     // `#[literal_check(param, check)]`: a literal argument for `param` is
     // checked by calling `check` while compiling.
     pub literal_check: Option((String, String))
+    // The other declaration and whether this declaration is generated.
+    pub reversible: Option((u32, bool))
 }
 
 pub struct ImplInfo {
@@ -400,6 +404,9 @@ pub struct Sema {
     pub mods: Vec(ModScope)
     pub adts: Vec(AdtDecl)
     pub fns: Vec(FnDeclInfo)
+    inverse_decls: Vec(Box(ast.FnDecl))
+    pub reversible_bodies: Map(u32, Box(body.RevBlock))
+    pub reversible_stack: Vec(u32)
     pub impls: Vec(ImplInfo)
     pub traits: Vec(TraitInfo)
     pub consts: Vec(ConstInfo)
@@ -499,6 +506,9 @@ impl Sema {
             mods: Vec(ModScope).new()
             adts: Vec(AdtDecl).new()
             fns: Vec(FnDeclInfo).new()
+            inverse_decls: Vec(Box(ast.FnDecl)).new()
+            reversible_bodies: Map(u32, Box(body.RevBlock)).new()
+            reversible_stack: Vec(u32).new()
             impls: Vec(ImplInfo).new()
             traits: Vec(TraitInfo).new()
             consts: Vec(ConstInfo).new()
@@ -600,12 +610,20 @@ impl Sema {
                 }
                 scope.names.insert(
                     im.alias.clone(),
-                    SymEntry { sym: Sym.Module(im.module), public: false }
+                    SymEntry { sym: Sym.Module(im.module), public: false, span: im.span }
                 )
             }
             self.mods.push(scope)
             for item in m.ast.items {
                 self.collect_item(mi, item)?
+            }
+        }
+        // All written names are reserved before any inverse is added, so a
+        // collision always points at the attribute argument.
+        for mi, m in a.modules {
+            for item in m.ast.items {
+                let Some((name, span)) = reversible_attr(item, true)? else { continue }
+                self.reserve_inverse(mi as u32, item, name.as_str(), span)?
             }
         }
         // The prelude's `pub import`s put those modules' names in every scope.
@@ -870,9 +888,47 @@ impl Sema {
         }
         self.mods[module as i64].names.insert(
             name.to_string(),
-            SymEntry { sym: sym, public: public }
+            SymEntry { sym: sym, public: public, span: span }
         )
         Ok(())
+    }
+
+    fn reserve_inverse(
+        inout self,
+        module: u32,
+        item: ast.Item,
+        name: str,
+        span: Span
+    ) -> Result((), Diag) {
+        match self.mods[module as i64].names.get(name.to_string()) {
+            Some(e) => return Err(
+                ty_err(span, ("inverse name `" + name + "` is already defined").as_str())
+                    .note(Some(e.span), "conflicting declaration is here")
+            )
+            None => {}
+        }
+        let ast.ItemKind.Fn(f) = item.kind else { panic("expected a reversible function") }
+        let Sym.Fn(forward) = self.lookup(module, f.name.as_str()).unwrap() else {
+            panic("expected a reversible function")
+        }
+        var d = f.clone()
+        d.name = name.to_string()
+        d.name_span = span
+        let inverse = self.fns.len() as u32
+        let boxed = Box.new(d)
+        let ptr = &boxed.deref()
+        self.inverse_decls.push(boxed)
+        self.fns.push(FnDeclInfo {
+            module: module,
+            decl: ptr,
+            span: span,
+            public: item.public,
+            owner: Owner.Free,
+            literal_check: None,
+            reversible: Some((forward, true))
+        })
+        self.fns[forward as i64].reversible = Some((inverse, false))
+        self.define(module, name, Sym.Fn(inverse), item.public, span)
     }
 
     fn collect_item(inout self, module: u32, item: ref ast.Item) -> Result((), Diag) {
@@ -892,7 +948,8 @@ impl Sema {
                     span: item.span,
                     public: item.public,
                     owner: Owner.Free,
-                    literal_check: literal_check_attr(item)?
+                    literal_check: literal_check_attr(item)?,
+                    reversible: None
                 })
                 self.define(module, f.name.as_str(), Sym.Fn(id), item.public, f.name_span)?
             }
@@ -966,6 +1023,7 @@ impl Sema {
                 let id = self.traits.len() as u32
                 var fns = Map(String, u32).new()
                 for sub in t.items {
+                    reversible_attr(sub, false)?
                     match sub.kind {
                         Fn(f) => {
                             let fid = self.fns.len() as u32
@@ -975,7 +1033,8 @@ impl Sema {
                                 span: sub.span,
                                 public: true,
                                 owner: Owner.Trait(id),
-                                literal_check: literal_check_attr(sub)?
+                                literal_check: literal_check_attr(sub)?,
+                                reversible: None
                             })
                             test_attr(sub, false)?
                             panic_handler_attr(sub, false)?
@@ -1003,6 +1062,7 @@ impl Sema {
                 var fns = Map(String, u32).new()
                 var assoc = Map(String, *ast.Ty).new()
                 for sub in im.items {
+                    reversible_attr(sub, false)?
                     match sub.kind {
                         Fn(f) => {
                             let fid = self.fns.len() as u32
@@ -1012,7 +1072,8 @@ impl Sema {
                                 span: sub.span,
                                 public: sub.public || im.trait_.is_some(),
                                 owner: Owner.Impl(id),
-                                literal_check: literal_check_attr(sub)?
+                                literal_check: literal_check_attr(sub)?,
+                                reversible: None
                             })
                             test_attr(sub, false)?
                             panic_handler_attr(sub, false)?
@@ -1067,7 +1128,7 @@ impl Sema {
                         }
                         _ => {}
                     }
-                    return Some(SymEntry { sym: e.sym, public: e.public })
+                    return Some(SymEntry { sym: e.sym, public: e.public, span: e.span })
                 }
             }
             None => {}
@@ -2618,6 +2679,7 @@ impl Sema {
         self.fn_self_ty(fid, &env)?
         let decl = at(self.fns[fid as i64].decl)
         let module = self.fns[fid as i64].module
+        let reversible = self.fns[fid as i64].reversible.is_some()
         // std.rt's i128 arithmetic helpers implement LLVM's libcall ABI,
         // which is the internal one on Linux and the C one on Win64.
         let uefi = match self.profile { Uefi => true, _ => false }
@@ -2661,6 +2723,9 @@ impl Sema {
                 }
             }
             let plain_mode = match p.mode { Let => true, _ => false }
+            if reversible && !self.types.is_int(t) {
+                return Err(ty_err(p.span, "a reversible function's parameters must be integers"))
+            }
             if c_signature && (!plain_mode || !self.c_type(t)) {
                 return Err(ty_err(
                     p.span,
@@ -2702,6 +2767,9 @@ impl Sema {
             }
         }
         let value_ret = match decl.ret_mode { Value => true, _ => false }
+        if reversible && (!value_ret || ret_t != types.UNIT || opaque.is_some()) {
+            return Err(ty_err(decl.name_span, "a reversible function must return unit"))
+        }
         if c_signature && (!value_ret ||
             !(ret_t == types.UNIT || ret_t == types.NEVER || self.c_type(ret_t))) {
                 return Err(ty_err(
@@ -3344,7 +3412,7 @@ impl Sema {
         }
     }
 
-    fn fold_bin(
+    pub fn fold_bin(
         inout self,
         op: Op,
         a: Const,
@@ -3643,6 +3711,57 @@ fn is_zeroed_call(e: ast.Expr) -> bool {
 // Builtins that name a type: `field_type(T, i)`, `variant_field_type(T, v, j)`.
 pub fn is_reflect_ty(n: str) -> bool {
     n == "field_type" || n == "variant_field_type"
+}
+
+// Also used by the editor to locate the generated declaration in source.
+pub fn reversible_attr(item: ast.Item, free: bool) -> Result(Option((String, Span)), Diag) {
+    var found: Option((String, Span)) = None
+    for a in item.attrs {
+        if a.name != "reversible" { continue }
+        if found.is_some() {
+            return Err(ty_err(a.span, "duplicate `#[reversible]` attribute"))
+        }
+        if a.args.len() != 1 {
+            return Err(ty_err(a.span, "`#[reversible]` needs exactly one inverse name"))
+        }
+        if !free {
+            return Err(ty_err(a.span, "`#[reversible]` is only allowed on free functions"))
+        }
+        let ast.ItemKind.Fn(f) = item.kind else {
+            return Err(ty_err(a.span, "`#[reversible]` is only allowed on free functions"))
+        }
+        match f.kind {
+            Extern => return Err(ty_err(a.span, "an `extern` function cannot be reversible"))
+            Export => return Err(ty_err(a.span, "an `export` function cannot be reversible"))
+            Normal => {}
+        }
+        if f.is_unsafe {
+            return Err(ty_err(a.span, "an `unsafe fn` cannot be reversible"))
+        }
+        if f.body.is_none() {
+            return Err(ty_err(a.span, "a reversible function needs a body"))
+        }
+        if f.requires.len() > 0 || f.ensures.len() > 0 || f.decreases.len() > 0 {
+            return Err(ty_err(a.span, "a reversible function cannot have contracts"))
+        }
+        var mutable = false
+        for p in f.params {
+            match p.mode {
+                Comptime => return Err(ty_err(p.span, "a generic function cannot be reversible"))
+                Sink => return Err(ty_err(
+                    p.span,
+                    "a reversible function cannot have a `sink` parameter"
+                ))
+                Inout => mutable = true
+                Let => {}
+            }
+        }
+        if !mutable {
+            return Err(ty_err(a.span, "a reversible function needs an `inout` parameter"))
+        }
+        found = Some((a.args[0].clone(), a.arg_spans[0]))
+    }
+    Ok(found)
 }
 
 fn literal_check_attr(item: ast.Item) -> Result(Option((String, String)), Diag) {

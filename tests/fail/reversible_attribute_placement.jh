@@ -1,0 +1,6 @@
+// error: only allowed on free functions
+
+#[reversible(back)]
+const VALUE = 1
+
+fn main() {}

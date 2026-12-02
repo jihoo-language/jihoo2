@@ -25,6 +25,7 @@
 //   independently parses JSON diagnostics and compares them with text errors,
 //   drives the language server as an editor would, and compares float
 //   digits with Python's.
+// - lsp: run the language server tests from check on their own.
 // - format: source comments, syntax and emitted IR survive formatting;
 //   formatting is idempotent and fmt --check detects unformatted source.
 // - verify: the compiler's own #[test] functions (the verifier's checker
@@ -504,10 +505,7 @@ impl Tests {
         if !floats.status.success() {
             return Err("float formatting validation failed:\n" + floats.stdout.as_str() + floats.stderr.as_str())
         }
-        let server = exec("python3", ["tests/lsp.py", "--compiler", self.compiler.as_str()])
-        if !server.status.success() {
-            return Err("language server validation failed:\n" + server.stdout.as_str() + server.stderr.as_str())
-        }
+        self.language_server()?
         let report = exec(
             "python3",
             ["tests/comptime_report.py", "--compiler", self.compiler.as_str()]
@@ -524,6 +522,16 @@ impl Tests {
         let model = exec("python3", ["tests/obligations.py", "--compiler", self.compiler.as_str()])
         if !model.status.success() {
             return Err("emit-obligations validation failed:\n" + model.stdout.as_str() + model.stderr.as_str())
+        }
+        Ok(())
+    }
+
+    fn language_server(self) -> Result((), String) {
+        let server = exec("python3", ["tests/lsp.py", "--compiler", self.compiler.as_str()])
+        if !server.status.success() {
+            return Err(
+                "language server validation failed:\n" + server.stdout.as_str() + server.stderr.as_str()
+            )
         }
         Ok(())
     }
@@ -1812,10 +1820,13 @@ fn main() -> i32 {
             t.backend()
         } else if s == "selfhost" {
             t.selfhost()
+        } else if s == "lsp" {
+            let r = t.language_server()
+            t.check("lsp: language server", r)
         } else if s == "uefi" {
             t.uefi()
         } else {
-            eprintln("unknown suite " + s + "; the suites are format, check, run, test, fail, verify, examples, backend, selfhost and uefi")
+            eprintln("unknown suite " + s + "; the suites are format, check, run, test, fail, verify, examples, backend, lsp, selfhost and uefi")
             return 2
         }
     }

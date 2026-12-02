@@ -1,0 +1,7 @@
+// error: a read-only argument to a reversible call depends on an inout argument
+
+#[reversible(undo_other)]
+fn other(inout a: u8, b: u8) { a ^= b }
+#[reversible(back)]
+fn forward(inout x: u8) { undo_other(&x, x) }
+fn main() {}

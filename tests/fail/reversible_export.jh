@@ -1,0 +1,5 @@
+// error: an `export` function cannot be reversible
+
+#[reversible(back)]
+export fn forward(x: u8) {}
+fn main() {}

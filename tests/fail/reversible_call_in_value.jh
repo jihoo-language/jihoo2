@@ -1,0 +1,6 @@
+// error: expected a pure, nontrapping scalar expression
+
+fn one() -> u8 { 1 }
+#[reversible(back)]
+fn forward(inout x: u8) { x ^= one() }
+fn main() {}

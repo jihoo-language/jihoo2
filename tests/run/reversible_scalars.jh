@@ -1,0 +1,91 @@
+#[reversible(undo_byte)]
+fn byte(inout x: u8, r: u8) {
+    x +%= r
+    x ^= x >> 1
+    x ^= x << 4
+    x *%= 255
+    x +%= x << 2
+    x = !x
+    x = 0 -% x
+    x = (x >> (8 - 3)) | (x << 3)
+    x -%= r
+    x ^= r
+    let count = r & 7
+    x ^= r << count
+    x = (x << 2) | (x >> 6)
+}
+
+#[reversible(unshift)]
+fn shift(inout x: u8) {
+    x ^= x << 1
+}
+
+const ODD: u128 = 0xfedcba98765432100123456789abcdef
+const HIGH: u128 = 0xffffffffffffffffffffffffffffffff
+
+#[reversible(undo_wide)]
+fn wide(inout x: u128) {
+    x *%= ODD
+    x ^= x >> 1
+    x ^= x << 64
+    x ^= x >> 127
+    x +%= x << 127
+}
+
+#[reversible(undo_signed)]
+fn signed(inout x: i128) {
+    x = 0 -% x
+    x ^= x << 63
+    x *%= -3
+    x +%= x << 127
+}
+
+#[reversible(undo_checked)]
+fn checked(inout x: i8, r: i8) {
+    x += r
+    x -= 1
+}
+
+fn main() {
+    for i in 0..256 {
+        let start = i as u8
+        let control = (255 - i) as u8
+        var a = start
+        byte(&a, control)
+        undo_byte(&a, control)
+        assert(a == start, "all u8 forward round trips")
+        undo_byte(&a, control)
+        byte(&a, control)
+        assert(a == start, "all u8 inverse round trips")
+    }
+
+    // A plain left shift discards high bits even in a checked build.
+    var high: u8 = 0xe0
+    shift(&high)
+    assert(high == 0x20, "left shift of a high bit")
+    unshift(&high)
+    assert(high == 0xe0, "undo high bit shift")
+
+    var w = HIGH
+    wide(&w)
+    undo_wide(&w)
+    assert(w == HIGH, "wide odd constant and full width shifts")
+    undo_wide(&w)
+    wide(&w)
+    assert(w == HIGH, "inverse-first wide round trip")
+
+    let minimum: i128 = -170141183460469231731687303715884105728
+    var s = minimum
+    signed(&s)
+    undo_signed(&s)
+    assert(s == minimum, "signed minimum round trip")
+    undo_signed(&s)
+    signed(&s)
+    assert(s == minimum, "inverse-first signed minimum")
+
+    var c: i8 = 125
+    checked(&c, 2)
+    assert(c == 126, "checked addition and subtraction")
+    undo_checked(&c, 2)
+    assert(c == 125, "checked inverse")
+}

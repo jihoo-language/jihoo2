@@ -1,0 +1,6 @@
+// error: expected `u8`, found `i8`
+
+import std.mem
+#[reversible(back)]
+fn forward(inout x: u8, inout y: i8) { mem.swap(&x, &y) }
+fn main() {}

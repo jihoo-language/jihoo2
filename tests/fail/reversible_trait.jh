@@ -1,0 +1,7 @@
+// error: only allowed on free functions
+
+trait Step {
+    #[reversible(back)]
+    fn forward(inout self)
+}
+fn main() {}

@@ -1,0 +1,6 @@
+// error: a reversible function needs a body
+
+#[reversible(back)]
+fn forward(inout x: u8)
+
+fn main() {}

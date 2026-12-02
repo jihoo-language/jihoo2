@@ -1,0 +1,11 @@
+// exit: 132
+
+#[reversible(add)]
+fn subtract(inout x: i8, n: i8) {
+    x -= n
+}
+
+fn main() {
+    var x: i8 = 127
+    add(&x, 1)
+}

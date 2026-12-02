@@ -366,9 +366,11 @@ impl Parser {
             self.expect(Tok.LBracket)?
             let name = self.ident()?
             var args = Vec(String).new()
+            var arg_spans = Vec(Span).new()
             if self.eat(Tok.LParen) {
                 while !self.at(Tok.RParen) {
                     args.push(self.ident()?)
+                    arg_spans.push(self.prev_span())
                     if !self.comma() {
                         break
                     }
@@ -376,7 +378,7 @@ impl Parser {
                 self.expect(Tok.RParen)?
             }
             let end = self.expect(Tok.RBracket)?
-            out.push(Attr { name: name, args: args, span: start.to(end) })
+            out.push(Attr { name: name, args: args, arg_spans: arg_spans, span: start.to(end) })
         }
         Ok(out)
     }

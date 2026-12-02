@@ -1,0 +1,6 @@
+// error: needs exactly one inverse name
+
+#[reversible]
+fn forward(inout x: u8) { x ^= 1 }
+
+fn main() {}

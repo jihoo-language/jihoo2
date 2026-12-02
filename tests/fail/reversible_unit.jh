@@ -1,0 +1,5 @@
+// error: a reversible function must return unit
+
+#[reversible(back)]
+fn forward(inout x: u8) -> u8 { x }
+fn main() {}

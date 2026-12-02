@@ -30,6 +30,7 @@ same on GitHub.
 - [Graph divisor types](language/divisor-classes.md)
 - [Compile-time evaluation](language/comptime.md)
 - [Contracts](language/contracts.md)
+- [Reversible functions](language/reversible.md)
 - [Reflection and derive](language/reflection.md)
 - [Closures](language/closures.md)
 - [Dynamic dispatch](language/dyn.md)

@@ -1,0 +1,8 @@
+// error: a reversible multiplier must be odd
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    x *%= 2
+}
+
+fn main() {}

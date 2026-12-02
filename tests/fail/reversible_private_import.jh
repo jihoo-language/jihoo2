@@ -1,0 +1,7 @@
+// error: module `steps` has no function `undo_private`
+
+import reversible_modules.private_steps as steps
+fn main() {
+    var x: u8 = 1
+    steps.undo_private(&x)
+}

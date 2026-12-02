@@ -1,0 +1,7 @@
+// error: a reversible call needs distinct inout arguments
+
+#[reversible(undo_other)]
+fn other(inout a: u8, inout b: u8) { a ^= b }
+#[reversible(back)]
+fn forward(inout x: u8) { other(&x, &x) }
+fn main() {}

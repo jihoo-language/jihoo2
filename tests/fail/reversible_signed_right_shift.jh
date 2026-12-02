@@ -1,0 +1,8 @@
+// error: a signed `x ^= x >> k` is not reversible
+
+#[reversible(back)]
+fn forward(inout x: i8) {
+    x ^= x >> 2
+}
+
+fn main() {}

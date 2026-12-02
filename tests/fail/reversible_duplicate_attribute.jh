@@ -1,0 +1,7 @@
+// error: duplicate `#[reversible]` attribute
+
+#[reversible(back)]
+#[reversible(back2)]
+fn forward(inout x: u8) { x ^= 1 }
+
+fn main() {}

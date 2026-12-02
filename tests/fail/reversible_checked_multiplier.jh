@@ -1,0 +1,8 @@
+// error: checked `*=` is not reversible
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    x *= 3
+}
+
+fn main() {}

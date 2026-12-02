@@ -1,0 +1,10 @@
+// error: a reversible loop writes a binding read by its bounds
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    for _ in 0..x {
+        if true { x +%= 1 }
+    }
+}
+
+fn main() {}

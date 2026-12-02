@@ -106,6 +106,10 @@ pub struct Fb {
     pub root: u32
     // The results of `match`es that are views of the parts their arms give.
     pub match_views: Vec(u32)
+    // Constants found during type checking of a reversible expression.
+    replay: bool
+    replay_constants: Map(u32, Const)
+    replay_masks: Map(u32, u128)
 }
 
 // The result of lowering an expression: a place to read or borrow, or an
@@ -374,7 +378,10 @@ impl Fb {
             inferring: false
             returned: None
             root: id
-            match_views: Vec(u32).new()
+            match_views: Vec(u32).new(),
+            replay: false,
+            replay_constants: Map(u32, Const).new(),
+            replay_masks: Map(u32, u128).new()
         }
         fb.new_local(ret, None, true, LocalKind.Ret, span)
         fb.cur = fb.new_block()
@@ -491,6 +498,18 @@ impl Fb {
         kind: VarKind,
         span: Span
     ) -> u32 {
+        self.declare_as(name, name, ty, mutable, kind, span)
+    }
+
+    fn declare_as(
+        inout self,
+        name: str,
+        binding: str,
+        ty: u32,
+        mutable: bool,
+        kind: VarKind,
+        span: Span
+    ) -> u32 {
         let borrow = match kind {
             Borrow => true
             _ => false
@@ -501,7 +520,7 @@ impl Fb {
         let i = self.last_block_scope()
         self.scopes[i].locals.push(l)
         self.scopes[i].vars.push(ScopeVar {
-            name: name.to_string(),
+            name: binding.to_string(),
             v: Var { local: l, kind: kind }
         })
         l
@@ -793,6 +812,18 @@ impl sema.Sema {
     pub fn lower_fn(inout self, id: u32, decl: u32, sink env: Env) -> Result((), Diag) {
         let d = sema.at(self.fns[decl as i64].decl)
         var fb = self.fn_builder(id, decl, env)
+        match self.fns[decl as i64].reversible {
+            Some((partner, inverse)) => {
+                let forward = if inverse { partner } else { decl }
+                let program = self.reversible_body(forward, d.name_span)?
+                self.lower_reversible(&fb, sema.at(program), inverse)?
+                match fb {
+                    Fb { body, .. } => self.out[id as i64].body = Some(body)
+                }
+                return Ok(())
+            }
+            None => {}
+        }
         match self.panic_handler {
             Some(h) => {
                 if self.lang.panic == Some(decl) {
@@ -2159,6 +2190,16 @@ impl sema.Sema {
     // Puts an rvalue in a fresh temporary.
     pub fn rvalue(inout self, inout fb: Fb, sink r: Rvalue, ty: u32, span: Span) -> Val {
         let t = fb.temp(ty, span)
+        if fb.replay {
+            match self.replay_fold(fb, r, ty, span) {
+                Some(c) => fb.record_replay_constant(t, c)
+                None => {}
+            }
+            match replay_mask_of(fb, r) {
+                Some(m) => { let _ = fb.replay_masks.insert(t, m) }
+                None => {}
+            }
+        }
         fb.assign(Place.local(t), r, span)
         Val { vk: VK.Place(Place.local(t)), ty: ty, temp: true }
     }
@@ -4178,6 +4219,15 @@ impl sema.Sema {
                         self.types.show(t).as_str() + "`").as_str()))
                 }
                 let o = self.operand(&fb, v, span)?
+                if fb.replay {
+                    let Some(c) = fb.replay_operand(o) else {
+                        return Err(err(
+                            span,
+                            "replayed negation may overflow; use wrapping subtraction"
+                        ))
+                    }
+                    self.fold_bin(Op.Sub, Const.Int(0, t), c, t, span)?
+                }
                 Ok(self.rvalue(&fb, Rvalue.Un(mir.UnOp.Neg, o), t, span))
             }
             Not => {
@@ -4241,12 +4291,22 @@ impl sema.Sema {
         let and = op == Op.LogAnd
         let t = if and { rhs } else { done }
         let f = if and { done } else { rhs }
+        let left = if fb.replay { fb.replay_operand(ao) } else { None }
         fb.term(Term.Switch(ao, switch1(0, f), t))
         fb.switch_to(rhs)
         fb.push_scope(true)
         let bv = self.expr(&fb, b, Some(types.BOOL))?
         let bv = self.coerce(&fb, bv, types.BOOL, b.span)?
         let bo = self.operand(&fb, bv, b.span)?
+        if fb.replay {
+            match (left, fb.replay_operand(bo)) {
+                (Some(a), Some(b)) => {
+                    let folded = self.fold_bin(op, a, b, types.BOOL, span)?
+                    fb.record_replay_constant(r, folded.c.clone())
+                }
+                _ => {}
+            }
+        }
         fb.assign(Place.local(r), Rvalue.Use(bo), span)
         self.pop_scope(&fb)
         fb.goto(done)
@@ -4453,6 +4513,23 @@ impl sema.Sema {
         }
         let ao = self.operand(&fb, av, span)?
         var bo = self.operand(&fb, bv, b.span)?
+        if fb.replay {
+            if shift {
+                let bits = self.types.int(at).unwrap().bits
+                if fb.replay_mask(bo).unwrap_or(128) >= bits as u128 {
+                    return Err(err(b.span, "a replayed shift needs a count provably in range"))
+                }
+            }
+            match op {
+                Add | Sub | Mul => {
+                    let msg = "replayed arithmetic may overflow; use wrapping arithmetic"
+                    let Some(a) = fb.replay_operand(ao) else { return Err(err(span, msg)) }
+                    let Some(b) = fb.replay_operand(bo) else { return Err(err(span, msg)) }
+                    let _ = self.fold_bin(op, a, b, at, span)?
+                }
+                _ => {}
+            }
+        }
         if shift && bt != at {
             let c = self.rvalue(&fb, Rvalue.Cast(bo, at, mir.CastKind.Numeric), at, span)
             bo = Operand.Copy(self.place_of_val(c))
@@ -8528,5 +8605,980 @@ fn is_implied_param(p: ast.Param) -> bool {
             _ => false
         }
         None => false
+    }
+}
+
+// The structured body of a reversible declaration. Binding IDs are locals
+// in the builder used to type-check the source order. Expressions carry
+// those IDs through compiler-only names, so inverse replay sees the same
+// bindings even when several lets shadow one another.
+pub struct RevBlock {
+    steps: Vec(RevStep)
+    writes: Vec(u32)
+    span: Span
+}
+
+struct RevStep {
+    kind: RevKind
+    span: Span
+}
+
+enum RevKind {
+    Let(RevBinding, RevValue)
+    Update(u32, u32, RevUpdate)
+    Block(RevBlock)
+    If(RevValue, RevBlock, RevBlock)
+    For(Option(RevBinding), RevValue, RevValue, RevBlock)
+    Call(u32, u32, Vec(ast.Expr))
+}
+
+struct RevBinding {
+    id: u32
+    name: String
+    span: Span
+}
+
+struct RevValue {
+    expr: ast.Expr
+    expected: Option(u32)
+    ty: u32
+    reads: Vec(u32)
+    constant: Option(Const)
+    mask: Option(u128)
+    direct_const: bool
+}
+
+enum RevUpdate {
+    Binary(Op, Op, RevValue)
+    Multiply(i128, i128)
+    XorShift(Op, u32)
+    AddShift(u32, i128)
+    Complement
+    Negate
+    Rotate(u32, u32)
+}
+
+fn replay_name(id: u32) -> String {
+    "$replay" + id.to_string().as_str()
+}
+
+fn replay_ref(id: u32, span: Span) -> ast.Expr {
+    ast.Expr { kind: ast.ExprKind.Name(replay_name(id)), span: span }
+}
+
+fn rev_empty(span: Span) -> RevBlock {
+    RevBlock { steps: Vec(RevStep).new(), writes: Vec(u32).new(), span: span }
+}
+
+fn rev_extend(inout into: Vec(u32), from: Vec(u32)) {
+    for id in from {
+        if !into.contains(id) { into.push(id) }
+    }
+}
+
+fn rev_intersects(reads: Vec(u32), writes: Vec(u32)) -> bool {
+    for id in reads {
+        if writes.contains(id) { return true }
+    }
+    false
+}
+
+fn replay_count(c: Option(Const), bits: u32) -> Option(u32) {
+    let Some(Int(v, _)) = c else { return None }
+    if v <= 0 || v >= bits as i128 { return None }
+    Some(v as u32)
+}
+
+// Each set bit may be set in the runtime value. An AND with a small
+// nonnegative mask can therefore establish a valid dynamic shift count.
+fn replay_mask_of(fb: Fb, r: Rvalue) -> Option(u128) {
+    let mir.Rvalue.Bin(op, a, b) = r else { return None }
+    let x = fb.replay_mask(a)
+    let y = fb.replay_mask(b)
+    match op {
+        And => match (x, y) {
+            (Some(l), Some(r)) => Some(l & r)
+            (Some(l), None) => Some(l)
+            (None, r) => r
+        }
+        Or | Xor => Some(x? | y?)
+        _ => None
+    }
+}
+
+fn odd_inverse(c: u128) -> i128 {
+    // Starting with one correct bit (c is odd), each step doubles them.
+    var x: u128 = 1
+    for _ in 0..7 { x = x *% (2 -% c *% x) }
+    x as i128
+}
+
+impl Fb {
+    fn replay_operand(self, o: Operand) -> Option(Const) {
+        match o {
+            Const(c) => Some(c.clone())
+            Copy(p) if p.proj.len() == 0 => match self.replay_constants.get(p.local) {
+                Some(c) => Some(c.clone())
+                None => None
+            }
+            _ => None
+        }
+    }
+
+    fn record_replay_constant(inout self, local: u32, sink c: Const) {
+        self.replay_constants.insert(local, c)
+    }
+
+    fn replay_mask(self, o: Operand) -> Option(u128) {
+        match self.replay_operand(o) {
+            Some(Int(v, _)) => return Some(v as u128)
+            _ => {}
+        }
+        let mir.Operand.Copy(p) = o else { return None }
+        if p.proj.len() > 0 { return None }
+        match self.replay_masks.get(p.local) {
+            Some(m) => Some(m)
+            None => None
+        }
+    }
+
+    fn bind_replay(inout self, id: u32, local: u32) {
+        self.bind_var(replay_name(id).as_str(), Var { local: local, kind: VarKind.Owned })
+    }
+
+    fn declare_replay(inout self, b: RevBinding, ty: u32) -> u32 {
+        // Keep the source name for debug information. Only the resolved
+        // binding ID is visible during emission, since a later let could
+        // shadow a module constant used by an earlier update.
+        self.declare_as(
+            b.name.as_str(), replay_name(b.id).as_str(), ty, false, VarKind.Owned, b.span
+        )
+    }
+}
+
+impl sema.Sema {
+    fn replay_fold(inout self, fb: Fb, r: Rvalue, ty: u32, span: Span) -> Option(Const) {
+        match r {
+            Use(o) => fb.replay_operand(o)
+            Bin(op, a, b) => {
+                let a = fb.replay_operand(a)?
+                let b = fb.replay_operand(b)?
+                let input_ty = match &a { Int(_, t) => t, _ => ty }
+                Some(self.fold_bin(op, a, b, input_ty, span).ok()?.c.clone())
+            }
+            Un(op, a) => match fb.replay_operand(a)? {
+                Int(v, _) => {
+                    let v = match op { Neg => 0 -% v, Not => !v }
+                    Some(Const.Int(self.wrap_int(v, ty), ty))
+                }
+                Bool(b) => Some(Const.Bool(!b))
+                _ => None
+            }
+            Cast(a, _, _) => {
+                let c = fb.replay_operand(a)?
+                let from = match &c {
+                    Int(_, t) => t
+                    Bool(_) => types.BOOL
+                    _ => return None
+                }
+                self.const_cast(c, from, ty, span).ok()
+            }
+            _ => None
+        }
+    }
+
+    fn reversible_body(inout self, forward: u32, span: Span) -> Result(*RevBlock, Diag) {
+        match self.reversible_bodies.get(forward) {
+            // The allocation stays put when another body is inserted.
+            Some(body) => return Ok(&body.deref())
+            None => {}
+        }
+        if self.reversible_stack.contains(forward) {
+            let decl = sema.at(self.fns[forward as i64].decl)
+            return Err(err(span, "a reversible call cycle is not allowed")
+                .note(Some(decl.name_span), "cycle reaches this reversible function"))
+        }
+        let module = self.fns[forward as i64].module
+        let id = self.instance(forward, Vec(CVal).new(), span)?
+        let d = sema.at(self.fns[forward as i64].decl)
+        var fb = self.fn_builder(id, forward, Env.new(module))
+        fb.replay = true
+        self.replay_params(&fb, d)
+        var deps = Map(u32, Vec(u32)).new()
+        self.reversible_stack.push(forward)
+        let r = self.rev_block(&fb, &deps, d.body.clone().unwrap())
+        self.reversible_stack.pop()
+        let b = Box.new(r?)
+        let ptr = &b.deref()
+        self.reversible_bodies.insert(forward, b)
+        Ok(ptr)
+    }
+
+    fn replay_params(self, inout fb: Fb, d: ast.FnDecl) {
+        for i, p in d.params {
+            let local = (i + 1) as u32
+            let kind = if p.mode == ast.Mode.Inout { VarKind.Borrow } else { VarKind.Owned }
+            fb.bind_var(replay_name(local).as_str(), Var { local: local, kind: kind })
+        }
+    }
+
+    fn replay_scalar(self, ty: u32) -> bool {
+        ty == types.BOOL || self.types.is_int(ty)
+    }
+
+    fn replay_expr(
+        inout self,
+        fb: Fb,
+        deps: Map(u32, Vec(u32)),
+        e: ast.Expr,
+        inout reads: Vec(u32)
+    ) -> Result(ast.Expr, Diag) {
+        let kind = match e.kind {
+            Name(n) => {
+                match fb.lookup(n.as_str()) {
+                    Some(v) => {
+                        if !reads.contains(v.local) { reads.push(v.local) }
+                        match deps.get(v.local) {
+                            Some(ds) => rev_extend(&reads, ds)
+                            None => {}
+                        }
+                        return Ok(replay_ref(v.local, e.span))
+                    }
+                    None => {}
+                }
+                self.replay_const_path(fb, e)?
+                return Ok(e.clone())
+            }
+            Field(_, _) => {
+                self.replay_const_path(fb, e)?
+                return Ok(e.clone())
+            }
+            Int(_) | Char(_) | Bool(_) => return Ok(e.clone())
+            Unary(op, a) => match op {
+                Not | Neg => ast.ExprKind.Unary(
+                    op,
+                    Box.new(self.replay_expr(fb, deps, a.deref(), &reads)?)
+                )
+                _ => return Err(err(e.span, "expected a pure, nontrapping scalar expression"))
+            }
+            Binary(op, a, b) => {
+                if op == Op.Div || op == Op.Rem {
+                    return Err(err(e.span, "division and modulo cannot be replayed"))
+                }
+                let a = self.replay_expr(fb, deps, a.deref(), &reads)?
+                let b = self.replay_expr(fb, deps, b.deref(), &reads)?
+                ast.ExprKind.Binary(op, Box.new(a), Box.new(b))
+            }
+            Cast(a, t) => {
+                let ty = self.resolve_ty(t, fb.env)?
+                if !self.replay_scalar(ty) {
+                    return Err(err(e.span, "a replayed cast must produce an integer or bool"))
+                }
+                ast.ExprKind.Cast(
+                    Box.new(self.replay_expr(fb, deps, a.deref(), &reads)?),
+                    t.clone()
+                )
+            }
+            _ => return Err(err(e.span, "expected a pure, nontrapping scalar expression"))
+        }
+        Ok(ast.Expr { kind: kind, span: e.span })
+    }
+
+    fn replay_const_path(inout self, fb: Fb, e: ast.Expr) -> Result((), Diag) {
+        let msg = "a replayed name must refer to a scalar binding or constant"
+        let Some(path) = sema.expr_path(e) else { return Err(err(e.span, msg)) }
+        if fb.lookup(path[0].as_str()).is_some() { return Err(err(e.span, msg)) }
+        let Some((Const(id), _)) = self.lookup_path(fb.env.module, path) else {
+            return Err(err(e.span, msg))
+        }
+        let c = self.const_value(id)?
+        if !self.replay_scalar(c.ty) { return Err(err(e.span, msg)) }
+        Ok(())
+    }
+
+    fn rev_value(
+        inout self,
+        inout fb: Fb,
+        deps: Map(u32, Vec(u32)),
+        e: ast.Expr,
+        expected: Option(u32)
+    ) -> Result(RevValue, Diag) {
+        var reads = Vec(u32).new()
+        let expr = self.replay_expr(fb, deps, e, &reads)?
+        let v = self.expr(&fb, expr, expected)?
+        if !self.replay_scalar(v.ty) {
+            return Err(err(e.span, "a replayed expression must be an integer or bool"))
+        }
+        let ty = v.ty
+        let o = self.operand(&fb, v, e.span)?
+        let direct_const = match &o { Const(_) => true, _ => false }
+        Ok(RevValue { expr: expr, expected: expected, ty: ty, reads: reads,
+            constant: fb.replay_operand(o), mask: fb.replay_mask(o), direct_const: direct_const })
+    }
+
+    fn rev_block(
+        inout self,
+        inout fb: Fb,
+        inout deps: Map(u32, Vec(u32)),
+        b: ast.Block
+    ) -> Result(RevBlock, Diag) {
+        fb.push_block(b.span.hi)
+        var block = rev_empty(b.span)
+        var effects = Vec(Vec(u32)).new()
+        for s in b.stmts {
+            var writes = Vec(u32).new()
+            let kind = match s.kind {
+                Let(l) => self.rev_let(&fb, &deps, l, s.span)?
+                Assign(p, e) => self.rev_update(&fb, deps, None, p, e, &writes)?
+                OpAssign(op, p, e) => self.rev_update(&fb, deps, Some(op), p, e, &writes)?
+                Expr(e) => self.rev_expr_stmt(&fb, &deps, e, &writes)?
+                _ => return Err(err(s.span, "unsupported statement in a reversible body"))
+            }
+            block.steps.push(RevStep { kind: kind, span: s.span })
+            effects.push(writes)
+        }
+        match b.tail {
+            Some(e) => {
+                var writes = Vec(u32).new()
+                let kind = self.rev_expr_stmt(&fb, &deps, e.deref(), &writes)?
+                block.steps.push(RevStep { kind: kind, span: e.span })
+                effects.push(writes)
+            }
+            None => {}
+        }
+        var i = block.steps.len()
+        while i > 0 {
+            i -= 1
+            match block.steps[i].kind {
+                Let(_, v) if rev_intersects(v.reads, block.writes) => return Err(err(
+                    v.expr.span, "a replayed let depends on a binding written later in its block"
+                ))
+                _ => {}
+            }
+            rev_extend(&block.writes, effects[i])
+        }
+        fb.scopes.pop()
+        Ok(block)
+    }
+
+    fn rev_let(
+        inout self,
+        inout fb: Fb,
+        inout deps: Map(u32, Vec(u32)),
+        l: ast.LetStmt,
+        span: Span
+    ) -> Result(RevKind, Diag) {
+        if l.els.is_some() {
+            return Err(err(span, "a reversible let binds one read-only name"))
+        }
+        match l.kind {
+            Let => {}
+            _ => return Err(err(span, "a reversible let binds one read-only name"))
+        }
+        let ast.PatKind.Name(name, false) = l.pat.kind else {
+            return Err(err(l.pat.span, "a reversible let binds one read-only name"))
+        }
+        let expected = match l.ty {
+            Some(t) => {
+                let ty = self.resolve_ty(t, fb.env)?
+                if !self.replay_scalar(ty) {
+                    return Err(err(t.span, "a reversible let needs an integer or bool"))
+                }
+                Some(ty)
+            }
+            None => None
+        }
+        let v = self.rev_value(&fb, deps, l.value, expected)?
+        if expected.is_some() && expected != Some(v.ty) {
+            return Err(err(l.value.span, self.expected_found(expected.unwrap(), v.ty).as_str()))
+        }
+        let id = fb.declare(name.as_str(), v.ty, false, VarKind.Owned, l.pat.span)
+        fb.bind_replay(id, id)
+        deps.insert(id, v.reads.clone())
+        match v.constant {
+            Some(c) => fb.record_replay_constant(id, c.clone())
+            None => {}
+        }
+        match v.mask {
+            Some(m) => { let _ = fb.replay_masks.insert(id, m) }
+            None => {}
+        }
+        Ok(RevKind.Let(RevBinding { id: id, name: name.clone(), span: l.pat.span }, v))
+    }
+
+    fn rev_target(self, fb: Fb, e: ast.Expr) -> Result((u32, u32), Diag) {
+        let msg = "a reversible update needs a bare `inout` parameter"
+        let ast.ExprKind.Name(name) = e.kind else { return Err(err(e.span, msg)) }
+        let Some(v) = fb.lookup(name.as_str()) else { return Err(err(e.span, msg)) }
+        if v.local as i64 > fb.body.arg_count { return Err(err(e.span, msg)) }
+        let Some(ty) = self.types.pointee(fb.ty_of(v.local)) else { return Err(err(e.span, msg)) }
+        Ok((v.local, ty))
+    }
+
+    fn rev_shift_count(
+        inout self,
+        inout fb: Fb,
+        deps: Map(u32, Vec(u32)),
+        e: ast.Expr,
+        bits: u32
+    ) -> Result(u32, Diag) {
+        let v = self.rev_value(&fb, deps, e, None)?
+        let Some(k) = replay_count(v.constant, bits) else {
+            return Err(err(
+                e.span,
+                "a reversible shift needs a constant count greater than zero and less than the integer width"
+            ))
+        }
+        Ok(k)
+    }
+
+    fn rev_update(
+        inout self,
+        inout fb: Fb,
+        deps: Map(u32, Vec(u32)),
+        op: Option(Op),
+        p: ast.Expr,
+        e: ast.Expr,
+        inout writes: Vec(u32)
+    ) -> Result(RevKind, Diag) {
+        let (id, ty) = self.rev_target(fb, p)?
+        writes.push(id)
+        let integer = self.types.int(ty).unwrap()
+        let update = match op {
+            None => self.rev_assignment(&fb, deps, id, integer, e)?
+            Some(Mul) => return Err(err(
+                p.span,
+                "checked `*=` is not reversible; use wrapping `*%=` with an odd constant"
+            )),
+            Some(MulWrap) => {
+                let v = self.rev_value(&fb, deps, e, Some(ty))?
+                let Some(Int(c, _)) = v.constant else {
+                    return Err(err(
+                        e.span,
+                        "a reversible multiplier must be an odd compile-time constant"
+                    ))
+                }
+                if c & 1 == 0 {
+                    return Err(err(e.span, "a reversible multiplier must be odd"))
+                }
+                if v.ty != ty && (!v.direct_const || (v.ty == types.U128 && c < 0) ||
+                    !self.int_fits(c, ty)) {
+                        return Err(err(e.span, self.expected_found(ty, v.ty).as_str()))
+                    }
+                RevUpdate.Multiply(self.wrap_int(c, ty), self.wrap_int(odd_inverse(c as u128), ty))
+            }
+            Some(operator) => {
+                match rev_shift(fb, e, id) {
+                    Some((shift, count)) => {
+                        if operator == Op.Xor {
+                            if shift == Op.Shr && integer.signed {
+                                return Err(err(e.span, "a signed `x ^= x >> k` is not reversible"))
+                            }
+                            let k = self.rev_shift_count(&fb, deps, count, integer.bits)?
+                            return Ok(RevKind.Update(id, ty, RevUpdate.XorShift(shift, k)))
+                        }
+                        if shift == Op.Shl {
+                            if operator == Op.Add {
+                                return Err(err(
+                                    e.span,
+                                    "checked `+= x << k` is not reversible; use wrapping `+%=`"
+                                ))
+                            }
+                            if operator == Op.AddWrap {
+                                let k = self.rev_shift_count(&fb, deps, count, integer.bits)?
+                                let inverse = odd_inverse(1 +% (1 as u128 << k))
+                                return Ok(RevKind.Update(
+                                    id,
+                                    ty,
+                                    RevUpdate.AddShift(k, self.wrap_int(inverse, ty))
+                                ))
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                let inverse = match operator {
+                    Add => Op.Sub
+                    Sub => Op.Add
+                    AddWrap => Op.SubWrap
+                    SubWrap => Op.AddWrap
+                    Xor => Op.Xor
+                    _ => return Err(err(
+                        p.span,
+                        "unsupported compound assignment in a reversible body"
+                    ))
+                }
+                let v = self.rev_value(&fb, deps, e, Some(ty))?
+                if v.reads.contains(id) {
+                    return Err(err(
+                        e.span,
+                        "a reversible update's right-hand side reads its target"
+                    ))
+                }
+                if v.ty != ty {
+                    match v.constant {
+                        Some(Int(c, _)) if v.direct_const && (v.ty != types.U128 || c >= 0) &&
+                            self.int_fits(c, ty) => {}
+                        _ => return Err(err(e.span, self.expected_found(ty, v.ty).as_str()))
+                    }
+                }
+                RevUpdate.Binary(operator, inverse, v)
+            }
+        }
+        Ok(RevKind.Update(id, ty, update))
+    }
+
+    fn rev_assignment(
+        inout self,
+        inout fb: Fb,
+        deps: Map(u32, Vec(u32)),
+        id: u32,
+        ty: types.IntTy,
+        e: ast.Expr
+    ) -> Result(RevUpdate, Diag) {
+        match e.kind {
+            Unary(Not, x) if rev_names(fb, x.deref(), id) => return Ok(RevUpdate.Complement)
+            Binary(SubWrap, a, b) if rev_names(fb, b.deref(), id) => match a.kind {
+                Int(0) => return Ok(RevUpdate.Negate)
+                _ => {}
+            }
+            Binary(Or, a, b) => {
+                match (rev_shift(fb, a.deref(), id), rev_shift(fb, b.deref(), id)) {
+                    (Some((first, ac)), Some((second, bc))) if first != second => {
+                        if ty.signed {
+                            return Err(err(
+                                e.span,
+                                "a reversible rotation needs an unsigned integer"
+                            ))
+                        }
+                        let k = self.rev_shift_count(&fb, deps, ac, ty.bits)?
+                        let j = self.rev_shift_count(&fb, deps, bc, ty.bits)?
+                        if k + j != ty.bits {
+                            return Err(err(
+                                e.span,
+                                "a reversible rotation needs complementary shift counts"
+                            ))
+                        }
+                        return Ok(if first == Op.Shl { RevUpdate.Rotate(k, j) } else {
+                            RevUpdate.Rotate(j, k)
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Err(err(e.span, "assignment erases information in a reversible body"))
+    }
+}
+
+fn rev_names(fb: Fb, e: ast.Expr, id: u32) -> bool {
+    match e.kind {
+        Name(n) => match fb.lookup(n.as_str()) {
+            Some(v) => v.local == id
+            None => false
+        }
+        _ => false
+    }
+}
+
+fn rev_shift(fb: Fb, e: ast.Expr, id: u32) -> Option((Op, ast.Expr)) {
+    match e.kind {
+        Binary(op, a, b) if (op == Op.Shl || op == Op.Shr) && rev_names(fb, a.deref(), id) =>
+            Some((op, b.deref().clone()))
+        _ => None
+    }
+}
+
+impl sema.Sema {
+    fn rev_expr_stmt(
+        inout self,
+        inout fb: Fb,
+        inout deps: Map(u32, Vec(u32)),
+        e: ast.Expr,
+        inout writes: Vec(u32)
+    ) -> Result(RevKind, Diag) {
+        match e.kind {
+            Unit => Ok(RevKind.Block(rev_empty(e.span)))
+            Block(b) => {
+                let b = self.rev_block(&fb, &deps, b)?
+                rev_extend(&writes, b.writes)
+                Ok(RevKind.Block(b))
+            }
+            If(c, yes, no) => {
+                let cond = self.rev_value(&fb, deps, c.deref(), Some(types.BOOL))?
+                if cond.ty != types.BOOL {
+                    return Err(err(c.span, "a reversible condition must be bool"))
+                }
+                let a = self.rev_block(&fb, &deps, yes)?
+                let mutates_condition = "a reversible branch writes a binding read by its condition"
+                rev_extend(&writes, a.writes)
+                var b = rev_empty(e.span)
+                match no {
+                    Some(other) => match other.kind {
+                        Block(block) => b = self.rev_block(&fb, &deps, block)?
+                        _ => {
+                            b.span = other.span
+                            let k = self.rev_expr_stmt(&fb, &deps, other.deref(), &b.writes)?
+                            b.steps.push(RevStep { kind: k, span: other.span })
+                        }
+                    }
+                    None => {}
+                }
+                rev_extend(&writes, b.writes)
+                if rev_intersects(cond.reads, writes) { return Err(err(c.span, mutates_condition)) }
+                Ok(RevKind.If(cond, a, b))
+            }
+            For(index, pat, range, inv, body) => {
+                let msg = "a reversible for loop needs an exclusive integer range and one name or `_`"
+                if index.is_some() || inv.len() > 0 { return Err(err(e.span, msg)) }
+                let ast.ExprKind.Range(Some(lo), Some(hi)) = range.kind else {
+                    return Err(err(range.span, msg))
+                }
+                var a = self.rev_value(&fb, deps, lo.deref(), None)?
+                let b = self.rev_value(&fb, deps, hi.deref(), Some(a.ty))?
+                if a.ty != b.ty {
+                    match lo.kind {
+                        Int(_) => a = self.rev_value(&fb, deps, lo.deref(), Some(b.ty))?
+                        _ => {}
+                    }
+                }
+                if !self.types.is_int(a.ty) || a.ty != b.ty {
+                    return Err(err(
+                        range.span,
+                        "a reversible range needs two integers of the same type"
+                    ))
+                }
+                fb.push_scope(false)
+                let binding = match pat.kind {
+                    Name(n, false) => {
+                        let id = fb.declare(n.as_str(), a.ty, false, VarKind.Owned, pat.span)
+                        fb.bind_replay(id, id)
+                        Some(RevBinding { id: id, name: n.clone(), span: pat.span })
+                    }
+                    Wild => None
+                    _ => return Err(err(pat.span, msg))
+                }
+                let body = self.rev_block(&fb, &deps, body)?
+                fb.scopes.pop()
+                if rev_intersects(a.reads, body.writes) || rev_intersects(b.reads, body.writes) {
+                    return Err(err(
+                        range.span,
+                        "a reversible loop writes a binding read by its bounds"
+                    ))
+                }
+                rev_extend(&writes, body.writes)
+                Ok(RevKind.For(binding, a, b, body))
+            }
+            Call(c, args) => self.rev_call(&fb, deps, c.deref(), args, e.span, &writes)
+            _ => Err(err(e.span, "unsupported expression statement in a reversible body"))
+        }
+    }
+
+    fn rev_call(
+        inout self,
+        inout fb: Fb,
+        deps: Map(u32, Vec(u32)),
+        callee: ast.Expr,
+        args: Vec(ast.Expr),
+        span: Span,
+        inout writes: Vec(u32)
+    ) -> Result(RevKind, Diag) {
+        let msg = "a reversible body can only call a reversible function or std.mem.swap directly"
+        let Some(path) = sema.expr_path(callee) else { return Err(err(callee.span, msg)) }
+        if fb.lookup(path[0].as_str()).is_some() { return Err(err(callee.span, msg)) }
+        let Some((Fn(fid), _)) = self.lookup_path(fb.env.module, path) else {
+            return Err(err(callee.span, msg))
+        }
+        let module = self.fns[fid as i64].module
+        let d = sema.at(self.fns[fid as i64].decl)
+        let swap = sema.at(self.ast).mem == Some(module) && d.name == "swap"
+        let (partner, forward) = if swap {
+            (fid, fid)
+        } else {
+            let Some((other, inverse)) = self.fns[fid as i64].reversible else {
+                return Err(err(callee.span, msg))
+            }
+            (other, if inverse { other } else { fid })
+        }
+        if args.len() != (if swap { 2 } else { d.params.len() }) {
+            return Err(err(span, "wrong number of arguments in a reversible call"))
+        }
+        var typed = Vec(ast.Expr).new()
+        var reads = Vec(u32).new()
+        var swap_ty: Option(u32) = None
+        for i, a in args {
+            if swap || d.params[i].mode == ast.Mode.Inout {
+                let ast.ExprKind.Unary(ast.UnOp.Addr, inner) = a.kind else {
+                    return Err(err(a.span, "a reversible call needs `&name` for an inout argument"))
+                }
+                let (id, ty) = self.rev_target(fb, inner.deref())?
+                if writes.contains(id) {
+                    return Err(err(a.span, "a reversible call needs distinct inout arguments"))
+                }
+                writes.push(id)
+                let want = if swap {
+                    let t = swap_ty.unwrap_or(ty)
+                    swap_ty = Some(t)
+                    t
+                } else {
+                    self.resolve_ty(d.params[i].ty.clone().unwrap(), Env.new(module))?
+                }
+                if ty != want { return Err(err(a.span, self.expected_found(want, ty).as_str())) }
+                typed.push(ast.Expr {
+                    kind: ast.ExprKind.Unary(ast.UnOp.Addr, Box.new(replay_ref(id, inner.span))),
+                    span: a.span
+                })
+            } else {
+                let ty = self.resolve_ty(d.params[i].ty.clone().unwrap(), Env.new(module))?
+                let v = self.rev_value(&fb, deps, a, Some(ty))?
+                if v.ty != ty { return Err(err(a.span, self.expected_found(ty, v.ty).as_str())) }
+                rev_extend(&reads, v.reads)
+                typed.push(v.expr.clone())
+            }
+        }
+        if rev_intersects(reads, writes) {
+            return Err(err(
+                span,
+                "a read-only argument to a reversible call depends on an inout argument"
+            ))
+        }
+        if !swap { self.reversible_body(forward, callee.span)? }
+        self.expect_use(callee.span, d.name.as_str())
+        self.found_use(d.name_span)
+        Ok(RevKind.Call(fid, partner, typed))
+    }
+
+    fn lower_reversible(
+        inout self,
+        inout fb: Fb,
+        b: RevBlock,
+        inverse: bool
+    ) -> Result((), Diag) {
+        // Parameters have the same local IDs in the two instances.
+        match self.inst_info[fb.id as i64] {
+            Some(info) => self.replay_params(&fb, sema.at(self.fns[info.decl as i64].decl))
+            None => panic("expected a reversible instance")
+        }
+        self.emit_rev_block(&fb, b, inverse)?
+        self.write_return(&fb, val_unit(), types.UNIT, b.span)?
+        self.exit_to(&fb, 0)
+        fb.term(Term.Return)
+        Ok(())
+    }
+
+    fn emit_rev_block(
+        inout self,
+        inout fb: Fb,
+        b: RevBlock,
+        inverse: bool
+    ) -> Result((), Diag) {
+        fb.push_block(b.span.hi)
+        if inverse {
+            // Suffix write checks ensure these see their forward values at
+            // block entry. Replay each with the bindings it originally saw.
+            for s in b.steps {
+                match s.kind {
+                    Let(_, _) => self.emit_rev_step(&fb, s, true)?
+                    _ => {}
+                }
+            }
+            var i = b.steps.len()
+            while i > 0 {
+                i -= 1
+                match b.steps[i].kind {
+                    Let(_, _) => {}
+                    _ => self.emit_rev_step(&fb, b.steps[i], true)?
+                }
+            }
+        } else {
+            for s in b.steps { self.emit_rev_step(&fb, s, false)? }
+        }
+        self.pop_scope(&fb)
+        Ok(())
+    }
+
+    fn emit_rev_step(
+        inout self,
+        inout fb: Fb,
+        s: RevStep,
+        inverse: bool
+    ) -> Result((), Diag) {
+        fb.push_scope(true)
+        match s.kind {
+            Let(b, v) => {
+                let value = self.expr(&fb, v.expr, v.expected)?
+                let operand = self.operand(&fb, value, v.expr.span)?
+                let local = fb.declare_replay(b, v.ty)
+                fb.assign(Place.local(local), Rvalue.Use(operand), b.span)
+            }
+            Update(id, ty, u) => self.emit_rev_update(&fb, id, ty, u, s.span, inverse)?
+            Block(b) => self.emit_rev_block(&fb, b, inverse)?
+            Call(f, r, args) => {
+                self.call_decl(
+                    &fb,
+                    if inverse { r } else { f },
+                    Vec(CVal).new(),
+                    None,
+                    args,
+                    s.span,
+                    None
+                )?
+            }
+            If(c, a, b) => {
+                let v = self.expr(&fb, c.expr, c.expected)?
+                let o = self.operand(&fb, v, c.expr.span)?
+                let yes = fb.new_block()
+                let no = fb.new_block()
+                let done = fb.new_block()
+                fb.term(Term.Switch(o, switch1(0, no), yes))
+                fb.switch_to(yes)
+                self.emit_rev_block(&fb, a, inverse)?
+                fb.goto(done)
+                fb.switch_to(no)
+                self.emit_rev_block(&fb, b, inverse)?
+                fb.goto(done)
+            }
+            For(binding, a, b, body) => self.emit_rev_for(
+                &fb,
+                binding,
+                a,
+                b,
+                body,
+                s.span,
+                inverse
+            )?
+        }
+        self.pop_scope(&fb)
+        Ok(())
+    }
+
+    fn emit_rev_for(
+        inout self,
+        inout fb: Fb,
+        binding: Option(RevBinding),
+        a: RevValue,
+        b: RevValue,
+        body: RevBlock,
+        span: Span,
+        inverse: bool
+    ) -> Result((), Diag) {
+        let ty = a.ty
+        let lo = self.expr(&fb, a.expr, a.expected)?
+        let lo = self.operand(&fb, lo, a.expr.span)?
+        let hi = self.expr(&fb, b.expr, b.expected)?
+        let hi = self.operand(&fb, hi, b.expr.span)?
+        let (initial, limit) = if inverse { (hi, lo) } else { (lo, hi) }
+        let cursor = fb.temp(ty, span)
+        let end = fb.temp(ty, span)
+        let cond = fb.temp(types.BOOL, span)
+        fb.assign(Place.local(cursor), Rvalue.Use(initial), span)
+        fb.assign(Place.local(end), Rvalue.Use(limit), span)
+        let head = fb.new_block()
+        let next = fb.new_block()
+        let done = fb.new_block()
+        fb.goto(head)
+        let (left, right) = if inverse { (end, cursor) } else { (cursor, end) }
+        fb.assign(Place.local(cond), Rvalue.Bin(Op.Lt, copy_of(left), copy_of(right)), span)
+        fb.term(Term.Switch(copy_of(cond), switch1(0, done), next))
+        fb.switch_to(next)
+        if inverse {
+            fb.assign(
+                Place.local(cursor),
+                Rvalue.Bin(Op.SubWrap, copy_of(cursor), int_const(1, ty)),
+                span
+            )
+        }
+        fb.push_scope(false)
+        match binding {
+            Some(b) => {
+                let local = fb.declare_replay(b, ty)
+                fb.assign(Place.local(local), Rvalue.Use(copy_of(cursor)), b.span)
+            }
+            None => {}
+        }
+        self.emit_rev_block(&fb, body, inverse)?
+        self.pop_scope(&fb)
+        if !inverse {
+            fb.assign(
+                Place.local(cursor),
+                Rvalue.Bin(Op.AddWrap, copy_of(cursor), int_const(1, ty)),
+                span
+            )
+        }
+        fb.goto(head)
+        fb.switch_to(done)
+        Ok(())
+    }
+
+    fn emit_rev_update(
+        inout self,
+        inout fb: Fb,
+        id: u32,
+        ty: u32,
+        update: RevUpdate,
+        span: Span,
+        inverse: bool
+    ) -> Result((), Diag) {
+        let p = Place.deref(id)
+        let x = Operand.Copy(p.clone())
+        let r = match update {
+            Binary(f, rev, rhs) => {
+                let y = self.expr(&fb, rhs.expr, rhs.expected)?
+                let op = if inverse { rev } else { f }
+                let v = self.binary_vals(&fb, op, val_op(x, ty), y, span)?
+                Rvalue.Use(self.operand(&fb, v, span)?)
+            }
+            Multiply(c, inv) => Rvalue.Bin(
+                Op.MulWrap,
+                x,
+                int_const(if inverse { inv } else { c }, ty)
+            )
+            AddShift(k, inv) => if inverse {
+                Rvalue.Bin(Op.MulWrap, x, int_const(inv, ty))
+            } else {
+                let shifted = self.emit_rev_shift(&fb, p, ty, Op.Shl, k, span)
+                Rvalue.Bin(Op.AddWrap, x, shifted)
+            }
+            Complement => Rvalue.Un(mir.UnOp.Not, x)
+            Negate => Rvalue.Bin(Op.SubWrap, int_const(0, ty), x)
+            Rotate(l, r) => {
+                let (l, r) = if inverse { (r, l) } else { (l, r) }
+                let a = self.emit_rev_shift(&fb, p, ty, Op.Shl, l, span)
+                let b = self.emit_rev_shift(&fb, p, ty, Op.Shr, r, span)
+                Rvalue.Bin(Op.Or, a, b)
+            }
+            XorShift(op, k) => {
+                let bits = self.types.int(ty).unwrap().bits
+                var count = k
+                loop {
+                    let shifted = self.emit_rev_shift(&fb, p, ty, op, count, span)
+                    fb.assign(p.clone(), Rvalue.Bin(Op.Xor, x.clone(), shifted), span)
+                    if !inverse || count >= bits / 2 { break }
+                    count += count
+                }
+                return Ok(())
+            }
+        }
+        fb.assign(p, r, span)
+        Ok(())
+    }
+
+    fn emit_rev_shift(
+        self,
+        inout fb: Fb,
+        p: Place,
+        ty: u32,
+        op: Op,
+        count: u32,
+        span: Span
+    ) -> Operand {
+        let temp = fb.temp(ty, span)
+        fb.assign(
+            Place.local(temp),
+            Rvalue.Bin(op, Operand.Copy(p.clone()), int_const(count as i128, ty)),
+            span
+        )
+        copy_of(temp)
     }
 }

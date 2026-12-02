@@ -1,0 +1,8 @@
+// error: division and modulo cannot be replayed
+
+#[reversible(back)]
+fn forward(inout x: u8, y: u8) {
+    x ^= y / 1
+}
+
+fn main() {}

@@ -1,0 +1,7 @@
+// error: can only call a reversible function or std.mem.swap directly
+
+fn visit(x: u8) {}
+fn ptr() -> fnptr(u8) { visit }
+#[reversible(back)]
+fn forward(inout x: u8) { ptr()(x) }
+fn main() {}

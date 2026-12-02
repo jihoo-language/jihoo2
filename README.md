@@ -129,6 +129,14 @@ freestanding (no libc, static) programs for x86_64 and aarch64 Linux, and
 [UEFI applications](docs/language/profiles.md#uefi) (PE32+ images) for
 both machines.
 
+Reversible integer functions marked `#[reversible(inv)]` synthesize an
+ordinary callable inverse function alongside the original. Bijective updates
+such as odd wrapping multiplies, XOR-shifts, rotations, `std.mem.swap`,
+replayable `let` bindings, branches and `for` loops invert automatically so
+hash finalizers such as `fmix64`, `xorshift64` and `splitmix64` compile and
+run in both directions at compile time and at run time.
+[Reversible functions](docs/language/reversible.md)
+
 Experimental observer-indexed history types ask how two resource schedules
 can be told apart. `history.Observe(H, S)` computes the final observation
 at a slot. `history.Separation(H, K, S)` computes the fewest ordered samples

@@ -1,0 +1,6 @@
+// error: an `unsafe fn` cannot be reversible
+
+#[reversible(back)]
+unsafe fn forward(inout x: u8) { x ^= 1 }
+
+fn main() {}

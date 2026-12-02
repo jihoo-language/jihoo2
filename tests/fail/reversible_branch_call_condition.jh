@@ -1,0 +1,11 @@
+// error: a reversible branch writes a binding read by its condition
+
+#[reversible(undo_toggle)]
+fn toggle(inout y: u8) { y ^= 1 }
+#[reversible(back)]
+fn forward(inout x: u8) {
+    if x == 0 {
+        if true { undo_toggle(&x) }
+    }
+}
+fn main() {}

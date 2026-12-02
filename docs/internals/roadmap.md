@@ -41,12 +41,116 @@ at a time with tests. A need found in an application starts as a
 small reproducer. Fix it in a library when possible, and change the language
 only when the existing model cannot express the required behavior safely.
 
+Ownership is also linearity: single ownership gives exclusive access to
+mutable state and tracks disposal, while the rule that forbids an implicit copy
+forbids cloning a qubit. Combined with per-operation and control-flow rules
+that keep state recoverable,
+[Reversible and quantum compilation](#reversible-and-quantum-compilation)
+follows that from functions the compiler inverts to quantum circuits it
+compiles, optimizes and simulates. Each step ends in a program whose output is
+checked by running it, not by proof, and changes the language only under the
+rule above: a reproducer the existing model cannot express.
+
 ## Next
 
-This is the development order, with completion criteria rather than release
-dates. Safety and runtime performance checks apply throughout. Sections 4
-and 5 are done and record how; the open work is in sections 1 to 3, the
-self-verification and release steps of section 6, and section 7.
+The unnumbered section below is the direction new work grows in; the numbered
+sections are maintenance and the record of what is done, with completion
+criteria rather than release dates. Safety and runtime performance checks apply
+throughout. Sections 4 and 5 are done and record how; the open work is in the
+section below, sections 1 to 3, the self-verification and release steps of
+section 6, and section 7.
+
+### Reversible and quantum compilation
+
+Linearity is already in jihoo's core: single ownership, no implicit copies,
+`inout` updates and compiler-placed drops. Following that property instead of
+adding type-level encodings leads from compiler-synthesized inverse functions
+to reversible pebbling, automatic uncomputation and quantum circuit compilation.
+Every step ends in a concrete runnable artifact checked by differential runs or
+simulation, never by proof obligations. ASL computes finite topological and
+anyon data; jihoo2 compiles, optimizes and simulates circuits, meeting ASL at
+step 8 as a bridge rather than a duplicate.
+
+1. **Reversible functions (Done).** `#[reversible(inv)]` on safe, nongeneric free
+   functions with a body, at least one `inout` parameter, integer parameters
+   (`i8`..`i128`, `u8`..`u128`), and a unit result (an attribute avoids taking
+   `rev` from `std.iter` and adds no keyword; `pub fn f` produces a source-level
+   `pub inv` with the same signature and parameter modes). From a typed
+   structured representation of the body, `sema`/`body` emits both forward and
+   inverse MIR through the same instance queue, so `elab` and `check` validate
+   both bodies with no new trust boundary. Supported scalar updates: `+=`, `-=`,
+   `+%=`, `-%=` and `^=` where the right-hand side is pure, nontrapping and
+   does not read the target; `x *%= c` for an odd constant `c` (inverted by
+   Newton iteration mod `2^n`); `x ^= x << k` (signed or unsigned) and unsigned
+   `x ^= x >> k` for constant `0 < k < n` (inverted by doubling shifts
+   `k, 2k, 4k, ...` strictly below `n`); `x +%= x << k` (inverted by
+   `(1 + 2^k)^(-1)`); `x = !x`, `x = 0 -% x`, unsigned constant rotations
+   `x = (x << k) | (x >> (n - k))` (or reversed operands) and
+   `std.mem.swap(&a, &b)`; pure read-only `let` bindings whose dependencies are
+   not written later in the block; `if` whose condition reads nothing either
+   branch writes; `for i in lo..hi` (or `for _`) with bounds untouched by the
+   body; and non-recursive calls to either member of a reversible pair with
+   distinct `&name` mutable actuals and read-only actuals independent of every
+   mutable actual. Everything else fails with an erasure, replay or
+   unsupported-construct diagnostic. Wrapping operations give total bijections
+   for fixed read-only inputs; checked `+=`/`-=` gives a partial inverse on the
+   successful forward image. Artifacts: compiled inverses of `fmix64`,
+   `xorshift64` and `splitmix64`. Checked by differential tests through
+   `interp.jh` (`inv(f)(f(x)) == x` and reference forward outputs),
+   `tests/run/reversible_*.jh`, one `tests/fail/reversible_*.jh` per diagnostic,
+   LSP and formatter tests, `examples/`, `docs/language/reversible.md` (listed
+   in `docs/README.md`), `docs/reference/grammar.md` and `from-rust.md`. Usable
+   immediately in user programs and tests without bumping the seed.
+2. **Pebbling and garbage-free reversal.** Compile irreversible code without
+   garbage via Bennett's trick, using a compile-time search over Black-White
+   pebble schedules to choose the space/time tradeoff. Extend erasure checking
+   to run after `elab` so owned values and surviving `Stmt.Drop`s are handled.
+   Artifact: print the `2^k - 1` step reach for `k` pebbles and the time/space
+   tradeoff curve, with Revolve binomial checkpointing emerging as the same
+   object.
+3. **Qubits and automatic uncomputation.** Add a linear type marker so any
+   `Drop` of a type containing it that survives `elab` is a compile error
+   ("dropped without being measured or uncomputed"); panics do not unwind and
+   generics are checked per instance, so `Vec(Qubit)` enforces this without
+   extra type-system machinery. Measurement and explicit discard are ordinary
+   `sink` functions (`fn measure(inout sim: Sim, sink q: Qubit) -> bool`). Add
+   an `inverse(F)` builtin on comptime function parameters and an `Ancilla(F)`
+   `#[view]` type whose `Drop` runs `inverse(F)` on its borrowed inputs:
+   `check.jh`'s existing loan liveness enforces Silq's `const` rule (rejecting
+   mutation of a control while an ancilla is live), `#[reversible]` supplies
+   Silq's `qfree` rule (computational-basis-preserving maps), and `elab` places
+   the uncomputation at scope end. Read-only `x: Qubit` means
+   computational-basis-preserving (allowing phase kickback in the X basis), and
+   `cnot(&sim, q, &q)` is rejected for free by `check.jh`'s borrow exclusivity.
+   Pair this with a threaded CPU state-vector simulator in jihoo as the
+   portable reference and CI backend, with an optional GPU compute backend
+   (Vulkan/SPIR-V or an LLVM GPU target) for large state vectors. Artifact:
+   Toffoli-only synthesis over `n` bits hitting the parity obstruction on odd
+   permutations without an ancilla.
+4. **Clifford circuits and stabilizers.** Bit-packed symplectic tableaux over
+   𝔽₂ for Gottesman–Knill simulation at thousands of qubits, with Clifford
+   equivalence checked by exact tableau comparison and finite Clifford
+   structure enumeration.
+5. **T-count optimization.** Phase-polynomial compilation turning T-count
+   minimization into decoding punctured Reed–Muller codes, measured against
+   published T-counts for adders and multipliers.
+6. **Exact single-qubit synthesis.** Rotations over ℤ[1/√2, i] (gridsynth):
+   grid problems, norm equations and factoring emitting gate sequences,
+   verified by simulation.
+7. **ZX-calculus rewriting.** Graph rewriting of circuits extracted from MIR
+   (spider fusion, phase gadgets, local complementation) and e-graph /
+   Ruler-style rewrite discovery checked by simulation, operating in a domain
+   LLVM does not cover.
+8. **Error correction and the ASL bridge.** Surface codes, minimum-weight
+   perfect matching (blossom) decoders, lattice-surgery scheduling and
+   magic-state distillation factories, with quantum-double codes bridging to
+   ASL: ASL computes the twisted Drinfeld double anyon data, and jihoo2
+   compiles and simulates the circuits.
+
+Completion (per step): its artifact is a `tests/run` or `examples` program on
+both targets; every rejection has a `tests/fail` case; inverses and circuits
+are checked by differential runs or simulation rather than proof obligations;
+and the existing test suites, compile baselines and self-hosting stay green.
 
 ### 1. Checking and editor tools
 

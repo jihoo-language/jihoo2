@@ -1,0 +1,8 @@
+// error: unsupported expression statement
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    while true { x ^= 1 }
+}
+
+fn main() {}
