@@ -154,10 +154,14 @@ step 8 as a bridge rather than a duplicate.
    approximate Z rotations through `1e-8`. Exact matrix multiplication and
    `CpuSim` verify the emitted circuits.
    [Example](../../examples/gridsynth.jh) · [Synthesis documentation](../language/gridsynth.md)
-7. **ZX-calculus rewriting.** Graph rewriting of circuits extracted from MIR
-   (spider fusion, phase gadgets, local complementation) and e-graph /
-   Ruler-style rewrite discovery checked by simulation, operating in a domain
-   LLVM does not cover.
+7. **ZX-calculus rewriting (Done).** `std.zx` rewrites unitary circuit
+   diagrams with spider fusion, local complementation, Pauli pivots and
+   phase gadgets. Frontier extraction uses Gaussian elimination over F₂
+   to recover an executable circuit. A hash-consed e-graph discovers
+   one- and two-wire rewrites from exact projective matrices, filters
+   redundant equations, and extracts lower-cost words. `CpuSim` checks
+   all discovered rules and the reduced circuits in the example.
+   [Example](../../examples/zx.jh) · [ZX documentation](../language/zx.md)
 8. **Error correction and the ASL bridge.** Surface codes, minimum-weight
    perfect matching (blossom) decoders, lattice-surgery scheduling and
    magic-state distillation factories, with quantum-double codes bridging to
