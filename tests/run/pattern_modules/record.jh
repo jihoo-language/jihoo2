@@ -1,0 +1,17 @@
+pub struct Record {
+    hidden: i64
+    pub visible: i64
+}
+
+impl Record {
+    pub fn new() -> Record {
+        Record { hidden: 11, visible: 7 }
+    }
+
+    pub fn private_sum(self) -> i64 {
+        let Self { hidden, .. } = self
+        match self {
+            Self { hidden: other, .. } => hidden + other
+        }
+    }
+}

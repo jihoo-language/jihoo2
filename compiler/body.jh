@@ -1195,11 +1195,7 @@ impl sema.Sema {
             _ => {}
         }
         let Some(f) = found else { return Ok(None) }
-        let decl = self.types.adts[a as i64].decl
-        if !f.2 && !self.same_package(self.adts[decl as i64].module, p.module) {
-            return Err(err(span, ("the field `" + name + "` of `" +
-                self.types.adts[a as i64].name.as_str() + "` is private").as_str()))
-        }
+        self.check_field_visibility(p.module, a, name, f.2, span)?
         p.path.push(f.0)
         p.ty = f.1
         Ok(Some(p))
@@ -3490,6 +3486,22 @@ impl sema.Sema {
         v
     }
 
+    pub fn check_field_visibility(
+        self,
+        module: u32,
+        adt: u32,
+        name: str,
+        public: bool,
+        span: Span
+    ) -> Result((), Diag) {
+        let decl = self.types.adts[adt as i64].decl
+        if !public && !self.same_package(self.adts[decl as i64].module, module) {
+            return Err(err(span, ("the field `" + name + "` of `" +
+                self.types.adts[adt as i64].name.as_str() + "` is private").as_str()))
+        }
+        Ok(())
+    }
+
     pub fn field_of(
         inout self,
         inout fb: Fb,
@@ -3519,14 +3531,9 @@ impl sema.Sema {
                     }
                     match found {
                         Some(i) => {
-                            let decl = self.types.adts[a as i64].decl
-                            let decl_mod = self.adts[decl as i64].module
-                            if !public && !self.same_package(decl_mod, fb.env.module) {
-                                return Err(err(span, ("the field `" + name + "` of `" +
-                                    self.types.adts[a as i64].name.as_str() +
-                                    "` is private").as_str()))
-                            }
+                            self.check_field_visibility(fb.env.module, a, name, public, span)?
                             if self.use_at.is_some() {
+                                let decl = self.types.adts[a as i64].decl
                                 match self.adts[decl as i64].kind {
                                     Struct(sd) => {
                                         for f in sema.at(sd).fields {

@@ -1,0 +1,8 @@
+// error: the field `a` of `reflect_mods.geo.Plain` is private
+
+import reflect_mods.geo
+
+fn main() {
+    let geo.Plain { a, .. } = geo.Plain.new()
+    println(a)
+}

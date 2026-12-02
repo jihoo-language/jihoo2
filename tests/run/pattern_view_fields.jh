@@ -1,0 +1,46 @@
+struct View {
+    value: inout i64
+}
+
+fn read(view: View) -> i64 {
+    let View { value } = view
+    match view {
+        View { value: other } => value + other
+    }
+}
+
+fn change(inout view: View) {
+    {
+        let View { value } = view
+        value += 2
+    }
+    match view {
+        View { value } => value += 1
+    }
+    let change_part = fn() {
+        let View { value } = view
+        value += 1
+    }
+    change_part()
+    match &view {
+        View { value } => value += 3
+    }
+}
+
+fn main() {
+    var value = 10
+    var view = View { value: value }
+    println(read(view))
+    //> 20
+    change(&view)
+    println(read(view))
+    //> 34
+    let View { value: part } = move view
+    part += 4
+    var another = View { value: part }
+    match move another {
+        View { value } => value += 5
+    }
+    println(value)
+    //> 26
+}
