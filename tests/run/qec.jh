@@ -1,0 +1,56 @@
+//> QEC recovery, local ZZ surgery, magic-state distillation and ASL braiding verified
+import std.qec
+import std.quantum
+import std.stabilizer as stab
+
+fn main() {
+    let code = qec.SurfaceCode.new(5).unwrap()
+    var t = code.prepare(false, 42)
+    let errors: u64 = 0b1000000000010
+    qec.apply_pauli(&t, qec.Axis.X, errors)
+    let recovery = code.recover(&t, qec.Axis.X)
+    assert(code.measure_syndrome(&t, qec.Axis.X) == 0, "recovered syndrome")
+    assert(!code.logical_error(qec.Axis.X, errors ^ recovery), "recovered logical bit")
+    assert(qec.pauli_expectation(t, qec.Axis.Z, code.logical(qec.Axis.Z)) ==
+        stab.ZExpectation.Zero, "logical zero")
+
+    let surgery = qec.ZzSurgery.new()
+    var pair = surgery.prepare(true, false, false, 3)
+    let merge = surgery.merge(&pair)
+    surgery.split(&pair)
+    let zz = surgery.logical(qec.Axis.Z, 0) | surgery.logical(qec.Axis.Z, 1)
+    let xx = surgery.logical(qec.Axis.X, 0) | surgery.logical(qec.Axis.X, 1)
+    let expected = if merge.m_zz { stab.ZExpectation.One } else { stab.ZExpectation.Zero }
+    assert(qec.pauli_expectation(pair, qec.Axis.Z, zz) == expected &&
+        qec.pauli_expectation(pair, qec.Axis.X, xx) == stab.ZExpectation.Zero, "logical Bell state")
+
+    let enumerator = qec.distillation_enumerator()
+    assert(enumerator.logical[3] == 35, "35 leading logical fault patterns")
+    let sim = quantum.CpuSim.run(qec.distillation_circuit(7), 0)
+    assert(
+        abs(sim.probability(0) + sim.probability(1) - 1.0) < 1e-12,
+        "accept the logical Z triple"
+    )
+    let a = sim.amplitude(0)
+    let b = sim.amplitude(1)
+    assert(abs(b.re + (a.re - a.im) * 0.7071067811865476) < 1e-12, "Z-flipped T state")
+
+    let data = qec.toric_data()
+    let torus = qec.ToricCode.from_anyons(data, 3).unwrap()
+    let e = torus.string(torus.sectors().e, 0, 0, true, 2).unwrap()
+    let m = torus.string(torus.sectors().m, 2, 0, false, 2).unwrap()
+    assert(torus.encoded_qubits() == 2 && torus.braiding_phase(e, m) == -1, "toric braid")
+    let planar = qec.PlanarCode.from_anyons(data, 3).unwrap()
+    var patch = planar.prepare(31)
+    qec.apply_pauli(&patch, qec.Axis.X, planar.boundary_string(planar.sectors().m, 0, 3).unwrap())
+    assert(planar.syndrome(patch, qec.Axis.Z) == 0, "smooth-boundary condensation")
+    let twisted = qec.twisted_z3_data()
+    let x = twisted.sector_id("x").unwrap()
+    let x2 = twisted.pointed_product(x, x).unwrap()
+    assert(
+        twisted.pointed_product(x, x2).unwrap() == twisted.sector_id("charge").unwrap(),
+        "ASL flux cube"
+    )
+
+    println("QEC recovery, local ZZ surgery, magic-state distillation and ASL braiding verified")
+}

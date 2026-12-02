@@ -163,6 +163,12 @@ extracts executable circuits using binary Gaussian elimination. It also
 discovers one- and two-wire rewrite rules with an e-graph and verifies
 them on `CpuSim`. [ZX-calculus rewriting and circuit extraction](docs/language/zx.md)
 
+`std.qec` completes the eight-step reversible and quantum compilation
+ladder. It includes rotated surface codes with exact Blossom decoding,
+logical ZZ lattice surgery, a 15-to-1 Reed–Muller distillation factory,
+and an ASL data bridge for toric and planar stabilizer codes.
+[Error correction and the ASL bridge](docs/language/qec.md)
+
 `std.pebble` plans clean XOR computations with Bennett reversible chain
 pebbling and reverse adjoint sweeps with Revolve binomial checkpointing.
 Plans can be built at run time or materialized as static action slices at

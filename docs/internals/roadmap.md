@@ -56,9 +56,9 @@ rule above: a reproducer the existing model cannot express.
 The unnumbered section below is the direction new work grows in; the numbered
 sections are maintenance and the record of what is done, with completion
 criteria rather than release dates. Safety and runtime performance checks apply
-throughout. Sections 4 and 5 are done and record how; the open work is in the
-section below, sections 1 to 3, the self-verification and release steps of
-section 6, and section 7.
+throughout. The reversible and quantum compilation ladder and sections 4
+and 5 are complete. The open work is in sections 1 to 3, the self-verification
+and release steps of section 6, and section 7.
 
 ### Reversible and quantum compilation
 
@@ -68,8 +68,8 @@ adding type-level encodings leads from compiler-synthesized inverse functions
 to reversible pebbling, automatic uncomputation and quantum circuit compilation.
 Every step ends in a concrete runnable artifact checked by differential runs or
 simulation, never by proof obligations. ASL computes finite topological and
-anyon data; jihoo2 compiles, optimizes and simulates circuits, meeting ASL at
-step 8 as a bridge rather than a duplicate.
+anyon data. jihoo2 compiles, optimizes and simulates circuits. Step 8
+connects the two through a verified data exchange.
 
 1. **Reversible functions (Done).** `#[reversible(inv)]` on safe, nongeneric free
    functions with a body, at least one `inout` parameter, integer parameters
@@ -162,11 +162,14 @@ step 8 as a bridge rather than a duplicate.
    redundant equations, and extracts lower-cost words. `CpuSim` checks
    all discovered rules and the reduced circuits in the example.
    [Example](../../examples/zx.jh) · [ZX documentation](../language/zx.md)
-8. **Error correction and the ASL bridge.** Surface codes, minimum-weight
-   perfect matching (blossom) decoders, lattice-surgery scheduling and
-   magic-state distillation factories, with quantum-double codes bridging to
-   ASL: ASL computes the twisted Drinfeld double anyon data, and jihoo2
-   compiles and simulates the circuits.
+8. **Error correction and the ASL bridge (Done).** `std.qec` decodes
+   rotated surface codes with exact Edmonds minimum-weight perfect matching.
+   Local tableau measurements merge and split two logical patches into a
+   Bell state. The 15-to-1 Reed–Muller factory enumerates all input error
+   masks and checks its circuit on `CpuSim`. The ASL exchange validates
+   exact modular, fusion and condensate data, then compiles toric and planar
+   codes whose string endpoints and braiding are checked on tableaux.
+   [Example](../../examples/qec.jh) · [QEC documentation](../language/qec.md)
 
 Completion (per step): its artifact is a `tests/run` or `examples` program on
 both targets; every rejection has a `tests/fail` case; inverses and circuits

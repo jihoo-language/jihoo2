@@ -36,6 +36,7 @@ same on GitHub.
 - [Phase polynomials and T-count optimization](language/tcount.md)
 - [Exact single-qubit synthesis and Z rotations](language/gridsynth.md)
 - [ZX-calculus rewriting and circuit extraction](language/zx.md)
+- [Error correction and the ASL bridge](language/qec.md)
 - [Pebbling and checkpointing](language/pebbling.md)
 - [Reflection and derive](language/reflection.md)
 - [Closures](language/closures.md)
