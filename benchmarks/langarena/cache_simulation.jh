@@ -1,0 +1,134 @@
+import helper
+import std.fmt
+
+struct Node {
+    key: String
+    value: String
+    prev: i64
+    next: i64
+}
+
+struct Lru {
+    capacity: i64
+    cache: Map(String, i64)
+    nodes: Vec(Node)
+    free: Vec(i64)
+    head: i64
+    tail: i64
+    size: i64
+}
+
+impl Lru {
+    fn new(capacity: i64) -> Lru {
+        Lru {
+            capacity: capacity, cache: Map.new(), nodes: Vec.with_capacity(capacity), free: Vec.new(),
+            head: -1, tail: -1, size: 0
+        }
+    }
+
+    fn get(inout self, key: str) -> bool {
+        let node = match self.cache.get(key) {
+            Some(n) => n + 0
+            None => return false
+        }
+        self.move_to_front(node)
+        true
+    }
+
+    fn put(inout self, sink key: String, sink value: String) {
+        let found = match self.cache.get(key) {
+            Some(n) => n + 0
+            None => -1
+        }
+        if found >= 0 {
+            self.nodes[found].value = value
+            self.move_to_front(found)
+            return
+        }
+        if self.size >= self.capacity { self.remove_oldest() }
+        let node = match self.free.pop() {
+            Some(slot) => {
+                self.nodes[slot] = Node { key: key.clone(), value: value, prev: -1, next: -1 }
+                slot
+            }
+            None => {
+                self.nodes.push(Node { key: key.clone(), value: value, prev: -1, next: -1 })
+                self.nodes.len() - 1
+            }
+        }
+        self.cache.insert(key, node)
+        self.add_to_front(node)
+        self.size += 1
+    }
+
+    fn move_to_front(inout self, node: i64) {
+        if node == self.head { return }
+        let prev = self.nodes[node].prev
+        let next = self.nodes[node].next
+        if prev >= 0 { self.nodes[prev].next = next }
+        if next >= 0 { self.nodes[next].prev = prev }
+        if node == self.tail { self.tail = prev }
+        self.nodes[node].prev = -1
+        self.nodes[node].next = self.head
+        if self.head >= 0 { self.nodes[self.head].prev = node }
+        self.head = node
+        if self.tail < 0 { self.tail = node }
+    }
+
+    fn add_to_front(inout self, node: i64) {
+        self.nodes[node].next = self.head
+        if self.head >= 0 { self.nodes[self.head].prev = node }
+        self.head = node
+        if self.tail < 0 { self.tail = node }
+    }
+
+    fn remove_oldest(inout self) {
+        let t = self.tail
+        if t < 0 { return }
+        self.cache.remove(self.nodes[t].key)
+        let prev = self.nodes[t].prev
+        if prev >= 0 { self.nodes[prev].next = -1 }
+        self.tail = prev
+        if t == self.head { self.head = -1 }
+        self.free.push(t)
+        self.size -= 1
+    }
+}
+
+struct CacheSimulation {
+    values: i64
+    cache: Lru
+    hits: u32
+    misses: u32
+}
+
+impl helper.Benchmark for CacheSimulation {
+    fn prepare(inout self) {}
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, it: i64) {
+        for _ in 0..1000 {
+            let key = fmt.format("item_{}", (helper.next_int(self.values),))
+            if self.cache.get(key.as_str()) {
+                self.hits += 1
+                self.cache.put(key, fmt.format("updated_{}", (it,)))
+            } else {
+                self.misses += 1
+                self.cache.put(key, fmt.format("new_{}", (it,)))
+            }
+        }
+    }
+    fn checksum(self) -> u32 {
+        var r: u32 = 5432
+        r = (r << 5) +% self.hits
+        r = (r << 5) +% self.misses
+        r = (r << 5) +% self.cache.size as u32
+        r
+    }
+}
+
+fn main() {
+    var b = CacheSimulation { values: 5000, cache: Lru.new(2500), hits: 0, misses: 0 }
+    helper.measure(CacheSimulation, "Etc::CacheSimulation", &b, 5000, helper.default_warmup(5000), 3263751556)
+}

@@ -107,6 +107,19 @@ pub fn chars(s: str) -> i64 {
 // A number's sign (with `+`), prefix and digits, padded; zeros go between
 // the prefix and the digits.
 fn pad_number(inout out: String, negative: bool, prefix: str, digits: str, spec: Spec) {
+    // Signs, prefixes and digits are ASCII: one character a byte. Without
+    // padding, nothing needs to be put together first.
+    let sign = negative || spec.plus
+    if (if sign { 1 } else { 0 }) + prefix.len + digits.len >= spec.width {
+        if negative {
+            out.push('-')
+        } else if spec.plus {
+            out.push('+')
+        }
+        out.push_str(prefix)
+        out.push_str(digits)
+        return
+    }
     var head = String.new()
     if negative {
         head.push('-')
@@ -147,11 +160,23 @@ impl(T: Int) Format for T {
         let digits = if spec.kind == 'X' { "0123456789ABCDEF" } else { "0123456789abcdef" }
         var buf = [0 as u8; 128]
         var i = 128
-        loop {
-            i -= 1
-            buf[i] = digits[(n % base) as i64]
-            n = n / base
-            if n == 0 { break }
+        if base == 10 && n <= 0xffffffffffffffff {
+            // In 64 bits, by a constant: a multiplication, where a 128-bit
+            // division by a variable is a call to `__udivti3` per digit.
+            var m = n as u64
+            loop {
+                i -= 1
+                buf[i] = '0' + (m % 10) as u8
+                m = m / 10
+                if m == 0 { break }
+            }
+        } else {
+            loop {
+                i -= 1
+                buf[i] = digits[(n % base) as i64]
+                n = n / base
+                if n == 0 { break }
+            }
         }
         let prefix = if !spec.alternate {
             ""
