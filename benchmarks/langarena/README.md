@@ -73,3 +73,17 @@ Found while porting, and fixed:
   output. `Map` compared every probed key, a load from another allocation
   each; a slot now keeps seven bits of the hash, and a table full of
   deleted slots is rehashed at its size instead of doubled. 1.01 s → 0.61 s.
+- `Sort::Quick`: `Vec.swap` checked its indices with signed comparisons
+  (`i < 0 || i >= len`) and skipped `i == j` with a branch, four branches
+  that the loads of `a[i]` and `a[j]` before it had already decided. It now
+  compares unsigned as `index` does, which LLVM removes after those loads,
+  and has no `i == j` branch. 1.18 s → 1.09 s (clang: 1.00 s).
+- `Etc::GameOfLife` masked every `bool` it read (`and $1`): a load of a
+  `bool` is now `trunc nuw`, so LLVM knows the byte is 0 or 1. 1.61 s →
+  1.57 s (clang: 1.48 s).
+
+Tried and left out: LLVM's `irce` (inductive range check elimination) in
+the function pipeline after the first loop passes, with LICM and a second
+`irce` after it, takes both checks out of `Matmul::Single`'s inner loop
+(3.28 s → 3.04 s, below clang) but makes `CLBG::Fannkuchredux`, whose loops
+run a few times over 32-element arrays, 15% slower.
