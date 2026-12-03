@@ -1,0 +1,12 @@
+import pattern_modules.record
+
+fn main() {
+    let r = record.Record.new()
+    println(r.private_sum())
+    //> 22
+    let record.Record { visible, .. } = r
+    match r {
+        record.Record { visible: other, .. } => println(visible + other)
+    }
+    //> 14
+}

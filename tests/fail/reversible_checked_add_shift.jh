@@ -1,0 +1,8 @@
+// error: checked `+= x << k` is not reversible
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    x += x << 1
+}
+
+fn main() {}

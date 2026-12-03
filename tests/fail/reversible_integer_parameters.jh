@@ -1,0 +1,5 @@
+// error: a reversible function's read-only parameters must be integers or Copy aggregates
+
+#[reversible(back)]
+fn forward(inout x: u8, flag: bool) { x ^= 1 }
+fn main() {}

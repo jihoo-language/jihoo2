@@ -1,0 +1,9 @@
+// error: `inverse` requires a named reversible function
+fn backwards(comptime f: fn() -> i64) {
+    println(inverse(f)())
+}
+
+fn main() {
+    let x = 42
+    backwards(fn() { x })
+}

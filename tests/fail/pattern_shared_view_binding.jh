@@ -1,0 +1,14 @@
+// error: `value` cannot be changed
+
+struct View {
+    value: inout i64
+}
+
+fn main() {
+    var value = 0
+    var view = View { value: value }
+    let shared = view
+    match &shared {
+        View { value } => value += 1
+    }
+}

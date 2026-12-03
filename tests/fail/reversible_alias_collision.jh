@@ -1,0 +1,8 @@
+// error: inverse name `back` is already defined
+// error: conflicting declaration is here
+
+import std.mem as back
+#[reversible(back)]
+fn forward(inout x: u8) { x ^= 1 }
+
+fn main() {}

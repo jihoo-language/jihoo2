@@ -1,0 +1,6 @@
+// error: expected a name
+
+#[reversible(42)]
+fn forward(inout x: u8) { x ^= 1 }
+
+fn main() {}

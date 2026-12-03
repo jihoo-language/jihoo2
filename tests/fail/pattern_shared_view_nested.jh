@@ -1,0 +1,22 @@
+// error: `value` cannot be changed
+
+struct View {
+    value: inout i64
+}
+
+struct Outer {
+    view: ref View
+}
+
+fn change(inout outer: Outer) {
+    match &outer {
+        Outer { view: View { value } } => value += 1
+    }
+}
+
+fn main() {
+    var value = 0
+    let view = View { value: value }
+    var outer = Outer { view: view }
+    change(&outer)
+}

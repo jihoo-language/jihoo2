@@ -1,0 +1,7 @@
+// error: linear value of type `Qubit` would be dropped
+import std.quantum as q
+
+fn main() {
+    var c = q.Circuit.new()
+    let bit = q.alloc_zero(&c)
+}

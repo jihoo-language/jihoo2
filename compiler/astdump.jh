@@ -195,7 +195,17 @@ impl Dump {
             self.s(" ")
             self.s(a.name.as_str())
             self.s(" [")
-            self.words(a.args)
+            if self.spans {
+                for i, arg in a.args {
+                    if i > 0 { self.s(" ") }
+                    self.open("arg", a.arg_spans[i])
+                    self.s(" ")
+                    self.s(arg.as_str())
+                    self.s(")")
+                }
+            } else {
+                self.words(a.args)
+            }
             self.s("])")
         }
         self.s("] ")

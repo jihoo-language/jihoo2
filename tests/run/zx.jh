@@ -1,0 +1,26 @@
+//> ZX circuit extraction and rule discovery agree with CpuSim
+import std.zx
+
+fn main() {
+    let h = zx.Gate.H(1)
+    let cx = zx.Gate.Cnot(0, 1)
+    let gates = [h, cx, h, zx.Gate.T(0), zx.Gate.Tdg(0)]
+    let input = zx.word_circuit(2, gates).unwrap()
+    var diagram = zx.from_circuit(input).unwrap()
+    let report = zx.full_reduce(&diagram)
+    assert(
+        report.after.t_count == 0 && report.after.spiders < report.before.spiders,
+        "ZX reduction"
+    )
+    assert(zx.unitary_error(input, zx.extract_circuit(diagram).unwrap()) < 1e-12, "ZX extraction")
+
+    let word = zx.Word.from_gates(2, gates).unwrap()
+    let rules = zx.discover_rules(2, 3).unwrap()
+    let out = zx.saturate(2, word, rules.rules.as_slice(), 1024)
+    assert(out.best == zx.Word.from_gates(2, [zx.Gate.Cz]).unwrap(), "e-graph extraction")
+    assert(
+        zx.unitary_error(input, zx.word_circuit(2, out.best.gates().as_slice()).unwrap()) < 1e-12,
+        "CpuSim verifies inferred rewrites"
+    )
+    println("ZX circuit extraction and rule discovery agree with CpuSim")
+}

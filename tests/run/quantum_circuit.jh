@@ -1,0 +1,48 @@
+import std.quantum as q
+
+#[reversible(unflip)]
+fn flip(inout c: q.Circuit, inout scratch: q.Qubit) {
+    q.x(&c, &scratch)
+}
+
+#[reversible(uncompute)]
+fn compute(inout c: q.Circuit, ctrl: q.Qubit, inout scratch: q.Qubit) {
+    flip(&c, &scratch)
+    q.cnot(&c, ctrl, &scratch)
+}
+
+#[reversible(uncompute_nested)]
+fn compute_nested(inout c: q.Circuit, ctrl: q.Qubit, inout scratch: q.Qubit) {
+    inverse(compute)(&c, ctrl, &scratch)
+    q.cnot(&c, ctrl, &scratch)
+}
+
+fn main() {
+    var sim = q.CpuSim.new(3)
+    inout c = &sim.circuit()
+    var ctrl = q.alloc_zero(&c)
+    var target = q.alloc_zero(&c)
+    q.x(&c, &ctrl)
+    q.with_ancilla1(&c, ctrl, inverse(inverse(compute_nested)), fn(guard) {
+        let q.AncillaParts { circuit, scratch } = guard.parts()
+        q.cnot(&circuit, scratch, &target)
+    })
+    assert(
+        c.wire_count() == 3 && c.zero_checks()[0].after_gate == 8,
+        "guard records compute and inverse"
+    )
+    let gates = c.gates()
+    assert(
+        gates[1].control_mask == 1 && gates[2].control_mask == 0 &&
+            gates[3].control_mask == 1 && gates[5].control_mask == 1 &&
+            gates[6].control_mask == 0 && gates[7].control_mask == 1,
+        "reverse order and nested partner"
+    )
+    q.discard(&sim, move ctrl)
+    println(q.measure(&sim, move target))
+    //> true
+    println(sim.zero_leakages()[0])
+    //> 0.0
+    println(sim.sample())
+    //> 3
+}

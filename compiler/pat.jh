@@ -37,6 +37,8 @@ pub enum BindMode {
     Owned
     Borrow
     BorrowMut
+    // Ordinary bindings borrow or copy, and stored `inout` borrows can be reborrowed mutably.
+    Reborrow
 }
 
 impl Eq for BindMode {
@@ -51,6 +53,7 @@ fn mode_index(m: BindMode) -> i64 {
         Owned => 1
         Borrow => 2
         BorrowMut => 3
+        Reborrow => 4
     }
 }
 
@@ -158,6 +161,39 @@ fn is_struct_pat(p: ast.Pat) -> bool {
 }
 
 impl sema.Sema {
+    // An implicit pattern on an `inout` place can reborrow its stored borrows.
+    // `match &place` also borrows the other bindings mutably.
+    fn pat_borrow_mode(self, fb: Fb, place: Place, explicit: bool) -> BindMode {
+        if !self.place_mutable(fb, place) {
+            return BindMode.Borrow
+        }
+        var inout_access = false
+        var prefix = Place.local(place.local)
+        for proj in place.proj {
+            if proj == Proj.Deref {
+                match self.types.kind(self.place_ty(fb, prefix)) {
+                    Ref(_) => {
+                        // A borrowed closure's environment holds the capture's own borrow.
+                        if fb.owned_env || fb.env_local != Some(place.local) ||
+                            prefix.proj.len() != 0 {
+                            return BindMode.Borrow
+                        }
+                    }
+                    RefMut(_) => inout_access = true
+                    _ => {}
+                }
+            }
+            prefix.proj.push(proj)
+        }
+        if explicit {
+            BindMode.BorrowMut
+        } else if inout_access {
+            BindMode.Reborrow
+        } else {
+            BindMode.Borrow
+        }
+    }
+
     pub fn match_expr(
         inout self,
         inout fb: Fb,
@@ -180,11 +216,7 @@ impl sema.Sema {
                         Place(p) => p.clone()
                         Op(_) => return Err(err(inner.span, "`match &` needs a place"))
                     }
-                    mode = if self.place_mutable(fb, p) {
-                        BindMode.BorrowMut
-                    } else {
-                        BindMode.Borrow
-                    }
+                    mode = self.pat_borrow_mode(fb, p, true)
                     place = p
                     ty = v.ty
                 }
@@ -225,7 +257,7 @@ impl sema.Sema {
                 mode = BindMode.Owned
             } else {
                 place = self.place_of_val(v)
-                mode = BindMode.Borrow
+                mode = self.pat_borrow_mode(fb, place, false)
             }
         }
         self.check_exhaustive(&fb, arms, ty, span)?
@@ -572,7 +604,7 @@ impl sema.Sema {
             Ok(())
         } else {
             let (place, _) = self.as_place(&fb, v, span)
-            let m = if mode == BindMode.BorrowMut { BindMode.BorrowMut } else { BindMode.Borrow }
+            let m = self.pat_borrow_mode(fb, place, mode == BindMode.BorrowMut)
             if alts.len() > 1 {
                 return self.destructure_alts(&fb, alts, place, ty, m)
             }
@@ -625,10 +657,8 @@ impl sema.Sema {
         }
         let m = if owned {
             BindMode.Owned
-        } else if mode == BindMode.BorrowMut {
-            BindMode.BorrowMut
         } else {
-            BindMode.Borrow
+            self.pat_borrow_mode(fb, place, mode == BindMode.BorrowMut)
         }
         // The `else` block first, before the names exist.
         let here = fb.cur
@@ -944,15 +974,7 @@ impl sema.Sema {
             Struct(path, fields, _) => {
                 let fs = self.struct_fields_for_pat(fb, path, ty, span)?
                 for f in fields {
-                    let i = match field_index(fs, f.name.as_str()) {
-                        Some(i) => i
-                        None => {
-                            let d = err(f.pat.span, ("`" + self.types.show(ty).as_str() +
-                                "` has no field `" + f.name.as_str() + "`").as_str())
-                            let names = self.types.field_names(ty)
-                            return Err(suggest.with_note(d, f.name.as_str(), names))
-                        }
-                    }
+                    let i = self.pat_field_index(fb, ty, fs, f)?
                     self.test_pat(&fb, f.pat, place.with(Proj.Field(i as u32)), fs[i].ty, fail)?
                 }
                 Ok(())
@@ -1056,6 +1078,25 @@ impl sema.Sema {
         Ok(fs)
     }
 
+    fn pat_field_index(
+        self,
+        fb: Fb,
+        ty: u32,
+        fs: Vec(types.FieldDef),
+        f: ast.FieldPat
+    ) -> Result(i64, Diag) {
+        let name = f.name.as_str()
+        let span = f.pat.span
+        let Some(i) = field_index(fs, name) else {
+            let d = err(span, ("`" + self.types.show(ty).as_str() + "` has no field `" + name +
+                "`").as_str())
+            return Err(suggest.with_note(d, name, self.types.field_names(ty)))
+        }
+        let a = self.types.adt_index(ty).unwrap()
+        self.check_field_visibility(fb.env.module, a, name, fs[i].public, span)?
+        Ok(i)
+    }
+
     fn test_discr(inout self, inout fb: Fb, sink place: Place, v: u32, fail: u32, span: Span) {
         let d = fb.temp(types.I64, span)
         fb.assign(Place.local(d), Rvalue.Discriminant(place), span)
@@ -1078,17 +1119,13 @@ impl sema.Sema {
         let span = pat.span
         match self.deref_for_pat(&fb, pat, place.clone(), ty, span)? {
             Some((p, t)) => {
-                // Inside a box or a borrow, bindings borrow; through an `inout`
-                // one, mutably.
-                let through_mut = match self.types.kind(ty) {
-                    RefMut(_) => true
-                    _ => false
-                }
-                let m = match mode {
-                    Owned => if through_mut { BindMode.BorrowMut } else { BindMode.Borrow }
-                    Auto => if through_mut { BindMode.BorrowMut } else { BindMode.Auto }
-                    Borrow => BindMode.Borrow
-                    BorrowMut => BindMode.BorrowMut
+                // A shared dereference restricts every binding below it.
+                let m = match self.types.kind(ty) {
+                    RefMut(_) => match mode {
+                        Owned | Auto | BorrowMut => BindMode.BorrowMut
+                        _ => mode
+                    }
+                    _ => BindMode.Borrow
                 }
                 return self.bind(&fb, pat, p, t, m)
             }
@@ -1101,19 +1138,23 @@ impl sema.Sema {
                 }
                 // A borrow held as a value (`Option(ref T)`'s payload): the
                 // variable is what it points to.
-                if self.types.is_ref(ty) && mode != BindMode.BorrowMut {
-                    let is_mut = match self.types.kind(ty) {
-                        RefMut(_) => true
-                        _ => false
+                match self.types.kind(ty).clone() {
+                    RefMut(inner) => {
+                        let (rt, r) = match mode {
+                            Owned | Auto => (ty, Rvalue.Use(Operand.Move(place)))
+                            BorrowMut | Reborrow => (ty, Rvalue.RefMut(place.with(Proj.Deref)))
+                            Borrow => (self.types.refty(inner), Rvalue.Ref(place.with(Proj.Deref)))
+                        }
+                        let l = fb.declare(n.as_str(), rt, false, VarKind.Borrow, span)
+                        fb.assign(Place.local(l), r, span)
+                        return Ok(())
                     }
-                    let o = if is_mut && mode != BindMode.Borrow {
-                        Operand.Move(place)
-                    } else {
-                        Operand.Copy(place)
+                    Ref(_) if mode != BindMode.BorrowMut => {
+                        let l = fb.declare(n.as_str(), ty, false, VarKind.Borrow, span)
+                        fb.assign(Place.local(l), Rvalue.Use(Operand.Copy(place)), span)
+                        return Ok(())
                     }
-                    let l = fb.declare(n.as_str(), ty, false, VarKind.Borrow, span)
-                    fb.assign(Place.local(l), Rvalue.Use(o), span)
-                    return Ok(())
+                    _ => {}
                 }
                 match mode {
                     Owned | Auto => {
@@ -1122,7 +1163,7 @@ impl sema.Sema {
                         let l = fb.declare(n.as_str(), ty, var_, VarKind.Owned, span)
                         fb.assign(Place.local(l), Rvalue.Use(o), span)
                     }
-                    Borrow => {
+                    Borrow | Reborrow => {
                         if self.types.is_plain(ty) {
                             let l = fb.declare(n.as_str(), ty, var_, VarKind.Owned, span)
                             fb.assign(Place.local(l), Rvalue.Use(Operand.Copy(place)), span)
@@ -1216,7 +1257,11 @@ impl sema.Sema {
             }
             Name(n, _) => {
                 if self.names_variant(fb, n.as_str(), ty) {
-                    fb.push(Stmt.Drop(place, span))
+                    if self.types.is_linear(ty) {
+                        self.check_linear_destructure(ty, fb.env.module, span)?
+                    } else {
+                        fb.push(Stmt.Drop(place, span))
+                    }
                 }
                 Ok(())
             }
@@ -1233,6 +1278,7 @@ impl sema.Sema {
                 Ok(())
             }
             Struct(path, fields, _) => {
+                self.check_linear_destructure(ty, fb.env.module, span)?
                 if self.adt_has_drop(ty) {
                     return Err(err(span, ("cannot take apart a `" +
                         self.types.show(ty).as_str() + "`: it has a `Drop` impl").as_str()))
@@ -1259,6 +1305,7 @@ impl sema.Sema {
                 Ok(())
             }
             Variant(path, ps) => {
+                self.check_linear_destructure(ty, fb.env.module, span)?
                 if self.adt_has_drop(ty) {
                     return Err(err(span, ("cannot take apart a `" +
                         self.types.show(ty).as_str() + "`: it has a `Drop` impl").as_str()))
@@ -1391,15 +1438,7 @@ impl sema.Sema {
                 let fs = self.struct_fields_for_pat(fb, path, ty, span)?
                 var v = wilds(fs.len())
                 for f in fields {
-                    let i = match field_index(fs, f.name.as_str()) {
-                        Some(i) => i
-                        None => {
-                            let d = err(f.pat.span, ("`" + self.types.show(ty).as_str() +
-                                "` has no field `" + f.name.as_str() + "`").as_str())
-                            let names = self.types.field_names(ty)
-                            return Err(suggest.with_note(d, f.name.as_str(), names))
-                        }
-                    }
+                    let i = self.pat_field_index(fb, ty, fs, f)?
                     v[i] = self.reduce(&fb, f.pat, fs[i].ty)?
                 }
                 if !rest && fields.len() != fs.len() {

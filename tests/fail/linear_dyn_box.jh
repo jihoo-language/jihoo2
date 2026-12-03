@@ -1,0 +1,10 @@
+// error: `dyn_box` cannot erase a linear value
+
+import std.mem
+
+#[linear]
+struct Token {}
+
+fn main() {
+    mem.dyn_box(Token {})
+}

@@ -92,6 +92,8 @@ them.
 - No `char`: text is UTF-8 bytes, and `'가'` is an error because it is more
   than one byte.
 - No default or named arguments, no variadic functions except `extern fn`.
+- [`#[reversible(undo)]`](reversible.md) generates a callable inverse
+  for a function built from reversible updates to `inout` integer parameters.
 - No `#[cfg(test)]`, test modules, `assert_eq!` or `#[should_panic]`.
   [`jihoo test f.jh`](../reference/command-line.md#tests) runs the
   `#[test]` functions of `f.jh` and of the modules it imports outside the

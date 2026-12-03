@@ -1,0 +1,15 @@
+// error: `value` cannot be changed
+
+struct View {
+    value: inout i64
+}
+
+fn change(view: View) {
+    let View { value } = view
+    value += 1
+}
+
+fn main() {
+    var value = 0
+    change(View { value: value })
+}

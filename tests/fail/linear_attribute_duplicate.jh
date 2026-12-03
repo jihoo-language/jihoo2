@@ -1,0 +1,7 @@
+// error: duplicate `#[linear]` attribute
+
+#[linear]
+#[linear]
+struct Token {}
+
+fn main() {}

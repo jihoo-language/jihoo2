@@ -1,0 +1,27 @@
+// error: linear value of type `Token` would be dropped
+
+import std.thread
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn consume(sink token: Token) -> i64 {
+    let Token { id } = move token
+    id
+}
+
+fn main() {
+    var slot: Option(Token) = Some(make())
+    thread.scope(fn(s) {
+        let worker = s.spawn(fn() { let q = slot.take().unwrap() })
+        worker.join()
+    })
+    match move slot {
+        Some(q) => { println(consume(move q)) }
+        None => {}
+    }
+}

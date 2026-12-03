@@ -1,0 +1,9 @@
+// error: a read-only argument to a reversible call depends on an inout argument
+
+struct Flag { value: u64 }
+#[reversible(unpair)]
+fn pair(inout x: Flag, read_only: Flag) {}
+#[reversible(back)]
+fn forward(inout x: Flag) { pair(&x, x) }
+
+fn main() {}

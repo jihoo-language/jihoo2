@@ -80,8 +80,14 @@ type_pat = "_" | "let" name | path [ "(" [ type_pat { "," type_pat } [ "," ] ] "
   ([unsafe code](../language/unsafe.md#changing-behind-a-shared-borrow))
   and, on functions, `#[literal_check(param, check)]`
   ([compile-time evaluation](../language/comptime.md#checking-literal-arguments))
-  `#[test]` ([tests](command-line.md#tests)) and `#[panic_handler]`
-  ([panic handlers](../language/errors.md#panic-handlers)).
+  `#[test]` ([tests](command-line.md#tests)), `#[panic_handler]`
+  ([panic handlers](../language/errors.md#panic-handlers)) and
+  `#[reversible(inverse_name)]` ([reversible functions](../language/reversible.md)).
+  The reversible attribute takes one identifier and declares an inverse of
+  that name in the containing module, with the same parameter modes and
+  result type as the forward function. A reversible function takes at
+  least one `inout` parameter and can pair one `sink T` with a by-value
+  result `-> T` and a final `move` of that slot.
 - A parameter's type may be left out only for `self`. A function without a
   block is a declaration: an `extern fn`, or a trait function without a
   default body. Items do not nest inside function bodies.

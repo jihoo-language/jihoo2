@@ -1,0 +1,8 @@
+// error: inverse name `back` is already defined
+// error: conflicting declaration is here
+
+#[reversible(back)]
+fn forward(inout x: u8) { x ^= 1 }
+#[reversible(back)]
+fn other(inout x: u8) { x ^= 2 }
+fn main() {}

@@ -1,0 +1,35 @@
+#[linear]
+struct Token { id: i64 }
+
+enum Chain {
+    Link(Token, Box(Chain))
+    End
+}
+
+fn sum(sink chain: Chain) -> i64 {
+    match move chain {
+        Link(t, rest) => {
+            let Token { id } = move t
+            id + sum(rest.unbox())
+        }
+        End => 0
+    }
+}
+
+fn count_empty(sink items: [Token; 0]) -> i64 {
+    let view: [Token] = items
+    view.len
+}
+
+fn main() {
+    let chain = Chain.Link(
+        Token { id: 3 },
+        Box.new(Chain.Link(Token { id: 5 }, Box.new(Chain.End)))
+    )
+    println(sum(move chain))
+    //> 8
+    let empty: [Token; 0] = []
+    let another = empty
+    println(count_empty(move another) + count_empty(move empty))
+    //> 0
+}

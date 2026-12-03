@@ -1,0 +1,287 @@
+import std.quantum as q
+import std.stabilizer as st
+
+const HALF_PI: f64 = 1.5707963267948966192
+
+fn compare_z(t: st.Tableau, wire: i64, probability: f64) {
+    let expected = match t.measure_expectation_z(wire) {
+        Zero => 0.0
+        One => 1.0
+        Random => 0.5
+    }
+    assert(abs(probability - expected) < 1e-12, "tableau and CpuSim Z probabilities")
+}
+
+fn entangled(n: i64, seed: u64) -> bool {
+    var t = st.Tableau.new(n, seed)
+    var cpu = q.CpuSim.new(seed)
+    inout c = &cpu.circuit()
+    var wires = Vec(q.Qubit).new()
+    var ctrl = q.alloc_zero(&c)
+    q.h(&c, &ctrl)
+    for _ in 1..n {
+        var target = q.alloc_zero(&c)
+        q.cnot(&c, ctrl, &target)
+        wires.push(move target)
+    }
+    q.s(&c, &wires[n - 2])
+    t.apply_circuit(c).unwrap()
+    cpu.execute()
+    for wire in 0..n { compare_z(t, wire, cpu.probability_one(wire as u32)) }
+    assert(abs(cpu.probability(0) - 0.5) < 1e-12 &&
+        abs(cpu.probability((1 << n) - 1) - 0.5) < 1e-12, "Bell/GHZ joint distribution")
+    let first = t.measure(n - 1)
+    assert(q.measure(&cpu, wires.pop().unwrap()) == first, "same seeded fair branch")
+    while wires.len() > 0 {
+        let wire = wires.len()
+        compare_z(t, wire, cpu.probability_one(wire as u32))
+        let outcome = q.measure(&cpu, wires.pop().unwrap())
+        assert(
+            t.measure(wire) == first && outcome == first,
+            "Bell/GHZ collapse produces matching wires"
+        )
+    }
+    wires.into_empty()
+    compare_z(t, 0, cpu.probability_one(0))
+    let outcome = q.measure(&cpu, move ctrl)
+    assert(t.measure(0) == first && outcome == first, "Bell/GHZ control")
+    assert(t.is_valid(), "Bell/GHZ collapse preserves symplectic pairing")
+    first
+}
+
+fn cluster_2d(seed: u64) {
+    var t = st.Tableau.new(4, seed)
+    var cpu = q.CpuSim.new(seed)
+    inout c = &cpu.circuit()
+    var a = q.alloc_zero(&c)
+    var b = q.alloc_zero(&c)
+    var d = q.alloc_zero(&c)
+    var e = q.alloc_zero(&c)
+    q.h(&c, &a)
+    q.h(&c, &b)
+    q.h(&c, &d)
+    q.h(&c, &e)
+    q.cz(&c, a, &b)
+    q.cz(&c, a, &d)
+    q.cz(&c, b, &e)
+    q.cz(&c, d, &e)
+    t.apply_circuit(c).unwrap()
+    cpu.execute()
+
+    let neighbors = [6 as u64, 9, 9, 6]
+    for wire in 0..4 {
+        let row = t.stabilizer(wire)
+        let x = 1 as u64 << wire
+        let z = neighbors[wire]
+        assert(row.x_words()[0] == x && row.z_words()[0] == z && !row.is_negative(),
+            "2D cluster generator")
+        var expectation = 0.0
+        for i in 0..16 {
+            let basis = i as u64
+            let a = cpu.amplitude(basis)
+            let b = cpu.amplitude(basis ^ x)
+            let parity = basis & z
+            let sign = if parity == 0 || parity == z { 1.0 } else { -1.0 }
+            expectation += sign * (a.re * b.re + a.im * b.im)
+        }
+        assert(abs(expectation - 1.0) < 1e-12, "CpuSim graph-generator expectation")
+    }
+
+    var wires = Vec(q.Qubit).new()
+    wires.push(move a)
+    wires.push(move b)
+    wires.push(move d)
+    wires.push(move e)
+    while wires.len() > 0 {
+        let wire = wires.len() - 1
+        compare_z(t, wire, cpu.probability_one(wire as u32))
+        assert(t.measure(wire) == q.measure(&cpu, wires.pop().unwrap()), "seeded cluster shot")
+    }
+    wires.into_empty()
+    assert(t.is_valid(), "cluster collapse preserves symplectic pairing")
+}
+
+fn teleport(seed: u64, negative: bool) -> i64 {
+    var t = st.Tableau.new(3, seed)
+    var cpu = q.CpuSim.new(seed)
+    inout c = &cpu.circuit()
+    var input = q.alloc_zero(&c)
+    var alice = q.alloc_zero(&c)
+    var bob = q.alloc_zero(&c)
+    q.h(&c, &input)
+    if negative { q.sdg(&c, &input) }
+    else { q.s(&c, &input) }
+    q.h(&c, &alice)
+    q.cnot(&c, alice, &bob)
+    q.cnot(&c, input, &alice)
+    q.h(&c, &input)
+    t.apply_circuit(c).unwrap()
+    cpu.execute()
+    compare_z(t, 0, cpu.probability_one(0))
+    let z = t.measure(0)
+    assert(q.measure(&cpu, move input) == z, "first teleportation bit")
+    compare_z(t, 1, cpu.probability_one(1))
+    let x = t.measure(1)
+    assert(q.measure(&cpu, move alice) == x, "second teleportation bit")
+
+    inout c = &cpu.circuit()
+    if x {
+        q.x(&c, &bob)
+        t.x(2)
+    }
+    if z {
+        q.z(&c, &bob)
+        t.z(2)
+    }
+    // Transform the Y basis to the Z basis for verification.
+    q.sdg(&c, &bob)
+    q.h(&c, &bob)
+    t.sdg(2)
+    t.h(2)
+    cpu.execute()
+    compare_z(t, 2, cpu.probability_one(2))
+    let outcome = q.measure(&cpu, move bob)
+    assert(t.measure(2) == negative && outcome == negative && t.is_valid(),
+        "Pauli corrections recover the input Y eigenstate")
+    (z as i64) * 2 + (x as i64)
+}
+
+fn syndrome_bit(inout cpu: q.CpuSim, inout t: st.Tableau, inout data: Vec(q.Qubit),
+    xs: u64, zs: u64) -> bool {
+        inout c = &cpu.circuit()
+        var check = q.alloc_zero(&c)
+        let wire = check.wire()
+        q.h(&c, &check)
+        t.h(5)
+        for i in 0..5 {
+            if (xs & (1 << i)) != 0 {
+                q.cnot(&c, check, &data[i])
+                t.cnot(5, i)
+            }
+            if (zs & (1 << i)) != 0 {
+                q.cz(&c, check, &data[i])
+                t.cz(5, i)
+            }
+        }
+        q.h(&c, &check)
+        t.h(5)
+        cpu.execute()
+        compare_z(t, 5, cpu.probability_one(wire))
+        let one = t.measure(5)
+        assert(q.measure(&cpu, move check) == one && t.is_valid(), "exact syndrome bit")
+        if one { t.x(5) }
+        one
+    }
+
+fn five_qubit_syndrome(error: bool) {
+    // XZZXI, IXZZX, XIXZZ, ZXIXZ in wire order.
+    let xs = [9 as u64, 18, 5, 10]
+    let zs = [6 as u64, 12, 24, 17]
+    // Each Z mask flips exactly the corresponding check eigenvalue.
+    let corrections = [5 as u64, 15, 4, 13]
+    var cpu = q.CpuSim.new(24)
+    var t = st.Tableau.new(6, 24)
+    var data = Vec(q.Qubit).new()
+    inout c = &cpu.circuit()
+    for _ in 0..5 { data.push(q.alloc_zero(&c)) }
+    var correction: u64 = 0
+    for i in 0..4 {
+        if syndrome_bit(&cpu, &t, &data, xs[i], zs[i]) { correction ^= corrections[i] }
+        assert(t.measure_expectation_z(5) == st.ZExpectation.Zero, "syndrome ancilla resets")
+    }
+    inout c = &cpu.circuit()
+    for i in 0..5 {
+        if (correction & (1 << i)) != 0 {
+            q.z(&c, &data[i])
+            t.z(i)
+        }
+    }
+    if error {
+        q.y(&c, &data[2])
+        t.y(2)
+    }
+    for i in 0..4 {
+        let one = syndrome_bit(&cpu, &t, &data, xs[i], zs[i])
+        assert(one == (error && (((xs[i] | zs[i]) & 4) != 0)), "five-qubit code syndrome")
+    }
+    inout c = &cpu.circuit()
+    while data.len() > 0 { q.finish(&c, data.pop().unwrap()) }
+    data.into_empty()
+}
+
+// Compare probabilities conditioned on the tableau's outcomes, including
+// circuits with a mix of random and deterministic measurements.
+fn mixed_cliffords(seed: u64) {
+    var c = q.Circuit.new()
+    var wires = Vec(q.Qubit).new()
+    for _ in 0..5 { wires.push(q.alloc_zero(&c)) }
+    var rng = seed
+    for _ in 0..36 {
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let a = ((rng >> 32) % 5) as i64
+        let b = (a + 1) % 5
+        match (rng >> 48) % 11 {
+            0 => q.h(&c, &wires[a])
+            1 => q.s(&c, &wires[a])
+            2 => q.sdg(&c, &wires[a])
+            3 => q.x(&c, &wires[a])
+            4 => q.y(&c, &wires[a])
+            5 => q.z(&c, &wires[a])
+            6 => q.rx(&c, HALF_PI, &wires[a])
+            7 => q.ry(&c, -HALF_PI, &wires[a])
+            8 => q.rz(&c, HALF_PI, &wires[a])
+            _ => {
+                let ctrl = wires.remove(a)
+                let target = if b > a { b - 1 } else { b }
+                if (rng >> 63) == 0 { q.cnot(&c, ctrl, &wires[target]) }
+                else { q.cz(&c, ctrl, &wires[target]) }
+                wires.insert(a, move ctrl)
+            }
+        }
+    }
+    while wires.len() > 0 { q.finish(&c, wires.pop().unwrap()) }
+    wires.into_empty()
+
+    var t = st.Tableau.new(5, seed)
+    t.apply_circuit(c).unwrap()
+    let cpu = q.CpuSim.run(move c, seed)
+    var prefix: u64 = 0
+    for wire in 0..5 {
+        let bit = 1 as u64 << wire
+        var total = 0.0
+        var ones = 0.0
+        for basis in 0..32 {
+            let b = basis as u64
+            if (b & (bit - 1)) != prefix { continue }
+            let weight = cpu.probability(b)
+            total += weight
+            if (b & bit) != 0 { ones += weight }
+        }
+        assert(total > 0.0 && t.is_valid(), "possible measurement branch")
+        compare_z(t, wire, ones / total)
+        if t.measure(wire) { prefix |= bit }
+    }
+    assert(cpu.probability(prefix) > 1e-12, "the sampled basis has nonzero CPU probability")
+}
+
+fn main() {
+    for n in 2..4 {
+        var ones = 0
+        for seed in 0..32 {
+            if entangled(n, seed as u64) { ones += 1 }
+        }
+        assert(ones > 8 && ones < 24, "seeded Bell/GHZ shots exercise both branches")
+    }
+    var branches: u64 = 0
+    for seed in 0..32 {
+        let s = seed as u64
+        if seed < 8 { cluster_2d(s) }
+        branches |= 1 << teleport(s, seed % 2 == 1)
+        mixed_cliffords(s)
+    }
+    assert(branches == 15, "teleportation exercises all Pauli corrections")
+    five_qubit_syndrome(false)
+    five_qubit_syndrome(true)
+    println("stabilizer and CpuSim agree")
+}
+//> stabilizer and CpuSim agree

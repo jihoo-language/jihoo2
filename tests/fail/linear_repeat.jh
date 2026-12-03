@@ -1,0 +1,13 @@
+// error: an array repeat cannot copy a linear value
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() {
+    let q = make()
+    let a = [q; 2]
+}

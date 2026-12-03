@@ -1,0 +1,6 @@
+#[reversible(unmix)]
+pub fn mix(inout value: u32, key: u32) {
+    value ^= key
+    value *%= 5
+    value +%= 1
+}

@@ -1,0 +1,8 @@
+// error: expected an expression
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    for _ in 0..=3 { x ^= 1 }
+}
+
+fn main() {}

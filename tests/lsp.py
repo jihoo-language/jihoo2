@@ -94,6 +94,112 @@ def position(text, offset, utf8):
     return {"line": line, "character": units}
 
 
+def reversible_symbols(compiler, directory):
+    helper = directory / "steps.jh"
+    main = directory / "reversal.jh"
+    declaration = (
+        "#[reversible(/* ↔ */ undo_step)]\n"
+        "pub fn step(inout x: u8, key: u8) { x ^= key }\n"
+        "#[reversible(hidden_inverse)]\n"
+        "fn hidden(inout x: u8) { x ^= 1 }\n"
+        "fn local(inout x: u8) { undo_step(&x, 42) }\n"
+        "#[reversible(unexchange)]\n"
+        "pub fn exchange(inout x: String, sink cargo: String) -> String { move cargo }\n"
+    )
+    source = (
+        "import steps as s\n"
+        "fn main() {\n"
+        "    var x: u8 = 42\n"
+        "    s.step(&x, 42)\n"
+        "    s.undo_step(&x, 42)\n"
+        "    inverse(s.step)(&x, 42)\n"
+        "    inverse(inverse(local_step))(&x)\n"
+        "}\n"
+        "#[reversible(undo_local_step)]\n"
+        "fn local_step(inout x: u8) { x ^= 1 }\n"
+    )
+    helper.write_text(declaration)
+    main.write_text(source)
+    client = Client(compiler, None)
+    for file, text in [(main, source), (helper, declaration)]:
+        client.notify("textDocument/didOpen", {"textDocument": {
+            "uri": uri(file), "languageId": "jihoo", "version": 1, "text": text}})
+        assert client.diagnostics(uri(file)) == []
+
+    name = b"undo_step"
+    arg = declaration.encode().index(name)
+    call = source.encode().index(name)
+    label = "pub fn undo_step(inout x: u8, key: u8)"
+
+    def at(file, text, offset):
+        return {"textDocument": {"uri": uri(file)}, "position": position(text, offset, False)}
+
+    use = at(main, source, call + 1)
+    declared = at(helper, declaration, arg + 1)
+    location = client.request("textDocument/definition", use)
+    assert location == {"uri": uri(helper), "range": {
+        "start": position(declaration, arg, False),
+        "end": position(declaration, arg + len(name), False),
+    }}, location
+    assert label in client.request("textDocument/hover", use)["contents"]["value"]
+    assert label in client.request("textDocument/hover", declared)["contents"]["value"]
+
+    for written, file, text, target, signature in [
+        (b"inverse(s.step)", helper, declaration, b"pub fn step", "pub fn step(inout x: u8, key: u8)"),
+        (b"inverse(local_step)", main, source, b"fn local_step", "fn local_step(inout x: u8)"),
+    ]:
+        name = written.split(b"(")[1][:-1].split(b".")[-1]
+        use_position = source.encode().index(written) + len(written) - len(name)
+        declaration_position = text.encode().index(target) + len(target) - len(name)
+        params = at(main, source, use_position)
+        found = client.request("textDocument/definition", params)
+        assert found == {"uri": uri(file), "range": {
+            "start": position(text, declaration_position, False),
+            "end": position(text, declaration_position + len(name), False),
+        }}, found
+        assert signature in client.request("textDocument/hover", params)["contents"]["value"]
+
+    refs = client.request("textDocument/references", {**declared, "context": {"includeDeclaration": False}})
+    assert {(x["uri"], x["range"]["start"]["line"]) for x in refs} == {
+        (uri(main), 4), (uri(helper), 4),
+    }, refs
+    refs = client.request("textDocument/references", {**use, "context": {"includeDeclaration": True}})
+    assert len(refs) == 3 and location in refs, refs
+    for origin in [use, declared]:
+        edits = client.request("textDocument/rename", {**origin, "newName": "restore_step"})["changes"]
+        assert sorted(edits) == sorted([uri(main), uri(helper)]), edits
+        assert len(edits[uri(main)]) == 1 and len(edits[uri(helper)]) == 2, edits
+        assert all(e["newText"] == "restore_step" for group in edits.values() for e in group), edits
+
+    symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri(helper)}})
+    assert next(s for s in symbols if s["name"] == "undo_step")["selectionRange"] == location["range"]
+
+    def request_in_edit(method, typed, version):
+        text = source.replace("    s.undo_step(&x, 42)", "    " + typed)
+        client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main), "version": version},
+                                                 "contentChanges": [{"text": text}]})
+        offset = text.encode().rindex(typed.encode()) + len(typed.encode())
+        return client.request("textDocument/" + method, at(main, text, offset))
+
+    completed = request_in_edit("completion", "s.", 2)
+    by_name = {c["label"]: c for c in completed}
+    assert set(by_name) == {"step", "undo_step", "exchange", "unexchange"}, completed
+    assert by_name["undo_step"]["detail"] == label
+    owned_label = "pub fn unexchange(inout x: String, sink cargo: String) -> String"
+    assert by_name["unexchange"]["detail"] == owned_label
+    signature = request_in_edit("signatureHelp", "s.undo_step(&x, ", 3)
+    assert signature["activeParameter"] == 1, signature
+    assert signature["signatures"] == [{"label": label, "parameters": [
+        {"label": "inout x: u8"}, {"label": "key: u8"},
+    ]}], signature
+    signature = request_in_edit("signatureHelp", "s.unexchange(", 4)
+    assert signature["signatures"] == [{"label": owned_label, "parameters": [
+        {"label": "inout x: String"}, {"label": "sink cargo: String"},
+    ]}], signature
+
+    client.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
@@ -528,6 +634,8 @@ def main():
             client.notify("textDocument/didClose", {"textDocument": {"uri": uri(main_file)}})
             assert client.diagnostics(uri(main_file)) == []
             client.close()
+
+        reversible_symbols(compiler, directory)
 
         # Requests before initialization fail; exit without shutdown is status 1.
         process = subprocess.Popen([str(compiler), "lsp"], stdin=subprocess.PIPE,

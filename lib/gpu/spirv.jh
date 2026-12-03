@@ -1,0 +1,417 @@
+// SPIR-V 1.0 pair-update compute shader for Vulkan 1.0.
+// https://registry.khronos.org/SPIR-V/specs/1.0/SPIRV.html
+
+pub const LOCAL_SIZE: u32 = 64
+
+const OP_CAPABILITY: u32 = 17
+const OP_MEMORY_MODEL: u32 = 14
+const OP_ENTRY_POINT: u32 = 15
+const OP_EXECUTION_MODE: u32 = 16
+const OP_TYPE_VOID: u32 = 19
+const OP_TYPE_BOOL: u32 = 20
+const OP_TYPE_INT: u32 = 21
+const OP_TYPE_FLOAT: u32 = 22
+const OP_TYPE_VECTOR: u32 = 23
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29
+const OP_TYPE_STRUCT: u32 = 30
+const OP_TYPE_POINTER: u32 = 32
+const OP_TYPE_FUNCTION: u32 = 33
+const OP_CONSTANT: u32 = 43
+const OP_FUNCTION: u32 = 54
+const OP_FUNCTION_END: u32 = 56
+const OP_VARIABLE: u32 = 59
+const OP_LOAD: u32 = 61
+const OP_STORE: u32 = 62
+const OP_ACCESS_CHAIN: u32 = 65
+const OP_DECORATE: u32 = 71
+const OP_MEMBER_DECORATE: u32 = 72
+const OP_COMPOSITE_EXTRACT: u32 = 81
+const OP_I_ADD: u32 = 128
+const OP_F_ADD: u32 = 129
+const OP_I_SUB: u32 = 130
+const OP_F_SUB: u32 = 131
+const OP_I_MUL: u32 = 132
+const OP_F_MUL: u32 = 133
+const OP_I_NOT_EQUAL: u32 = 171
+const OP_U_GREATER_THAN_EQUAL: u32 = 174
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196
+const OP_BITWISE_OR: u32 = 197
+const OP_BITWISE_AND: u32 = 199
+const OP_NOT: u32 = 200
+const OP_SELECTION_MERGE: u32 = 247
+const OP_LABEL: u32 = 248
+const OP_BRANCH_CONDITIONAL: u32 = 250
+const OP_RETURN: u32 = 253
+
+const INPUT: u32 = 1
+const UNIFORM: u32 = 2
+const PUSH_CONSTANT: u32 = 9
+const BLOCK: u32 = 2
+const BUFFER_BLOCK: u32 = 3
+const ARRAY_STRIDE: u32 = 6
+const BUILT_IN: u32 = 11
+const BINDING: u32 = 33
+const DESCRIPTOR_SET: u32 = 34
+const OFFSET: u32 = 35
+
+// IDs known ahead of emission, including forward references from decorations.
+const VOID: u32 = 1
+const BOOL: u32 = 2
+const UINT: u32 = 3
+const FLOAT: u32 = 4
+const UVEC3: u32 = 5
+const STATE_ARRAY: u32 = 6
+const STATE_BLOCK: u32 = 7
+const PUSH_BLOCK: u32 = 8
+const INPUT_VEC: u32 = 9
+const STATE_PTR: u32 = 10
+const STATE_SCALAR_PTR: u32 = 11
+const PUSH_PTR: u32 = 12
+const PUSH_UINT_PTR: u32 = 13
+const PUSH_SCALAR_PTR: u32 = 14
+const MAIN_TYPE: u32 = 15
+const ZERO: u32 = 16
+const ONE: u32 = ZERO + 1
+const WIDTH: u32 = ZERO + 12
+const GLOBAL_ID: u32 = 29
+const NUM_GROUPS: u32 = 30
+const STATE: u32 = 31
+const PUSH: u32 = 32
+const MAIN: u32 = 33
+
+struct Emitter {
+    words: Vec(u32)
+    next_id: u32
+}
+
+impl Emitter {
+    fn id(inout self) -> u32 {
+        let id = self.next_id
+        self.next_id += 1
+        id
+    }
+
+    fn emit(inout self, op: u32, operands: [u32]) {
+        self.words.push(((operands.len as u32 + 1) << 16) | op)
+        for word in operands { self.words.push(word) }
+    }
+
+    fn unary(inout self, op: u32, ty: u32, a: u32) -> u32 {
+        let id = self.id()
+        self.emit(op, [ty, id, a])
+        id
+    }
+
+    fn binary(inout self, op: u32, ty: u32, a: u32, b: u32) -> u32 {
+        let id = self.id()
+        self.emit(op, [ty, id, a, b])
+        id
+    }
+
+    fn push_member(inout self, index: u32) -> u32 {
+        let ptr = if index < 4 { PUSH_UINT_PTR } else { PUSH_SCALAR_PTR }
+        let ty = if index < 4 { UINT } else { FLOAT }
+        let address = self.binary(OP_ACCESS_CHAIN, ptr, PUSH, ZERO + index)
+        self.unary(OP_LOAD, ty, address)
+    }
+
+    fn state_address(inout self, index: u32) -> u32 {
+        let id = self.id()
+        self.emit(OP_ACCESS_CHAIN, [STATE_SCALAR_PTR, id, STATE, ZERO, index])
+        id
+    }
+
+    fn return_if(inout self, cond: u32) {
+        let early = self.id()
+        let next = self.id()
+        self.emit(OP_SELECTION_MERGE, [next, 0])
+        self.emit(OP_BRANCH_CONDITIONAL, [cond, early, next])
+        self.emit(OP_LABEL, [early])
+        self.emit(OP_RETURN, [])
+        self.emit(OP_LABEL, [next])
+    }
+
+    fn complex_mul(inout self, u: (u32, u32), a: (u32, u32)) -> (u32, u32) {
+        let rr = self.binary(OP_F_MUL, FLOAT, u.0, a.0)
+        let ii = self.binary(OP_F_MUL, FLOAT, u.1, a.1)
+        let ri = self.binary(OP_F_MUL, FLOAT, u.0, a.1)
+        let ir = self.binary(OP_F_MUL, FLOAT, u.1, a.0)
+        let re = self.binary(OP_F_SUB, FLOAT, rr, ii)
+        let im = self.binary(OP_F_ADD, FLOAT, ri, ir)
+        (re, im)
+    }
+
+    fn matrix_row(inout self, index: u32, a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
+        let ur = self.push_member(index)
+        let ui = self.push_member(index + 1)
+        let vr = self.push_member(index + 2)
+        let vi = self.push_member(index + 3)
+        let left = self.complex_mul((ur, ui), a)
+        let right = self.complex_mul((vr, vi), b)
+        let re = self.binary(OP_F_ADD, FLOAT, left.0, right.0)
+        let im = self.binary(OP_F_ADD, FLOAT, left.1, right.1)
+        (re, im)
+    }
+
+    fn main_body(inout self) {
+        // Flatten the 2D dispatch and discard the padded tail.
+        let global = self.unary(OP_LOAD, UVEC3, GLOBAL_ID)
+        let groups = self.unary(OP_LOAD, UVEC3, NUM_GROUPS)
+        let x = self.binary(OP_COMPOSITE_EXTRACT, UINT, global, 0)
+        let y = self.binary(OP_COMPOSITE_EXTRACT, UINT, global, 1)
+        let groups_x = self.binary(OP_COMPOSITE_EXTRACT, UINT, groups, 0)
+        let row_width = self.binary(OP_I_MUL, UINT, groups_x, WIDTH)
+        let row_start = self.binary(OP_I_MUL, UINT, y, row_width)
+        let gid = self.binary(OP_I_ADD, UINT, row_start, x)
+        let pairs = self.push_member(0)
+        let outside = self.binary(OP_U_GREATER_THAN_EQUAL, BOOL, gid, pairs)
+        self.return_if(outside)
+
+        // Insert a zero at the target bit to index the low member of the pair.
+        let target = self.push_member(1)
+        let below = self.binary(OP_I_SUB, UINT, target, ONE)
+        let above = self.unary(OP_NOT, UINT, below)
+        let lower_bits = self.binary(OP_BITWISE_AND, UINT, gid, below)
+        let upper_bits = self.binary(OP_BITWISE_AND, UINT, gid, above)
+        let shifted = self.binary(OP_SHIFT_LEFT_LOGICAL, UINT, upper_bits, ONE)
+        let lo = self.binary(OP_BITWISE_OR, UINT, shifted, lower_bits)
+        let mask = self.push_member(2)
+        let value = self.push_member(3)
+        let control_bits = self.binary(OP_BITWISE_AND, UINT, lo, mask)
+        let disabled = self.binary(OP_I_NOT_EQUAL, BOOL, control_bits, value)
+        self.return_if(disabled)
+
+        let hi = self.binary(OP_BITWISE_OR, UINT, lo, target)
+        let lo_re = self.binary(OP_SHIFT_LEFT_LOGICAL, UINT, lo, ONE)
+        let lo_im = self.binary(OP_I_ADD, UINT, lo_re, ONE)
+        let hi_re = self.binary(OP_SHIFT_LEFT_LOGICAL, UINT, hi, ONE)
+        let hi_im = self.binary(OP_I_ADD, UINT, hi_re, ONE)
+        let ar_ptr = self.state_address(lo_re)
+        let ai_ptr = self.state_address(lo_im)
+        let br_ptr = self.state_address(hi_re)
+        let bi_ptr = self.state_address(hi_im)
+        let ar = self.unary(OP_LOAD, FLOAT, ar_ptr)
+        let ai = self.unary(OP_LOAD, FLOAT, ai_ptr)
+        let br = self.unary(OP_LOAD, FLOAT, br_ptr)
+        let bi = self.unary(OP_LOAD, FLOAT, bi_ptr)
+        let a = self.matrix_row(4, (ar, ai), (br, bi))
+        let b = self.matrix_row(8, (ar, ai), (br, bi))
+        self.emit(OP_STORE, [ar_ptr, a.0])
+        self.emit(OP_STORE, [ai_ptr, a.1])
+        self.emit(OP_STORE, [br_ptr, b.0])
+        self.emit(OP_STORE, [bi_ptr, b.1])
+    }
+}
+
+pub fn pair_shader(float64: bool) -> Vec(u32) {
+    let stride: u32 = if float64 { 8 } else { 4 }
+    var e = Emitter { words: Vec(u32).new(), next_id: MAIN + 1 }
+    for word in [0x07230203 as u32, 0x00010000, 0, 0, 0] { e.words.push(word) }
+    e.emit(OP_CAPABILITY, [1]) // Shader
+    if float64 { e.emit(OP_CAPABILITY, [10]) } // Float64
+    e.emit(OP_MEMORY_MODEL, [0, 1]) // Logical GLSL450
+    e.emit(OP_ENTRY_POINT, [5, MAIN, 0x6e69616d, 0, GLOBAL_ID, NUM_GROUPS]) // GLCompute "main"
+    e.emit(OP_EXECUTION_MODE, [MAIN, 17, LOCAL_SIZE, 1, 1]) // LocalSize
+
+    e.emit(OP_DECORATE, [GLOBAL_ID, BUILT_IN, 28]) // GlobalInvocationId
+    e.emit(OP_DECORATE, [NUM_GROUPS, BUILT_IN, 24]) // NumWorkgroups
+    e.emit(OP_DECORATE, [STATE_ARRAY, ARRAY_STRIDE, stride])
+    e.emit(OP_DECORATE, [STATE_BLOCK, BUFFER_BLOCK])
+    e.emit(OP_MEMBER_DECORATE, [STATE_BLOCK, 0, OFFSET, 0])
+    e.emit(OP_DECORATE, [STATE, DESCRIPTOR_SET, 0])
+    e.emit(OP_DECORATE, [STATE, BINDING, 0])
+    e.emit(OP_DECORATE, [PUSH_BLOCK, BLOCK])
+    for i in 0..12 {
+        let member = i as u32
+        let offset = if member < 4 { 4 * member } else { 16 + stride * (member - 4) }
+        e.emit(OP_MEMBER_DECORATE, [PUSH_BLOCK, member, OFFSET, offset])
+    }
+
+    e.emit(OP_TYPE_VOID, [VOID])
+    e.emit(OP_TYPE_BOOL, [BOOL])
+    e.emit(OP_TYPE_INT, [UINT, 32, 0])
+    e.emit(OP_TYPE_FLOAT, [FLOAT, stride * 8])
+    e.emit(OP_TYPE_VECTOR, [UVEC3, UINT, 3])
+    e.emit(OP_TYPE_RUNTIME_ARRAY, [STATE_ARRAY, FLOAT])
+    e.emit(OP_TYPE_STRUCT, [STATE_BLOCK, STATE_ARRAY])
+    e.emit(OP_TYPE_STRUCT, [PUSH_BLOCK, UINT, UINT, UINT, UINT, FLOAT, FLOAT, FLOAT, FLOAT,
+        FLOAT, FLOAT, FLOAT, FLOAT])
+    e.emit(OP_TYPE_POINTER, [INPUT_VEC, INPUT, UVEC3])
+    e.emit(OP_TYPE_POINTER, [STATE_PTR, UNIFORM, STATE_BLOCK])
+    e.emit(OP_TYPE_POINTER, [STATE_SCALAR_PTR, UNIFORM, FLOAT])
+    e.emit(OP_TYPE_POINTER, [PUSH_PTR, PUSH_CONSTANT, PUSH_BLOCK])
+    e.emit(OP_TYPE_POINTER, [PUSH_UINT_PTR, PUSH_CONSTANT, UINT])
+    e.emit(OP_TYPE_POINTER, [PUSH_SCALAR_PTR, PUSH_CONSTANT, FLOAT])
+    e.emit(OP_TYPE_FUNCTION, [MAIN_TYPE, VOID])
+    for i in 0..12 {
+        e.emit(OP_CONSTANT, [UINT, ZERO + i as u32, i as u32])
+    }
+    e.emit(OP_CONSTANT, [UINT, WIDTH, LOCAL_SIZE])
+    e.emit(OP_VARIABLE, [INPUT_VEC, GLOBAL_ID, INPUT])
+    e.emit(OP_VARIABLE, [INPUT_VEC, NUM_GROUPS, INPUT])
+    e.emit(OP_VARIABLE, [STATE_PTR, STATE, UNIFORM])
+    e.emit(OP_VARIABLE, [PUSH_PTR, PUSH, PUSH_CONSTANT])
+    e.emit(OP_FUNCTION, [VOID, MAIN, 0, MAIN_TYPE])
+    let entry = e.id()
+    e.emit(OP_LABEL, [entry])
+    e.main_body()
+    e.emit(OP_RETURN, [])
+    e.emit(OP_FUNCTION_END, [])
+    e.words[3] = e.next_id
+    let Emitter { words, next_id } = move e
+    words
+}
+
+// Independent SPIR-V 1.0 grammar for the emitted instruction forms.
+// Tuple fields are logical section, word count, result operand (0 for none),
+// and a mask of operand positions that refer to IDs (bit 0 is the header).
+fn instruction_form(op: u32, words: [u32]) -> (i64, i64, i64, u32) {
+    match op {
+        17 => (1, 2, 0, 0)
+        14 => (2, 3, 0, 0)
+        15 => (3, 7, 0, 0b1100100)
+        16 => (4, 6, 0, 0b10)
+        71 => (5, if words[2] == 2 || words[2] == 3 { 3 } else { 4 }, 0, 0b10)
+        72 => (5, 5, 0, 0b10)
+        19 | 20 => (6, 2, 1, 0)
+        21 => (6, 4, 1, 0)
+        22 => (6, 3, 1, 0)
+        23 => (6, 4, 1, 0b100)
+        29 | 33 => (6, 3, 1, 0b100)
+        30 => if words[1] == 7 { (6, 3, 1, 0b100) } else { (6, 14, 1, 0x3ffc) }
+        32 => (6, 4, 1, 0b1000)
+        43 | 59 => (6, 4, 2, 0b10)
+        54 => (7, 5, 2, 0b10010)
+        56 | 253 => (7, 1, 0, 0)
+        61 | 200 => (7, 4, 2, 0b1010)
+        62 => (7, 3, 0, 0b110)
+        65 => if words[3] == 31 { (7, 6, 2, 0b111010) } else { (7, 5, 2, 0b11010) }
+        81 => (7, 5, 2, 0b1010)
+        128 | 129 | 130 | 131 | 132 | 133 | 171 | 174 | 196 | 197 | 199 => (7, 5, 2, 0b11010)
+        247 => (7, 3, 0, 0b10)
+        248 => (7, 2, 1, 0)
+        250 => (7, 4, 0, 0b1110)
+        _ => panic("unexpected SPIR-V opcode")
+    }
+}
+
+fn verify_pair_shader(float64: bool) {
+    let shader = pair_shader(float64)
+    let words = shader.as_slice()
+    assert(words[0] == 0x07230203 && words[1] == 0x00010000, "SPIR-V 1.0 header")
+    assert(words[2] == 0 && words[4] == 0, "generator and reserved schema")
+    let bound = words[3] as i64
+    assert(bound > 33 && bound < words.len, "plausible ID bound")
+    var defs = Vec(u32).new()
+    defs.resize(bound, 0)
+    var section = 0
+    var cursor = 5
+    var capabilities = 0
+    var offsets = 0
+    var decorations = 0
+    var stores = 0
+    var guards = 0
+    var previous: u32 = 0
+    let stride: u32 = if float64 { 8 } else { 4 }
+    while cursor < words.len {
+        let count = (words[cursor] >> 16) as i64
+        let op = words[cursor] & 0xffff
+        assert(count > 0 && cursor + count <= words.len, "instruction fits the stream")
+        let inst = words[cursor..cursor + count]
+        let (current, length, result_id, ids) = instruction_form(op, inst)
+        assert(current == section || current == section + 1, "logical section order")
+        section = current
+        assert(count == length, "opcode word count")
+        for i in 1..count {
+            if (ids & (1 << i)) != 0 {
+                let id = inst[i] as i64
+                assert(id > 0 && id < bound, "referenced ID within bound")
+                let forward = current <= 5 || op == 247 || (op == 250 && i > 1)
+                assert(forward || defs[id] != 0, "SSA use follows definition")
+            }
+        }
+        if result_id != 0 {
+            let id = inst[result_id] as i64
+            assert(id > 0 && id < bound && defs[id] == 0, "unique result ID within bound")
+            defs[id] = op
+        }
+        match op {
+            17 => {
+                assert(inst[1] == (if capabilities == 0 { 1 } else { 10 }), "capabilities")
+                capabilities += 1
+            }
+            14 => assert(inst[1] == 0 && inst[2] == 1, "Logical GLSL450")
+            15 => assert(inst[1] == 5 && inst[2] == 33 && inst[3] == 0x6e69616d &&
+                inst[4] == 0 && inst[5] == 29 && inst[6] == 30, "compute entry point")
+            16 => assert(inst[1] == 33 && inst[2] == 17 && inst[3] == 64 &&
+                inst[4] == 1 && inst[5] == 1, "local workgroup size")
+            22 => assert(inst[1] == 4 && inst[2] == 8 * stride, "scalar width")
+            59 => {
+                let storage: u32 = if inst[2] == 31 { 2 } else if inst[2] == 32 { 9 } else { 1 }
+                assert(inst[3] == storage, "global storage class")
+            }
+            71 => {
+                let bit = match (inst[1], inst[2]) {
+                    (29, 11) => { assert(inst[3] == 28, "GlobalInvocationId"); 1 }
+                    (30, 11) => { assert(inst[3] == 24, "NumWorkgroups"); 2 }
+                    (6, 6) => { assert(inst[3] == stride, "array stride"); 4 }
+                    (7, 3) => 8
+                    (31, 34) => { assert(inst[3] == 0, "descriptor set"); 16 }
+                    (31, 33) => { assert(inst[3] == 0, "binding"); 32 }
+                    (8, 2) => 64
+                    _ => panic("unexpected decoration")
+                }
+                assert((decorations & bit) == 0, "unique decoration")
+                decorations |= bit
+            }
+            72 => {
+                assert(inst[3] == 35, "member Offset decoration")
+                if inst[1] == 7 {
+                    assert(inst[2] == 0 && inst[4] == 0 && offsets == 0, "storage array offset")
+                } else {
+                    let member = inst[2]
+                    assert(inst[1] == 8 && member == (offsets - 1) as u32, "push member order")
+                    assert(inst[4] == (if member < 4 { 4 * member } else {
+                        16 + stride * (member - 4)
+                    }), "push member offset")
+                }
+                offsets += 1
+            }
+            62 => stores += 1
+            250 => {
+                assert(
+                    previous == 247 &&
+                        defs[inst[1] as i64] == (if guards == 0 { 174 } else { 171 }),
+                    "structured bounds and control checks"
+                )
+                guards += 1
+            }
+            _ => {}
+        }
+        previous = op
+        cursor += count
+    }
+    assert(cursor == words.len && previous == 56, "complete shader")
+    assert(capabilities == (if float64 { 2 } else { 1 }), "precision capabilities")
+    assert(offsets == 13 && decorations == 127 && guards == 2 && stores == 4, "kernel interface")
+    for id in 1..bound { assert(defs[id] != 0, "complete ID range and exact bound") }
+    assert(defs[33] == 54 && defs[29] == 59 && defs[30] == 59, "entry point references")
+    cursor = 5
+    while cursor < words.len {
+        let count = (words[cursor] >> 16) as i64
+        let op = words[cursor] & 0xffff
+        if op == 247 || op == 250 {
+            let inst = words[cursor..cursor + count]
+            let first = if op == 247 { 1 } else { 2 }
+            let end = if op == 247 { 2 } else { 4 }
+            for i in first..end { assert(defs[inst[i] as i64] == 248, "branch target label") }
+        }
+        cursor += count
+    }
+}
+
+#[test]
+fn f32_pair_shader() { verify_pair_shader(false) }
+
+#[test]
+fn f64_pair_shader() { verify_pair_shader(true) }

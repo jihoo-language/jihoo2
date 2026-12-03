@@ -1,0 +1,8 @@
+// error: only allowed on free functions
+
+struct Key { x: u8 }
+impl Key {
+    #[reversible(back)]
+    fn forward(inout self) { self.x ^= 1 }
+}
+fn main() {}

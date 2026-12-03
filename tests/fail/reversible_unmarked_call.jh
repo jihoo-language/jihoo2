@@ -1,0 +1,6 @@
+// error: can only call a reversible function or std.mem.swap directly
+
+fn toggle(inout x: u8) { x ^= 1 }
+#[reversible(back)]
+fn forward(inout x: u8) { toggle(&x) }
+fn main() {}

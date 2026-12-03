@@ -1,0 +1,20 @@
+// error: `text` is used here while it is borrowed mutably
+// error: `numbers` is used here while it is borrowed mutably
+
+fn string_alias(inout x: String, y: String) {}
+fn vec_alias(inout x: Vec(u64), y: Vec(u64)) {}
+
+fn strings() {
+    var text = String.from("text")
+    string_alias(&text, text)
+}
+
+fn vectors() {
+    var numbers = Vec(u64).filled(1, 7)
+    vec_alias(&numbers, numbers)
+}
+
+fn main() {
+    strings()
+    vectors()
+}

@@ -1,0 +1,9 @@
+// error: borrowed
+import std.quantum as q
+
+fn main() {
+    var c = q.Circuit.new()
+    var bit = q.alloc_zero(&c)
+    q.cnot(&c, bit, &bit)
+    q.finish(&c, move bit)
+}

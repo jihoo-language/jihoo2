@@ -1,0 +1,5 @@
+// error: a generic function cannot be reversible
+
+#[reversible(back)]
+fn forward(comptime N: u8, inout x: u8) { x ^= N }
+fn main() {}

@@ -1,0 +1,8 @@
+// error: a reversible rotation needs complementary shift counts
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    x = (x << 3) | (x >> 4)
+}
+
+fn main() {}

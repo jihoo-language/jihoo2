@@ -1,0 +1,2653 @@
+// ZX diagrams, graph-like reduction and circuit extraction.
+import std.quantum as q
+import std.gridsynth as exact
+import std.mem
+
+const PI: f64 = 3.14159265358979323846
+const INV_ROOT: f64 = 0.7071067811865475244
+
+extern fn sqrt(x: f64) -> f64
+extern fn sin(x: f64) -> f64
+extern fn cos(x: f64) -> f64
+extern fn atan2(y: f64, x: f64) -> f64
+extern fn hypot(x: f64, y: f64) -> f64
+
+fn real(x: f64) -> q.Complex { q.Complex.new(x, 0.0) }
+fn add(a: q.Complex, b: q.Complex) -> q.Complex { q.Complex.new(a.re + b.re, a.im + b.im) }
+fn conj(a: q.Complex) -> q.Complex { q.Complex.new(a.re, -a.im) }
+fn scale(a: q.Complex, b: f64) -> q.Complex { q.Complex.new(a.re * b, a.im * b) }
+fn mul(a: q.Complex, b: q.Complex) -> q.Complex {
+    q.Complex.new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
+}
+fn cis(angle: f64) -> q.Complex { unsafe { q.Complex.new(cos(angle), sin(angle)) } }
+fn arg(a: q.Complex) -> f64 { unsafe { atan2(a.im, a.re) } }
+
+fn gcd(a: i128, b: i128) -> i128 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+pub struct Phase {
+    num: i64
+    den: i64
+    radians: f64
+}
+
+impl Phase {
+    pub fn rational(num: i64, den: i64) -> Phase {
+        assert(den > 0, "ZX phase denominator must be positive")
+        rational_phase(num as i128, den as i128)
+    }
+    pub fn angle(radians: f64) -> Phase {
+        assert(radians - radians == 0.0, "ZX phase angle must be finite")
+        var angle = radians % (2.0 * PI)
+        if angle > PI { angle -= 2.0 * PI }
+        if angle < -PI { angle += 2.0 * PI }
+        if angle == 0.0 { return Phase.rational(0, 1) }
+        if abs(angle) == PI { return Phase.rational(1, 1) }
+        if abs(angle) == PI * 0.5 { return Phase.rational(if angle > 0.0 { 1 } else { -1 }, 2) }
+        Phase { num: 0, den: 0, radians: angle }
+    }
+    pub fn fraction(self) -> Option((i64, i64)) {
+        if self.den == 0 { None } else { Some((self.num, self.den)) }
+    }
+    pub fn radians(self) -> f64 {
+        if self.den == 0 { self.radians } else { PI * (self.num as f64 / self.den as f64) }
+    }
+    pub fn plus(self, other: Phase) -> Phase {
+        if self.den == 0 || other.den == 0 {
+            return Phase.angle(self.radians() + other.radians())
+        }
+        rational_phase(self.num as i128 * other.den as i128 + other.num as i128 * self.den as i128,
+            self.den as i128 * other.den as i128)
+    }
+    pub fn neg(self) -> Phase {
+        if self.den == 0 { Phase.angle(-self.radians) } else { Phase.rational(-self.num, self.den) }
+    }
+    pub fn is_zero(self) -> bool { self.num == 0 && self.den == 1 }
+    pub fn is_pauli(self) -> bool { self.den == 1 }
+    pub fn is_clifford(self) -> bool { self.den == 1 || self.den == 2 }
+
+    fn half(self) -> Phase {
+        if self.den > 0 && (self.den <= 0x3fffffffffffffff || (self.num & 1) == 0) {
+            return rational_phase(self.num as i128, 2 * self.den as i128)
+        }
+        Phase.angle(self.radians() * 0.5)
+    }
+    fn unit(self) -> q.Complex {
+        if self.den == 1 { return real(if self.num == 0 { 1.0 } else { -1.0 }) }
+        if self.den == 2 { return q.Complex.new(0.0, self.num as f64) }
+        if self.den == 4 {
+            return q.Complex.new(if abs(self.num) == 1 { INV_ROOT } else { -INV_ROOT },
+                if self.num > 0 { INV_ROOT } else { -INV_ROOT })
+        }
+        cis(self.radians())
+    }
+}
+
+// Use the signed representative in (-pi, pi]. Reduce before narrowing.
+fn rational_phase(num: i128, den: i128) -> Phase {
+    let period = 2 * den
+    var n = num % period
+    if n > den { n -= period }
+    if n <= -den { n += period }
+    let divisor = gcd(abs(n), den)
+    let reduced = den / divisor
+    assert(reduced <= 0x7fffffffffffffff, "ZX phase denominator exceeds i64")
+    Phase { num: (n / divisor) as i64, den: reduced as i64, radians: 0.0 }
+}
+
+fn zero() -> Phase { Phase.rational(0, 1) }
+fn pi() -> Phase { Phase.rational(1, 1) }
+
+#[derive(Eq)]
+pub enum VertexKind { Boundary, Z, X }
+
+#[derive(Eq)]
+pub enum EdgeKind { Simple, Hadamard }
+
+fn toggle(edge: EdgeKind) -> EdgeKind {
+    if edge == EdgeKind.Simple { EdgeKind.Hadamard } else { EdgeKind.Simple }
+}
+
+pub struct Link {
+    pub vertex: i64
+    pub kind: EdgeKind
+}
+
+struct Vertex {
+    kind: VertexKind
+    phase: Phase
+    links: Vec(Link)
+    live: bool
+}
+
+pub struct Graph {
+    vertices: Vec(Vertex)
+    inputs: Vec(i64)
+    outputs: Vec(i64)
+    scalar: q.Complex
+    sqrt2_power: i64
+}
+
+impl Graph {
+    pub fn new() -> Graph {
+        Graph { vertices: Vec(Vertex).new(), inputs: Vec(i64).new(), outputs: Vec(i64).new(),
+            scalar: real(1.0), sqrt2_power: 0 }
+    }
+
+    pub fn clone(self) -> Graph {
+        var vertices = Vec(Vertex).with_capacity(self.vertices.len())
+        for v in self.vertices.as_slice() {
+            vertices.push(Vertex {
+                kind: v.kind,
+                phase: v.phase,
+                links: v.links.clone(),
+                live: v.live
+            })
+        }
+        Graph { vertices: move vertices, inputs: self.inputs.clone(), outputs: self.outputs.clone(),
+            scalar: self.scalar, sqrt2_power: self.sqrt2_power }
+    }
+
+    fn add_vertex(inout self, kind: VertexKind, phase: Phase) -> i64 {
+        let id = self.vertices.len()
+        self.vertices.push(Vertex { kind: kind, phase: phase, links: Vec(Link).new(), live: true })
+        id
+    }
+    pub fn add_spider(inout self, kind: VertexKind, phase: Phase) -> i64 {
+        assert(kind != VertexKind.Boundary, "use add_input or add_output for a boundary")
+        self.add_vertex(kind, phase)
+    }
+    pub fn add_input(inout self) -> i64 {
+        let id = self.add_vertex(VertexKind.Boundary, zero())
+        self.inputs.push(id)
+        id
+    }
+    pub fn add_output(inout self) -> i64 {
+        let id = self.add_vertex(VertexKind.Boundary, zero())
+        self.outputs.push(id)
+        id
+    }
+
+    pub fn inputs(self) -> [i64] { self.inputs.as_slice() }
+    pub fn outputs(self) -> [i64] { self.outputs.as_slice() }
+    pub fn is_live(self, id: i64) -> bool {
+        id >= 0 && id < self.vertices.len() && self.vertices[id].live
+    }
+    pub fn kind(self, id: i64) -> VertexKind { self.vertices[id].kind }
+    pub fn phase(self, id: i64) -> Phase { self.vertices[id].phase }
+    pub fn neighbors(self, id: i64) -> [Link] { self.vertices[id].links.as_slice() }
+    pub fn edge(self, a: i64, b: i64) -> Option(EdgeKind) {
+        for link in self.neighbors(a) { if link.vertex == b { return Some(link.kind) } }
+        None
+    }
+    fn degree(self, id: i64) -> i64 { self.vertices[id].links.len() }
+    fn boundary(self, id: i64) -> bool { self.kind(id) == VertexKind.Boundary }
+    fn add_phase(inout self, id: i64, phase: Phase) {
+        self.vertices[id].phase = self.phase(id).plus(phase)
+    }
+    fn multiply(inout self, factor: q.Complex) { self.scalar = mul(self.scalar, factor) }
+    fn normalize(inout self, power: i64) { self.sqrt2_power += power }
+
+    fn link(inout self, a: i64, b: i64, kind: EdgeKind) {
+        self.vertices[a].links.push(Link { vertex: b, kind: kind })
+        self.vertices[b].links.push(Link { vertex: a, kind: kind })
+    }
+    fn unlink(inout self, a: i64, b: i64, kind: EdgeKind) {
+        remove_link(&self.vertices[a].links, b, kind)
+        remove_link(&self.vertices[b].links, a, kind)
+    }
+
+    // Interpret the parallel edges in the all-Z basis. An ordinary wire is
+    // a Kronecker delta, while each Hadamard contributes +/- 1/sqrt(2).
+    pub fn connect(inout self, a: i64, b: i64, kind: EdgeKind) {
+        assert(self.is_live(a) && self.is_live(b), "ZX edge needs live endpoints")
+        if a == b {
+            assert(!self.boundary(a), "ZX boundary cannot have a self-loop")
+            if kind == EdgeKind.Hadamard {
+                self.add_phase(a, pi())
+                self.normalize(1)
+            }
+            return
+        }
+        if !self.boundary(a) && !self.boundary(b) {
+            match self.edge(a, b) {
+                Some(old) => {
+                    let equality = if self.kind(a) == self.kind(b) {
+                        EdgeKind.Simple
+                    } else {
+                        EdgeKind.Hadamard
+                    }
+                    if old == kind {
+                        if kind != equality {
+                            self.unlink(a, b, old)
+                            self.normalize(2)
+                        }
+                    } else {
+                        self.add_phase(a, pi())
+                        self.normalize(1)
+                        if old != equality {
+                            self.unlink(a, b, old)
+                            self.link(a, b, equality)
+                        }
+                    }
+                    return
+                }
+                None => {}
+            }
+        }
+        self.link(a, b, kind)
+    }
+
+    fn erase(inout self, id: i64) {
+        loop {
+            let Some(link) = self.vertices[id].links.pop() else { break }
+            remove_link(&self.vertices[link.vertex].links, id, link.kind)
+        }
+        self.vertices[id].live = false
+    }
+}
+
+fn remove_link(inout links: Vec(Link), vertex: i64, kind: EdgeKind) {
+    for i in 0..links.len() {
+        if links[i].vertex == vertex && links[i].kind == kind {
+            links.swap_remove(i)
+            return
+        }
+    }
+}
+
+fn apply_normalization(value: q.Complex, power: i64) -> q.Complex {
+    var result = value
+    let factor = if power < 0 { 2.0 * INV_ROOT } else { INV_ROOT }
+    let pair = if power < 0 { 2.0 } else { 0.5 }
+    for _ in 0..abs(power) / 2 { result = scale(result, pair) }
+    if (power & 1) != 0 { scale(result, factor) } else { result }
+}
+
+fn color_change(inout g: Graph, id: i64) {
+    if g.kind(id) == VertexKind.X { g.vertices[id].kind = VertexKind.Z }
+    else { g.vertices[id].kind = VertexKind.X }
+    let links = g.vertices[id].links.clone()
+    for link in links.as_slice() {
+        g.unlink(id, link.vertex, link.kind)
+        g.link(id, link.vertex, toggle(link.kind))
+    }
+}
+
+pub fn spider_fuse(inout g: Graph, keep: i64, remove: i64) -> bool {
+    if keep == remove || !g.is_live(keep) || !g.is_live(remove) || g.boundary(keep) ||
+        g.kind(keep) != g.kind(remove) || g.edge(keep, remove) != Some(EdgeKind.Simple) {
+        return false
+    }
+    let links = g.vertices[remove].links.clone()
+    g.add_phase(keep, g.phase(remove))
+    g.erase(remove)
+    for link in links.as_slice() {
+        if link.vertex != keep { g.connect(keep, link.vertex, link.kind) }
+    }
+    true
+}
+
+pub fn id_simp(inout g: Graph, id: i64) -> bool {
+    if !g.is_live(id) || g.boundary(id) || !g.phase(id).is_zero() || g.degree(id) != 2 {
+        return false
+    }
+    let a = g.neighbors(id)[0]
+    let b = g.neighbors(id)[1]
+    if a.vertex == b.vertex { return false }
+    g.erase(id)
+    g.connect(
+        a.vertex,
+        b.vertex,
+        if a.kind == b.kind { EdgeKind.Simple } else { EdgeKind.Hadamard }
+    )
+    true
+}
+
+// Copy a Pauli state through a spider in the state's copy basis.
+pub fn copy(inout g: Graph, leaf: i64, center: i64) -> bool {
+    if !g.is_live(leaf) || !g.is_live(center) || g.boundary(leaf) || g.boundary(center) ||
+        g.degree(leaf) != 1 || !g.phase(leaf).is_pauli() { return false }
+    let edge = if g.kind(leaf) == g.kind(center) { EdgeKind.Hadamard } else { EdgeKind.Simple }
+    if g.edge(leaf, center) != Some(edge) { return false }
+    let links = g.vertices[center].links.clone()
+    let kind = g.kind(center)
+    let phase = g.phase(leaf)
+    let value = if phase.is_zero() { real(1.0) } else { g.phase(center).unit() }
+    g.multiply(value)
+    g.normalize(links.len() - 2)
+    g.erase(leaf)
+    g.erase(center)
+    for link in links.as_slice() {
+        if link.vertex == leaf { continue }
+        let id = g.add_spider(kind, phase)
+        g.connect(id, link.vertex, toggle(link.kind))
+    }
+    true
+}
+
+// The four-leg bialgebra law, with the original legs kept in place.
+pub fn bialgebra(inout g: Graph, a: i64, b: i64) -> bool {
+    if !g.is_live(a) || !g.is_live(b) || g.boundary(a) || g.boundary(b) ||
+        g.kind(a) == g.kind(b) || !g.phase(a).is_zero() || !g.phase(b).is_zero() ||
+        g.degree(a) != 3 || g.degree(b) != 3 || g.edge(a, b) != Some(EdgeKind.Simple) {
+        return false
+    }
+    let left = g.vertices[a].links.clone()
+    let right = g.vertices[b].links.clone()
+    let left_kind = g.kind(b)
+    let right_kind = g.kind(a)
+    g.erase(a)
+    g.erase(b)
+    var copies = Vec(i64).new()
+    for leg in left.as_slice() {
+        if leg.vertex == b { continue }
+        let id = g.add_spider(left_kind, zero())
+        g.connect(id, leg.vertex, leg.kind)
+        copies.push(id)
+    }
+    for leg in right.as_slice() {
+        if leg.vertex == a { continue }
+        let id = g.add_spider(right_kind, zero())
+        g.connect(id, leg.vertex, leg.kind)
+        for other in copies.as_slice() { g.connect(other, id, EdgeKind.Simple) }
+    }
+    g.normalize(-1)
+    true
+}
+
+fn interior(g: Graph, id: i64) -> bool {
+    if !g.is_live(id) || g.kind(id) != VertexKind.Z { return false }
+    for link in g.neighbors(id) {
+        if g.kind(link.vertex) != VertexKind.Z || link.kind != EdgeKind.Hadamard { return false }
+    }
+    true
+}
+
+// Flip an edge in the graph-state adjacency and count the change in the
+// number of normalized Hadamard tensors.
+fn flip_h(inout g: Graph, a: i64, b: i64) -> i64 {
+    if g.edge(a, b) == Some(EdgeKind.Hadamard) {
+        g.unlink(a, b, EdgeKind.Hadamard)
+        return -1
+    }
+    g.connect(a, b, EdgeKind.Hadamard)
+    1
+}
+
+pub fn lcomp(inout g: Graph, id: i64) -> bool {
+    if !interior(g, id) || g.phase(id).den != 2 { return false }
+    let phase = g.phase(id)
+    let links = g.vertices[id].links.clone()
+    g.erase(id)
+    var delta = 0
+    for i in 0..links.len() {
+        let a = links[i].vertex
+        g.add_phase(a, phase.neg())
+        for j in 0..i { delta += flip_h(&g, a, links[j].vertex) }
+    }
+    g.multiply(Phase.rational(phase.num, 4).unit())
+    g.normalize(links.len() - delta - 1)
+    true
+}
+
+pub fn pivot(inout g: Graph, u: i64, v: i64) -> bool {
+    if !interior(g, u) || !interior(g, v) || !g.phase(u).is_pauli() || !g.phase(v).is_pauli() ||
+        g.edge(u, v) != Some(EdgeKind.Hadamard) { return false }
+    let p = !g.phase(u).is_zero()
+    let q = !g.phase(v).is_zero()
+    let power = g.degree(u) + g.degree(v) - 1
+    var neighbors = Vec(i64).new()
+    // Tags are 1 for N(u) only, 2 for N(v) only, and 3 for the intersection.
+    var tags = Vec(i64).new()
+    for link in g.neighbors(u) {
+        if link.vertex != v {
+            neighbors.push(link.vertex)
+            tags.push(if g.edge(v, link.vertex).is_some() { 3 } else { 1 })
+        }
+    }
+    for link in g.neighbors(v) {
+        if link.vertex != u && g.edge(u, link.vertex).is_none() {
+            neighbors.push(link.vertex)
+            tags.push(2)
+        }
+    }
+    g.erase(u)
+    g.erase(v)
+    var delta = 0
+    for i in 0..neighbors.len() {
+        let tag = tags[i]
+        let shifted = (p && (tag & 2) != 0) != (q && (tag & 1) != 0)
+        if shifted != (tag == 3) { g.add_phase(neighbors[i], pi()) }
+        for j in 0..i {
+            if tags[j] != tag { delta += flip_h(&g, neighbors[i], neighbors[j]) }
+        }
+    }
+    if p && q { g.multiply(real(-1.0)) }
+    g.normalize(power - delta - 2)
+    true
+}
+
+fn gadgetize(inout g: Graph, vertex: i64) {
+    let root = g.add_spider(VertexKind.Z, zero())
+    let leaf = g.add_spider(VertexKind.Z, g.phase(vertex))
+    g.vertices[vertex].phase = zero()
+    g.link(vertex, root, EdgeKind.Hadamard)
+    g.link(root, leaf, EdgeKind.Hadamard)
+}
+
+fn leaf_of(g: Graph, root: i64) -> Option(i64) {
+    if !interior(g, root) || !g.phase(root).is_pauli() { return None }
+    for link in g.neighbors(root) {
+        if g.degree(link.vertex) == 1 { return Some(link.vertex) }
+    }
+    None
+}
+
+pub fn pivot_gadget(inout g: Graph, pauli: i64, phase: i64) -> bool {
+    if !interior(g, pauli) || !interior(g, phase) || !g.phase(pauli).is_pauli() ||
+        g.phase(phase).is_clifford() || g.degree(phase) <= 1 || leaf_of(g, pauli).is_some() ||
+        g.edge(pauli, phase) != Some(EdgeKind.Hadamard) { return false }
+    gadgetize(&g, phase)
+    pivot(&g, pauli, phase)
+}
+
+fn boundary_link(g: Graph, v: i64) -> Option(Link) {
+    if !g.is_live(v) || g.kind(v) != VertexKind.Z { return None }
+    var found: Option(Link) = None
+    for link in g.neighbors(v) {
+        if g.boundary(link.vertex) {
+            if found.is_some() { return None }
+            found = Some(link)
+        } else if g.kind(link.vertex) != VertexKind.Z || link.kind != EdgeKind.Hadamard {
+            return None
+        }
+    }
+    found
+}
+
+fn pad_boundary(inout g: Graph, v: i64, link: Link) -> i64 {
+    let pad = g.add_spider(VertexKind.Z, zero())
+    g.unlink(v, link.vertex, link.kind)
+    g.link(v, pad, EdgeKind.Hadamard)
+    g.link(pad, link.vertex, toggle(link.kind))
+    pad
+}
+
+pub fn pivot_boundary(inout g: Graph, pauli: i64, vertex: i64) -> bool {
+    if !interior(g, pauli) || !g.phase(pauli).is_pauli() ||
+        g.edge(pauli, vertex) != Some(EdgeKind.Hadamard) { return false }
+    let link = match boundary_link(g, vertex) { Some(link) => link; None => return false }
+    if !g.phase(vertex).is_pauli() { gadgetize(&g, vertex) }
+    pad_boundary(&g, vertex, link)
+    pivot(&g, pauli, vertex)
+}
+
+fn normalize_gadget(inout g: Graph, root: i64, leaf: i64) {
+    if !g.phase(root).is_zero() {
+        g.multiply(g.phase(leaf).unit())
+        g.vertices[leaf].phase = g.phase(leaf).neg()
+        g.vertices[root].phase = zero()
+    }
+}
+
+pub fn gadget_fuse(inout g: Graph, a: i64, b: i64) -> bool {
+    if a == b || !g.is_live(a) || !g.is_live(b) || g.edge(a, b).is_some() { return false }
+    let x = match leaf_of(g, a) { Some(leaf) => leaf; None => return false }
+    let y = match leaf_of(g, b) { Some(leaf) => leaf; None => return false }
+    if g.degree(a) != g.degree(b) { return false }
+    for link in g.neighbors(a) {
+        if link.vertex != x && (link.vertex == y || g.edge(b, link.vertex).is_none()) {
+            return false
+        }
+    }
+    normalize_gadget(&g, a, x)
+    normalize_gadget(&g, b, y)
+    g.add_phase(x, g.phase(y))
+    let power = g.degree(a) - 2
+    g.normalize(power)
+    g.erase(y)
+    g.erase(b)
+    if g.phase(x).is_zero() {
+        g.normalize(power)
+        g.erase(x)
+        g.erase(a)
+    }
+    true
+}
+
+pub struct GraphStats {
+    pub spiders: i64
+    pub hadamards: i64
+    pub t_count: i64
+}
+
+impl Graph {
+    pub fn stats(self) -> GraphStats {
+        var stats = GraphStats { spiders: 0, hadamards: 0, t_count: 0 }
+        for id in 0..self.vertices.len() {
+            if !self.is_live(id) { continue }
+            if !self.boundary(id) {
+                stats.spiders += 1
+                if !self.phase(id).is_clifford() { stats.t_count += 1 }
+            }
+            for link in self.neighbors(id) {
+                if link.vertex > id && link.kind == EdgeKind.Hadamard { stats.hadamards += 1 }
+            }
+        }
+        stats
+    }
+}
+
+pub struct Reduction {
+    pub before: GraphStats
+    pub after: GraphStats
+    pub color_changes: i64
+    pub spiders_fused: i64
+    pub identities: i64
+    pub local_complementations: i64
+    pub pivots: i64
+    pub boundary_pivots: i64
+    pub gadget_pivots: i64
+    pub gadgets_simplified: i64
+    pub scalars_removed: i64
+}
+
+impl Reduction {
+    pub fn steps(self) -> i64 {
+        self.color_changes + self.spiders_fused + self.identities + self.local_complementations +
+            self.pivots + self.boundary_pivots + self.gadget_pivots + self.gadgets_simplified +
+            self.scalars_removed
+    }
+}
+
+fn reduction(g: Graph) -> Reduction {
+    Reduction { before: g.stats(), after: g.stats(), color_changes: 0, spiders_fused: 0,
+        identities: 0, local_complementations: 0, pivots: 0, boundary_pivots: 0,
+        gadget_pivots: 0, gadgets_simplified: 0, scalars_removed: 0 }
+}
+
+fn basic_step(inout g: Graph, inout report: Reduction) -> bool {
+    for id in 0..g.vertices.len() {
+        if !g.is_live(id) || g.boundary(id) { continue }
+        for link in g.neighbors(id) {
+            if link.kind == EdgeKind.Simple && g.kind(link.vertex) == g.kind(id) {
+                spider_fuse(&g, id, link.vertex)
+                report.spiders_fused += 1
+                return true
+            }
+        }
+        if id_simp(&g, id) { report.identities += 1; return true }
+    }
+    false
+}
+
+fn color_pass(inout g: Graph, inout report: Reduction) {
+    for id in 0..g.vertices.len() {
+        if g.is_live(id) && g.kind(id) == VertexKind.X {
+            color_change(&g, id)
+            report.color_changes += 1
+        }
+    }
+}
+
+pub fn to_graph_like(inout g: Graph) -> Reduction {
+    var report = reduction(g)
+    color_pass(&g, &report)
+    while basic_step(&g, &report) {}
+    report.after = g.stats()
+    report
+}
+
+pub fn gadget_simp(inout g: Graph) -> i64 {
+    var steps = 0
+    while gadget_step(&g) { steps += 1 }
+    steps
+}
+
+fn gadget_step(inout g: Graph) -> bool {
+    for root in 0..g.vertices.len() {
+        let leaf = match leaf_of(g, root) { Some(id) => id; None => continue }
+        if g.phase(leaf).is_zero() {
+            normalize_gadget(&g, root, leaf)
+            g.normalize(g.degree(root) - 2)
+            g.erase(leaf)
+            g.erase(root)
+            return true
+        }
+        if g.phase(root).is_zero() && g.degree(root) == 2 {
+            return id_simp(&g, root)
+        }
+        for other in root + 1..g.vertices.len() {
+            if gadget_fuse(&g, root, other) { return true }
+        }
+    }
+    false
+}
+
+fn clifford_step(inout g: Graph, inout report: Reduction) -> bool {
+    for id in 0..g.vertices.len() {
+        if lcomp(&g, id) { report.local_complementations += 1; return true }
+        if interior(g, id) && g.degree(id) == 0 {
+            g.multiply(add(real(1.0), g.phase(id).unit()))
+            g.erase(id)
+            report.scalars_removed += 1
+            return true
+        }
+    }
+    for u in 0..g.vertices.len() {
+        if !interior(g, u) || !g.phase(u).is_pauli() { continue }
+        let links = g.vertices[u].links.clone()
+        for link in links.as_slice() {
+            if pivot(&g, u, link.vertex) { report.pivots += 1; return true }
+        }
+    }
+    false
+}
+
+fn phase_pivot_step(inout g: Graph, inout report: Reduction) -> bool {
+    for u in 0..g.vertices.len() {
+        if !interior(g, u) || !g.phase(u).is_pauli() || leaf_of(g, u).is_some() { continue }
+        let links = g.vertices[u].links.clone()
+        for link in links.as_slice() {
+            if pivot_gadget(&g, u, link.vertex) { report.gadget_pivots += 1; return true }
+            if pivot_boundary(&g, u, link.vertex) { report.boundary_pivots += 1; return true }
+        }
+    }
+    false
+}
+
+pub fn full_reduce(inout g: Graph) -> Reduction {
+    var report = reduction(g)
+    color_pass(&g, &report)
+    loop {
+        if basic_step(&g, &report) || clifford_step(&g, &report) { continue }
+        if gadget_step(&g) { report.gadgets_simplified += 1; continue }
+        if !phase_pivot_step(&g, &report) { break }
+    }
+    report.after = g.stats()
+    report
+}
+
+fn root_of(parents: Vec(i64), id: i64) -> i64 {
+    var root = id
+    while parents[root] != root { root = parents[root] }
+    root
+}
+
+// Exact tensor rules with complex floating-point arithmetic at contraction.
+pub struct TensorMatrix {
+    pub rows: i64
+    pub columns: i64
+    entries: Vec(q.Complex)
+}
+
+impl TensorMatrix {
+    pub fn get(self, row: i64, column: i64) -> q.Complex {
+        assert(row >= 0 && row < self.rows && column >= 0 && column < self.columns,
+            "ZX matrix index out of range")
+        self.entries[row * self.columns + column]
+    }
+    pub fn entries(self) -> [q.Complex] { self.entries.as_slice() }
+}
+
+struct Factor {
+    scope: Vec(i64)
+    values: Vec(q.Complex)
+}
+
+fn index_of(items: [i64], item: i64) -> i64 {
+    for i in 0..items.len { if items[i] == item { return i } }
+    -1
+}
+
+fn contract(inout factors: Vec(Factor), vertex: i64) -> bool {
+    var scope = Vec(i64).new()
+    var inputs = Vec(Factor).new()
+    var i = 0
+    while i < factors.len() {
+        if !factors[i].scope.contains(vertex) { i += 1; continue }
+        for v in factors[i].scope.as_slice() {
+            if v != vertex && !scope.contains(v) { scope.push(v) }
+        }
+        inputs.push(factors.swap_remove(i))
+    }
+    if scope.len() > 20 { return false }
+    var positions = Vec(Vec(i64)).new()
+    for input in inputs.as_slice() {
+        var indices = Vec(i64).new()
+        for v in input.scope.as_slice() {
+            indices.push(if v == vertex { scope.len() } else { index_of(scope.as_slice(), v) })
+        }
+        positions.push(move indices)
+    }
+    let size = (1 as i64) << scope.len()
+    var values = Vec(q.Complex).with_capacity(size)
+    for bits in 0..size {
+        var sum = real(0.0)
+        for y in 0..2 {
+            let assignment = bits | (y << scope.len())
+            var value = real(1.0)
+            for k in 0..inputs.len() {
+                var local = 0
+                for j in 0..positions[k].len() {
+                    local |= ((assignment >> positions[k][j]) & 1) << j
+                }
+                value = mul(value, inputs[k].values[local])
+            }
+            sum = add(sum, value)
+        }
+        values.push(sum)
+    }
+    factors.push(Factor { scope: move scope, values: move values })
+    true
+}
+
+fn next_variable(factors: Vec(Factor), remaining: Vec(i64)) -> i64 {
+    var best = 0
+    var width = 0x7fffffffffffffff
+    for i in 0..remaining.len() {
+        let v = remaining[i]
+        var neighbors = Vec(i64).new()
+        for factor in factors.as_slice() {
+            if factor.scope.contains(v) {
+                for u in factor.scope.as_slice() {
+                    if !neighbors.contains(u) { neighbors.push(u) }
+                }
+            }
+        }
+        if neighbors.len() < width { best = i; width = neighbors.len() }
+    }
+    best
+}
+
+fn set_boundary(inout values: Vec(i64), parents: Vec(i64), ids: [i64], bits: i64) -> bool {
+    for i in 0..ids.len {
+        let root = root_of(parents, ids[i])
+        let value = (bits >> i) & 1
+        if values[root] >= 0 && values[root] != value { return false }
+        values[root] = value
+    }
+    true
+}
+
+pub fn to_matrix(graph: Graph) -> Result(TensorMatrix, str) {
+    if graph.inputs.len() + graph.outputs.len() > 12 {
+        return Err("ZX tensor boundary limit exceeded")
+    }
+    for id in 0..graph.vertices.len() {
+        if graph.is_live(id) && graph.boundary(id) && graph.degree(id) != 1 {
+            return Err("ZX tensor boundaries must have degree one")
+        }
+    }
+    var g = graph.clone()
+    for id in 0..g.vertices.len() {
+        if g.is_live(id) && g.kind(id) == VertexKind.X { color_change(&g, id) }
+    }
+    var parents = Vec(i64).new()
+    for id in 0..g.vertices.len() { parents.push(id) }
+    for id in 0..g.vertices.len() {
+        if !g.is_live(id) { continue }
+        for link in g.neighbors(id) {
+            if id < link.vertex && link.kind == EdgeKind.Simple {
+                let a = root_of(parents, id)
+                let b = root_of(parents, link.vertex)
+                parents[max(a, b)] = min(a, b)
+            }
+        }
+    }
+    var factors = Vec(Factor).new()
+    var roots = Vec(i64).new()
+    var has_boundary = Vec(bool).filled(g.vertices.len(), false)
+    for id in 0..g.vertices.len() {
+        if !g.is_live(id) { continue }
+        let root = root_of(parents, id)
+        if root == id { roots.push(id) }
+        if g.boundary(id) { has_boundary[root] = true }
+        else if !g.phase(id).is_zero() {
+            factors.push(Factor {
+                scope: [root].to_vec(),
+                values: [real(1.0), g.phase(id).unit()].to_vec()
+            })
+        }
+        for link in g.neighbors(id) {
+            if id >= link.vertex || link.kind != EdgeKind.Hadamard { continue }
+            let other = root_of(parents, link.vertex)
+            if root == other {
+                factors.push(Factor {
+                    scope: [root].to_vec(),
+                    values: [real(INV_ROOT), real(-INV_ROOT)].to_vec()
+                })
+            } else {
+                factors.push(Factor {
+                    scope: [root, other].to_vec(),
+                    values: [
+                        real(INV_ROOT),
+                        real(INV_ROOT),
+                        real(INV_ROOT),
+                        real(-INV_ROOT)
+                    ].to_vec()
+                })
+            }
+        }
+    }
+    var remaining = Vec(i64).new()
+    for root in roots.as_slice() {
+        if !has_boundary[root] { remaining.push(root) }
+    }
+    while !remaining.is_empty() {
+        let id = remaining.swap_remove(next_variable(factors, remaining))
+        if !contract(&factors, id) { return Err("ZX tensor intermediate width exceeds 20") }
+    }
+    let rows = (1 as i64) << g.outputs.len()
+    let columns = (1 as i64) << g.inputs.len()
+    var entries = Vec(q.Complex).with_capacity(rows * columns)
+    var values = Vec(i64).filled(g.vertices.len(), -1)
+    for row in 0..rows {
+        for col in 0..columns {
+            for root in roots.as_slice() { values[root] = -1 }
+            var value = real(0.0)
+            if set_boundary(&values, parents, g.inputs(), col) && set_boundary(
+                &values,
+                parents,
+                g.outputs(),
+                row
+            ) {
+                value = g.scalar
+                for factor in factors.as_slice() {
+                    var local = 0
+                    for j in 0..factor.scope.len() { local |= values[factor.scope[j]] << j }
+                    value = mul(value, factor.values[local])
+                }
+            }
+            entries.push(apply_normalization(value, g.sqrt2_power))
+        }
+    }
+    Ok(TensorMatrix { rows: rows, columns: columns, entries: move entries })
+}
+
+fn bit(wire: i64) -> u64 { (1 as u64) << wire }
+
+fn weight(mask: u64) -> i64 {
+    var rest = mask
+    var count = 0
+    while rest != 0 { rest &= rest - 1; count += 1 }
+    count
+}
+
+fn first_wire(mask: u64) -> i64 {
+    assert(mask != 0, "empty wire mask")
+    var i = 0
+    while (mask & bit(i)) == 0 { i += 1 }
+    i
+}
+
+// The recording stores matrices. Recover common dyadic angles from their
+// floating-point arguments, including the controlled phases of the QFT.
+fn recorded_phase(radians: f64) -> Phase {
+    let turns = radians / PI
+    var den = 1
+    loop {
+        let ratio = turns * den as f64
+        // Deep QFT angles still have small numerators. Avoid snapping
+        // arbitrary angles to the fine grid of large denominators.
+        if den > 65536 && abs(ratio) > 16.0 { break }
+        let closest = round(ratio) as i64
+        if closest != 0 && abs(ratio - closest as f64) <= 4e-16 * abs(ratio) {
+            return Phase.rational(closest, den)
+        }
+        if den == (1 as i64) << 62 { break }
+        den *= 2
+    }
+    Phase.angle(radians)
+}
+
+struct Builder {
+    graph: Graph
+    tail: Vec(i64)
+    pending_h: Vec(bool)
+}
+
+impl Builder {
+    fn new(wires: i64) -> Builder {
+        var builder = Builder {
+            graph: Graph.new(),
+            tail: Vec(i64).new(),
+            pending_h: Vec(bool).filled(wires, false)
+        }
+        for _ in 0..wires { builder.tail.push(builder.graph.add_input()) }
+        builder
+    }
+
+    fn h(inout self, wire: i64) { self.pending_h[wire] = !self.pending_h[wire] }
+
+    fn append(inout self, wire: i64, vertex: i64) {
+        let edge = if self.pending_h[wire] { EdgeKind.Hadamard } else { EdgeKind.Simple }
+        self.graph.connect(self.tail[wire], vertex, edge)
+        self.tail[wire] = vertex
+        self.pending_h[wire] = false
+    }
+
+    fn spider(inout self, wire: i64, kind: VertexKind, phase: Phase) -> i64 {
+        let id = self.graph.add_spider(kind, phase)
+        self.append(wire, id)
+        id
+    }
+
+    fn cx(inout self, control: i64, target: i64) {
+        let a = self.spider(control, VertexKind.Z, zero())
+        let b = self.spider(target, VertexKind.X, zero())
+        self.graph.connect(a, b, EdgeKind.Simple)
+        self.graph.normalize(-1)
+    }
+
+    fn cz(inout self, a: i64, b: i64) {
+        let x = self.spider(a, VertexKind.Z, zero())
+        let y = self.spider(b, VertexKind.Z, zero())
+        self.graph.connect(x, y, EdgeKind.Hadamard)
+        self.graph.normalize(-1)
+    }
+
+    fn x(inout self, controls: u64, target: i64) {
+        if controls == 0 { self.spider(target, VertexKind.X, pi()); return }
+        if weight(controls) == 1 { self.cx(first_wire(controls), target); return }
+        self.h(target)
+        self.controlled_phase(controls | bit(target), pi())
+        self.h(target)
+    }
+
+    // Two uses of each subcircuit restore the borrowed bit and leave
+    // precisely the AND of the two control groups on the target.
+    fn dirty_mcx(inout self, controls: u64, target: i64, dirty: i64) {
+        let count = weight(controls)
+        if count <= 2 { self.x(controls, target); return }
+        var a: u64 = 0
+        var b = controls
+        for _ in 0..(count + 1) / 2 {
+            let wire = b & (0 -% b)
+            a |= wire
+            b ^= wire
+        }
+        for _ in 0..2 {
+            self.dirty_mcx(a, dirty, target)
+            self.dirty_mcx(b | bit(dirty), target, first_wire(a))
+        }
+    }
+
+    fn controlled_phase(inout self, mask: u64, phase: Phase) {
+        if phase.is_zero() { return }
+        let count = weight(mask)
+        if count == 0 { self.graph.multiply(phase.unit()); return }
+        if count == 1 { self.spider(first_wire(mask), VertexKind.Z, phase); return }
+        if count == 2 && phase.is_pauli() {
+            self.cz(first_wire(mask), first_wire(mask & (mask - 1)))
+            return
+        }
+        if count > 4 {
+            // Split off one control with two half-angle rotations. The
+            // target can serve as a dirty bit during the control toggles.
+            let target = first_wire(mask)
+            let controls = mask ^ bit(target)
+            let last = first_wire(controls)
+            let rest = controls ^ bit(last)
+            let pair = bit(target) | bit(last)
+            let half = phase.half()
+            self.controlled_phase(pair, half)
+            self.dirty_mcx(rest, last, target)
+            self.controlled_phase(pair, half.neg())
+            self.dirty_mcx(rest, last, target)
+            self.controlled_phase(rest | bit(target), half)
+            return
+        }
+        // AND(x) is the alternating sum of every nonempty parity over
+        // 2^(n-1). A gadget is the ZX form of a CNOT ladder conjugating
+        // a Z rotation. For CCZ this gives exactly seven T/T-dagger phases.
+        var step = phase
+        for _ in 1..count { step = step.half() }
+        var anchors = Vec(i64).filled(self.tail.len(), -1)
+        var support = mask
+        while support != 0 {
+            let wire = first_wire(support)
+            anchors[wire] = self.spider(wire, VertexKind.Z, zero())
+            support &= support - 1
+        }
+        var parity = mask
+        while parity != 0 {
+            let cardinality = weight(parity)
+            if cardinality == 1 {
+                self.graph.add_phase(anchors[first_wire(parity)], step)
+            } else {
+                let phase = if (cardinality & 1) == 0 { step.neg() } else { step }
+                let root = self.graph.add_spider(VertexKind.Z, zero())
+                let leaf = self.graph.add_spider(VertexKind.Z, phase)
+                self.graph.connect(root, leaf, EdgeKind.Hadamard)
+                self.graph.normalize(1 - cardinality)
+                var targets = parity
+                while targets != 0 {
+                    self.graph.connect(root, anchors[first_wire(targets)], EdgeKind.Hadamard)
+                    targets &= targets - 1
+                }
+            }
+            parity = (parity - 1) & mask
+        }
+    }
+
+    fn diagonal(inout self, controls: u64, target: i64, a: q.Complex, b: q.Complex) {
+        self.controlled_phase(controls, recorded_phase(arg(a)))
+        self.controlled_phase(controls | bit(target), recorded_phase(arg(mul(b, conj(a)))))
+    }
+
+    fn gate(inout self, gate: q.Gate) {
+        let target = gate.target as i64
+        let controls = gate.control_mask
+        let mask = controls | bit(target)
+        let negative = controls ^ gate.control_value
+        let u = gate.matrix
+        var rest = negative
+        while rest != 0 { self.x(0, first_wire(rest)); rest &= rest - 1 }
+        if equal(u.u00, INV_ROOT, 0.0) && equal(u.u01, INV_ROOT, 0.0) &&
+            equal(u.u10, INV_ROOT, 0.0) && equal(u.u11, -INV_ROOT, 0.0) && controls == 0 {
+            self.h(target)
+        } else if equal(u.u01, 0.0, 0.0) && equal(u.u10, 0.0, 0.0) {
+            self.diagonal(controls, target, u.u00, u.u11)
+        } else if equal(u.u00, 0.0, 0.0) && equal(u.u11, 0.0, 0.0) {
+            self.diagonal(controls, target, u.u10, u.u01)
+            self.x(controls, target)
+        } else if controls == 0 && u.u00.im == 0.0 && u.u01.re == 0.0 &&
+            equal(u.u11, u.u00.re, 0.0) && equal(u.u10, 0.0, u.u01.im) {
+            let beta = 2.0 * unsafe { atan2(-u.u01.im, u.u00.re) }
+            self.graph.multiply(cis(-beta * 0.5))
+            self.spider(target, VertexKind.X, recorded_phase(beta))
+        } else {
+            // P(alpha) H P(beta) H P(gamma), with the overall phase
+            // applied to the controls so it remains a relative phase.
+            let beta = 2.0 * unsafe { atan2(hypot(u.u10.re, u.u10.im), hypot(u.u00.re, u.u00.im)) }
+            let a = arg(u.u00)
+            let left = arg(u.u10) - a + PI * 0.5
+            let right = arg(u.u01) - a + PI * 0.5
+            self.controlled_phase(controls, recorded_phase(a - beta * 0.5))
+            self.controlled_phase(mask, recorded_phase(right))
+            self.h(target)
+            self.controlled_phase(mask, recorded_phase(beta))
+            self.h(target)
+            self.controlled_phase(mask, recorded_phase(left))
+        }
+        rest = negative
+        while rest != 0 { self.x(0, first_wire(rest)); rest &= rest - 1 }
+    }
+}
+
+fn equal(value: q.Complex, re: f64, im: f64) -> bool { value.re == re && value.im == im }
+
+pub fn from_circuit(circuit: q.Circuit) -> Result(Graph, str) {
+    var b = Builder.new(circuit.wire_count() as i64)
+    for gate in circuit.gates() {
+        b.gate(gate)
+    }
+    for wire in 0..b.tail.len() {
+        let output = b.graph.add_output()
+        b.append(wire, output)
+    }
+    let Builder { graph, tail, pending_h } = move b
+    Ok(move graph)
+}
+
+enum Instruction {
+    H(i64)
+    ZPhase(i64, Phase)
+    Cnot(i64, i64)
+    Cz(i64, i64)
+    Swap(i64, i64)
+}
+
+fn allocate(inout c: q.Circuit, count: i64) -> Vec(q.Qubit) {
+    var wires = Vec(q.Qubit).with_capacity(count)
+    for _ in 0..count { wires.push(q.alloc_zero(&c)) }
+    wires
+}
+
+fn finish(inout c: q.Circuit, sink wires: Vec(q.Qubit)) {
+    var pending = move wires
+    while !pending.is_empty() { q.finish(&c, pending.pop().unwrap()) }
+    pending.into_empty()
+}
+
+fn emit_phase(inout c: q.Circuit, inout wire: q.Qubit, phase: Phase) {
+    match phase.fraction() {
+        Some((0, 1)) => {}
+        Some((1, 1)) => q.z(&c, &wire)
+        Some((1, 2)) => q.s(&c, &wire)
+        Some((-1, 2)) => q.sdg(&c, &wire)
+        Some((1, 4)) => q.t(&c, &wire)
+        Some((-1, 4)) => q.tdg(&c, &wire)
+        Some((3, 4)) => { q.s(&c, &wire); q.t(&c, &wire) }
+        Some((-3, 4)) => { q.sdg(&c, &wire); q.tdg(&c, &wire) }
+        _ => q.rz(&c, phase.radians(), &wire)
+    }
+}
+
+fn emit(instruction: Instruction, inout c: q.Circuit, inout wires: Vec(q.Qubit)) {
+    match instruction {
+        H(i) => q.h(&c, &wires[i])
+        ZPhase(i, phase) => emit_phase(&c, &wires[i], phase)
+        Cnot(a, b) => emit_pair(&c, &wires, a, b, false)
+        Cz(a, b) => emit_pair(&c, &wires, a, b, true)
+        Swap(a, b) => {
+            emit_pair(&c, &wires, a, b, false)
+            emit_pair(&c, &wires, b, a, false)
+            emit_pair(&c, &wires, a, b, false)
+        }
+    }
+}
+
+fn emit_pair(inout c: q.Circuit, inout wires: Vec(q.Qubit), a: i64, b: i64, z: bool) {
+    assert(a >= 0 && b >= 0 && a < wires.len() && b < wires.len() && a != b,
+        "ZX controlled gate needs two distinct wires")
+    // The checked indices address distinct live qubits in the same allocation.
+    unsafe {
+        let slots = &wires[0] as *q.Qubit
+        if z { q.cz(&c, slots[a], &slots[b]) }
+        else { q.cnot(&c, slots[a], &slots[b]) }
+    }
+}
+
+struct BinaryRows {
+    data: Vec(u64)
+    stride: i64
+    cols: i64
+}
+
+impl BinaryRows {
+    fn new(g: Graph, frontier: Vec(i64), neighbors: Vec(i64)) -> BinaryRows {
+        let stride = (neighbors.len() + 63) / 64
+        var matrix = BinaryRows {
+            data: Vec(u64).filled(stride * frontier.len(), 0), stride: stride, cols: neighbors.len()
+        }
+        for i in 0..frontier.len() {
+            if frontier[i] < 0 { continue }
+            for j in 0..neighbors.len() {
+                if g.edge(frontier[i], neighbors[j]).is_some() {
+                    matrix.data[i * stride + j / 64] |= bit(j % 64)
+                }
+            }
+        }
+        matrix
+    }
+
+    fn has(self, row: i64, column: i64) -> bool {
+        (self.data[row * self.stride + column / 64] & bit(column % 64)) != 0
+    }
+
+    fn add(inout self, source: i64, dest: i64) {
+        for i in 0..self.stride {
+            self.data[dest * self.stride + i] ^= self.data[source * self.stride + i]
+        }
+    }
+
+    fn single(self, row: i64) -> i64 {
+        var found = -1
+        for i in 0..self.stride {
+            let word = self.data[row * self.stride + i]
+            if word == 0 { continue }
+            if found >= 0 || (word & (word - 1)) != 0 { return -1 }
+            found = i * 64 + first_wire(word)
+        }
+        found
+    }
+}
+
+struct Extractor {
+    graph: Graph
+    frontier: Vec(i64)
+    reverse: Vec(Instruction)
+    row_additions: i64
+    gadget_pivots: i64
+}
+
+impl Extractor {
+    fn clean_frontier(inout self) {
+        for i in 0..self.frontier.len() {
+            let v = self.frontier[i]
+            if v < 0 { continue }
+            let output = self.graph.outputs[i]
+            if self.graph.edge(v, output) == Some(EdgeKind.Hadamard) {
+                self.reverse.push(Instruction.H(i))
+                self.graph.unlink(v, output, EdgeKind.Hadamard)
+                self.graph.link(v, output, EdgeKind.Simple)
+            }
+            let phase = self.graph.phase(v)
+            if !phase.is_zero() {
+                self.reverse.push(Instruction.ZPhase(i, phase))
+                self.graph.vertices[v].phase = zero()
+            }
+            for j in 0..i {
+                let u = self.frontier[j]
+                if u >= 0 && self.graph.edge(v, u).is_some() {
+                    self.reverse.push(Instruction.Cz(j, i))
+                    self.graph.unlink(v, u, EdgeKind.Hadamard)
+                }
+            }
+        }
+    }
+
+    fn neighbors(inout self) -> Result(Vec(i64), str) {
+        var neighbors = Vec(i64).new()
+        for i in 0..self.frontier.len() {
+            let v = self.frontier[i]
+            if v < 0 { continue }
+            let output = self.graph.outputs[i]
+            var input: Option(Link) = None
+            for link in self.graph.neighbors(v) {
+                if !self.graph.boundary(link.vertex) || link.vertex == output { continue }
+                if !self.graph.inputs.contains(link.vertex) || input.is_some() {
+                    return Err("ZX extraction found ambiguous frontier boundaries")
+                }
+                input = Some(link)
+            }
+            let Some(link) = input else {
+                for link in self.graph.neighbors(v) {
+                    if link.vertex != output && !neighbors.contains(link.vertex) {
+                        neighbors.push(link.vertex)
+                    }
+                }
+                continue
+            }
+            if self.graph.degree(v) == 2 {
+                self.graph.erase(v)
+                self.graph.link(output, link.vertex, link.kind)
+                self.frontier[i] = -1
+                continue
+            }
+            pad_boundary(&self.graph, v, link)
+            for link in self.graph.neighbors(v) {
+                if link.vertex != output && !neighbors.contains(link.vertex) {
+                    neighbors.push(link.vertex)
+                }
+            }
+        }
+        Ok(move neighbors)
+    }
+
+    fn expose_gadget(inout self, neighbors: Vec(i64)) -> bool {
+        for root in neighbors.as_slice() {
+            if leaf_of(self.graph, root).is_none() { continue }
+            for i in 0..self.frontier.len() {
+                let v = self.frontier[i]
+                if v < 0 { continue }
+                if pivot_boundary(&self.graph, root, v) {
+                    self.frontier[i] = self.graph.neighbors(self.graph.outputs[i])[0].vertex
+                    self.gadget_pivots += 1
+                    return true
+                }
+            }
+        }
+        false
+    }
+
+    fn pull(inout self, row: i64, vertex: i64) {
+        self.reverse.push(Instruction.H(row))
+        self.graph.erase(self.frontier[row])
+        let output = self.graph.outputs[row]
+        self.graph.link(output, vertex, EdgeKind.Simple)
+        self.frontier[row] = vertex
+    }
+
+    fn pull_one(inout self, matrix: BinaryRows, neighbors: Vec(i64)) -> bool {
+        for row in 0..self.frontier.len() {
+            let column = matrix.single(row)
+            if column >= 0 { self.pull(row, neighbors[column]); return true }
+        }
+        false
+    }
+
+    fn eliminate(inout self, inout matrix: BinaryRows, neighbors: Vec(i64)) -> bool {
+        var used = Vec(bool).filled(self.frontier.len(), false)
+        for col in 0..matrix.cols {
+            var pivot_row = -1
+            for row in 0..self.frontier.len() {
+                if !used[row] && matrix.has(row, col) { pivot_row = row; break }
+            }
+            if pivot_row < 0 { continue }
+            used[pivot_row] = true
+            for row in 0..self.frontier.len() {
+                if row == pivot_row || !matrix.has(row, col) { continue }
+                matrix.add(pivot_row, row)
+                // The row addition changes the output bit on the source
+                // wire, controlled by the destination wire.
+                self.reverse.push(Instruction.Cnot(row, pivot_row))
+                self.row_additions += 1
+                for j in 0..neighbors.len() {
+                    if matrix.has(pivot_row, j) {
+                        flip_h(&self.graph, self.frontier[row], neighbors[j])
+                    }
+                }
+                if self.pull_one(matrix, neighbors) { return true }
+            }
+        }
+        false
+    }
+
+    fn finish_circuit(inout self) -> Result(q.Circuit, str) {
+        let count = self.frontier.len()
+        var perm = Vec(i64).new()
+        for i in 0..count {
+            let output = self.graph.outputs[i]
+            let link = self.graph.neighbors(output)[0]
+            let j = index_of(self.graph.inputs(), link.vertex)
+            if j < 0 { return Err("ZX extraction did not reach every input") }
+            if link.kind == EdgeKind.Hadamard { self.reverse.push(Instruction.H(i)) }
+            perm.push(j)
+        }
+        for i in 0..count {
+            if perm[i] == i { continue }
+            let j = index_of(perm.as_slice(), i)
+            if j < 0 { return Err("ZX extraction did not find a wire permutation") }
+            self.reverse.push(Instruction.Swap(i, j))
+            perm.swap(i, j)
+        }
+        var circuit = q.Circuit.new()
+        var wires = allocate(&circuit, count)
+        for j in 0..self.reverse.len() {
+            emit(self.reverse[self.reverse.len() - 1 - j], &circuit, &wires)
+        }
+        finish(&circuit, move wires)
+        Ok(move circuit)
+    }
+}
+
+pub struct Extraction {
+    pub circuit: q.Circuit
+    pub row_additions: i64
+    pub gadget_pivots: i64
+}
+
+fn graph_like_error(graph: Graph) -> Option(str) {
+    for id in 0..graph.vertices.len() {
+        if !graph.is_live(id) { continue }
+        if graph.boundary(id) {
+            if graph.degree(id) != 1 { return Some("ZX graph boundaries must have degree one") }
+            continue
+        }
+        if graph.kind(id) != VertexKind.Z { return Some("ZX graph-like form requires Z spiders") }
+        for link in graph.neighbors(id) {
+            if !graph.boundary(link.vertex) && link.kind != EdgeKind.Hadamard {
+                return Some("ZX graph-like form requires internal Hadamard edges")
+            }
+        }
+    }
+    None
+}
+
+pub fn is_graph_like(graph: Graph) -> bool { graph_like_error(graph).is_none() }
+
+pub fn extract_with_stats(graph: Graph) -> Result(Extraction, str) {
+    let count = graph.outputs.len()
+    if count != graph.inputs.len() || count > 64 {
+        return Err("ZX extraction requires equal unitary boundaries")
+    }
+    if graph.scalar.abs2() == 0.0 { return Err("ZX extraction received a zero diagram") }
+    match graph_like_error(graph) { Some(error) => return Err(error); None => {} }
+    var frontier = Vec(i64).new()
+    for output in graph.outputs() {
+        let id = graph.neighbors(output)[0].vertex
+        if graph.inputs.contains(id) { frontier.push(-1); continue }
+        if graph.boundary(id) || frontier.contains(id) {
+            return Err("ZX extraction requires distinct output spiders")
+        }
+        frontier.push(id)
+    }
+    var ex = Extractor {
+        graph: graph.clone(), frontier: move frontier, reverse: Vec(Instruction).new(),
+        row_additions: 0, gadget_pivots: 0
+    }
+    loop {
+        ex.clean_frontier()
+        let neighbors = ex.neighbors()?
+        if neighbors.is_empty() {
+            for id in ex.frontier.as_slice() {
+                if id >= 0 { return Err("ZX extraction frontier is disconnected from the inputs") }
+            }
+            break
+        }
+        if ex.expose_gadget(neighbors) { continue }
+        var matrix = BinaryRows.new(ex.graph, ex.frontier, neighbors)
+        if ex.pull_one(matrix, neighbors) || ex.eliminate(&matrix, neighbors) { continue }
+        return Err("ZX extraction found no singleton in the frontier row span")
+    }
+    // A disconnected scalar can be dropped projectively after checking it
+    // is nonzero. Circuit-derived diagrams normally have none left.
+    var closed = false
+    for id in 0..ex.graph.vertices.len() {
+        if ex.graph.is_live(id) && !ex.graph.boundary(id) { closed = true; break }
+    }
+    if closed {
+        var scalar = ex.graph.clone()
+        for i in 0..scalar.inputs.len() { scalar.vertices[scalar.inputs[i]].live = false }
+        for i in 0..scalar.outputs.len() { scalar.vertices[scalar.outputs[i]].live = false }
+        scalar.inputs.clear()
+        scalar.outputs.clear()
+        scalar.sqrt2_power = 0
+        if to_matrix(scalar)?.get(0, 0).abs2() == 0.0 {
+            return Err("ZX extraction received a zero diagram")
+        }
+    }
+    let circuit = ex.finish_circuit()?
+    Ok(Extraction {
+        circuit: move circuit,
+        row_additions: ex.row_additions,
+        gadget_pivots: ex.gadget_pivots
+    })
+}
+
+pub fn extract_circuit(graph: Graph) -> Result(q.Circuit, str) {
+    let Extraction { circuit, row_additions, gadget_pivots } = extract_with_stats(graph)?
+    Ok(move circuit)
+}
+
+fn copy_circuit(circuit: q.Circuit) -> q.Circuit {
+    var result = q.Circuit.new()
+    var wires = allocate(&result, circuit.wire_count() as i64)
+    for gate in circuit.gates() {
+        // Circuit recorded and checked these indices and guarantees that
+        // no control aliases the target. The slots stay allocated throughout.
+        unsafe {
+            let slots = &wires[0] as *q.Qubit
+            var controls = Vec(q.Control).new()
+            var mask = gate.control_mask
+            while mask != 0 {
+                let i = first_wire(mask)
+                controls.push(q.control(slots[i], (gate.control_value & bit(i)) != 0))
+                mask &= mask - 1
+            }
+            q.controlled(&result, controls.as_slice(), gate.matrix, &slots[gate.target as i64])
+        }
+    }
+    finish(&result, move wires)
+    result
+}
+
+fn error_with_factor(a: [q.Complex], b: [q.Complex], factor: q.Complex) -> f64 {
+    var worst = 0.0
+    for i in 0..a.len {
+        let difference = add(mul(a[i], factor), scale(b[i], -1.0))
+        worst = max(worst, difference.abs2())
+    }
+    unsafe { sqrt(worst) }
+}
+
+fn alignment(a: [q.Complex], b: [q.Complex], unit: bool) -> q.Complex {
+    var pivot = 0
+    for i in 1..a.len {
+        if a[i].abs2() > a[pivot].abs2() { pivot = i }
+    }
+    let product = mul(conj(a[pivot]), b[pivot])
+    let norm = if unit { unsafe { sqrt(product.abs2()) } } else { a[pivot].abs2() }
+    if norm == 0.0 { real(1.0) } else { scale(product, 1.0 / norm) }
+}
+
+pub fn projective_error(a: TensorMatrix, b: TensorMatrix) -> f64 {
+    assert(a.rows == b.rows && a.columns == b.columns, "ZX matrices must have equal dimensions")
+    var left = 0.0
+    var right = 0.0
+    for value in a.entries() { left = max(left, value.abs2()) }
+    for value in b.entries() { right = max(right, value.abs2()) }
+    if left == 0.0 || right == 0.0 { return if left == right { 0.0 } else { 1.0 } }
+    let factor = alignment(a.entries(), b.entries(), false)
+    if factor.abs2() == 0.0 { return 1.0 }
+    error_with_factor(a.entries(), b.entries(), factor) / unsafe { sqrt(right) }
+}
+
+// Verify every basis column and a normalized complex superposition with a
+// single global phase. Zero releases are runtime checks outside the unitary.
+pub fn unitary_error(a: q.Circuit, b: q.Circuit) -> f64 {
+    assert(a.wire_count() == b.wire_count() && a.wire_count() <= 10,
+        "ZX unitary verification requires equal widths of at most ten")
+    let size = (1 as i64) << a.wire_count()
+    var state = Vec(q.Complex).filled(size, real(0.0))
+    var factor = real(1.0)
+    var worst = 0.0
+    for col in 0..size + 1 {
+        if col < size { state[col] = real(1.0) }
+        else {
+            var norm = 0.0
+            for i in 0..size {
+                state[i] = q.Complex.new((i + 1) as f64, (size - i) as f64 * 0.75)
+                norm += state[i].abs2()
+            }
+            let factor = 1.0 / unsafe { sqrt(norm) }
+            for i in 0..size { state[i] = scale(state[i], factor) }
+        }
+        let left = q.CpuSim.run_from_state(copy_circuit(a), 0, state.as_slice())
+        let right = q.CpuSim.run_from_state(copy_circuit(b), 0, state.as_slice())
+        if col == 0 { factor = alignment(left.amplitudes(), right.amplitudes(), true) }
+        worst = max(worst, error_with_factor(left.amplitudes(), right.amplitudes(), factor))
+        if col < size { state[col] = real(0.0) }
+    }
+    worst
+}
+
+// Ground gate expressions for the one- and two-wire discovery domains.
+#[derive(Eq)]
+pub enum Gate {
+    H(i64)
+    S(i64)
+    Sdg(i64)
+    T(i64)
+    Tdg(i64)
+    X(i64)
+    Z(i64)
+    Cnot(i64, i64)
+    Cz
+    Swap
+}
+
+fn local_code(wire: i64, kind: i64) -> i64 {
+    if wire < 0 || wire > 1 { 0 } else { 1 + 7 * wire + kind }
+}
+
+fn gate_code(gate: Gate) -> i64 {
+    match gate {
+        H(wire) => local_code(wire, 0)
+        S(wire) => local_code(wire, 1)
+        Sdg(wire) => local_code(wire, 2)
+        T(wire) => local_code(wire, 3)
+        Tdg(wire) => local_code(wire, 4)
+        X(wire) => local_code(wire, 5)
+        Z(wire) => local_code(wire, 6)
+        Cnot(0, 1) => 15
+        Cnot(1, 0) => 16
+        Cnot(_, _) => 0
+        Cz => 17
+        Swap => 18
+    }
+}
+
+fn decode_gate(code: i64) -> Gate {
+    match code {
+        15 => return Gate.Cnot(0, 1)
+        16 => return Gate.Cnot(1, 0)
+        17 => return Gate.Cz
+        18 => return Gate.Swap
+        _ => {}
+    }
+    let wire = (code - 1) / 7
+    match (code - 1) % 7 {
+        0 => Gate.H(wire)
+        1 => Gate.S(wire)
+        2 => Gate.Sdg(wire)
+        3 => Gate.T(wire)
+        4 => Gate.Tdg(wire)
+        5 => Gate.X(wire)
+        _ => Gate.Z(wire)
+    }
+}
+
+fn alphabet(wires: i64) -> i64 {
+    if wires == 1 { 7 } else if wires == 2 { 18 } else { 0 }
+}
+
+pub fn word_circuit(wire_count: i64, gates: [Gate]) -> Result(q.Circuit, str) {
+    let limit = alphabet(wire_count)
+    if limit == 0 { return Err("ZX gate words use one or two wires") }
+    for gate in gates {
+        let code = gate_code(gate)
+        if code == 0 || code > limit { return Err("ZX gate is outside the word's wire count") }
+    }
+    var circuit = q.Circuit.new()
+    var wires = allocate(&circuit, wire_count)
+    for gate in gates {
+        match gate {
+            H(i) => emit(Instruction.H(i), &circuit, &wires)
+            S(i) => q.s(&circuit, &wires[i])
+            Sdg(i) => q.sdg(&circuit, &wires[i])
+            T(i) => q.t(&circuit, &wires[i])
+            Tdg(i) => q.tdg(&circuit, &wires[i])
+            X(i) => q.x(&circuit, &wires[i])
+            Z(i) => q.z(&circuit, &wires[i])
+            Cnot(a, b) => emit(Instruction.Cnot(a, b), &circuit, &wires)
+            Cz => emit(Instruction.Cz(0, 1), &circuit, &wires)
+            Swap => emit(Instruction.Swap(0, 1), &circuit, &wires)
+        }
+    }
+    finish(&circuit, move wires)
+    Ok(move circuit)
+}
+
+const WORD_LIMIT: i64 = 12
+
+#[derive(Eq)]
+pub struct Word {
+    code: u64
+    length: i64
+}
+
+impl Word {
+    pub fn identity() -> Word { Word { code: 0, length: 0 } }
+
+    pub fn from_gates(wires: i64, gates: [Gate]) -> Result(Word, str) {
+        if alphabet(wires) == 0 || gates.len > WORD_LIMIT {
+            return Err("ZX words support one or two wires and at most 12 gates")
+        }
+        var word = Word.identity()
+        for gate in gates {
+            let code = gate_code(gate)
+            if code == 0 || code > alphabet(wires) {
+                return Err("ZX gate is outside the word's wire count")
+            }
+            word = word.append(code)
+        }
+        Ok(word)
+    }
+
+    pub fn len(self) -> i64 { self.length }
+
+    fn append(self, gate: i64) -> Word {
+        Word { code: self.code | ((gate as u64) << (5 * self.length)), length: self.length + 1 }
+    }
+
+    fn gate(self, i: i64) -> i64 { ((self.code >> (5 * i)) & 31) as i64 }
+
+    fn slice(self, start: i64, stop: i64) -> Word {
+        let length = stop - start
+        Word { code: (self.code >> (5 * start)) & (bit(5 * length) - 1), length: length }
+    }
+
+    fn join(self, other: Word) -> Word {
+        Word {
+            code: self.code | (other.code << (5 * self.length)),
+            length: self.length + other.length
+        }
+    }
+
+    pub fn gates(self) -> Vec(Gate) {
+        var seq = Vec(Gate).with_capacity(self.length)
+        for i in 0..self.length { seq.push(decode_gate(self.gate(i))) }
+        seq
+    }
+
+    pub fn text(self) -> String {
+        if self.length == 0 { return String.from("I") }
+        var out = String.new()
+        for i in 0..self.length {
+            if i > 0 { out.push(' ') }
+            let code = self.gate(i)
+            if code >= 15 {
+                out.push_str(match code { 15 => "CX01", 16 => "CX10", 17 => "CZ", _ => "SWAP" })
+            } else {
+                out.push_str(match (code - 1) % 7 {
+                    0 => "H", 1 => "S", 2 => "S†", 3 => "T", 4 => "T†", 5 => "X", _ => "Z"
+                })
+                out.push(if code <= 7 { '0' } else { '1' })
+            }
+        }
+        out
+    }
+}
+
+struct ENode {
+    // Zero is identity, positive codes are gates, and -1 is composition.
+    gate: i64
+    left: i64
+    right: i64
+}
+
+const CLASS_MASK: u64 = 0x7fffffff
+
+fn composition_key(left: i64, right: i64) -> u64 {
+    assert(left >= 0 && right >= 0 && left as u64 <= CLASS_MASK && right as u64 <= CLASS_MASK,
+        "ZX e-class index exceeds the hash-consing key")
+    bit(63) | ((left as u64) << 31) | right as u64
+}
+
+fn unpack_node(key: u64) -> ENode {
+    if (key & bit(63)) == 0 {
+        ENode { gate: key as i64, left: -1, right: -1 }
+    }
+    else {
+        ENode {
+            gate: -1,
+            left: ((key >> 31) & CLASS_MASK) as i64,
+            right: (key & CLASS_MASK) as i64
+        }
+    }
+}
+
+pub struct EGraph {
+    wires: i64
+    nodes: Vec(u64)
+    hashcons: Map(u64, i64)
+    parents: Vec(i64)
+    sizes: Vec(i64)
+    uses: Vec(Vec(i64))
+    pending: Vec(i64)
+    classes: i64
+}
+
+impl EGraph {
+    pub fn new(wires: i64) -> EGraph {
+        assert(alphabet(wires) != 0, "ZX e-graphs use one or two wires")
+        var g = EGraph { wires: wires, nodes: Vec(u64).new(), hashcons: Map(u64, i64).new(),
+            parents: Vec(i64).new(), sizes: Vec(i64).new(), uses: Vec(Vec(i64)).new(),
+            pending: Vec(i64).new(), classes: 0 }
+        g.intern(0)
+        g
+    }
+
+    fn clone(self) -> EGraph {
+        var uses = Vec(Vec(i64)).filled(self.uses.len(), Vec(i64).new())
+        for i in 0..self.uses.len() { uses[i] = self.uses[i].clone() }
+        EGraph { wires: self.wires, nodes: self.nodes.clone(), hashcons: self.hashcons.clone(),
+            parents: self.parents.clone(), sizes: self.sizes.clone(), uses: move uses,
+            pending: self.pending.clone(), classes: self.classes }
+    }
+
+    pub fn node_count(self) -> i64 { self.nodes.len() }
+    pub fn class_count(self) -> i64 { self.classes }
+
+    fn root(self, id: i64) -> i64 { root_of(self.parents, id) }
+
+    pub fn equivalent(self, a: i64, b: i64) -> bool { self.root(a) == self.root(b) }
+
+    fn intern(inout self, key: u64) -> i64 {
+        match self.hashcons.get(key) { Some(id) => return self.root(id); None => {} }
+        let id = self.nodes.len()
+        self.nodes.push(key)
+        self.hashcons.insert(key, id)
+        self.parents.push(id)
+        self.sizes.push(1)
+        self.uses.push(Vec(i64).new())
+        let node = unpack_node(key)
+        if node.gate == -1 {
+            self.uses[node.left].push(id)
+            if node.left != node.right { self.uses[node.right].push(id) }
+        }
+        self.classes += 1
+        id
+    }
+
+    fn atom(inout self, gate: i64) -> i64 { self.intern(gate as u64) }
+
+    fn compose(inout self, a: i64, b: i64) -> i64 {
+        let left = self.root(a)
+        let right = self.root(b)
+        let identity = self.root(0)
+        if left == identity { return right }
+        if right == identity { return left }
+        self.intern(composition_key(left, right))
+    }
+
+    fn merge(inout self, a: i64, b: i64) {
+        var left = self.root(a)
+        var right = self.root(b)
+        if left == right { return }
+        if right == 0 || (left != 0 && self.sizes[left] < self.sizes[right]) {
+            let old = left
+            left = right
+            right = old
+        }
+        self.parents[right] = left
+        self.sizes[left] += self.sizes[right]
+        self.classes -= 1
+        let parents = mem.replace(&self.uses[right], Vec(i64).new())
+        for id in parents.as_slice() {
+            self.pending.push(id)
+            self.uses[left].push(id)
+        }
+    }
+
+    fn rebuild(inout self) {
+        loop {
+            let Some(id) = self.pending.pop() else { break }
+            let node = unpack_node(self.nodes[id])
+            let left = self.root(node.left)
+            let right = self.root(node.right)
+            let identity = self.root(0)
+            if left == identity { self.merge(id, right) }
+            else if right == identity { self.merge(id, left) }
+            else {
+                let key = composition_key(left, right)
+                match self.hashcons.get(key) {
+                    Some(other) => self.merge(id, other + 0)
+                    None => { self.hashcons.insert(key, id) }
+                }
+            }
+        }
+    }
+
+    pub fn equate(inout self, a: i64, b: i64) {
+        self.merge(a, b)
+        self.rebuild()
+    }
+
+    // Materialize every binary split of each substring. This represents
+    // associativity directly and lets ground rules apply in either context.
+    pub fn add(inout self, word: Word) -> i64 {
+        if word.length == 0 { return self.root(0) }
+        let n = word.length
+        for i in 0..n {
+            assert(word.gate(i) <= alphabet(self.wires), "ZX word has a gate outside the domain")
+        }
+        var chart = Vec(i64).filled(n * n, -1)
+        for i in 0..n { chart[i * n] = self.atom(word.gate(i)) }
+        for length in 2..n + 1 {
+            for start in 0..n - length + 1 {
+                var id = -1
+                for split in 1..length {
+                    let node = self.compose(chart[start * n + split - 1],
+                        chart[(start + split) * n + length - split - 1])
+                    if id < 0 { id = node }
+                    else { self.merge(id, node) }
+                }
+                self.rebuild()
+                chart[start * n + length - 1] = id
+            }
+        }
+        self.root(chart[n - 1])
+    }
+
+    // In a length-ordered workload every proper subword is already present.
+    fn add_enumerated(inout self, word: Word, inout known: Map(u64, i64)) -> i64 {
+        var class = 0
+        if word.length == 1 { class = self.atom(word.gate(0)) }
+        if word.length > 1 {
+            class = -1
+            for split in 1..word.length {
+                let a = known[word.slice(0, split).code]
+                let b = known[word.slice(split, word.length).code]
+                let node = self.compose(a, b)
+                if class < 0 { class = node }
+                else { self.merge(class, node) }
+            }
+            self.rebuild()
+        }
+        known.insert(word.code, class)
+        class
+    }
+
+    pub fn extract(self, term: i64) -> Vec(Gate) {
+        let infinity = 1000000000
+        var costs = Vec(i64).filled(self.nodes.len(), infinity)
+        var best = Vec(i64).filled(self.nodes.len(), -1)
+        loop {
+            var changed = false
+            for id in 0..self.nodes.len() {
+                let node = unpack_node(self.nodes[id])
+                let class = self.root(id)
+                var cost = if node.gate == 0 { 0 } else { 1 }
+                if node.gate < 0 {
+                    let left = self.root(node.left)
+                    let right = self.root(node.right)
+                    if class == left || class == right { continue }
+                    cost = costs[left] + costs[right]
+                }
+                if cost < costs[class] { costs[class] = cost; best[class] = id; changed = true }
+            }
+            if !changed { break }
+        }
+        var gates = Vec(Gate).new()
+        var stack = Vec(i64).new()
+        stack.push(term)
+        loop {
+            let Some(id) = stack.pop() else { break }
+            let node = unpack_node(self.nodes[best[self.root(id)]])
+            if node.gate > 0 { gates.push(decode_gate(node.gate)) }
+            else if node.gate < 0 {
+                stack.push(node.right)
+                stack.push(node.left)
+            }
+        }
+        gates
+    }
+}
+
+struct ExactUnitary {
+    size: i64
+    power: i64
+    data: [exact.ZOmega; 16]
+}
+
+impl ExactUnitary {
+    fn identity(wires: i64) -> ExactUnitary {
+        let size = (1 as i64) << wires
+        var matrix = ExactUnitary { size: size, power: 0, data: [exact.ZOmega.integer(0); 16] }
+        for i in 0..size { matrix.data[i * size + i] = exact.ZOmega.integer(1) }
+        matrix
+    }
+
+    fn with_gate(self, code: i64) -> ExactUnitary {
+        var next = self
+        let size = self.size
+        let wire = if code <= 14 { (code - 1) / 7 } else { 0 }
+        let mask = (1 as i64) << wire
+        let kind = (code - 1) % 7
+        if code <= 14 && kind == 0 { next.power += 1 }
+        for row in 0..size {
+            let on = (row & mask) != 0
+            for col in 0..size {
+                let id = row * size + col
+                let value = self.data[id]
+                let other = self.data[(row ^ mask) * size + col]
+                next.data[id] = if code <= 14 {
+                    match kind {
+                        0 => if on { other.sub(value) } else { value.add(other) }
+                        5 => other
+                        _ => {
+                            let power = match kind { 1 => 2, 2 => -2, 3 => 1, 4 => -1, _ => 4 }
+                            if on { value.mul(exact.ZOmega.omega(power)) } else { value }
+                        }
+                    }
+                } else {
+                    match code {
+                        15 => self.data[(row ^ ((row & 1) << 1)) * size + col]
+                        16 => self.data[(row ^ (row >> 1)) * size + col]
+                        17 => if row == 3 { value.neg() } else { value }
+                        _ => self.data[(((row & 1) << 1) | (row >> 1)) * size + col]
+                    }
+                }
+            }
+        }
+        next
+    }
+
+    // Multiply every entry by the conjugate of the first nonzero entry.
+    // On unitaries this cancels all global phases, with no rounding or
+    // assumptions about which roots of unity can occur as global phases.
+    fn projective(self) -> ExactUnitary {
+        var out = self
+        let count = self.size * self.size
+        var pivot = exact.ZOmega.integer(0)
+        for i in 0..count {
+            if self.data[i] != exact.ZOmega.integer(0) { pivot = self.data[i].adj(); break }
+        }
+        var parity: i128 = 0
+        for i in 0..count {
+            let entry = self.data[i].mul(pivot)
+            out.data[i] = entry
+            parity |= entry.a | entry.b | entry.c | entry.d
+        }
+        // Product entries have an integer power of two as denominator.
+        while out.power > 0 && (parity & 1) == 0 {
+            parity >>= 1
+            out.power -= 1
+            for i in 0..count {
+                let z = out.data[i]
+                out.data[i] = exact.ZOmega.new(z.a / 2, z.b / 2, z.c / 2, z.d / 2)
+            }
+        }
+        out
+    }
+
+    fn same(self, other: ExactUnitary) -> bool {
+        if self.power != other.power || self.size != other.size { return false }
+        for i in 0..self.size * self.size { if self.data[i] != other.data[i] { return false } }
+        true
+    }
+
+    fn fingerprint(self) -> u64 {
+        var hash = self.power.hash()
+        for i in 0..self.size * self.size {
+            let e = self.data[i]
+            hash = (hash ^ e.a as u64).hash()
+            hash = (hash ^ e.b as u64).hash()
+            hash = (hash ^ e.c as u64).hash()
+            hash = (hash ^ e.d as u64).hash()
+        }
+        hash
+    }
+}
+
+fn exact_word(wires: i64, word: Word) -> ExactUnitary {
+    var matrix = ExactUnitary.identity(wires)
+    for i in 0..word.length { matrix = matrix.with_gate(word.gate(i)) }
+    matrix.projective()
+}
+
+pub struct Rule {
+    pub lhs: Word
+    pub rhs: Word
+}
+
+impl Rule {
+    pub fn verified(self, wires: i64) -> bool {
+        let lhs = self.lhs.gates()
+        let rhs = self.rhs.gates()
+        let a = match word_circuit(wires, lhs.as_slice()) { Ok(c) => c; Err(_) => return false }
+        let b = match word_circuit(wires, rhs.as_slice()) { Ok(c) => c; Err(_) => return false }
+        exact_word(wires, self.lhs).same(exact_word(wires, self.rhs)) && unitary_error(a, b) < 1e-12
+    }
+}
+
+struct Term {
+    word: Word
+    class: i64
+    representative: i64
+    collision: i64
+}
+
+struct Catalog {
+    graph: EGraph
+    words: Map(u64, i64)
+    fingerprints: Map(u64, i64)
+    terms: Vec(Term)
+    classes: i64
+}
+
+impl Catalog {
+    fn record(inout self, word: Word, value: ExactUnitary) {
+        let class = self.graph.add_enumerated(word, &self.words)
+        let fingerprint = value.fingerprint()
+        let bucket = match self.fingerprints.get(fingerprint) { Some(id) => id + 0; None => -1 }
+        let id = self.terms.len()
+        var representative = bucket
+        while representative >= 0 {
+            if value.same(exact_word(self.graph.wires, self.terms[representative].word)) { break }
+            representative = self.terms[representative].collision
+        }
+        if representative < 0 {
+            self.classes += 1
+            self.fingerprints.insert(fingerprint, id)
+        }
+        self.terms.push(Term { word: word, class: class, collision: bucket,
+            representative: if representative < 0 { id } else { representative } })
+    }
+
+    fn enumerate(inout self, depth: i64, word: Word, value: ExactUnitary) {
+        if depth == 0 { self.record(word, value.projective()); return }
+        for code in 1..alphabet(self.graph.wires) + 1 {
+            self.enumerate(depth - 1, word.append(code), value.with_gate(code))
+        }
+    }
+}
+
+struct Equation {
+    rule: Rule
+    lhs: i64
+    rhs: i64
+}
+
+// Reverse deletion makes the result inclusion-minimal in the enumerated
+// e-graph. Share the assumptions outside each range across its tests.
+fn prune(sink graph: EGraph, rules: Vec(Equation), inout keep: Vec(bool), start: i64, end: i64) {
+    var implied = true
+    for i in start..end {
+        if !graph.equivalent(rules[i].lhs, rules[i].rhs) { implied = false; break }
+    }
+    if implied {
+        for i in start..end { keep[i] = false }
+        return
+    }
+    if end - start == 1 { return }
+
+    let middle = (start + end) / 2
+    var right = graph.clone()
+    for i in start..middle { right.merge(rules[i].lhs, rules[i].rhs) }
+    right.rebuild()
+    prune(move right, rules, &keep, middle, end)
+
+    // The right half is settled. Reuse this snapshot for the left half.
+    var left = move graph
+    for i in middle..end {
+        if keep[i] { left.merge(rules[i].lhs, rules[i].rhs) }
+    }
+    left.rebuild()
+    prune(move left, rules, &keep, start, middle)
+}
+
+pub struct Discovery {
+    pub enumerated: i64
+    pub equivalence_classes: i64
+    pub candidates: i64
+    pub rules: Vec(Rule)
+}
+
+pub fn discover_rules(wires: i64, depth: i64) -> Result(Discovery, str) {
+    let max_depth = if wires == 1 { 6 } else if wires == 2 { 4 } else { -1 }
+    if depth < 0 || depth > max_depth {
+        return Err("ZX discovery supports depths 0–6 on one wire or 0–4 on two wires")
+    }
+    var catalog = Catalog { graph: EGraph.new(wires), words: Map(u64, i64).new(),
+        fingerprints: Map(u64, i64).new(), terms: Vec(Term).new(), classes: 0 }
+    for length in 0..depth + 1 {
+        catalog.enumerate(length, Word.identity(), ExactUnitary.identity(wires))
+    }
+    var candidates = Vec(Equation).new()
+    {
+        var saturated = catalog.graph.clone()
+        for term in catalog.terms.as_slice() {
+            let other = catalog.terms[term.representative]
+            if saturated.equivalent(term.class, other.class) { continue }
+            candidates.push(Equation {
+                rule: Rule { lhs: term.word, rhs: other.word },
+                lhs: term.class,
+                rhs: other.class
+            })
+            saturated.equate(term.class, other.class)
+        }
+    }
+    var keep = Vec(bool).filled(candidates.len(), true)
+    if !candidates.is_empty() {
+        prune(catalog.graph.clone(), candidates, &keep, 0, candidates.len())
+    }
+    var rules = Vec(Rule).new()
+    for i in 0..candidates.len() {
+        if !keep[i] { continue }
+        let rule = candidates[i].rule
+        if !rule.verified(wires) {
+            return Err("A discovered ZX equality failed independent simulation")
+        }
+        rules.push(rule)
+        catalog.graph.merge(candidates[i].lhs, candidates[i].rhs)
+    }
+    catalog.graph.rebuild()
+    if catalog.graph.class_count() != catalog.classes {
+        return Err("Discovered ZX rules do not recover the enumerated equivalence classes")
+    }
+    Ok(Discovery { enumerated: catalog.terms.len(), equivalence_classes: catalog.classes,
+        candidates: candidates.len(), rules: move rules })
+}
+
+fn seed_terms(inout graph: EGraph, inout classes: Map(u64, i64), depth: i64, word: Word) {
+    if depth == 0 {
+        graph.add_enumerated(word, &classes)
+        return
+    }
+    for code in 1..alphabet(graph.wires) + 1 {
+        seed_terms(&graph, &classes, depth - 1, word.append(code))
+    }
+}
+
+pub struct Saturation {
+    pub best: Word
+    pub terms: i64
+    pub classes: i64
+    pub saturated: bool
+}
+
+// Explore contextual rule applications in both directions up to the original
+// word length. Each materialized term also participates in congruence closure.
+pub fn saturate(wires: i64, word: Word, rules: [Rule], term_limit: i64) -> Saturation {
+    assert(term_limit > 0, "ZX saturation needs a positive term budget")
+    var graph = EGraph.new(wires)
+    var depth = 0
+    for rule in rules { depth = max(depth, max(rule.lhs.length, rule.rhs.length)) }
+    // Keep the associative contexts in which the short rule set was inferred.
+    // They can witness equalities even when the main word has no room to grow.
+    depth = min(depth, if wires == 1 { 6 } else { 4 })
+    {
+        var classes = Map(u64, i64).new()
+        for length in 0..depth + 1 { seed_terms(&graph, &classes, length, Word.identity()) }
+    }
+    let root = graph.add(word)
+    for rule in rules {
+        let a = graph.add(rule.lhs)
+        let b = graph.add(rule.rhs)
+        graph.equate(a, b)
+    }
+    var pending = Vec(Vec(u64)).filled(word.length + 1, Vec(u64).new())
+    var heads = Vec(i64).filled(word.length + 1, 0)
+    var seen = Map(u64, bool).new()
+    pending[word.length].push(word.code)
+    seen.insert(word.code, true)
+    var done = true
+    loop {
+        // Shorter words leave more room for a reverse rule within the
+        // length bound and often expose new reductions immediately.
+        var len = 0
+        while len < pending.len() && heads[len] == pending[len].len() { len += 1 }
+        if len == pending.len() { break }
+        let current = Word { code: pending[len][heads[len]], length: len }
+        heads[len] += 1
+        for direction in 0..2 {
+            for rule in rules {
+                let from = if direction == 0 { rule.lhs } else { rule.rhs }
+                let to = if direction == 0 { rule.rhs } else { rule.lhs }
+                let length = current.length - from.length + to.length
+                if length > word.length || from.length > current.length { continue }
+                for start in 0..current.length - from.length + 1 {
+                    if current.slice(start, start + from.length) != from { continue }
+                    let prefix = current.slice(0, start)
+                    let suffix = current.slice(start + from.length, current.length)
+                    let next = prefix.join(to).join(suffix)
+                    if seen.contains(next.code) { continue }
+                    if seen.len() >= term_limit { done = false; continue }
+                    let id = graph.add(next)
+                    graph.equate(root, id)
+                    pending[length].push(next.code)
+                    seen.insert(next.code, true)
+                }
+            }
+        }
+    }
+    let gates = graph.extract(root)
+    Saturation { best: Word.from_gates(wires, gates.as_slice()).unwrap(), terms: seen.len(),
+        classes: graph.class_count(), saturated: done }
+}
+
+fn assert_tensor(a: TensorMatrix, b: TensorMatrix) {
+    assert(a.rows == b.rows && a.columns == b.columns, "tensor dimensions")
+    assert(error_with_factor(a.entries(), b.entries(), real(1.0)) < 1e-12, "exact tensor rewrite")
+}
+
+fn assert_native_tensor(c: q.Circuit, matrix: TensorMatrix) {
+    let size = 1 << c.wire_count()
+    var state = Vec(q.Complex).filled(size, real(0.0))
+    for col in 0..size {
+        state[col] = real(1.0)
+        let sim = q.CpuSim.run_from_state(copy_circuit(c), 0, state.as_slice())
+        for row in 0..size {
+            let diff = add(matrix.get(row, col), scale(sim.amplitude(row as u64), -1.0))
+            assert(diff.abs2() < 1e-24, "circuit-to-ZX matrix matches CpuSim including scalar")
+        }
+        state[col] = real(0.0)
+    }
+}
+
+fn terminal(inout g: Graph) -> i64 {
+    let id = g.add_spider(VertexKind.Z, zero())
+    let boundary = g.add_output()
+    g.connect(id, boundary, EdgeKind.Simple)
+    id
+}
+
+fn gadget(inout g: Graph, targets: [i64], phase: Phase) -> i64 {
+    let root = g.add_spider(VertexKind.Z, zero())
+    let leaf = g.add_spider(VertexKind.Z, phase)
+    g.connect(root, leaf, EdgeKind.Hadamard)
+    for target in targets { g.connect(root, target, EdgeKind.Hadamard) }
+    root
+}
+
+#[test]
+fn exact_phases_and_parallel_edges() {
+    assert(
+        Phase.rational(19, 12).plus(Phase.rational(5, 12)).is_zero(),
+        "phase arithmetic modulo 2pi"
+    )
+    assert(Phase.rational(-13, 12).fraction() == Some((11, 12)), "canonical signed phase")
+    assert(Phase.rational(5, 24).plus(Phase.rational(7, 24)).fraction() == Some((1, 2)),
+        "mixed rational phases become Clifford exactly")
+    assert(recorded_phase(PI / 8.0).fraction() == Some((1, 8)), "recover a dyadic QFT phase")
+    let deep = (1 as i64) << 40
+    assert(
+        recorded_phase(PI / deep as f64).fraction() == Some((1, deep)),
+        "small QFT angles stay exact"
+    )
+    assert(recorded_phase(1e-17).fraction().is_none(), "tiny arbitrary rotations survive")
+
+    var g = Graph.new()
+    let input = g.add_input()
+    let output = g.add_output()
+    let a = g.add_spider(VertexKind.X, Phase.rational(1, 4))
+    let b = g.add_spider(VertexKind.X, Phase.rational(1, 12))
+    g.connect(input, a, EdgeKind.Simple)
+    g.connect(a, b, EdgeKind.Simple)
+    g.connect(b, output, EdgeKind.Hadamard)
+    g.connect(a, b, EdgeKind.Simple)
+    g.connect(a, b, EdgeKind.Hadamard)
+    g.connect(a, a, EdgeKind.Simple)
+    g.connect(a, a, EdgeKind.Hadamard)
+    g.connect(a, a, EdgeKind.Hadamard)
+    assert(
+        g.degree(a) == 2 && g.phase(a).fraction() == Some((-3, 4)),
+        "parallel wire and loop normalization"
+    )
+    let original = to_matrix(g).unwrap()
+    assert(spider_fuse(&g, a, b), "fuse same-color spiders connected by a wire")
+    assert(g.phase(a).fraction() == Some((-2, 3)), "fusion adds rational phases")
+    let report = to_graph_like(&g)
+    assert(is_graph_like(g), "normalization produces a graph-like diagram")
+    assert(report.color_changes == 1, "change X to Z")
+    assert_tensor(original, to_matrix(g).unwrap())
+
+    var h = Graph.new()
+    let a = terminal(&h)
+    let b = terminal(&h)
+    h.connect(a, b, EdgeKind.Hadamard)
+    h.connect(a, b, EdgeKind.Hadamard)
+    assert(h.edge(a, b).is_none(), "paired Hadamard edges cancel")
+    assert(abs(to_matrix(h).unwrap().get(3, 0).re - 0.5) < 1e-12, "normalized Hopf scalar")
+}
+
+#[test]
+fn identity_copy_and_bialgebra() {
+    var g = Graph.new()
+    let input = g.add_input()
+    let output = g.add_output()
+    let id = g.add_spider(VertexKind.X, zero())
+    g.connect(input, id, EdgeKind.Hadamard)
+    g.connect(id, output, EdgeKind.Hadamard)
+    let a = to_matrix(g).unwrap()
+    assert(id_simp(&g, id), "phase-zero degree-two spider")
+    assert(g.edge(input, output) == Some(EdgeKind.Simple), "compose the two Hadamards")
+    assert_tensor(a, to_matrix(g).unwrap())
+
+    var g = Graph.new()
+    let a = terminal(&g)
+    let b = terminal(&g)
+    let center = g.add_spider(VertexKind.Z, Phase.rational(1, 3))
+    let leaf = g.add_spider(VertexKind.X, pi())
+    g.connect(leaf, center, EdgeKind.Simple)
+    g.connect(center, a, EdgeKind.Simple)
+    g.connect(center, b, EdgeKind.Hadamard)
+    let before = to_matrix(g).unwrap()
+    assert(copy(&g, leaf, center), "copy an X Pauli effect through a Z spider")
+    assert_tensor(before, to_matrix(g).unwrap())
+
+    var g = Graph.new()
+    let a = g.add_spider(VertexKind.X, zero())
+    let b = g.add_spider(VertexKind.Z, zero())
+    g.connect(a, b, EdgeKind.Simple)
+    for _ in 0..2 {
+        let input = g.add_input()
+        let output = g.add_output()
+        g.connect(input, a, EdgeKind.Simple)
+        g.connect(b, output, EdgeKind.Simple)
+    }
+    let before = to_matrix(g).unwrap()
+    assert(bialgebra(&g, a, b), "bialgebra expands into four spiders")
+    assert(g.stats().spiders == 4, "four spiders after bialgebra")
+    assert_tensor(before, to_matrix(g).unwrap())
+}
+
+#[test]
+fn local_complementation_and_pivots() {
+    for sign in [-1, 1] {
+        var g = Graph.new()
+        let a = terminal(&g)
+        let b = terminal(&g)
+        let c = terminal(&g)
+        let center = g.add_spider(VertexKind.Z, Phase.rational(sign, 2))
+        g.connect(a, b, EdgeKind.Hadamard)
+        for target in [a, b, c] { g.connect(center, target, EdgeKind.Hadamard) }
+        let before = to_matrix(g).unwrap()
+        assert(lcomp(&g, center), "proper Clifford local complementation")
+        assert(
+            g.edge(a, b).is_none() && g.edge(a, c) == Some(EdgeKind.Hadamard),
+            "complement neighborhood"
+        )
+        assert(
+            g.phase(a).fraction() == Some((-sign, 2)),
+            "local complementation shifts neighbor phases"
+        )
+        assert_tensor(before, to_matrix(g).unwrap())
+    }
+    for phases in 0..4 {
+        var g = Graph.new()
+        let a = terminal(&g)
+        let b = terminal(&g)
+        let c = terminal(&g)
+        let u = g.add_spider(VertexKind.Z, Phase.rational(phases & 1, 1))
+        let v = g.add_spider(VertexKind.Z, Phase.rational(phases >> 1, 1))
+        g.connect(u, v, EdgeKind.Hadamard)
+        g.connect(u, a, EdgeKind.Hadamard)
+        g.connect(u, c, EdgeKind.Hadamard)
+        g.connect(v, b, EdgeKind.Hadamard)
+        g.connect(v, c, EdgeKind.Hadamard)
+        g.connect(a, b, EdgeKind.Hadamard)
+        let before = to_matrix(g).unwrap()
+        assert(pivot(&g, u, v), "pivot interior Pauli pair with a common neighbor")
+        assert(
+            g.edge(a, b).is_none() && g.edge(a, c) == Some(EdgeKind.Hadamard),
+            "toggle between partitions"
+        )
+        assert_tensor(before, to_matrix(g).unwrap())
+    }
+    for on_boundary in [false, true] {
+        var g = Graph.new()
+        let a = terminal(&g)
+        let b = terminal(&g)
+        let u = g.add_spider(VertexKind.Z, pi())
+        let v = g.add_spider(VertexKind.Z, Phase.rational(3, 8))
+        if on_boundary {
+            let output = g.add_output()
+            g.connect(output, v, EdgeKind.Hadamard)
+        }
+        g.connect(u, v, EdgeKind.Hadamard)
+        g.connect(u, a, EdgeKind.Hadamard)
+        g.connect(v, b, EdgeKind.Hadamard)
+        let before = to_matrix(g).unwrap()
+        let changed = if on_boundary { pivot_boundary(&g, u, v) } else { pivot_gadget(&g, u, v) }
+        assert(changed, "pivot a non-Clifford spider into a gadget")
+        assert_tensor(before, to_matrix(g).unwrap())
+    }
+}
+
+#[test]
+fn phase_gadget_fusion() {
+    for cancel in [false, true] {
+        var g = Graph.new()
+        let a = terminal(&g)
+        let b = terminal(&g)
+        let c = terminal(&g)
+        let t = Phase.rational(1, 4)
+        let u = gadget(&g, [a, b], t)
+        let v = gadget(&g, [b, a], if cancel { t.neg() } else { t })
+        let other = gadget(&g, [a, c], t)
+        assert(!gadget_fuse(&g, u, other), "equal cardinality does not imply equal neighborhood")
+        let before = to_matrix(g).unwrap()
+        assert(gadget_fuse(&g, u, v), "unordered identical supports fuse")
+        assert(g.is_live(u) != cancel && !g.is_live(v), "zero gadget is deleted")
+        if !cancel {
+            let leaf = leaf_of(g, u).unwrap()
+            assert(g.phase(leaf).fraction() == Some((1, 2)), "two T phases form a Clifford gadget")
+        }
+        assert_tensor(before, to_matrix(g).unwrap())
+        let report = full_reduce(&g)
+        assert(
+            report.after.t_count == 1,
+            "only the gadget on a different support remains non-Clifford"
+        )
+        assert_tensor(before, to_matrix(g).unwrap())
+        assert(full_reduce(&g).steps() == 0, "full reduce reaches a fixed point")
+    }
+}
+
+fn mixed_circuit() -> q.Circuit {
+    var c = q.Circuit.new()
+    var a = q.alloc_zero(&c)
+    var b = q.alloc_zero(&c)
+    var d = q.alloc_zero(&c)
+    q.h(&c, &a)
+    q.cp(&c, a, PI / 8.0, &d)
+    q.rx(&c, 0.1337, &b)
+    q.ry(&c, -0.731, &a)
+    q.rz(&c, -PI / 16.0, &a)
+    q.toffoli(&c, a, b, &d)
+    q.controlled(&c, [q.control(a, true), q.control(b, true)],
+        q.Matrix { u00: real(1.0), u01: real(0.0), u10: real(0.0), u11: real(-1.0) }, &d)
+    q.controlled(
+        &c,
+        [q.control(a, false), q.control(b, true)],
+        q.Matrix {
+            u00: real(INV_ROOT),
+            u01: real(INV_ROOT),
+            u10: real(INV_ROOT),
+            u11: real(-INV_ROOT)
+        },
+        &d
+    )
+    q.swap(&c, &a, &b)
+    q.x(&c, &d)
+    q.y(&c, &a)
+    q.z(&c, &b)
+    q.s(&c, &d)
+    q.sdg(&c, &a)
+    q.t(&c, &b)
+    q.tdg(&c, &d)
+    q.cz(&c, a, &b)
+    q.cnot(&c, d, &a)
+    q.finish(&c, move a)
+    q.finish(&c, move b)
+    q.finish(&c, move d)
+    c
+}
+
+#[test]
+fn circuit_tensor_and_cpu_round_trip() {
+    let input = mixed_circuit()
+    var graph = from_circuit(input).unwrap()
+    let before = to_matrix(graph).unwrap()
+    assert_native_tensor(input, before)
+    let report = full_reduce(&graph)
+    assert(report.steps() > 0 && report.after.spiders < report.before.spiders, "graph reduction")
+    assert_tensor(before, to_matrix(graph).unwrap())
+    let extracted = extract_with_stats(graph).unwrap()
+    assert(extracted.gadget_pivots > 0, "extract a diagram with non-Clifford gadgets")
+    assert(unitary_error(input, extracted.circuit) < 1e-12, "CpuSim on basis and superposition")
+    assert(full_reduce(&graph).steps() == 0, "circuit reduction reaches a fixed point")
+}
+
+#[test]
+fn gaussian_extraction_and_permutation() {
+    var graph = Graph.new()
+    var inputs = Vec(i64).new()
+    var outputs = Vec(i64).new()
+    for _ in 0..3 {
+        let input = graph.add_input()
+        let spider = graph.add_spider(VertexKind.Z, zero())
+        graph.connect(input, spider, EdgeKind.Simple)
+        inputs.push(spider)
+        outputs.push(terminal(&graph))
+    }
+    let rows = [3, 5, 7]
+    for row in 0..3 {
+        for col in 0..3 {
+            if (rows[row] & (1 << col)) != 0 {
+                graph.connect(outputs[row], inputs[col], EdgeKind.Hadamard)
+            }
+        }
+    }
+    let expected = to_matrix(graph).unwrap()
+    let out = extract_with_stats(graph).unwrap()
+    assert(out.row_additions > 0, "the starting biadjacency has no weight-one row")
+    let actual = to_matrix(from_circuit(out.circuit).unwrap()).unwrap()
+    assert(projective_error(expected, actual) < 1e-12, "Gaussian row additions preserve the tensor")
+
+    var perm = Graph.new()
+    for _ in 0..3 { perm.add_input(); perm.add_output() }
+    for i in 0..3 {
+        let input = perm.inputs[(i + 1) % 3]
+        let output = perm.outputs[i]
+        let edge = if i == 1 { EdgeKind.Hadamard } else { EdgeKind.Simple }
+        perm.connect(input, output, edge)
+    }
+    let expected = to_matrix(perm).unwrap()
+    let actual = extract_circuit(perm).unwrap()
+    assert_native_tensor(actual, expected)
+}
+
+#[test]
+fn wide_controls_and_random_reductions() {
+    var c = q.Circuit.new()
+    var a = q.alloc_zero(&c)
+    let b = q.alloc_zero(&c)
+    let d = q.alloc_zero(&c)
+    let e = q.alloc_zero(&c)
+    let f = q.alloc_zero(&c)
+    var t = q.alloc_zero(&c)
+    q.h(&c, &a)
+    q.mcx(&c, [q.control(a, true), q.control(b, true), q.control(d, true),
+        q.control(e, false), q.control(f, true)], &t)
+    q.finish(&c, move a)
+    q.finish(&c, move b)
+    q.finish(&c, move d)
+    q.finish(&c, move e)
+    q.finish(&c, move f)
+    q.finish(&c, move t)
+    var graph = from_circuit(c).unwrap()
+    full_reduce(&graph)
+    assert(
+        unitary_error(c, extract_circuit(graph).unwrap()) < 1e-12,
+        "dirty control synthesis restores all wires"
+    )
+
+    var seed: u64 = 47121
+    for sample in 0..24 {
+        var c = q.Circuit.new()
+        var wires = allocate(&c, 3)
+        for _ in 0..12 {
+            seed = seed *% 6364136223846793005 +% 1
+            let a = ((seed >> 32) % 3) as i64
+            let b = (a + 1 + ((seed >> 28) & 1) as i64) % 3
+            match (seed >> 40) % 8 {
+                0 => q.h(&c, &wires[a])
+                1 => q.s(&c, &wires[a])
+                2 => q.t(&c, &wires[a])
+                3 => q.tdg(&c, &wires[a])
+                4 => q.x(&c, &wires[a])
+                5 => q.z(&c, &wires[a])
+                6 => emit_pair(&c, &wires, a, b, false)
+                _ => emit_pair(&c, &wires, a, b, true)
+            }
+        }
+        finish(&c, move wires)
+        var g = from_circuit(c).unwrap()
+        full_reduce(&g)
+        assert(
+            unitary_error(c, extract_circuit(g).unwrap()) < 1e-12,
+            "random Clifford+T round trip"
+        )
+    }
+}
+
+#[test]
+fn congruence_saturation_and_discovery() {
+    let h = Gate.H(0)
+    let x = Gate.X(0)
+    let z = Gate.Z(0)
+    var graph = EGraph.new(1)
+    let hh = graph.add(Word.from_gates(1, [h, h]).unwrap())
+    let i = graph.add(Word.identity())
+    let a = graph.add(Word.from_gates(1, [x, h, h, z]).unwrap())
+    let b = graph.add(Word.from_gates(1, [x, z]).unwrap())
+    assert(!graph.equivalent(a, b), "terms initially differ")
+    graph.equate(hh, i)
+    assert(
+        graph.equivalent(a, b) && graph.extract(a).len() == 2,
+        "merge updates existing contexts and costs"
+    )
+
+    let one = discover_rules(1, 4).unwrap()
+    let two = discover_rules(2, 3).unwrap()
+    assert(one.enumerated == 2801 && one.equivalence_classes == 98, "exact one-wire catalog")
+    assert(two.enumerated == 6175 && two.equivalence_classes == 1172, "exact two-wire catalog")
+    assert(
+        one.rules.len() < one.candidates && two.rules.len() < two.candidates,
+        "backward redundancy elimination"
+    )
+    let conjugation = Word.from_gates(1, [h, z, h]).unwrap()
+    assert(
+        saturate(1, conjugation, one.rules.as_slice(), 128).best ==
+            Word.from_gates(1, [x]).unwrap(),
+        "discovered one-wire conjugation"
+    )
+    let inverse_pair = Word.from_gates(2, [Gate.T(0), Gate.Tdg(0)]).unwrap()
+    assert(saturate(2, inverse_pair, two.rules.as_slice(), 128).best == Word.identity(),
+        "enumerated contexts witness an implied inverse rule")
+    let h1 = Gate.H(1)
+    let cx = Gate.Cnot(0, 1)
+    let conjugation = Word.from_gates(2, [h1, cx, h1]).unwrap()
+    assert(
+        saturate(2, conjugation, two.rules.as_slice(), 1024).best == Word.from_gates(
+            2,
+            [Gate.Cz]
+        ).unwrap(),
+        "discovered Hadamard conversion of CNOT to CZ"
+    )
+    let swaps = Word.from_gates(2, [cx, Gate.Cnot(1, 0), cx]).unwrap()
+    assert(
+        saturate(2, swaps, two.rules.as_slice(), 1024).best == Word.from_gates(
+            2,
+            [Gate.Swap]
+        ).unwrap(),
+        "discovered the three-CNOT SWAP"
+    )
+}

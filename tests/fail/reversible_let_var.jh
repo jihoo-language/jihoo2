@@ -1,0 +1,8 @@
+// error: a reversible let binds one read-only name
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    var y = x
+}
+
+fn main() {}

@@ -1,0 +1,8 @@
+// error: right-hand side reads its target
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    x ^= x & 1
+}
+
+fn main() {}

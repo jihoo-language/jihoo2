@@ -1,0 +1,7 @@
+// error: `inverse` requires a function paired by `#[reversible]`
+fn increment(inout x: i64) { x += 1 }
+
+fn main() {
+    var x = 0
+    inverse(increment)(&x)
+}

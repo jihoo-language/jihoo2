@@ -1,0 +1,19 @@
+// error: linear value of type `Token` would be dropped
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+struct Wrapper {
+    q: Token
+    text: String
+}
+
+fn main() {
+    let w = Wrapper { q: make(), text: String.from("hi") }
+    let Wrapper { text, .. } = move w
+    println(text)
+}

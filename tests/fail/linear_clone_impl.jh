@@ -1,0 +1,14 @@
+// error: cannot implement `Clone` for linear type `Token`
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+impl Clone for Token {
+    fn clone(self) -> Token { make() }
+}
+
+fn main() {}

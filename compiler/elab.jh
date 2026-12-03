@@ -4,6 +4,7 @@
 // compiler's `elab.rs`.
 
 import std.mem
+import std.map
 import diag
 import mir
 import types
@@ -72,14 +73,125 @@ fn no_span() -> Span {
     Span.new(0, 0, 0)
 }
 
-pub fn run(inout f: mir.Function) -> Result((), Diag) {
-    match &f.body {
-        Some(body) => run_body(&body)
-        None => Ok(())
-    }
+pub struct Failure {
+    pub diagnostic: Diag
+    pub erasure: bool
 }
 
-fn run_body(inout body: Body) -> Result((), Diag) {
+pub fn run(inout f: mir.Function, t: types.Types) -> Result((), Failure) {
+    let rev = f.reversible.clone()
+    let at = f.span
+    match &f.body {
+        Some(body) => {
+            let first_guard = match run_body(&body) {
+                Ok(b) => b
+                Err(d) => return Err(Failure { diagnostic: d, erasure: false })
+            }
+            if t.has_linear_decls {
+                match linear_drop(body, t, first_guard) {
+                    Some(d) => return Err(Failure { diagnostic: d, erasure: false })
+                    None => {}
+                }
+            }
+            match rev {
+                Some(rev) => match erasure(body, rev, at, first_guard) {
+                    Some(d) => return Err(Failure { diagnostic: d, erasure: true })
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn linear_drop(body: Body, t: types.Types, first_guard: i64) -> Option(Diag) {
+    var reached = Vec(bool).filled(body.blocks.len(), false)
+    var work = Vec(i64).new()
+    work.push(0)
+    while work.len() > 0 {
+        let i = work.pop().unwrap()
+        if reached[i] { continue }
+        reached[i] = true
+        for s in succs(body.blocks[i].term) { work.push(s) }
+    }
+    for i, block in body.blocks {
+        if !reached[i] { continue }
+        for stmt in block.stmts {
+            let Stmt.Drop(place, span) = stmt else { continue }
+            let ty = place.ty(t, body.locals[place.local as i64].ty)
+            if !t.is_linear(ty) { continue }
+            let guarded = i >= first_guard && (i - first_guard) % 2 == 1
+            var msg = String.from("linear value of type `")
+            msg.push_str(t.show(ty).as_str())
+            msg.push_str("` would be dropped")
+            if guarded { msg.push_str(" after a move on only some paths") }
+            var detail = if guarded {
+                String.from("a drop flag guards the drop of ")
+            } else {
+                String.from("unconditional drop of ")
+            }
+            mir.show_place_from(&detail, place, local_name(body, place.local))
+            return Some(Diag.new(span, msg.as_str()).note(None, detail.as_str()))
+        }
+    }
+    None
+}
+
+// The forward declaration owns any user-facing erasure error for the pair.
+// Iterate in function order, even when elaboration ran on multiple workers.
+pub fn diagnostics(
+    functions: Vec(mir.Function),
+    sink failures: Vec((i64, Failure))
+) -> Vec(Diag) {
+    var forward_errors = map.Map(u32, bool).new()
+    for (i, _) in failures {
+        match functions[i].reversible {
+            Some(rev) if !rev.inverse => { let _ = forward_errors.insert(rev.forward, true) }
+            _ => {}
+        }
+    }
+    var errors = Vec(Diag).new()
+    for (i, Failure { diagnostic, erasure }) in failures.into_iter() {
+        if erasure {
+            let rev = functions[i].reversible.clone().unwrap()
+            if rev.inverse && forward_errors.contains(rev.forward) { continue }
+        }
+        errors.push(diagnostic)
+    }
+    errors
+}
+
+fn erasure(body: Body, rev: mir.Reversible, at: Span, first_guard: i64) -> Option(Diag) {
+    for i, block in body.blocks {
+        for stmt in block.stmts {
+            let mir.Stmt.Drop(place, span) = stmt else { continue }
+            let guarded = i >= first_guard && (i - first_guard) % 2 == 1
+            var detail = if guarded {
+                String.from("a drop flag guards the drop of ")
+            } else {
+                String.from("unconditional drop of ")
+            }
+            let local = local_name(body, place.local)
+            mir.show_place_from(&detail, place, local)
+            if guarded { detail.push_str(" after a move on only some paths") }
+            let msg = if rev.inverse {
+                "internal compiler error: a generated inverse erases information"
+            } else {
+                "a reversible function erases information"
+            }
+            var d = Diag.new(if rev.inverse { at } else { rev.span }, msg)
+                .note(Some(span), detail.as_str())
+            if rev.inverse { d = d.note(Some(rev.span), "forward declaration is here") }
+            return Some(d)
+        }
+    }
+    None
+}
+
+// Returns the starting index of the appended continuation/drop block pairs.
+fn run_body(inout body: Body) -> Result(i64, Diag) {
     let n = body.locals.len()
     let nb = body.blocks.len()
     var entry = Vec(Vec(St)).new()
@@ -247,7 +359,7 @@ fn run_body(inout body: Body) -> Result((), Diag) {
             body.blocks[b].term = Term.Switch(Operand.Copy(Place.local(flag)), ts, drop_b)
         }
     }
-    Ok(())
+    Ok(nb)
 }
 
 fn states(n: i64, s: St) -> Vec(St) {
@@ -749,4 +861,74 @@ fn term_transfer(inout st: Vec(St), t: Term, body: Body, c: bool) -> Result(Vec(
         _ => {}
     }
     Ok(out)
+}
+
+// Exercise the shared MIR boundary directly. The reversible source subset
+// rejects erasing syntax before elaboration, so inject drops at this stage.
+fn erasure_fn(inverse: bool, conditional: bool, projected: bool, moves: bool) -> mir.Function {
+    let forward = Span.new(0, 1, 2)
+    let inverse_span = Span.new(0, 3, 4)
+    let at = Span.new(0, 5, 6)
+    var locals = Vec(mir.LocalDecl).new()
+    for kind in [mir.LocalKind.Ret, mir.LocalKind.Arg] {
+        locals.push(mir.LocalDecl { ty: types.I64, name: Some(String.from("cargo")),
+            span: at, mutable: true, kind, scope_end: 0 })
+    }
+    var blocks = Vec(mir.Block).new()
+    var stmts = Vec(Stmt).new()
+    let move_cargo = Stmt.Assign(Place.local(0), Rvalue.Use(Operand.Move(Place.local(1))), at)
+    if conditional {
+        var targets = Vec(mir.SwitchTarget).new()
+        targets.push(mir.SwitchTarget { value: 0, block: 2 })
+        blocks.push(mir.Block { stmts: Vec(Stmt).new(),
+            term: Term.Switch(Operand.Const(Const.Bool(false)), targets, 1) })
+        stmts.push(move_cargo)
+        blocks.push(mir.Block { stmts, term: Term.Goto(2) })
+        stmts = Vec(Stmt).new()
+    } else if moves {
+        stmts.push(move_cargo)
+    }
+    var drop_place = Place.local(1)
+    if projected { drop_place = drop_place.with(Proj.Field(0)) }
+    stmts.push(Stmt.Drop(drop_place, at))
+    blocks.push(mir.Block { stmts, term: Term.Return })
+    let body = Body { locals, blocks, arg_count: 1, contract: mir.Contract.new() }
+    mir.Function {
+        symbol: String.new(), name: String.new(),
+        sig: types.Sig { params: Vec(u32).new(), ret: types.I64, c_abi: false, variadic: false },
+        pass: Vec(mir.ParamPass).new(), body: Some(body), linkage: mir.Linkage.Internal,
+        variadic: false, returns_ref: false,
+        reversible: Some(mir.Reversible { forward: 0, span: forward, inverse }),
+        span: if inverse { inverse_span } else { forward }
+    }
+}
+
+#[test]
+fn reversible_drops_after_elaboration() {
+    var moved = erasure_fn(false, false, false, true)
+    let t = types.Types.new()
+    assert(run(&moved, t).is_ok(), "elaboration removes a moved slot's drop")
+    var projected = erasure_fn(false, false, true, false)
+    let failure = run(&projected, t).unwrap_err()
+    assert(
+        failure.erasure && failure.diagnostic.span.lo == 1,
+        "erasure is anchored at the forward declaration"
+    )
+    assert(failure.diagnostic.notes[0].msg == "unconditional drop of `cargo`.0", "projected drop")
+
+    var inverse = erasure_fn(true, false, false, false)
+    let failure = run(&inverse, t).unwrap_err()
+    assert(failure.diagnostic.msg.starts_with("internal compiler error"), "unmatched inverse drop")
+
+    var guarded = erasure_fn(false, true, false, false)
+    let forward = run(&guarded, t).unwrap_err()
+    assert(forward.diagnostic.notes[0].msg.contains("drop flag"), "partial-path drop")
+    var failures = Vec((i64, Failure)).new()
+    failures.push((0, failure))
+    failures.push((1, forward))
+    var functions = Vec(mir.Function).new()
+    functions.push(inverse)
+    functions.push(guarded)
+    let errors = diagnostics(functions, failures)
+    assert(errors.len() == 1 && errors[0].span.lo == 1, "reports only the forward drop")
 }

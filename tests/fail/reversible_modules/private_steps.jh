@@ -1,0 +1,2 @@
+#[reversible(undo_private)]
+fn private(inout x: u8) { x ^= 1 }

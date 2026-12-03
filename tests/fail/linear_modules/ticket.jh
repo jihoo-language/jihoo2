@@ -1,0 +1,11 @@
+#[linear]
+pub struct Ticket {
+    pub id: i64
+}
+
+pub fn issue() -> Ticket { Ticket { id: 7 } }
+
+pub fn redeem(sink ticket: Ticket) -> i64 {
+    let Ticket { id } = move ticket
+    id
+}

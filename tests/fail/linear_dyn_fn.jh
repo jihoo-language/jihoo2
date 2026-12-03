@@ -1,0 +1,13 @@
+// error: `dyn fn` cannot erase a linear capture
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() {
+    let q = make()
+    let f: dyn fn() -> i64 = fn() { q.id }
+}

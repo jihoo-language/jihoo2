@@ -1,0 +1,11 @@
+// error: a replayed let depends on a binding written later in its block
+
+#[reversible(untoggle)]
+fn toggle(inout y: u8) { y ^= 1 }
+#[reversible(back)]
+fn forward(inout x: u8, inout y: u8) {
+    let saved = x
+    if true { untoggle(&x) }
+    y ^= saved
+}
+fn main() {}

@@ -41,12 +41,140 @@ at a time with tests. A need found in an application starts as a
 small reproducer. Fix it in a library when possible, and change the language
 only when the existing model cannot express the required behavior safely.
 
+Ownership is also linearity: single ownership gives exclusive access to
+mutable state and tracks disposal, while the rule that forbids an implicit copy
+forbids cloning a qubit. Combined with per-operation and control-flow rules
+that keep state recoverable,
+[Reversible and quantum compilation](#reversible-and-quantum-compilation)
+follows that from functions the compiler inverts to quantum circuits it
+compiles, optimizes and simulates. Each step ends in a program whose output is
+checked by running it, not by proof, and changes the language only under the
+rule above: a reproducer the existing model cannot express.
+
 ## Next
 
-This is the development order, with completion criteria rather than release
-dates. Safety and runtime performance checks apply throughout. Sections 4
-and 5 are done and record how; the open work is in sections 1 to 3, the
-self-verification and release steps of section 6, and section 7.
+The unnumbered section below is the direction new work grows in; the numbered
+sections are maintenance and the record of what is done, with completion
+criteria rather than release dates. Safety and runtime performance checks apply
+throughout. The reversible and quantum compilation ladder and sections 4
+and 5 are complete. The open work is in sections 1 to 3, the self-verification
+and release steps of section 6, and section 7.
+
+### Reversible and quantum compilation
+
+Linearity is already in jihoo's core: single ownership, no implicit copies,
+`inout` updates and compiler-placed drops. Following that property instead of
+adding type-level encodings leads from compiler-synthesized inverse functions
+to reversible pebbling, automatic uncomputation and quantum circuit compilation.
+Every step ends in a concrete runnable artifact checked by differential runs or
+simulation, never by proof obligations. ASL computes finite topological and
+anyon data. jihoo2 compiles, optimizes and simulates circuits. Step 8
+connects the two through a verified data exchange.
+
+1. **Reversible functions (Done).** `#[reversible(inv)]` on safe, nongeneric free
+   functions with a body, at least one `inout` parameter, integer parameters
+   (`i8`..`i128`, `u8`..`u128`), and a unit result (an attribute avoids taking
+   `rev` from `std.iter` and adds no keyword; `pub fn f` produces a source-level
+   `pub inv` with the same signature and parameter modes). From a typed
+   structured representation of the body, `sema`/`body` emits both forward and
+   inverse MIR through the same instance queue, so `elab` and `check` validate
+   both bodies with no new trust boundary. Supported scalar updates: `+=`, `-=`,
+   `+%=`, `-%=` and `^=` where the right-hand side is pure, nontrapping and
+   does not read the target; `x *%= c` for an odd constant `c` (inverted by
+   Newton iteration mod `2^n`); `x ^= x << k` (signed or unsigned) and unsigned
+   `x ^= x >> k` for constant `0 < k < n` (inverted by doubling shifts
+   `k, 2k, 4k, ...` strictly below `n`); `x +%= x << k` (inverted by
+   `(1 + 2^k)^(-1)`); `x = !x`, `x = 0 -% x`, unsigned constant rotations
+   `x = (x << k) | (x >> (n - k))` (or reversed operands) and
+   `std.mem.swap(&a, &b)`; pure read-only `let` bindings whose dependencies are
+   not written later in the block; `if` whose condition reads nothing either
+   branch writes; `for i in lo..hi` (or `for _`) with bounds untouched by the
+   body; and non-recursive calls to either member of a reversible pair with
+   distinct `&name` mutable actuals and read-only actuals independent of every
+   mutable actual. Everything else fails with an erasure, replay or
+   unsupported-construct diagnostic. Wrapping operations give total bijections
+   for fixed read-only inputs; checked `+=`/`-=` gives a partial inverse on the
+   successful forward image. Artifacts: compiled inverses of `fmix64`,
+   `xorshift64` and `splitmix64`. Checked by differential tests through
+   `interp.jh` (`inv(f)(f(x)) == x` and reference forward outputs),
+   `tests/run/reversible_*.jh`, one `tests/fail/reversible_*.jh` per diagnostic,
+   LSP and formatter tests, `examples/`, `docs/language/reversible.md` (listed
+   in `docs/README.md`), `docs/reference/grammar.md` and `from-rust.md`. Usable
+   immediately in user programs and tests without bumping the seed.
+2. **Pebbling and garbage-free reversal (Done).** Whole-value owned `inout`
+   slots can be swapped and passed through reversible pairs. One `sink T` slot
+   can be moved into another reversible call that immediately refills it,
+   then returned by value. The shared post-`elab` check rejects surviving
+   drops in both compiled functions and compile-time snapshots.
+   `std.pebble` provides exact bounded search and Knill's singleton
+   recurrence for Bennett reversible chain pebbling, plus optimal Revolve
+   binomial checkpointing witnesses. Both planners generate slot-assigned
+   actions for static or run-time execution.
+   [Example](../../examples/pebbling.jh) · [Pebbling documentation](../language/pebbling.md)
+3. **Qubits and automatic uncomputation (Done).**
+   - **3a. CPU simulator and linear circuits (Done).** Linear `Qubit` tokens
+     are consumed by explicit circuit retirement, clean release, seeded
+     measurement or discard. `inverse(F)` resolves a named reversible pair
+     in direct calls and compile-time function arguments. The compiler
+     certifies `qfree` compute routines over `std.quantum` X, CNOT and
+     Toffoli. An ancilla guard borrows the circuit and controls while the
+     body runs, then records the inverse and a zero check. The threaded
+     CPU executor runs the recorded complex gates and checks scratch
+     leakage at each release boundary. The examples demonstrate phase
+     kickback and a five-wire clean-ancilla CCCX despite the four-wire
+     parity obstruction.
+     [Example](../../examples/quantum.jh) · [Quantum circuit documentation](../language/quantum.md)
+   - **3b. Vulkan GPU backend (Done).**
+     `lib/gpu/` runs `std.quantum.Circuit` on discrete and integrated Vulkan
+     GPUs (rejecting CPU/software devices such as Lavapipe) with pure-jihoo
+     SPIR-V 1.0 shaders, `f32` and optional `f64` state vectors, and readback
+     at recorded zero-check boundaries. Verified on AMD Radeon RX 9060 XT
+     (`1002:7590`, RADV GFX1200) against the CPU `f64` reference across Bell,
+     GHZ, QFT/inverse QFT, Deutsch–Jozsa, Bernstein–Vazirani and five-wire
+     CCCX, with 24-qubit (128 MiB) compute in ~9 ms.
+     [Example](../../examples/quantum_gpu.jh) · [Hardware check](../../scripts/gpu_check.sh) · [Documentation](../language/quantum.md#hardware-vulkan-execution)
+4. **Clifford circuits and stabilizers (Done).** `std.stabilizer` simulates
+   Clifford circuits with bit-packed symplectic tableaux and seeded Pauli
+   measurement. Signed tableau comparison checks exact projective Clifford
+   equivalence, and signed row reduction gives a canonical stabilizer state.
+   Breadth-first enumeration yields 24 and 11,520 projective Cliffords for
+   one and two qubits. The example checks a 1,024-qubit cluster and measures
+   a 2,048-qubit GHZ state. Differential tests cover Bell, GHZ, a 2D cluster,
+   teleportation, and a five-qubit code syndrome against `CpuSim`.
+   [Example](../../examples/stabilizer.jh) · [Stabilizer documentation](../language/stabilizer.md)
+5. **T-count optimization (Done).** `std.tcount` extracts and synthesizes
+   phase polynomials, decodes punctured Reed–Muller cosets exactly through
+   five wires, and applies TODD to larger Hadamard-separated blocks. The
+   example measures T-counts for published reversible circuits and a
+   two-bit ripple-carry adder, and verifies each unitary on `CpuSim`.
+   [Example](../../examples/tcount.jh) · [T-count documentation](../language/tcount.md)
+6. **Exact single-qubit synthesis (Done).** `std.gridsynth` decomposes
+   unitaries over ℤ[1/√2, i] with an exact minimum T-count. Ross–Selinger
+   grid reduction, integer factorization and relative norm equations
+   approximate Z rotations through `1e-8`. Exact matrix multiplication and
+   `CpuSim` verify the emitted circuits.
+   [Example](../../examples/gridsynth.jh) · [Synthesis documentation](../language/gridsynth.md)
+7. **ZX-calculus rewriting (Done).** `std.zx` rewrites unitary circuit
+   diagrams with spider fusion, local complementation, Pauli pivots and
+   phase gadgets. Frontier extraction uses Gaussian elimination over F₂
+   to recover an executable circuit. A hash-consed e-graph discovers
+   one- and two-wire rewrites from exact projective matrices, filters
+   redundant equations, and extracts lower-cost words. `CpuSim` checks
+   all discovered rules and the reduced circuits in the example.
+   [Example](../../examples/zx.jh) · [ZX documentation](../language/zx.md)
+8. **Error correction and the ASL bridge (Done).** `std.qec` decodes
+   rotated surface codes with exact Edmonds minimum-weight perfect matching.
+   Local tableau measurements merge and split two logical patches into a
+   Bell state. The 15-to-1 Reed–Muller factory enumerates all input error
+   masks and checks its circuit on `CpuSim`. The ASL exchange validates
+   exact modular, fusion and condensate data, then compiles toric and planar
+   codes whose string endpoints and braiding are checked on tableaux.
+   [Example](../../examples/qec.jh) · [QEC documentation](../language/qec.md)
+
+Completion (per step): its artifact is a `tests/run` or `examples` program on
+both targets; every rejection has a `tests/fail` case; inverses and circuits
+are checked by differential runs or simulation rather than proof obligations;
+and the existing test suites, compile baselines and self-hosting stay green.
 
 ### 1. Checking and editor tools
 

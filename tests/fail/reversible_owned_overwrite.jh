@@ -1,0 +1,6 @@
+// error: assignment erases information in a reversible body
+
+#[reversible(back)]
+fn forward(inout s: String) { s = String.new() }
+
+fn main() {}

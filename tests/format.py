@@ -143,6 +143,7 @@ def main():
                      b"fn f(x:i64){match x{0..=9=>{},_=>{}}}\n",
                      b"fn f(){let pair=(1,(2,3));println(pair.1.0)}\n",
                      b"#[derive(Eq)]\nstruct S{x:i64}\n",
+                     b"#[ reversible( /* inverse */ undo, ) ]\nfn f(inout x:u8){x +%= x<<2}\n",
                      b"// heading\r\nfn f(){/*x\r\ny*/}\r\n"]:
             source.write_bytes(text)
             first = run(compiler, "fmt", source)

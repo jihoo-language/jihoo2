@@ -1,0 +1,10 @@
+// error: cannot implement `Drop` for linear type `Ticket`
+
+#[linear]
+struct Ticket(T: type) { id: T }
+
+impl(T: type) Drop for Ticket(T) {
+    fn drop(inout self) {}
+}
+
+fn main() {}

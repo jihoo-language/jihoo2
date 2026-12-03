@@ -1,0 +1,14 @@
+// error: cannot implement `Drop` for linear type `Token`
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+impl Drop for Token {
+    fn drop(inout self) {}
+}
+
+fn main() {}

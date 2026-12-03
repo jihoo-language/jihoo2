@@ -1,0 +1,8 @@
+// error: greater than zero and less than the integer width
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    x ^= x << 0
+}
+
+fn main() {}

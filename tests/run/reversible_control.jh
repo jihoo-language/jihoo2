@@ -1,0 +1,83 @@
+import reversible_modules.steps as steps
+import std.mem as memory
+
+#[reversible(undo_transform)]
+fn transform(inout x: u8, inout y: u8, input: u8, lo: i8, hi: i8, end: u8) {
+    memory.swap(&x, &y)
+    x +%= 3
+    let key = x ^ input
+    let control: bool = key != 0 && input != 0
+    {
+        let key = key +% 1
+        for i in lo..hi {
+            for j in 0..3 {
+                y *%= 3
+                y +%= key ^ (i as u8) ^ (j as u8)
+            }
+        }
+    }
+    for _ in 0..end {
+        y ^= 1
+    }
+    if control {
+        steps.undo_mix(&y, key)
+    } else if input == 0 {
+        y = !y
+    }
+    if input & 1 == 1 {
+        steps.mix(&y, steps.MASK)
+    }
+}
+
+fn main() {
+    var a: u8 = 149
+    shadow(&a)
+    assert(a == (((149 +% 7) ^ steps.MASK) +% 19) ^ (19 ^ 13), "forward shadowing")
+    unshadow(&a)
+    assert(a == 149, "replayed bindings and constants retain their identity")
+
+    let minimum: i8 = -128
+    let limit: i8 = -125
+    for mode in 0..4 {
+        let input = mode as u8
+        var x: u8 = 10
+        var y: u8 = 42
+        let lo = if mode == 1 { minimum } else if mode == 3 { -2 } else { 0 }
+        let hi = if mode == 1 { limit } else if mode == 2 { -2 } else { 0 }
+        transform(&x, &y, input, lo, hi, input)
+        if mode == 1 {
+            // Independent calculation for nested, noncommuting loop steps.
+            var expected: u8 = 10
+            let key: u8 = 44
+            for i in minimum..limit {
+                for j in 0..3 {
+                    expected = expected *% 3 +% ((key +% 1) ^ (i as u8) ^ (j as u8))
+                }
+            }
+            expected ^= 1
+            steps.undo_mix(&expected, key)
+            steps.mix(&expected, steps.MASK)
+            assert(x == 45 && y == expected, "signed minimum and loop order")
+        }
+        undo_transform(&x, &y, input, lo, hi, input)
+        assert(x == 10 && y == 42, "control-flow forward round trip")
+        undo_transform(&x, &y, input, lo, hi, input)
+        transform(&x, &y, input, lo, hi, input)
+        assert(x == 10 && y == 42, "control-flow inverse round trip")
+        steps.local_pair(&x)
+        assert(x == 10, "private pair in its own module")
+    }
+}
+
+const KEY: u8 = 7
+
+#[reversible(unshadow)]
+fn shadow(inout x: u8) {
+    x +%= KEY
+    x ^= steps.MASK
+    let KEY: u8 = 19
+    x +%= KEY
+    let KEY = KEY ^ 13
+    let steps = KEY
+    x ^= steps
+}

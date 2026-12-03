@@ -1,0 +1,9 @@
+// error: can only call a reversible function or std.mem.swap directly
+
+#[reversible(back)]
+fn forward(inout x: String, sink cargo: String) -> String {
+    drop(move cargo)
+    move cargo
+}
+
+fn main() {}

@@ -1,0 +1,9 @@
+// error: a qfree reversible function needs inout Circuit, shared Qubit controls, and inout Qubit scratch
+import std.quantum as q
+
+#[reversible(backwards)]
+fn compute(inout c: q.Circuit, inout ctrl: q.Qubit, inout scratch: q.Qubit) {
+    q.x(&c, &scratch)
+}
+
+fn main() {}

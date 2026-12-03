@@ -1,0 +1,15 @@
+// error: `Erased(Token)` cannot hold a linear type argument
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+struct Erased(T: type) {
+    owned: T
+    buffer: *u8
+}
+
+fn main() { let e = Erased(Token) { owned: make(), buffer: null } }

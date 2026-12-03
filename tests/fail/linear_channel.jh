@@ -1,0 +1,12 @@
+// error: `Channel(Token)` cannot hold a linear type argument
+
+import std.sync
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() { let c = sync.Channel(Token).new() }

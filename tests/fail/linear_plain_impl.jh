@@ -1,0 +1,12 @@
+// error: cannot implement `Plain` for linear type `Token`
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+impl Plain for Token {}
+
+fn main() {}

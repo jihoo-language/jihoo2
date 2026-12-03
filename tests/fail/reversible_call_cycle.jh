@@ -1,0 +1,7 @@
+// error: a reversible call cycle is not allowed
+
+#[reversible(back)]
+fn forward(inout x: u8) { undo_next(&x) }
+#[reversible(undo_next)]
+fn next(inout x: u8) { forward(&x) }
+fn main() {}

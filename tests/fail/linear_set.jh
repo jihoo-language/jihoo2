@@ -1,0 +1,10 @@
+// error: cannot hold a linear type argument
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn main() { let s = Set(Token).new() }

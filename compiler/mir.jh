@@ -79,6 +79,33 @@ impl Place {
         p.proj.push(Proj.Deref)
         p
     }
+
+    pub fn ty(self, t: Types, root: u32) -> u32 {
+        var ty = root
+        var variant: Option(u32) = None
+        for pr in self.proj {
+            match pr {
+                Deref => ty = t.pointee(ty).expect("deref of a non-pointer")
+                Variant(v) => variant = Some(v)
+                Field(i) => match variant {
+                    Some(v) => {
+                        ty = t.variants(ty).unwrap()[v as i64].fields[i as i64]
+                        variant = None
+                    }
+                    None => match t.kind(ty) {
+                        Slice(e) => ty = if i == 0 { t.pointer_to(e) } else { types.I64 }
+                        Str => ty = if i == 0 { t.pointer_to(types.U8) } else { types.I64 }
+                        _ => ty = t.field_tys(ty)[i as i64]
+                    }
+                }
+                Index(_) => match t.kind(ty) {
+                    Array(e, _) => ty = e
+                    _ => panic("index of a non-array")
+                }
+            }
+        }
+        ty
+    }
 }
 
 impl Clone for Place {
@@ -475,6 +502,19 @@ pub enum Linkage {
     Extern
 }
 
+pub struct Reversible {
+    // Declaration ID (shared by both partners), and its source location.
+    pub forward: u32
+    pub span: Span
+    pub inverse: bool
+}
+
+impl Clone for Reversible {
+    fn clone(self) -> Reversible {
+        Reversible { forward: self.forward, span: self.span, inverse: self.inverse }
+    }
+}
+
 pub struct Function {
     // The symbol: unique, mangled for instances.
     pub symbol: String
@@ -488,6 +528,7 @@ pub struct Function {
     pub variadic: bool
     // The function returns a borrow of its first parameter.
     pub returns_ref: bool
+    pub reversible: Option(Reversible)
     pub span: Span
 }
 
@@ -529,9 +570,14 @@ pub struct Program {
 // ---- printing ----
 
 pub fn show_place(inout s: String, p: Place) {
-    // the projections wrap the local from the inside out
-    var out = String.from("_")
-    p.local.show(&out)
+    var base = String.from("_")
+    p.local.show(&base)
+    show_place_from(&s, p, base)
+}
+
+pub fn show_place_from(inout s: String, p: Place, sink base: String) {
+    // The projections wrap the local from the inside out.
+    var out = base
     for pr in p.proj {
         match pr {
             Field(i) => {
@@ -1145,6 +1191,7 @@ impl Clone for Function {
             linkage: self.linkage.clone()
             variadic: self.variadic
             returns_ref: self.returns_ref
+            reversible: self.reversible.clone()
             span: self.span
         }
     }

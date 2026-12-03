@@ -1,0 +1,19 @@
+// error: linear value of type `View` would be dropped
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+#[view]
+struct View {
+    q: Token
+    bytes: [u8]
+}
+
+fn main() {
+    let bytes: [u8; 1] = [0]
+    let v = View { q: make(), bytes }
+}

@@ -1,0 +1,8 @@
+// error: would be dropped
+
+#[linear]
+struct Token {}
+
+fn main() {
+    let tokens = [Token {}, Token {}]
+}

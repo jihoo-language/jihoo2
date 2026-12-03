@@ -1,0 +1,50 @@
+import quantum_modules.reversal
+import std.mem
+
+fn invoke(comptime f: fn(inout u32, u32), inout value: u32) {
+    f(&value, 7)
+}
+
+fn read(comptime R: type, comptime f: fn(u32) -> R) -> R { f(42) }
+
+fn stringify(x: u32) -> String { x.to_string() }
+
+fn mix(inout value: u32, key: u32) { value ^= key }
+
+#[reversible(unexchange)]
+fn exchange(inout a: String, sink b: String) -> String {
+    mem.swap(&a, &b)
+    move b
+}
+
+fn main() {
+    var value: u32 = 42
+    invoke(reversal.mix, &value)
+    assert(value == 226, "named imported function")
+    invoke(inverse(reversal.mix), &value)
+    assert(value == 42, "specialization by inverse declaration")
+    invoke(mix, &value)
+    assert(value == 45, "same-named declarations specialize independently")
+    invoke(mix, &value)
+    inverse(inverse(reversal.mix))(&value, 7)
+    inverse(reversal.mix)(&value, 7)
+    println(value)
+    //> 42
+    println(comptime {
+        var n: u32 = 42
+        invoke(reversal.mix, &n)
+        invoke(inverse(reversal.mix), &n)
+        n
+    })
+    //> 42
+    println(read(stringify))
+    //> 42
+
+    var stored = String.from("stored")
+    let cargo = inverse(inverse(exchange))(&stored, String.from("cargo"))
+    let cargo = inverse(exchange)(&stored, move cargo)
+    println(stored)
+    //> stored
+    println(cargo)
+    //> cargo
+}

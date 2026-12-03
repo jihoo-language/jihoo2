@@ -1,0 +1,8 @@
+// error: assignment erases information
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    x = 7
+}
+
+fn main() {}

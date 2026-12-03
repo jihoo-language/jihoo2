@@ -1,0 +1,6 @@
+// error: a reversible call needs distinct inout arguments
+
+import std.mem as memory
+#[reversible(back)]
+fn forward(inout x: u8) { memory.swap(&x, &x) }
+fn main() {}

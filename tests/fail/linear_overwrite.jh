@@ -1,0 +1,19 @@
+// error: linear value of type `Token` would be dropped
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+fn consume(sink token: Token) -> i64 {
+    let Token { id } = move token
+    id
+}
+
+fn main() {
+    var q = make()
+    q = make()
+    println(consume(move q))
+}

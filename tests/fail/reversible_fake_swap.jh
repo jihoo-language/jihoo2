@@ -1,0 +1,6 @@
+// error: can only call a reversible function or std.mem.swap directly
+
+import reversible_modules.fake_mem as mem
+#[reversible(back)]
+fn forward(inout x: u8, inout y: u8) { mem.swap(&x, &y) }
+fn main() {}

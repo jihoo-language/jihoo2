@@ -1,0 +1,99 @@
+-- Graft build recipe for jihoo2 (Debian 13 "trixie" + LLVM 23.1.7 from GitHub Releases)
+--   graft build .#llvm23      # fetch LLVM 23.1.7 and build libLLVM-23.so from static archives
+--   graft build .#jihoo_seed  # unpack the bootstrap seed compiler
+--   graft build               # stage 1 -> stage 2 self-hosted jihoo compiler
+--   graft develop .#default   # dev shell with LLVM 23, clang, lld, and jihoo seed mounted
+
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+
+let baseToolchain = compose debian.{
+  bash,
+  coreutils,
+  curl,
+  ca-certificates,
+  tar,
+  xz-utils,
+  gzip,
+  gcc,
+  "g++",
+  binutils,
+  libc6-dev,
+  zlib1g-dev,
+  libzstd-dev,
+  libxml2-dev,
+  python3,
+  gdb,
+  time,
+  findutils,
+  grep,
+  diffutils,
+  sed,
+}
+
+let llvm23 = build {
+  name = "llvm23",
+  toolchain = baseToolchain,
+  network = true,
+  run = cmd """
+    set -euo pipefail
+    URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-X64.tar.xz"
+    curl -fL --retry 3 "$URL" -o /tmp/llvm23.tar.xz
+    tar -xf /tmp/llvm23.tar.xz --strip-components=1 -C "$OUT"
+    rm -f /tmp/llvm23.tar.xz
+
+    if [ ! -e "$OUT/lib/libLLVM-23.so" ]; then
+      if [ -e "$OUT/lib/libLLVM.so.23.1" ]; then
+        ln -s libLLVM.so.23.1 "$OUT/lib/libLLVM-23.so"
+      else
+        LIBS=$("$OUT/bin/llvm-config" --libfiles)
+        SYSLIBS=$("$OUT/bin/llvm-config" --system-libs)
+        "$OUT/bin/clang++" -fuse-ld=lld -shared \
+          -Wl,-soname,libLLVM-23.so \
+          -Wl,--whole-archive $LIBS -Wl,--no-whole-archive \
+          $SYSLIBS -lpthread -ldl -lm \
+          -o "$OUT/lib/libLLVM-23.so"
+      fi
+    fi
+
+    # Verify the shared library loads and exports LLVM C API symbols.
+    python3 -c 'import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); assert hasattr(lib, "LLVMContextCreate") and hasattr(lib, "LLVMRunPasses")' "$OUT/lib/libLLVM-23.so"
+  """,
+}
+
+let jihoo_seed = build {
+  name = "jihoo_seed",
+  toolchain = compose debian.{ bash, coreutils, tar, gzip },
+  src = ./bootstrap,
+  run = cmd """
+    set -euo pipefail
+    tar -xzf "$SRC/jihoo-x86_64-linux.tar.gz" --strip-components=1 -C "$OUT"
+  """,
+}
+
+let default = build {
+  name = "jihoo",
+  main = "jihoo",
+  toolchain = baseToolchain,
+  src = ./.,
+  inputs = [ llvm23, jihoo_seed ],
+  run = cmd """
+    set -euo pipefail
+    export JIHOO_PATH="$SRC/lib"
+    export JIHOO_CC="$INPUT_LLVM23/bin/clang"
+    export JIHOO_LLVM="$INPUT_LLVM23/lib/libLLVM-23.so"
+    export JIHOO_LD="$INPUT_LLVM23/bin/ld.lld"
+    export PATH="$INPUT_LLVM23/bin:$INPUT_JIHOO_SEED/bin:$PATH"
+
+    mkdir -p "$OUT/bin" "$OUT/share/jihoo"
+    cp -r "$SRC/lib" "$OUT/share/jihoo/lib"
+
+    cd "$SRC"
+    "$INPUT_JIHOO_SEED/bin/jihoo" build -O2 compiler/main.jh -o /tmp/stage1
+    /tmp/stage1 build -O2 compiler/main.jh -o /tmp/stage2
+    /tmp/stage1 emit-llvm compiler/main.jh -o /tmp/stage1.ll
+    /tmp/stage2 emit-llvm compiler/main.jh -o /tmp/stage2.ll
+    cmp -s /tmp/stage1.ll /tmp/stage2.ll
+    cp /tmp/stage2 "$OUT/bin/jihoo"
+    chmod +x "$OUT/bin/jihoo"
+  """,
+}

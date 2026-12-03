@@ -1,0 +1,6 @@
+// error: `#[linear]` must be written without arguments
+
+#[linear(token)]
+struct Token {}
+
+fn main() {}

@@ -1,0 +1,9 @@
+// error: a reversible update needs a bare `inout` parameter
+
+#[reversible(back)]
+fn forward(inout x: u8) {
+    let y = x
+    y ^= 1
+}
+
+fn main() {}

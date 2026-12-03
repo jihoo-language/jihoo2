@@ -1,0 +1,9 @@
+// error: a qfree quantum body can only call
+import std.quantum as q
+
+#[reversible(backwards)]
+fn compute(inout c: q.Circuit, inout scratch: q.Qubit) {
+    q.h(&c, &scratch)
+}
+
+fn main() {}

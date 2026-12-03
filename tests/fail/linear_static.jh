@@ -1,0 +1,12 @@
+// error: a static cannot have a linear type
+
+#[linear]
+struct Token {
+    id: i64
+}
+
+fn make() -> Token { Token { id: 7 } }
+
+static Q: Option(Token) = None
+
+fn main() {}

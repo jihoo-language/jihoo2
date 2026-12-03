@@ -1,0 +1,8 @@
+// error: a reversible update needs a bare `inout` parameter
+
+import std.mem
+struct Data { value: String }
+#[reversible(back)]
+fn forward(inout x: Data, inout y: Data) { mem.swap(&x.value, &y.value) }
+
+fn main() {}

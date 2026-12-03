@@ -1,0 +1,5 @@
+// error: an `extern` function cannot be reversible
+
+#[reversible(back)]
+extern fn forward(x: u8)
+fn main() {}

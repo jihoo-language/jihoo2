@@ -892,6 +892,12 @@ impl Server {
                 Some(s) => out.push(s)
                 None => {}
             }
+            match sema.reversible_attr(it, true).ok() {
+                Some(Some((name, sp))) => out.push(self.symbol(
+                    text, name.as_str(), 12, sp, Vec(Json).new()
+                ))
+                _ => {}
+            }
         }
         Json.Arr(out)
     }
@@ -1068,7 +1074,11 @@ impl Server {
                 s.push_str("\n```")
                 parts.push(s)
             } else {
-                let decl = declaration(sources, sp)
+                let decl = match inverse_at(a, sp) {
+                    Some((f, public, name)) => "```jihoo\n" +
+                        inverse_signature(sources, f, public, name.as_str()).as_str() + "\n```"
+                    None => declaration(sources, sp)
+                }
                 if decl.len() > 0 { parts.push(decl) }
             }
         }
@@ -1177,7 +1187,53 @@ impl Server {
         for m in a.modules {
             if m.name == "std" || m.name.as_str().starts_with("std.") { std_files.push(m.ast.file) }
         }
+        if defs.len() == 1 && inverse_at(a, defs[0]).is_some() {
+            self.inverse_references(a, name.as_str(), defs[0], &sources, &found)
+        }
         Some((found, defs, std_files))
+    }
+
+    fn inverse_references(
+        self,
+        a: load.Ast,
+        name: str,
+        def: Span,
+        inout sources: diag.Sources,
+        inout found: Vec(Span)
+    ) {
+        for i, m in a.modules {
+            if i as u32 == a.root || m.name.as_str().starts_with("std.") { continue }
+            inverse_uses(a, i as u32, sources, name, def, &found)
+        }
+        // An open importer may be outside the declaration's import graph.
+        let key = load.file_key(sources.files[def.file as i64].path.as_str())
+        let overlay = self.overlay()
+        for d in self.docs {
+            let doc_key = load.file_key(d.path.as_str())
+            var loaded = false
+            for m in a.modules {
+                if m.path == d.path || load.file_key(m.path.as_str()) == doc_key { loaded = true }
+            }
+            if loaded { continue }
+            var other = diag.Sources.new()
+            let Ok(program) = load.load_with(
+                d.path.as_str(), load.default_search(self.search.clone()), self.tgt.name(),
+                &other, false, overlay
+            ) else { continue }
+            for m in program.modules {
+                if load.file_key(m.path.as_str()) != key { continue }
+                var target = def
+                target.file = m.ast.file
+                var sites = Vec(Span).new()
+                inverse_uses(program, program.root, other, name, target, &sites)
+                if sites.len() == 0 { break }
+                let file = sources.add(d.path.clone(), d.text.clone())
+                for sp in sites {
+                    push_span(&found, Span { file: file, lo: sp.lo, hi: sp.hi })
+                }
+                break
+            }
+        }
     }
 
     // A `WorkspaceEdit` renaming what the name at a position stands for,
@@ -1477,13 +1533,24 @@ impl Server {
         var signatures = Vec(Json).new()
         var active = 0
         for sp in definitions(a, sources, uses, name_start) {
-            let Some((decl, item_span)) = fn_named_at(a, sp) else { continue }
+            let generated = inverse_at(a, sp)
+            let skip_receiver = method && generated.is_none()
+            let (decl, label) = match generated {
+                Some((f, public, name)) => (
+                    f.clone(),
+                    inverse_signature(sources, f, public, name.as_str())
+                )
+                None => {
+                    let Some((f, item_span)) = fn_named_at(a, sp) else { continue }
+                    (f, decl_line(sources, item_span))
+                }
+            }
             let file_text = sources.files[sp.file as i64].text.as_str()
             var labels = Vec(Json).new()
             for k, p in decl.params {
                 // A method's receiver comes before the dot, and a type
                 // parameter is inferred, not written.
-                if method && k == 0 && p.name == "self" { continue }
+                if skip_receiver && k == 0 && p.name == "self" { continue }
                 let inferred = p.mode == ast.Mode.Comptime && match p.ty {
                     Some(t) => source_text(file_text, t.span) == "type"
                     None => false
@@ -1494,7 +1561,7 @@ impl Server {
             active = min(commas, max(labels.len() - 1, 0))
             signatures.push(json.obj().with(
                 "label",
-                json.text(decl_line(sources, item_span).as_str())
+                json.text(label.as_str())
             ).with("parameters", Json.Arr(labels)))
         }
         if signatures.len() == 0 { return Json.Null }
@@ -1503,6 +1570,39 @@ impl Server {
             json.int(active)
         )
     }
+}
+
+fn inverse_at(a: load.Ast, sp: Span) -> Option((ast.FnDecl, bool, String)) {
+    for m in a.modules {
+        if m.ast.file != sp.file { continue }
+        for it in m.ast.items {
+            let Some(Some((name, at))) = sema.reversible_attr(it, true).ok() else { continue }
+            if !same_span(at, sp) { continue }
+            let ast.ItemKind.Fn(f) = it.kind else { continue }
+            return Some((f.clone(), it.public, name.clone()))
+        }
+    }
+    None
+}
+
+fn inverse_signature(sources: diag.Sources, f: ast.FnDecl, public: bool, name: str) -> String {
+    let text = sources.files[f.name_span.file as i64].text.as_str()
+    var label = if public { String.from("pub fn ") } else { String.from("fn ") }
+    label.push_str(name)
+    label.push('(')
+    for i, p in f.params {
+        if i > 0 { label.push_str(", ") }
+        label.push_str(source_text(text, p.span))
+    }
+    label.push(')')
+    match f.ret {
+        Some(t) => {
+            label.push_str(" -> ")
+            label.push_str(source_text(text, t.span))
+        }
+        None => {}
+    }
+    label
 }
 
 // The function declared with its name at `sp`, and the span of its item.
@@ -1808,6 +1908,13 @@ fn module_candidates(
             kind: kind,
             detail: decl_line(sources, it.span)
         })
+        let Some(Some((name, _))) = sema.reversible_attr(it, true).ok() else { continue }
+        let ast.ItemKind.Fn(f) = it.kind else { continue }
+        out.push(Candidate {
+            name: name.clone(),
+            kind: 3,
+            detail: inverse_signature(sources, f, it.public, name.as_str())
+        })
     }
 }
 
@@ -1923,11 +2030,9 @@ fn word_at(sources: diag.Sources, a: load.Ast, offset: i64) -> Option((String, S
     None
 }
 
-// The member at `offset`, in `x.name` or `x.name(...)` with any
-// receiver (`value.f.g.name`, `f().name`, `v[i].name`): the fields and
-// methods the compiler resolved it to, in every instance, as far as the
-// program could be lowered. Empty when it is not one, so that resolving
-// by name takes over.
+// Declarations recorded during lowering, including fields, methods and
+// named compile-time function arguments such as `inverse(step)`.
+// The caller falls back to scope resolution for other names.
 fn typed_members(
     a: load.Ast,
     sources: diag.Sources,
@@ -1948,7 +2053,7 @@ fn typed_members(
             at = i
         }
     }
-    if at < 1 || toks[at - 1].tok != lex.Tok.Dot { return out }
+    if at < 0 { return out }
     let name = toks[at].span
     for u in uses {
         if u.0.file != name.file || u.0.lo != name.lo || u.0.hi != name.hi { continue }
@@ -2146,8 +2251,31 @@ struct Binding {
 // local binding in scope there, or items, variants, fields and methods of
 // the loaded modules, chosen by what qualifies the name.
 fn resolve(a: load.Ast, sources: diag.Sources, offset: i64) -> Vec(Span) {
+    resolve_in(a, a.root, sources, offset)
+}
+
+fn inverse_uses(
+    a: load.Ast,
+    module: u32,
+    sources: diag.Sources,
+    name: str,
+    def: Span,
+    inout out: Vec(Span)
+) {
+    let file = a.modules[module as i64].ast.file
+    let text = sources.files[file as i64].text.as_str()
+    let Ok(tokens) = lex.lex(file, text) else { return }
+    for t in tokens {
+        if t.tok == lex.Tok.Ident && t.text == name &&
+            has_span(resolve_in(a, module, sources, t.span.lo as i64), def) {
+            push_span(&out, t.span)
+        }
+    }
+}
+
+fn resolve_in(a: load.Ast, module: u32, sources: diag.Sources, offset: i64) -> Vec(Span) {
     var out = Vec(Span).new()
-    let root = a.modules[a.root as i64]
+    let root = a.modules[module as i64]
     let file = root.ast.file
     let text = sources.files[file as i64].text.as_str()
     let toks = match lex.lex(file, text) {
@@ -2174,7 +2302,7 @@ fn resolve(a: load.Ast, sources: diag.Sources, offset: i64) -> Vec(Span) {
             // A module: its item.
             for imp in root.imports {
                 if imp.alias == q {
-                    items_named(a.modules[imp.module as i64], sources, name, &out)
+                    items_named(a.modules[imp.module as i64], sources, name, true, &out)
                     return out
                 }
             }
@@ -2204,7 +2332,7 @@ fn resolve(a: load.Ast, sources: diag.Sources, offset: i64) -> Vec(Span) {
     }
     // The module's own items and imports, then the prelude and what it
     // makes visible.
-    items_named(root, sources, name, &out)
+    items_named(root, sources, name, false, &out)
     for imp in root.imports {
         if imp.alias == name { out.push(Span.new(a.modules[imp.module as i64].ast.file, 0, 0)) }
     }
@@ -2212,9 +2340,11 @@ fn resolve(a: load.Ast, sources: diag.Sources, offset: i64) -> Vec(Span) {
     match a.prelude {
         Some(p) => {
             let prelude = a.modules[p as i64]
-            items_named(prelude, sources, name, &out)
+            items_named(prelude, sources, name, true, &out)
             for imp in prelude.imports {
-                if imp.public { items_named(a.modules[imp.module as i64], sources, name, &out) }
+                if imp.public {
+                    items_named(a.modules[imp.module as i64], sources, name, true, &out)
+                }
             }
         }
         None => {}
@@ -2268,7 +2398,13 @@ fn item_name(it: ast.Item) -> Option(str) {
     }
 }
 
-fn items_named(m: load.ModuleAst, sources: diag.Sources, name: str, inout out: Vec(Span)) {
+fn items_named(
+    m: load.ModuleAst,
+    sources: diag.Sources,
+    name: str,
+    public: bool,
+    inout out: Vec(Span)
+) {
     for it in m.ast.items {
         match item_name(it) {
             Some(n) => if n == name {
@@ -2278,6 +2414,12 @@ fn items_named(m: load.ModuleAst, sources: diag.Sources, name: str, inout out: V
                 }
             }
             None => {}
+        }
+        if !public || it.public {
+            match sema.reversible_attr(it, true).ok() {
+                Some(Some((n, sp))) if n == name => out.push(sp)
+                _ => {}
+            }
         }
     }
 }

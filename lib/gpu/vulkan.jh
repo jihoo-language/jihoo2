@@ -1,0 +1,1077 @@
+// Native Linux Vulkan 1.0 compute. All commands use one compute queue.
+// https://docs.vulkan.org/spec/latest/chapters/synchronization.html
+
+import gpu.spirv
+import gpu.vulkan_abi as vk
+import std.ffi
+import std.fmt
+
+const VK_API_VERSION_1_0: u32 = 1 << 22
+const VK_INCOMPLETE: i32 = 5
+const VK_ERROR_INITIALIZATION_FAILED: i32 = -3
+const VK_ERROR_INCOMPATIBLE_DRIVER: i32 = -9
+const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1
+const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2
+const VK_QUEUE_COMPUTE_BIT: u32 = 0x2
+const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1
+const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2
+const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x8
+const VK_MEMORY_PROPERTY_PROTECTED_BIT: u32 = 0x20
+const VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD: u32 = 0x40
+const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1
+const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2
+const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x20
+const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7
+const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x20
+const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1
+const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1
+const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x800
+const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000
+const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x4000
+const VK_ACCESS_SHADER_READ_BIT: u32 = 0x20
+const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x40
+const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800
+const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000
+const VK_ACCESS_HOST_READ_BIT: u32 = 0x2000
+const VK_QUEUE_FAMILY_IGNORED: u32 = 0xffffffff
+const VK_WHOLE_SIZE: u64 = 0xffffffffffffffff
+
+const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0
+const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1
+const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2
+const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3
+const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4
+const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5
+const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6
+const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8
+const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12
+const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16
+const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18
+const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29
+const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32
+const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34
+const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35
+const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39
+const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40
+const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42
+const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER: u32 = 44
+
+pub enum GpuError {
+    DeviceUnavailable(String)
+    InvalidDeviceFilter
+    UnsupportedPrecision
+    LimitExceeded(String, u64, u64)
+    NoMemoryType(String)
+    MissingEntryPoint(String)
+    Vulkan(String, i32)
+    AncillaLeakage(i64, u32, f64)
+}
+
+impl GpuError {
+    pub fn to_string(self) -> String {
+        match self {
+            DeviceUnavailable(reason) => reason.clone()
+            InvalidDeviceFilter => String.from(
+                "JIHOO_GPU_DEVICE must be a hexadecimal vendor:device pair"
+            )
+            UnsupportedPrecision => String.from("no matching compute GPU supports shaderFloat64")
+            LimitExceeded(limit, requested, supported) => fmt.format(
+                "{} needs {}, device limit is {}",
+                (limit.as_str(), requested, supported)
+            )
+            NoMemoryType(role) => fmt.format(
+                "no compatible Vulkan memory type for {}",
+                (role.as_str(),)
+            )
+            MissingEntryPoint(name) => fmt.format(
+                "Vulkan entry point {} is missing",
+                (name.as_str(),)
+            )
+            Vulkan(name, result) => fmt.format("{} returned VkResult {}", (name.as_str(), result))
+            AncillaLeakage(gates, wire, p) => fmt.format(
+                "after {} gates, released wire {} has |1> probability {}",
+                (gates, wire, p)
+            )
+        }
+    }
+}
+
+pub struct DeviceId {
+    pub vendor_id: u32
+    pub device_id: u32
+}
+
+fn unavailable(reason: str) -> GpuError { GpuError.DeviceUnavailable(String.from(reason)) }
+
+fn check(name: str, result: i32) -> Result((), GpuError) {
+    if result == 0 { Ok(()) } else { Err(GpuError.Vulkan(String.from(name), result)) }
+}
+
+fn check_available(name: str, result: i32) -> Result((), GpuError) {
+    if result == VK_ERROR_INITIALIZATION_FAILED || result == VK_ERROR_INCOMPATIBLE_DRIVER {
+        Err(GpuError.DeviceUnavailable(fmt.format(
+            "{} could not initialize Vulkan (VkResult {})",
+            (name, result)
+        )))
+    } else {
+        check(name, result)
+    }
+}
+
+unsafe fn proc(
+    comptime T: type,
+    get: vk.GetInstanceProcAddr,
+    handle: vk.Handle,
+    name: str
+) -> Result(T, GpuError) {
+    let c_name = ffi.c_string(name).unwrap()
+    let p = get(handle, c_name.as_str().ptr)
+    if p == null { return Err(GpuError.MissingEntryPoint(String.from(name))) }
+    Ok(p as T)
+}
+
+struct Instance {
+    handle: vk.Handle
+    destroy: vk.DestroyInstance
+    _loader: ffi.Library
+}
+
+impl Drop for Instance {
+    fn drop(inout self) { unsafe { self.destroy(self.handle, null) } }
+}
+
+struct InstanceApi {
+    enumerate: vk.EnumeratePhysicalDevices
+    properties: vk.GetPhysicalDeviceProperties
+    features: vk.GetPhysicalDeviceFeatures
+    queues: vk.GetPhysicalDeviceQueueFamilyProperties
+    memory: vk.GetPhysicalDeviceMemoryProperties
+    create_device: vk.CreateDevice
+    get_device_proc: vk.GetDeviceProcAddr
+    destroy_device: vk.DestroyDevice
+}
+
+struct Candidate {
+    physical: vk.Handle
+    props: vk.VkPhysicalDeviceProperties
+    queue_family: u32
+    float64: bool
+}
+
+fn hardware_rank(device_type: u32) -> u32 {
+    if device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU { 2 }
+    else if device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU { 1 }
+    else { 0 }
+}
+
+unsafe fn compute_queue(sink api: InstanceApi, physical: vk.Handle) -> Option(u32) {
+    var count: u32 = 0
+    api.queues(physical, &count, null)
+    if count == 0 { return None }
+    var queues = Vec(vk.VkQueueFamilyProperties).new()
+    queues.resize(count as i64, zeroed(vk.VkQueueFamilyProperties))
+    api.queues(physical, &count, &queues[0])
+    for i in 0..count as i64 {
+        let q = queues[i]
+        if q.queue_count > 0 && (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0 {
+            return Some(i as u32)
+        }
+    }
+    None
+}
+
+unsafe fn physical_devices(
+    instance: vk.Handle,
+    sink api: InstanceApi
+) -> Result(Vec(vk.Handle), GpuError) {
+    var devices = Vec(vk.Handle).new()
+    var result = VK_INCOMPLETE
+    while result == VK_INCOMPLETE {
+        var count: u32 = 0
+        check_available("vkEnumeratePhysicalDevices", api.enumerate(instance, &count, null))?
+        devices.truncate(0)
+        if count == 0 { break }
+        devices.reserve(count as i64)
+        for _ in 0..count as i64 { devices.push(null) }
+        result = api.enumerate(instance, &count, &devices[0])
+        devices.truncate(count as i64)
+        if result != VK_INCOMPLETE { check_available("vkEnumeratePhysicalDevices", result)? }
+    }
+    Ok(devices)
+}
+
+unsafe fn select(instance: vk.Handle, sink api: InstanceApi, filter: Option(DeviceId),
+    float64: bool) -> Result(Candidate, GpuError) {
+        let devices = physical_devices(instance, api)?
+        var best: Option(Candidate) = None
+        var best_rank: u32 = 0
+        var unsupported_float64 = false
+        for physical in devices.as_slice() {
+            var props = zeroed(vk.VkPhysicalDeviceProperties)
+            api.properties(physical, &props)
+            let rank = hardware_rank(props.device_type)
+            if rank <= best_rank { continue }
+            match filter {
+                Some(id) => if id.vendor_id != props.vendor_id || id.device_id != props.device_id {
+                    continue
+                }
+                None => {}
+            }
+            let queue_family = match compute_queue(api, physical) {
+                Some(index) => index
+                None => { continue }
+            }
+            var features = zeroed(vk.VkPhysicalDeviceFeatures)
+            api.features(physical, &features)
+            let supported = features.shader_float64 != 0
+            if float64 && !supported {
+                unsupported_float64 = true
+                continue
+            }
+            best = Some(Candidate {
+                physical: physical,
+                props: props,
+                queue_family: queue_family,
+                float64: supported
+            })
+            best_rank = rank
+        }
+        match best {
+            Some(device) => Ok(device)
+            None => if unsupported_float64 { Err(GpuError.UnsupportedPrecision) } else {
+                Err(unavailable(
+                    "no matching discrete or integrated Vulkan GPU with a compute queue"
+                ))
+            }
+        }
+    }
+struct DeviceApi {
+    get_device_queue: vk.GetDeviceQueue
+    device_wait_idle: vk.DeviceWaitIdle
+    create_buffer: vk.CreateBuffer
+    destroy_buffer: vk.DestroyBuffer
+    get_buffer_memory_requirements: vk.GetBufferMemoryRequirements
+    allocate_memory: vk.AllocateMemory
+    free_memory: vk.FreeMemory
+    bind_buffer_memory: vk.BindBufferMemory
+    map_memory: vk.MapMemory
+    unmap_memory: vk.UnmapMemory
+    flush_mapped_memory_ranges: vk.FlushMappedMemoryRanges
+    invalidate_mapped_memory_ranges: vk.InvalidateMappedMemoryRanges
+    create_shader_module: vk.CreateShaderModule
+    destroy_shader_module: vk.DestroyShaderModule
+    create_descriptor_set_layout: vk.CreateDescriptorSetLayout
+    destroy_descriptor_set_layout: vk.DestroyDescriptorSetLayout
+    create_pipeline_layout: vk.CreatePipelineLayout
+    destroy_pipeline_layout: vk.DestroyPipelineLayout
+    create_compute_pipelines: vk.CreateComputePipelines
+    destroy_pipeline: vk.DestroyPipeline
+    create_descriptor_pool: vk.CreateDescriptorPool
+    destroy_descriptor_pool: vk.DestroyDescriptorPool
+    allocate_descriptor_sets: vk.AllocateDescriptorSets
+    update_descriptor_sets: vk.UpdateDescriptorSets
+    create_command_pool: vk.CreateCommandPool
+    destroy_command_pool: vk.DestroyCommandPool
+    reset_command_pool: vk.ResetCommandPool
+    allocate_command_buffers: vk.AllocateCommandBuffers
+    begin_command_buffer: vk.BeginCommandBuffer
+    end_command_buffer: vk.EndCommandBuffer
+    cmd_copy_buffer: vk.CmdCopyBuffer
+    cmd_pipeline_barrier: vk.CmdPipelineBarrier
+    cmd_bind_pipeline: vk.CmdBindPipeline
+    cmd_bind_descriptor_sets: vk.CmdBindDescriptorSets
+    cmd_push_constants: vk.CmdPushConstants
+    cmd_dispatch: vk.CmdDispatch
+    create_fence: vk.CreateFence
+    destroy_fence: vk.DestroyFence
+    reset_fences: vk.ResetFences
+    wait_for_fences: vk.WaitForFences
+    queue_submit: vk.QueueSubmit
+}
+
+impl DeviceApi {
+    unsafe fn load(get: vk.GetDeviceProcAddr, device: vk.Handle) -> Result(DeviceApi, GpuError) {
+        Ok(DeviceApi {
+            get_device_queue: proc(vk.GetDeviceQueue, get, device, "vkGetDeviceQueue")?,
+            device_wait_idle: proc(vk.DeviceWaitIdle, get, device, "vkDeviceWaitIdle")?,
+            create_buffer: proc(vk.CreateBuffer, get, device, "vkCreateBuffer")?,
+            destroy_buffer: proc(vk.DestroyBuffer, get, device, "vkDestroyBuffer")?,
+            get_buffer_memory_requirements: proc(
+                vk.GetBufferMemoryRequirements,
+                get,
+                device,
+                "vkGetBufferMemoryRequirements"
+            )?,
+            allocate_memory: proc(vk.AllocateMemory, get, device, "vkAllocateMemory")?,
+            free_memory: proc(vk.FreeMemory, get, device, "vkFreeMemory")?,
+            bind_buffer_memory: proc(vk.BindBufferMemory, get, device, "vkBindBufferMemory")?,
+            map_memory: proc(vk.MapMemory, get, device, "vkMapMemory")?,
+            unmap_memory: proc(vk.UnmapMemory, get, device, "vkUnmapMemory")?,
+            flush_mapped_memory_ranges: proc(
+                vk.FlushMappedMemoryRanges,
+                get,
+                device,
+                "vkFlushMappedMemoryRanges"
+            )?,
+            invalidate_mapped_memory_ranges: proc(
+                vk.InvalidateMappedMemoryRanges,
+                get,
+                device,
+                "vkInvalidateMappedMemoryRanges"
+            )?,
+            create_shader_module: proc(vk.CreateShaderModule, get, device, "vkCreateShaderModule")?,
+            destroy_shader_module: proc(
+                vk.DestroyShaderModule,
+                get,
+                device,
+                "vkDestroyShaderModule"
+            )?,
+            create_descriptor_set_layout: proc(
+                vk.CreateDescriptorSetLayout,
+                get,
+                device,
+                "vkCreateDescriptorSetLayout"
+            )?,
+            destroy_descriptor_set_layout: proc(
+                vk.DestroyDescriptorSetLayout,
+                get,
+                device,
+                "vkDestroyDescriptorSetLayout"
+            )?,
+            create_pipeline_layout: proc(
+                vk.CreatePipelineLayout,
+                get,
+                device,
+                "vkCreatePipelineLayout"
+            )?,
+            destroy_pipeline_layout: proc(
+                vk.DestroyPipelineLayout,
+                get,
+                device,
+                "vkDestroyPipelineLayout"
+            )?,
+            create_compute_pipelines: proc(
+                vk.CreateComputePipelines,
+                get,
+                device,
+                "vkCreateComputePipelines"
+            )?,
+            destroy_pipeline: proc(vk.DestroyPipeline, get, device, "vkDestroyPipeline")?,
+            create_descriptor_pool: proc(
+                vk.CreateDescriptorPool,
+                get,
+                device,
+                "vkCreateDescriptorPool"
+            )?,
+            destroy_descriptor_pool: proc(
+                vk.DestroyDescriptorPool,
+                get,
+                device,
+                "vkDestroyDescriptorPool"
+            )?,
+            allocate_descriptor_sets: proc(
+                vk.AllocateDescriptorSets,
+                get,
+                device,
+                "vkAllocateDescriptorSets"
+            )?,
+            update_descriptor_sets: proc(
+                vk.UpdateDescriptorSets,
+                get,
+                device,
+                "vkUpdateDescriptorSets"
+            )?,
+            create_command_pool: proc(vk.CreateCommandPool, get, device, "vkCreateCommandPool")?,
+            destroy_command_pool: proc(vk.DestroyCommandPool, get, device, "vkDestroyCommandPool")?,
+            reset_command_pool: proc(vk.ResetCommandPool, get, device, "vkResetCommandPool")?,
+            allocate_command_buffers: proc(
+                vk.AllocateCommandBuffers,
+                get,
+                device,
+                "vkAllocateCommandBuffers"
+            )?,
+            begin_command_buffer: proc(vk.BeginCommandBuffer, get, device, "vkBeginCommandBuffer")?,
+            end_command_buffer: proc(vk.EndCommandBuffer, get, device, "vkEndCommandBuffer")?,
+            cmd_copy_buffer: proc(vk.CmdCopyBuffer, get, device, "vkCmdCopyBuffer")?,
+            cmd_pipeline_barrier: proc(vk.CmdPipelineBarrier, get, device, "vkCmdPipelineBarrier")?,
+            cmd_bind_pipeline: proc(vk.CmdBindPipeline, get, device, "vkCmdBindPipeline")?,
+            cmd_bind_descriptor_sets: proc(
+                vk.CmdBindDescriptorSets,
+                get,
+                device,
+                "vkCmdBindDescriptorSets"
+            )?,
+            cmd_push_constants: proc(vk.CmdPushConstants, get, device, "vkCmdPushConstants")?,
+            cmd_dispatch: proc(vk.CmdDispatch, get, device, "vkCmdDispatch")?,
+            create_fence: proc(vk.CreateFence, get, device, "vkCreateFence")?,
+            destroy_fence: proc(vk.DestroyFence, get, device, "vkDestroyFence")?,
+            reset_fences: proc(vk.ResetFences, get, device, "vkResetFences")?,
+            wait_for_fences: proc(vk.WaitForFences, get, device, "vkWaitForFences")?,
+            queue_submit: proc(vk.QueueSubmit, get, device, "vkQueueSubmit")?,
+        })
+    }
+}
+
+struct LogicalDevice {
+    handle: vk.Handle
+    destroy: vk.DestroyDevice
+}
+
+impl Drop for LogicalDevice {
+    fn drop(inout self) { unsafe { self.destroy(self.handle, null) } }
+}
+
+pub struct Device {
+    // Fields drop in declaration order. The loader stays alive through device and instance teardown.
+    logical: LogicalDevice
+    _instance: Instance
+    api: DeviceApi
+    queue: vk.Handle
+    family: u32
+    limits: vk.VkPhysicalDeviceLimits
+    memory: vk.VkPhysicalDeviceMemoryProperties
+    pub name: String
+    pub id: DeviceId
+    pub supports_float64: bool
+}
+
+fn check_limit(name: str, requested: u64, supported: u64) -> Result((), GpuError) {
+    if requested <= supported {
+        Ok(())
+    } else {
+        Err(GpuError.LimitExceeded(String.from(name), requested, supported))
+    }
+}
+
+fn dispatch_grid(pairs: u32, max_x: u32, max_y: u32) -> Result((u32, u32), GpuError) {
+    if pairs == 0 { return Ok((0, 0)) }
+    // All conforming devices allow at least 65535 workgroups in each dimension.
+    let groups = (pairs as u64 + spirv.LOCAL_SIZE as u64 - 1) / spirv.LOCAL_SIZE as u64
+    let rows = (groups + max_x as u64 - 1) / max_x as u64
+    check_limit("maxComputeWorkGroupCount[1]", rows, max_y as u64)?
+    let columns = (groups + rows - 1) / rows
+    check_limit("32-bit invocation IDs", columns * rows * spirv.LOCAL_SIZE as u64, 1 as u64 << 32)?
+    Ok((columns as u32, rows as u32))
+}
+
+impl Device {
+    pub fn open(filter: Option(DeviceId), float64: bool) -> Result(Device, GpuError) {
+        unsafe {
+            let loader = match ffi.Library.open("libvulkan.so.1") {
+                Ok(value) => value
+                Err(reason) => return Err(GpuError.DeviceUnavailable(reason))
+            }
+            let get = match loader.symbol("vkGetInstanceProcAddr") {
+                Ok(value) => value
+                Err(reason) => return Err(GpuError.DeviceUnavailable(reason))
+            }
+            if get == null { return Err(unavailable("Vulkan loader has no vkGetInstanceProcAddr")) }
+            let get = get as vk.GetInstanceProcAddr
+            let destroy = match loader.symbol("vkDestroyInstance") {
+                Ok(value) => value
+                Err(reason) => return Err(GpuError.DeviceUnavailable(reason))
+            }
+            if destroy == null { return Err(unavailable("Vulkan loader has no vkDestroyInstance")) }
+            let create = match proc(vk.CreateInstance, get, null, "vkCreateInstance") {
+                Ok(value) => value
+                Err(error) => return Err(GpuError.DeviceUnavailable(error.to_string()))
+            }
+            var app = zeroed(vk.VkApplicationInfo)
+            app.s_type = VK_STRUCTURE_TYPE_APPLICATION_INFO
+            app.p_application_name = "jihoo quantum\0".ptr
+            app.api_version = VK_API_VERSION_1_0
+            var instance_info = zeroed(vk.VkInstanceCreateInfo)
+            instance_info.s_type = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+            instance_info.p_application_info = &app
+            var handle: vk.Handle = null
+            check_available("vkCreateInstance", create(&instance_info, null, &handle))?
+            let instance = Instance {
+                handle: handle,
+                destroy: destroy as vk.DestroyInstance,
+                _loader: loader
+            }
+            let instance_api = InstanceApi {
+                enumerate: proc(
+                    vk.EnumeratePhysicalDevices,
+                    get,
+                    handle,
+                    "vkEnumeratePhysicalDevices"
+                )?,
+                properties: proc(
+                    vk.GetPhysicalDeviceProperties,
+                    get,
+                    handle,
+                    "vkGetPhysicalDeviceProperties"
+                )?,
+                features: proc(
+                    vk.GetPhysicalDeviceFeatures,
+                    get,
+                    handle,
+                    "vkGetPhysicalDeviceFeatures"
+                )?,
+                queues: proc(
+                    vk.GetPhysicalDeviceQueueFamilyProperties,
+                    get,
+                    handle,
+                    "vkGetPhysicalDeviceQueueFamilyProperties"
+                )?,
+                memory: proc(
+                    vk.GetPhysicalDeviceMemoryProperties,
+                    get,
+                    handle,
+                    "vkGetPhysicalDeviceMemoryProperties"
+                )?,
+                create_device: proc(vk.CreateDevice, get, handle, "vkCreateDevice")?,
+                get_device_proc: proc(vk.GetDeviceProcAddr, get, handle, "vkGetDeviceProcAddr")?,
+                destroy_device: proc(vk.DestroyDevice, get, handle, "vkDestroyDevice")?
+            }
+            let selected = select(handle, instance_api, filter, float64)?
+            let priority: f32 = 1.0
+            var queue_info = zeroed(vk.VkDeviceQueueCreateInfo)
+            queue_info.s_type = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+            queue_info.queue_family_index = selected.queue_family
+            queue_info.queue_count = 1
+            queue_info.p_queue_priorities = &priority
+            var enabled = zeroed(vk.VkPhysicalDeviceFeatures)
+            enabled.shader_float64 = if float64 { 1 } else { 0 }
+            var device_info = zeroed(vk.VkDeviceCreateInfo)
+            device_info.s_type = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+            device_info.queue_create_info_count = 1
+            device_info.p_queue_create_infos = &queue_info
+            device_info.p_enabled_features = &enabled
+            var device: vk.Handle = null
+            check(
+                "vkCreateDevice",
+                instance_api.create_device(selected.physical, &device_info, null, &device)
+            )?
+            let logical = LogicalDevice { handle: device, destroy: instance_api.destroy_device }
+            let api = DeviceApi.load(instance_api.get_device_proc, device)?
+            var queue: vk.Handle = null
+            api.get_device_queue(device, selected.queue_family, 0, &queue)
+            var memory = zeroed(vk.VkPhysicalDeviceMemoryProperties)
+            instance_api.memory(selected.physical, &memory)
+            let name = ffi.copy_c_string(&selected.props.device_name[0])
+            Ok(Device {
+                logical: logical,
+                _instance: instance,
+                api: api,
+                queue: queue,
+                family: selected.queue_family,
+                limits: selected.props.limits,
+                memory: memory,
+                name: name,
+                id: DeviceId {
+                    vendor_id: selected.props.vendor_id,
+                    device_id: selected.props.device_id
+                },
+                supports_float64: selected.float64
+            })
+        }
+    }
+
+    pub fn grid(self, pairs: u32) -> Result((u32, u32), GpuError) {
+        dispatch_grid(pairs, self.limits.max_compute_work_group_count[0],
+            self.limits.max_compute_work_group_count[1])
+    }
+}
+
+struct Buffer {
+    handle: vk.Handle
+    memory: vk.Handle
+    flags: u32
+    allocation_size: u64
+}
+
+fn choose_memory(
+    sink props: vk.VkPhysicalDeviceMemoryProperties,
+    bits: u32,
+    required: u32
+) -> Option(u32) {
+    var best: Option(u32) = None
+    var best_score: u32 = 0
+    // This device was created without protected-memory or AMD coherent-memory features.
+    let unavailable = VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD
+    for i in 0..props.memory_type_count as i64 {
+        let flags = props.memory_types[i].property_flags
+        if (bits & (1 << i)) == 0 || (flags & required) != required ||
+            (flags & unavailable) != 0 { continue }
+        // Prefer VRAM outside the host-visible aperture for device-only data.
+        // For staging, prefer cached reads and then coherent mappings.
+        let score: u32 = if required == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT {
+            if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 { 1 } else { 0 }
+        } else {
+            flags & (VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        }
+        if best.is_none() || score > best_score {
+            best = Some(i as u32)
+            best_score = score
+        }
+    }
+    best
+}
+
+fn align_up(size: u64, align: u64) -> u64 {
+    ((size + align - 1) / align) * align
+}
+
+unsafe fn create(comptime T: type, sink info: T, make: fnptr(vk.Handle, *T, *u8, *vk.Handle) -> i32,
+    device: vk.Handle, name: str) -> Result(vk.Handle, GpuError) {
+        var handle: vk.Handle = null
+        check(name, make(device, &info, null, &handle))?
+        Ok(handle)
+    }
+
+unsafe fn allocate_buffer(sink api: DeviceApi, dev: vk.Handle,
+    sink memory: vk.VkPhysicalDeviceMemoryProperties, atom: u64, inout buffer: Buffer,
+    size: u64, usage: u32, required: u32, role: str) -> Result((), GpuError) {
+        var info = zeroed(vk.VkBufferCreateInfo)
+        info.s_type = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+        info.size = size
+        info.usage = usage
+        buffer.handle = create(info, api.create_buffer, dev, "vkCreateBuffer")?
+        var reqs = zeroed(vk.VkMemoryRequirements)
+        api.get_buffer_memory_requirements(dev, buffer.handle, &reqs)
+        let index = choose_memory(memory, reqs.memory_type_bits, required).ok_or(GpuError.NoMemoryType(String.from(
+            role
+        )))?
+        buffer.flags = memory.memory_types[index as i64].property_flags
+        buffer.allocation_size = reqs.size
+        if required == VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT && (
+            buffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        ) == 0 {
+            buffer.allocation_size = align_up(reqs.size, atom)
+        }
+        var alloc = zeroed(vk.VkMemoryAllocateInfo)
+        alloc.s_type = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+        alloc.allocation_size = buffer.allocation_size
+        alloc.memory_type_index = index
+        buffer.memory = create(alloc, api.allocate_memory, dev, "vkAllocateMemory")?
+        check("vkBindBufferMemory", api.bind_buffer_memory(dev, buffer.handle, buffer.memory, 0))
+    }
+
+unsafe fn destroy_buffer(sink api: DeviceApi, device: vk.Handle, sink buffer: Buffer) {
+    if buffer.handle != null { api.destroy_buffer(device, buffer.handle, null) }
+    if buffer.memory != null { api.free_memory(device, buffer.memory, null) }
+}
+
+// The exclusive device loan keeps jobs from using the queue concurrently.
+#[view]
+pub struct Job {
+    device: inout Device
+    size: u64
+    push_size: u32
+    storage: Buffer
+    staging: Buffer
+    mapped: *u8
+    descriptor_layout: vk.Handle
+    pipeline_layout: vk.Handle
+    shader: vk.Handle
+    pipeline: vk.Handle
+    descriptor_pool: vk.Handle
+    descriptor_set: vk.Handle
+    command_pool: vk.Handle
+    command: vk.Handle
+    fence: vk.Handle
+    pending: bool
+}
+
+impl Drop for Job {
+    fn drop(inout self) {
+        unsafe {
+            let api = self.device.api
+            let dev = self.device.logical.handle
+            if self.pending { api.device_wait_idle(dev) }
+            if self.fence != null { api.destroy_fence(dev, self.fence, null) }
+            if self.command_pool != null { api.destroy_command_pool(dev, self.command_pool, null) }
+            if self.descriptor_pool != null {
+                api.destroy_descriptor_pool(dev, self.descriptor_pool, null)
+            }
+            if self.pipeline != null { api.destroy_pipeline(dev, self.pipeline, null) }
+            if self.shader != null { api.destroy_shader_module(dev, self.shader, null) }
+            if self.pipeline_layout != null {
+                api.destroy_pipeline_layout(dev, self.pipeline_layout, null)
+            }
+            if self.descriptor_layout != null {
+                api.destroy_descriptor_set_layout(dev, self.descriptor_layout, null)
+            }
+            if self.mapped != null { api.unmap_memory(dev, self.staging.memory) }
+            destroy_buffer(api, dev, self.staging)
+            destroy_buffer(api, dev, self.storage)
+        }
+    }
+}
+
+impl Job {
+    // The shader must use one storage buffer and a push block of push_size bytes.
+    pub unsafe fn new(
+        inout device: Device,
+        size: u64,
+        shader: [u32],
+        push_size: u32
+    ) -> Result(Job, GpuError) {
+        check_limit("maxStorageBufferRange", size, device.limits.max_storage_buffer_range as u64)?
+        check_limit(
+            "maxPushConstantsSize",
+            push_size as u64,
+            device.limits.max_push_constants_size as u64
+        )?
+        var job = Job {
+            device: device,
+            size: size,
+            push_size: push_size,
+            storage: zeroed(Buffer),
+            staging: zeroed(Buffer),
+            mapped: null,
+            descriptor_layout: null,
+            pipeline_layout: null,
+            shader: null,
+            pipeline: null,
+            descriptor_pool: null,
+            descriptor_set: null,
+            command_pool: null,
+            command: null,
+            fence: null,
+            pending: false
+        }
+        let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+        let api = job.device.api
+        let dev = job.device.logical.handle
+        let memory = job.device.memory
+        let atom = job.device.limits.non_coherent_atom_size
+        allocate_buffer(
+            api,
+            dev,
+            memory,
+            atom,
+            &job.storage,
+            size,
+            usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            "device-local state"
+        )?
+        allocate_buffer(api, dev, memory, atom, &job.staging, size, usage,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, "host-visible staging")?
+        var mapped: *u8 = null
+        check("vkMapMemory", api.map_memory(dev, job.staging.memory, 0, VK_WHOLE_SIZE, 0, &mapped))?
+        job.mapped = mapped
+        job.create_pipeline(shader)?
+        job.create_descriptors()?
+        job.create_commands()?
+        Ok(job)
+    }
+
+    unsafe fn create_pipeline(inout self, shader: [u32]) -> Result((), GpuError) {
+        let api = self.device.api
+        let dev = self.device.logical.handle
+        let binding = vk.VkDescriptorSetLayoutBinding { binding: 0,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT, p_immutable_samplers: null }
+        var layout = zeroed(vk.VkDescriptorSetLayoutCreateInfo)
+        layout.s_type = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+        layout.binding_count = 1
+        layout.p_bindings = &binding
+        self.descriptor_layout = create(
+            layout,
+            api.create_descriptor_set_layout,
+            dev,
+            "vkCreateDescriptorSetLayout"
+        )?
+        let range = vk.VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: self.push_size
+        }
+        var pipeline_layout = zeroed(vk.VkPipelineLayoutCreateInfo)
+        pipeline_layout.s_type = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+        pipeline_layout.set_layout_count = 1
+        pipeline_layout.p_set_layouts = &self.descriptor_layout
+        pipeline_layout.push_constant_range_count = 1
+        pipeline_layout.p_push_constant_ranges = &range
+        self.pipeline_layout = create(
+            pipeline_layout,
+            api.create_pipeline_layout,
+            dev,
+            "vkCreatePipelineLayout"
+        )?
+        var module = zeroed(vk.VkShaderModuleCreateInfo)
+        module.s_type = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+        module.code_size = shader.len as u64 * 4
+        module.p_code = &shader[0]
+        self.shader = create(module, api.create_shader_module, dev, "vkCreateShaderModule")?
+        var stage = zeroed(vk.VkPipelineShaderStageCreateInfo)
+        stage.s_type = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT
+        stage.module = self.shader
+        stage.p_name = "main\0".ptr
+        var pipeline = zeroed(vk.VkComputePipelineCreateInfo)
+        pipeline.s_type = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+        pipeline.stage = stage
+        pipeline.layout = self.pipeline_layout
+        pipeline.base_pipeline_index = -1
+        // Each output is either a valid pipeline or VK_NULL_HANDLE, even on failure.
+        check(
+            "vkCreateComputePipelines",
+            api.create_compute_pipelines(dev, null, 1, &pipeline, null, &self.pipeline)
+        )
+    }
+
+    unsafe fn create_descriptors(inout self) -> Result((), GpuError) {
+        let api = self.device.api
+        let dev = self.device.logical.handle
+        let count = vk.VkDescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 1
+        }
+        var pool = zeroed(vk.VkDescriptorPoolCreateInfo)
+        pool.s_type = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+        pool.max_sets = 1
+        pool.pool_size_count = 1
+        pool.p_pool_sizes = &count
+        self.descriptor_pool = create(
+            pool,
+            api.create_descriptor_pool,
+            dev,
+            "vkCreateDescriptorPool"
+        )?
+        var alloc = zeroed(vk.VkDescriptorSetAllocateInfo)
+        alloc.s_type = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+        alloc.descriptor_pool = self.descriptor_pool
+        alloc.descriptor_set_count = 1
+        alloc.p_set_layouts = &self.descriptor_layout
+        check(
+            "vkAllocateDescriptorSets",
+            api.allocate_descriptor_sets(dev, &alloc, &self.descriptor_set)
+        )?
+        let buffer = vk.VkDescriptorBufferInfo {
+            buffer: self.storage.handle,
+            offset: 0,
+            range: self.size
+        }
+        var write = zeroed(vk.VkWriteDescriptorSet)
+        write.s_type = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        write.dst_set = self.descriptor_set
+        write.descriptor_count = 1
+        write.descriptor_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        write.p_buffer_info = &buffer
+        api.update_descriptor_sets(dev, 1, &write, 0, null)
+        Ok(())
+    }
+
+    unsafe fn create_commands(inout self) -> Result((), GpuError) {
+        let api = self.device.api
+        let dev = self.device.logical.handle
+        var pool = zeroed(vk.VkCommandPoolCreateInfo)
+        pool.s_type = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+        pool.queue_family_index = self.device.family
+        self.command_pool = create(pool, api.create_command_pool, dev, "vkCreateCommandPool")?
+        var alloc = zeroed(vk.VkCommandBufferAllocateInfo)
+        alloc.s_type = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+        alloc.command_pool = self.command_pool
+        alloc.command_buffer_count = 1
+        check("vkAllocateCommandBuffers", api.allocate_command_buffers(dev, &alloc, &self.command))?
+        var fence = zeroed(vk.VkFenceCreateInfo)
+        fence.s_type = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
+        self.fence = create(fence, api.create_fence, dev, "vkCreateFence")?
+        Ok(())
+    }
+
+    unsafe fn begin(self) -> Result((), GpuError) {
+        let api = self.device.api
+        check(
+            "vkResetCommandPool",
+            api.reset_command_pool(self.device.logical.handle, self.command_pool, 0)
+        )?
+        var start = zeroed(vk.VkCommandBufferBeginInfo)
+        start.s_type = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+        start.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+        check("vkBeginCommandBuffer", api.begin_command_buffer(self.command, &start))
+    }
+
+    unsafe fn barrier(
+        self,
+        buffer: vk.Handle,
+        src_stage: u32,
+        dst_stage: u32,
+        src_access: u32,
+        dst_access: u32
+    ) {
+        let range = vk.VkBufferMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            p_next: null,
+            src_access_mask: src_access,
+            dst_access_mask: dst_access,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            buffer: buffer,
+            offset: 0,
+            size: self.size
+        }
+        self.device.api.cmd_pipeline_barrier(
+            self.command,
+            src_stage,
+            dst_stage,
+            0,
+            0,
+            null,
+            1,
+            &range,
+            0,
+            null
+        )
+    }
+
+    unsafe fn copy(self, from: vk.Handle, to: vk.Handle) {
+        let region = vk.VkBufferCopy { src_offset: 0, dst_offset: 0, size: self.size }
+        self.device.api.cmd_copy_buffer(self.command, from, to, 1, &region)
+    }
+
+    unsafe fn sync_mapping(self, flush: bool) -> Result((), GpuError) {
+        if (self.staging.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 { return Ok(()) }
+        let range = vk.VkMappedMemoryRange { s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            p_next: null, memory: self.staging.memory, offset: 0,
+            size: align_up(self.size, self.device.limits.non_coherent_atom_size) }
+        let dev = self.device.logical.handle
+        if flush {
+            check(
+                "vkFlushMappedMemoryRanges",
+                self.device.api.flush_mapped_memory_ranges(dev, 1, &range)
+            )
+        }
+        else {
+            check(
+                "vkInvalidateMappedMemoryRanges",
+                self.device.api.invalidate_mapped_memory_ranges(dev, 1, &range)
+            )
+        }
+    }
+
+    // The pointer is valid only while this job is alive and no submission is pending.
+    pub unsafe fn mapping(self) -> *u8 { self.mapped }
+
+    pub unsafe fn upload(inout self) -> Result((), GpuError) {
+        self.sync_mapping(true)?
+        self.begin()?
+        self.copy(self.staging.handle, self.storage.handle)
+        self.barrier(
+            self.storage.handle,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+        )
+        self.submit()
+    }
+
+    pub unsafe fn begin_gates(self) -> Result((), GpuError) {
+        self.begin()?
+        let api = self.device.api
+        api.cmd_bind_pipeline(self.command, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline)
+        api.cmd_bind_descriptor_sets(self.command, VK_PIPELINE_BIND_POINT_COMPUTE,
+            self.pipeline_layout, 0, 1, &self.descriptor_set, 0, null)
+        Ok(())
+    }
+
+    // Must be inside a gate batch. params points to push_size readable bytes.
+    pub unsafe fn dispatch(self, params: *u8, x: u32, y: u32) {
+        let api = self.device.api
+        api.cmd_push_constants(
+            self.command,
+            self.pipeline_layout,
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            0,
+            self.push_size,
+            params
+        )
+        api.cmd_dispatch(self.command, x, y, 1)
+        // This also covers the first gate of the next submission on this queue.
+        self.barrier(
+            self.storage.handle,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+        )
+    }
+
+    pub unsafe fn submit(inout self) -> Result((), GpuError) {
+        let api = self.device.api
+        let dev = self.device.logical.handle
+        check("vkEndCommandBuffer", api.end_command_buffer(self.command))?
+        check("vkResetFences", api.reset_fences(dev, 1, &self.fence))?
+        var info = zeroed(vk.VkSubmitInfo)
+        info.s_type = VK_STRUCTURE_TYPE_SUBMIT_INFO
+        info.command_buffer_count = 1
+        info.p_command_buffers = &self.command
+        self.pending = true
+        check("vkQueueSubmit", api.queue_submit(self.device.queue, 1, &info, self.fence))?
+        check("vkWaitForFences", api.wait_for_fences(dev, 1, &self.fence, 1, 0xffffffffffffffff))?
+        self.pending = false
+        Ok(())
+    }
+
+    pub unsafe fn download(inout self) -> Result((), GpuError) {
+        self.begin()?
+        self.barrier(
+            self.storage.handle,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT
+        )
+        self.copy(self.storage.handle, self.staging.handle)
+        self.barrier(
+            self.staging.handle,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_HOST_READ_BIT
+        )
+        self.submit()?
+        self.sync_mapping(false)
+    }
+}
+
+#[test]
+fn hardware_types() {
+    assert(hardware_rank(2) > hardware_rank(1) && hardware_rank(1) > 0, "prefer a discrete GPU")
+    assert(hardware_rank(0) == 0 && hardware_rank(3) == 0 && hardware_rank(4) == 0 &&
+        hardware_rank(5) == 0, "admit only discrete and integrated GPU types")
+}
+
+#[test]
+fn dispatch_dimensions() {
+    assert(dispatch_grid(0, 65535, 65535).unwrap() == (0, 0), "empty dispatch")
+    assert(dispatch_grid(32, 65535, 65535).unwrap() == (1, 1), "partial workgroup")
+    assert(dispatch_grid(1 << 23, 65535, 65535).unwrap() == (43691, 3), "24-wire 2D dispatch")
+    assert(dispatch_grid(1 << 23, 65535, 2).is_err(), "Y limit")
+}
+
+#[test]
+fn compatible_buffer_memory() {
+    var props = unsafe { zeroed(vk.VkPhysicalDeviceMemoryProperties) }
+    props.memory_type_count = 5
+    props.memory_types[0].property_flags = 0x7 // device-local, visible, coherent
+    props.memory_types[1].property_flags = 0x1 // device-local only
+    props.memory_types[2].property_flags = 0xe // visible, coherent, cached
+    props.memory_types[3].property_flags = 0x21 // protected device-local
+    props.memory_types[4].property_flags = 0x41 // AMD device-coherent
+    assert(
+        choose_memory(props, 0b11111, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == Some(1),
+        "dedicated VRAM"
+    )
+    assert(
+        choose_memory(props, 0b11111, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == Some(2),
+        "cached staging"
+    )
+    assert(
+        choose_memory(props, 0b11001, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == Some(0),
+        "compatible UMA fallback"
+    )
+    assert(
+        choose_memory(props, 0b11000, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT).is_none(),
+        "features must be enabled"
+    )
+}

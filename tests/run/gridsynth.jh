@@ -1,0 +1,23 @@
+import std.gridsynth as gs
+
+fn main() {
+    let word = [gs.Gate.H, gs.Gate.T, gs.Gate.H, gs.Gate.T, gs.Gate.H, gs.Gate.W(5)]
+    let target = gs.gate_matrix(word)
+    let exact = gs.synthesize_exact(target).unwrap()
+    assert(gs.t_count(exact.as_slice()) == 2, "two T gates are necessary")
+    assert(gs.verify_exact_matrix(exact.as_slice(), target), "equal algebraic matrices")
+    assert(gs.operator_distance(gs.cpu_matrix(exact.as_slice()), target.to_matrix()) < 1e-15,
+        "exact word on CpuSim")
+
+    let eps = 1e-8
+    let theta = 1.0
+    let rz = gs.synthesize_rz(theta, eps).unwrap()
+    assert(
+        gs.verify_exact_matrix(rz.gates.as_slice(), rz.target),
+        "exact norm equation and decomposition"
+    )
+    assert(rz.error <= eps && gs.operator_distance(gs.cpu_matrix(rz.gates.as_slice()),
+        gs.rz_matrix(theta)) <= eps, "approximated rotation on CpuSim")
+    println("exact synthesis and Z rotation verified")
+}
+//> exact synthesis and Z rotation verified

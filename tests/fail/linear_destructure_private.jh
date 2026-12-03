@@ -1,0 +1,9 @@
+// error: can only be taken apart in its defining module
+
+import linear_modules.ticket
+
+fn main() {
+    let t = ticket.issue()
+    let ticket.Ticket { id } = move t
+    println(id)
+}
