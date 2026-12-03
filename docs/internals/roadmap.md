@@ -176,6 +176,17 @@ both targets; every rejection has a `tests/fail` case; inverses and circuits
 are checked by differential runs or simulation rather than proof obligations;
 and the existing test suites, compile baselines and self-hosting stay green.
 
+### Exact erasure budgets
+
+Implemented. `#[erasure(budget, record, undo)]` analyzes total scalar MIR
+over a `u8` or `u16` domain, counts inputs per output, and synthesizes a
+recorder and decoder with the smallest side record for each output. A reusable
+scalar evaluator bounds compile-time work. The telemetry example rewinds a
+packed stream and the zero-bit example inverts an eight-bit permutation.
+The tests compare all 65,536 telemetry inputs in checked and release builds
+and pin the 12-bit budget diagnostic.
+[Example](../../examples/erasure.jh) · [Documentation](../language/erasure.md)
+
 ### 1. Checking and editor tools
 
 Implemented: [`jihoo check`](../reference/command-line.md#checking-without-code-generation)

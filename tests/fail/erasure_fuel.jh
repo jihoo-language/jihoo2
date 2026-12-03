@@ -1,0 +1,11 @@
+// error: erasure analysis exhausted its evaluation fuel
+// error: while evaluating erasure input 17
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 {
+    while x == 17 {}
+    x
+}
+
+fn main() {}

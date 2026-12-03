@@ -103,6 +103,9 @@ Add a `tests/run` program for every feature and every bug fixed, and a
 `tests/fail` one for every error the compiler should give, in particular
 every way the borrow rules can be broken.
 
+For a `tests/run` fixture with `// run-release`, the run suite also compiles
+and executes the same fixture with `--release`.
+
 ## Differential testing
 
 [`tests/differential.py`](../../tests/differential.py) writes random

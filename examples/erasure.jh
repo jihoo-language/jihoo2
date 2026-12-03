@@ -1,0 +1,56 @@
+// Rewind an eight-channel telemetry stream and invert an 8-bit S-box.
+// Run with jihoo run examples/erasure.jh.
+
+import std.erasure
+import std.fmt
+
+#[erasure(13, record_status, undo_status)]
+fn status(frame: u16) -> u8 {
+    var mask: u8 = 0
+    for lane in 0..8 {
+        if ((frame >> (lane * 2)) & 3) != 0 {
+            mask |= (1 as u8) << lane
+        }
+    }
+    mask
+}
+
+// Two four-bit Feistel rounds define an eight-bit substitution.
+#[erasure(0, record_sbox, undo_sbox)]
+fn sbox(input: u8) -> u8 {
+    var left = input >> 4
+    var right = input & 15
+    for round in 0..2 {
+        let next = left ^ ((right *% 7 +% round as u8) & 15)
+        left = right
+        right = next
+    }
+    (left << 4) | right
+}
+
+fn main() {
+    var tape = erasure.Tape.new()
+    let frames: [u16; 4] = [0, 3, 0x4567, 0xffff]
+    var masks: [u8; 4] = [0; 4]
+    var used = 0
+    for i, frame in frames {
+        let before = tape.bit_len()
+        masks[i] = record_status(frame, &tape)
+        fmt.println("mask {} undo bits {}", (masks[i], tape.bit_len() - before))
+        used += 1
+    }
+    fmt.println("packed undo bits {} raw snapshot bits {}", (tape.bit_len(), 16 * used))
+    var i = used
+    while i > 0 {
+        i -= 1
+        assert(undo_status(masks[i], &tape).unwrap() == frames[i], "frame restored bit-for-bit")
+    }
+    assert(tape.is_empty(), "stream rewound")
+    println("rewound all four frames")
+
+    for x in 0..256 {
+        let y = record_sbox(x as u8, &tape)
+        assert(undo_sbox(y, &tape).unwrap() == x as u8 && tape.is_empty(), "zero-bit S-box")
+    }
+    println("S-box: all 256 inputs restored with zero tape bits")
+}

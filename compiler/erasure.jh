@@ -1,0 +1,479 @@
+// Exhaustively evaluate the scalar MIR of an erasure function and rank each
+// input among the inputs producing the same output.
+
+import std.mem
+import ast
+import diag
+import interp
+import lex
+import mir
+import types
+
+type Span = diag.Span
+type Diag = diag.Diag
+
+pub struct Attribute {
+    pub literal: Option(u128)
+    pub budget: String
+    pub budget_span: Span
+    pub record: String
+    pub record_span: Span
+    pub undo: String
+    pub undo_span: Span
+    pub span: Span
+}
+
+impl Clone for Attribute {
+    fn clone(self) -> Attribute {
+        Attribute {
+            literal: self.literal, budget: self.budget.clone(), budget_span: self.budget_span,
+            record: self.record.clone(), record_span: self.record_span,
+            undo: self.undo.clone(), undo_span: self.undo_span, span: self.span
+        }
+    }
+}
+
+pub fn attribute(item: ast.Item, free: bool) -> Result(Option(Attribute), Diag) {
+    var found: Option(Attribute) = None
+    for a in item.attrs {
+        if a.name != "erasure" { continue }
+        if found.is_some() { return Err(Diag.new(a.span, "duplicate `#[erasure]` attribute")) }
+        if a.args.len() != 3 {
+            return Err(Diag.new(a.span, "`#[erasure]` needs a budget and two companion names"))
+        }
+        let msg = "`#[erasure]` requires a safe nongeneric free function with one by-value u8 or u16 parameter and a bool, u8 or u16 result"
+        let ast.ItemKind.Fn(f) = item.kind else { return Err(Diag.new(a.span, msg)) }
+        let normal = match f.kind { Normal => true, _ => false }
+        let by_value = match f.ret_mode { Value => true, _ => false }
+        if !free || !normal || f.is_unsafe || f.variadic || !by_value ||
+            f.body.is_none() || f.ret.is_none() || f.params.len() != 1 ||
+            f.params[0].mode != ast.Mode.Let {
+            return Err(Diag.new(a.span, msg))
+        }
+        if f.requires.len() != 0 || f.ensures.len() != 0 || f.decreases.len() != 0 {
+            return Err(Diag.new(a.span, "an erasure function must be total without contracts"))
+        }
+        found = Some(Attribute {
+            literal: a.integer_arg, budget: a.args[0].clone(), budget_span: a.arg_spans[0],
+            record: a.args[1].clone(), record_span: a.arg_spans[1],
+            undo: a.args[2].clone(), undo_span: a.arg_spans[2], span: a.span
+        })
+    }
+    Ok(found)
+}
+
+pub const TAPE_TYPE: str = "$erasureTape"
+pub const RESULT_TYPE: str = "$erasureResult"
+
+fn internal_type(name: str, span: Span) -> ast.Ty {
+    var path = Vec(String).new()
+    path.push(name.to_string())
+    ast.Ty { kind: ast.TyKind.Path(path, None), span }
+}
+
+pub fn companion(f: ast.FnDecl, a: Attribute, undo: bool) -> ast.FnDecl {
+    var d = f.clone()
+    d.name = if undo { a.undo.clone() } else { a.record.clone() }
+    d.name_span = if undo { a.undo_span } else { a.record_span }
+    d.params[0].name = if undo { "y".to_string() } else { "x".to_string() }
+    if undo {
+        d.params[0].ty = d.ret.clone()
+        d.ret = Some(internal_type(RESULT_TYPE, d.name_span))
+    }
+    d.params.push(ast.Param {
+        name: "tape".to_string(),
+        mode: ast.Mode.Inout,
+        ty: Some(internal_type(TAPE_TYPE, d.name_span)),
+        bounds: Vec(ast.Ty).new(),
+        span: d.name_span
+    })
+    d.body = Some(ast.Block { stmts: Vec(ast.Stmt).new(), tail: None, span: d.name_span })
+    d
+}
+
+pub fn domain(ty: u32) -> i64 {
+    if ty == types.BOOL { return 2 }
+    if ty == types.U8 { return 256 }
+    if ty == types.U16 { return 65536 }
+    0
+}
+
+pub struct Plan {
+    pub offsets: Vec(u8)
+    pub ranks: Vec(u8)
+    pub preimages: Vec(u8)
+    pub rank_type: u32
+}
+
+const INPUT_FUEL: i64 = 16384
+const TOTAL_FUEL: i64 = 64000000
+
+enum Value {
+    Slot(i64)
+    Literal(u128)
+}
+
+enum Expr {
+    Use(Value)
+    Binary(lex.Op, Value, Value, u32)
+    Unary(mir.UnOp, Value)
+    Cast(Value, u32)
+}
+
+struct Assign {
+    dest: i64
+    ty: u32
+    expr: Expr
+    span: Span
+}
+
+enum End {
+    Goto(u32)
+    Switch(Value, Vec((u128, u32)), u32)
+    Return
+    Call(u32, Vec(Value), i64, u32)
+    Assert(Value, String, u32, Span)
+    Trap(String, Span)
+}
+
+struct Block {
+    stmts: Vec(Assign)
+    end: End
+}
+
+struct Function {
+    base: i64
+    blocks: Vec(Block)
+}
+
+pub struct Batch {
+    functions: Map(u32, Function)
+    slots: Vec(u128)
+    input_fuel: i64
+    total_fuel: i64
+    checked: bool
+}
+
+fn unsupported(span: Span) -> Diag {
+    Diag.new(span, "unsupported operation in an erasure function; expected pure scalar MIR")
+}
+
+fn scalar(t: types.Types, ty: u32) -> bool {
+    ty == types.BOOL || ty == types.UNIT || ty == types.NEVER || t.int(ty).is_some()
+}
+
+fn narrow(t: types.Types, value: u128, ty: u32) -> u128 {
+    match t.int(ty) {
+        Some(i) if i.bits < 128 => value & ((1 as u128 << i.bits) - 1)
+        _ => value
+    }
+}
+
+fn slot(p: mir.Place, base: i64, span: Span) -> Result(i64, Diag) {
+    if p.proj.len() != 0 { return Err(unsupported(span)) }
+    Ok(base + p.local as i64)
+}
+
+fn operand(t: types.Types, o: mir.Operand, base: i64, span: Span) -> Result(Value, Diag) {
+    match o {
+        Copy(p) | Move(p) => Ok(Value.Slot(slot(p, base, span)?))
+        Const(c) => match c {
+            Int(v, ty) => Ok(Value.Literal(narrow(t, v as u128, ty)))
+            Bool(v) => Ok(Value.Literal(if v { 1 } else { 0 }))
+            Zst(ty) | Zeroed(ty) if scalar(t, ty) => Ok(Value.Literal(0))
+            _ => Err(unsupported(span))
+        }
+    }
+}
+
+fn operand_type(b: mir.Body, o: mir.Operand) -> u32 {
+    match o {
+        Copy(p) | Move(p) => b.locals[p.local as i64].ty
+        Const(c) => match c {
+            Int(_, ty) | Zst(ty) | Zeroed(ty) => ty
+            Bool(_) => types.BOOL
+            _ => types.NEVER
+        }
+    }
+}
+
+fn expression(
+    t: types.Types,
+    b: mir.Body,
+    r: mir.Rvalue,
+    base: i64,
+    span: Span
+) -> Result(Expr, Diag) {
+    match r {
+        Use(v) => Ok(Expr.Use(operand(t, v, base, span)?))
+        Bin(op, a, bval) => Ok(Expr.Binary(
+            op, operand(t, a, base, span)?, operand(t, bval, base, span)?, operand_type(b, a)
+        ))
+        Un(op, a) => Ok(Expr.Unary(op, operand(t, a, base, span)?))
+        Cast(a, _, Numeric) => Ok(Expr.Cast(operand(t, a, base, span)?, operand_type(b, a)))
+        _ => Err(unsupported(span))
+    }
+}
+
+fn message(args: Vec(mir.Operand), i: i64, default: str) -> String {
+    match args[i] {
+        Const(mir.Const.Str(s)) => s.clone()
+        _ => default.to_string()
+    }
+}
+
+fn terminator(t: types.Types, b: mir.Body, term: mir.Term, base: i64, span: Span,
+    assert_id: Option(u32), panic_id: Option(u32)) -> Result(End, Diag) {
+        match term {
+            Goto(to) => Ok(End.Goto(to))
+            Return => Ok(End.Return)
+            Switch(o, targets, other) => {
+                let ty = operand_type(b, o)
+                var choices = Vec((u128, u32)).new()
+                for target in targets {
+                    choices.push((narrow(t, target.value as u128, ty), target.block))
+                }
+                Ok(End.Switch(operand(t, o, base, span)?, choices, other))
+            }
+            Call(mir.Callee.Fn(f), args, dest, next, at) => {
+                if panic_id == Some(f) { return Ok(End.Trap(message(args, 0, "panic"), at)) }
+                if assert_id == Some(f) {
+                    return Ok(End.Assert(
+                        operand(t, args[0], base, at)?,
+                        message(args, 1, "assertion failed"),
+                        next,
+                        at
+                    ))
+                }
+                var values = Vec(Value).new()
+                for arg in args { values.push(operand(t, arg, base, at)?) }
+                Ok(End.Call(f, values, slot(dest, base, at)?, next))
+            }
+            Assert(o, msg, next, at) => Ok(End.Assert(
+                operand(t, o, base, at)?,
+                msg.clone(),
+                next,
+                at
+            ))
+            Unreachable | Pending => Ok(End.Trap(
+                "execution reached unreachable code".to_string(),
+                span
+            ))
+            _ => Err(unsupported(span))
+        }
+    }
+
+impl Batch {
+    pub fn new(checked: bool) -> Batch {
+        Batch { functions: Map(u32, Function).new(), slots: Vec(u128).new(),
+            input_fuel: 0, total_fuel: TOTAL_FUEL, checked }
+    }
+
+    pub fn contains(self, id: u32) -> bool { self.functions.contains(id) }
+
+    // Reserve disjoint frames before evaluation. Direct callees reuse their
+    // own frames, which is safe after rejecting cycles in the call graph.
+    pub fn prepare(inout self, t: types.Types, f: mir.Function, id: u32,
+        assert_id: Option(u32), panic_id: Option(u32)) -> Result(Vec(u32), Diag) {
+            let Some(b) = f.body else { return Err(unsupported(f.span)) }
+            if b.contract.requires.len() != 0 || b.contract.ensures.len() != 0 ||
+                b.contract.invariants.len() != 0 || b.contract.proofs.len() != 0 {
+                return Err(Diag.new(
+                    f.span,
+                    "contracts and proof clauses are unsupported in erasure functions"
+                ))
+            }
+            for local in b.locals {
+                if !scalar(t, local.ty) { return Err(unsupported(local.span)) }
+            }
+            let base = self.slots.len()
+            self.slots.resize(base + b.locals.len(), 0)
+            var blocks = Vec(Block).new()
+            var calls = Vec(u32).new()
+            for block in b.blocks {
+                var stmts = Vec(Assign).new()
+                for st in block.stmts {
+                    match st {
+                        Assign(p, r, sp) => stmts.push(Assign {
+                            dest: slot(p, base, sp)?, ty: b.locals[p.local as i64].ty,
+                            expr: expression(t, b, r, base, sp)?, span: sp
+                        })
+                        StorageLive(_) | StorageDead(_) | Forget(_) | Nop => {}
+                        Drop(_, sp) => return Err(unsupported(sp))
+                    }
+                }
+                let end = terminator(t, b, block.term, base, f.span, assert_id, panic_id)?
+                match &end { Call(callee, _, _, _) => calls.push(callee), _ => {} }
+                blocks.push(Block { stmts, end })
+            }
+            self.functions.insert(id, Function { base, blocks })
+            Ok(calls)
+        }
+
+    fn value(self, v: Value) -> u128 {
+        match v { Slot(i) => self.slots[i], Literal(n) => n }
+    }
+
+    fn tick(inout self, n: i64, span: Span) -> Result((), Diag) {
+        self.input_fuel -= n
+        self.total_fuel -= n
+        if self.input_fuel < 0 || self.total_fuel < 0 {
+            return Err(Diag.new(span, "erasure analysis exhausted its evaluation fuel"))
+        }
+        Ok(())
+    }
+
+    fn run(inout self, t: types.Types, fns: Map(u32, Function), id: u32,
+        span: Span) -> Result(u128, Diag) {
+            let f = fns.get(id).unwrap()
+            var pc: u32 = 0
+            loop {
+                let block = f.blocks[pc as i64]
+                self.tick(block.stmts.len() + 1, span)?
+                for s in block.stmts {
+                    let value = match s.expr {
+                        Use(o) => self.value(o)
+                        Binary(op, a, b, ty) => interp.scalar_binary(
+                            t, op, self.value(a), self.value(b), ty, self.checked, s.span
+                        )?
+                        Unary(op, a) => {
+                            let v = self.value(a)
+                            match op {
+                                // LLVM lowers integer negation to wrapping subtraction.
+                                Neg => 0 -% v
+                                Not => if s.ty == types.BOOL { v ^ 1 } else { !v }
+                            }
+                        }
+                        Cast(o, ty) => interp.signed(t, self.value(o), ty) as u128
+                    }
+                    self.slots[s.dest] = narrow(t, value, s.ty)
+                }
+                match block.end {
+                    Return => return Ok(self.slots[f.base])
+                    Goto(to) => pc = to
+                    Switch(o, targets, other) => {
+                        let value = self.value(o)
+                        pc = other
+                        for (test, to) in targets {
+                            if value == test { pc = to; break }
+                        }
+                    }
+                    Call(callee, args, dest, next) => {
+                        let start = fns.get(callee).unwrap().base + 1
+                        for i, arg in args { self.slots[start + i] = self.value(arg) }
+                        self.slots[dest] = self.run(t, fns, callee, span)?
+                        pc = next
+                    }
+                    Assert(o, msg, next, at) => {
+                        if self.value(o) == 0 { return Err(Diag.new(at, msg.as_str())) }
+                        pc = next
+                    }
+                    Trap(msg, at) => return Err(Diag.new(at, msg.as_str()))
+                }
+            }
+        }
+
+    pub fn plan(inout self, t: types.Types, root: u32, input_ty: u32, output_ty: u32,
+        budget: i64, span: Span) -> Result(Plan, Diag) {
+            let funcs = mem.replace(&self.functions, Map(u32, Function).new())
+            let size = domain(input_ty)
+            let outputs = domain(output_ty)
+            let base = funcs.get(root).unwrap().base
+            var counts = Vec(u32).filled(outputs, 0)
+            var images = Vec(u16).with_capacity(size)
+            for x in 0..size {
+                self.input_fuel = INPUT_FUEL
+                self.slots[base + 1] = x as u128
+                let result = self.run(t, funcs, root, span)
+                let y = match result {
+                    Ok(v) => v as i64
+                    Err(d) => {
+                        var note = String.from("while evaluating erasure input ")
+                        x.show(&note)
+                        return Err(d.note(Some(span), note.as_str()))
+                    }
+                }
+                counts[y] += 1
+                images.push(y as u16)
+            }
+            tables(counts, images, input_ty, budget, span)
+        }
+}
+
+fn bit_width(n: u32) -> i64 {
+    var bits = 0
+    var value = n
+    while value != 0 {
+        value >>= 1
+        bits += 1
+    }
+    bits
+}
+
+fn hex_digit(n: u32) -> u8 {
+    if n < 10 { return '0' + n as u8 }
+    'a' + (n - 10) as u8
+}
+
+fn budget_error(y: u32, count: u32, bits: i64, budget: i64, span: Span) -> Diag {
+    var out = String.from("erasure budget of ")
+    budget.show(&out)
+    out.push_str(" bits exceeded: output 0x")
+    let digits = max(1, (bit_width(y) + 3) / 4)
+    var i = digits
+    while i > 0 {
+        i -= 1
+        out.push(hex_digit((y >> (4 * i)) & 15))
+    }
+    out.push_str(" has ")
+    count.show(&out)
+    out.push_str(" preimages and requires ")
+    bits.show(&out)
+    out.push_str(if bits == 1 { " bit" } else { " bits" })
+    Diag.new(span, out.as_str())
+}
+
+fn append(inout bytes: Vec(u8), value: u32, width: i64) {
+    for shift in 0..width { bytes.push((value >> (shift * 8)) as u8) }
+}
+
+fn tables(counts: Vec(u32), images: Vec(u16), input_ty: u32, budget: i64,
+    span: Span) -> Result(Plan, Diag) {
+        var worst: u32 = 0
+        var limit: u32 = 0
+        for i, n in counts {
+            if n > limit { limit = n; worst = i as u32 }
+        }
+        let bits = bit_width(limit - 1)
+        if bits > budget { return Err(budget_error(worst, limit, bits, budget, span)) }
+        var offsets = Vec(u8).with_capacity((counts.len() + 1) * 4)
+        var ends = Vec(u32).with_capacity(counts.len())
+        var total: u32 = 0
+        for n in counts {
+            ends.push(total)
+            append(&offsets, total, 4)
+            total += n
+        }
+        append(&offsets, total, 4)
+        let rank_bytes = if bits == 0 { 0 } else if bits <= 8 { 1 } else { 2 }
+        let input_bytes = if input_ty == types.U8 { 1 } else { 2 }
+        var ranks = Vec(u8).with_capacity(images.len() * rank_bytes)
+        var preimages = Vec(u8).filled(images.len() * input_bytes, 0)
+        var prev = Vec(u32).filled(counts.len(), 0)
+        for x, y in images {
+            let y = y as i64
+            let at = ends[y] as i64 * input_bytes
+            let rank = prev[y]
+            append(&ranks, rank, rank_bytes)
+            preimages[at] = x as u8
+            if input_bytes == 2 { preimages[at + 1] = (x >> 8) as u8 }
+            ends[y] += 1
+            prev[y] += 1
+        }
+        Ok(Plan {
+            offsets,
+            ranks,
+            preimages,
+            rank_type: if rank_bytes == 2 { types.U16 } else { types.U8 }
+        })
+    }

@@ -1,0 +1,10 @@
+// error: unsupported operation in an erasure function
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 {
+    println(x)
+    x
+}
+
+fn main() {}

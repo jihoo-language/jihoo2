@@ -313,6 +313,9 @@ impl Tests {
                     "\nstderr:\n" + r.stderr.as_str()
             )
         }
+        if options.len == 0 && !directives(src.as_str(), "// run-release").is_empty() {
+            self.run_with(path, ["--release"])?
+        }
         Ok(())
     }
 

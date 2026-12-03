@@ -1,0 +1,32 @@
+//> S-box and wide inverse restored
+import std.erasure as bits
+
+#[erasure(0, record_box, undo_box)]
+fn sbox(x: u8) -> u8 {
+    var z = x
+    if z < 128 { z +%= 128 } else { z -%= 128 }
+    (z *% 197) ^ 0xa5
+}
+
+const ZERO: i64 = 0
+
+#[erasure(ZERO, record_wide, undo_wide)]
+fn wide(x: u16) -> u16 { ((x >> 3) | (x << 13)) ^ 0xabcd }
+
+fn main() {
+    var tape = bits.Tape.new()
+    tape.push_bits(11, 4)
+    for n in 0..256 {
+        let y = record_box(n as u8, &tape)
+        assert(undo_box(y, &tape).unwrap() == n as u8, "zero-bit permutation")
+    }
+    for n in [0, 1, 65535, 33298] {
+        let y = record_wide(n as u16, &tape)
+        assert(undo_wide(y, &tape).unwrap() == n as u16, "wide permutation")
+    }
+    assert(
+        tape.bit_len() == 4 && tape.pop_bits(4).unwrap() == 11,
+        "zero-bit operations leave tape intact"
+    )
+    println("S-box and wide inverse restored")
+}

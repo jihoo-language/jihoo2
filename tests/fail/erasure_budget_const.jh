@@ -1,0 +1,9 @@
+// error: erasure budget must be an integer from 0 to 16
+import std.erasure
+
+const LIMIT = false
+
+#[erasure(LIMIT, record, undo)]
+fn f(x: u8) -> u8 { x }
+
+fn main() {}

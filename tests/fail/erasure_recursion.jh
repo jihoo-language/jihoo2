@@ -1,0 +1,9 @@
+// error: recursive calls are unsupported in erasure functions
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 {
+    if x == 0 { 0 } else { f(x - 1) }
+}
+
+fn main() {}

@@ -45,6 +45,7 @@ pub struct Ast {
     pub mem: Option(u32)
     // Loaded only on explicit import or when it is the root.
     pub quantum: Option(u32)
+    pub erasure: Option(u32)
     // std.derive, loaded with the prelude: `#[derive(...)]` and tuples'
     // `Eq`, `Ord`, `Hash`, `Show` and `Clone` use its bodies.
     pub derive: Option(u32)
@@ -232,6 +233,7 @@ fn load_all(
     let divisor = l.standard_module("std/divisor")
     let mem = l.standard_module("std/mem")
     let quantum = l.standard_module("std/quantum")
+    let erasure = l.standard_module("std/erasure")
     match l {
         Loader { modules, .. } => Ok(Ast {
             modules: modules,
@@ -241,6 +243,7 @@ fn load_all(
             divisor: divisor,
             mem: mem,
             quantum: quantum,
+            erasure: erasure,
             derive: derive,
             entry: entry,
             tests: names

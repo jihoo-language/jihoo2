@@ -1,0 +1,7 @@
+// error: erasure signature must take u8 or u16 and return bool, u8 or u16
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u32) -> u32 { x }
+
+fn main() {}

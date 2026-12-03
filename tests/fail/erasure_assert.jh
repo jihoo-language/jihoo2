@@ -1,0 +1,11 @@
+// error: bad input
+// error: while evaluating erasure input 10
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 {
+    assert(x != 10, "bad input")
+    x
+}
+
+fn main() {}

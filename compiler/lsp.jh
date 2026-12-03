@@ -14,6 +14,7 @@ import std.sys
 import ast
 import check
 import diag
+import erasure
 import format
 import interp
 import json
@@ -892,11 +893,8 @@ impl Server {
                 Some(s) => out.push(s)
                 None => {}
             }
-            match sema.reversible_attr(it, true).ok() {
-                Some(Some((name, sp))) => out.push(self.symbol(
-                    text, name.as_str(), 12, sp, Vec(Json).new()
-                ))
-                _ => {}
+            for g in generated_names(it) {
+                out.push(self.symbol(text, g.name.as_str(), 12, g.span, Vec(Json).new()))
             }
         }
         Json.Arr(out)
@@ -1074,9 +1072,9 @@ impl Server {
                 s.push_str("\n```")
                 parts.push(s)
             } else {
-                let decl = match inverse_at(a, sp) {
-                    Some((f, public, name)) => "```jihoo\n" +
-                        inverse_signature(sources, f, public, name.as_str()).as_str() + "\n```"
+                let decl = match generated_at(a, sp) {
+                    Some((f, public, g)) => "```jihoo\n" +
+                        generated_signature(sources, f, public, g).as_str() + "\n```"
                     None => declaration(sources, sp)
                 }
                 if decl.len() > 0 { parts.push(decl) }
@@ -1187,13 +1185,13 @@ impl Server {
         for m in a.modules {
             if m.name == "std" || m.name.as_str().starts_with("std.") { std_files.push(m.ast.file) }
         }
-        if defs.len() == 1 && inverse_at(a, defs[0]).is_some() {
-            self.inverse_references(a, name.as_str(), defs[0], &sources, &found)
+        if defs.len() == 1 && generated_at(a, defs[0]).is_some() {
+            self.generated_references(a, name.as_str(), defs[0], &sources, &found)
         }
         Some((found, defs, std_files))
     }
 
-    fn inverse_references(
+    fn generated_references(
         self,
         a: load.Ast,
         name: str,
@@ -1533,30 +1531,31 @@ impl Server {
         var signatures = Vec(Json).new()
         var active = 0
         for sp in definitions(a, sources, uses, name_start) {
-            let generated = inverse_at(a, sp)
-            let skip_receiver = method && generated.is_none()
-            let (decl, label) = match generated {
-                Some((f, public, name)) => (
-                    f.clone(),
-                    inverse_signature(sources, f, public, name.as_str())
-                )
-                None => {
-                    let Some((f, item_span)) = fn_named_at(a, sp) else { continue }
-                    (f, decl_line(sources, item_span))
-                }
-            }
-            let file_text = sources.files[sp.file as i64].text.as_str()
             var labels = Vec(Json).new()
-            for k, p in decl.params {
-                // A method's receiver comes before the dot, and a type
-                // parameter is inferred, not written.
-                if skip_receiver && k == 0 && p.name == "self" { continue }
-                let inferred = p.mode == ast.Mode.Comptime && match p.ty {
-                    Some(t) => source_text(file_text, t.span) == "type"
-                    None => false
+            let label = match generated_at(a, sp) {
+                Some((f, public, g)) => {
+                    for part in generated_params(sources, f, g) {
+                        labels.push(json.obj().with("label", json.text(part.as_str())))
+                    }
+                    generated_signature(sources, f, public, g)
                 }
-                if inferred { continue }
-                labels.push(json.obj().with("label", json.text(source_text(file_text, p.span))))
+                None => {
+                    let Some((decl, item_span)) = fn_named_at(a, sp) else { continue }
+                    let file_text = sources.files[sp.file as i64].text.as_str()
+                    for k, p in decl.params {
+                        // A method's receiver comes before the dot.
+                        if method && k == 0 && p.name == "self" { continue }
+                        let inferred = p.mode == ast.Mode.Comptime && match p.ty {
+                            Some(t) => source_text(file_text, t.span) == "type"
+                            None => false
+                        }
+                        if inferred { continue }
+                        labels.push(
+                            json.obj().with("label", json.text(source_text(file_text, p.span)))
+                        )
+                    }
+                    decl_line(sources, item_span)
+                }
             }
             active = min(commas, max(labels.len() - 1, 0))
             signatures.push(json.obj().with(
@@ -1572,35 +1571,99 @@ impl Server {
     }
 }
 
-fn inverse_at(a: load.Ast, sp: Span) -> Option((ast.FnDecl, bool, String)) {
+enum GeneratedKind {
+    Inverse
+    Record
+    Undo
+}
+
+struct Generated {
+    name: String
+    span: Span
+    kind: GeneratedKind
+}
+
+fn generated_names(it: ast.Item) -> Vec(Generated) {
+    var out = Vec(Generated).new()
+    match sema.reversible_attr(it, true).ok() {
+        Some(Some((name, span))) => out.push(Generated {
+            name: name.clone(),
+            span,
+            kind: GeneratedKind.Inverse
+        })
+        _ => {}
+    }
+    match erasure.attribute(it, true).ok() {
+        Some(Some(a)) => {
+            out.push(Generated {
+                name: a.record.clone(),
+                span: a.record_span,
+                kind: GeneratedKind.Record
+            })
+            out.push(Generated {
+                name: a.undo.clone(),
+                span: a.undo_span,
+                kind: GeneratedKind.Undo
+            })
+        }
+        _ => {}
+    }
+    out
+}
+
+fn generated_at(a: load.Ast, sp: Span) -> Option((ast.FnDecl, bool, Generated)) {
     for m in a.modules {
         if m.ast.file != sp.file { continue }
         for it in m.ast.items {
-            let Some(Some((name, at))) = sema.reversible_attr(it, true).ok() else { continue }
-            if !same_span(at, sp) { continue }
             let ast.ItemKind.Fn(f) = it.kind else { continue }
-            return Some((f.clone(), it.public, name.clone()))
+            for g in generated_names(it).into_iter() {
+                if same_span(g.span, sp) { return Some((f.clone(), it.public, g)) }
+            }
         }
     }
     None
 }
 
-fn inverse_signature(sources: diag.Sources, f: ast.FnDecl, public: bool, name: str) -> String {
+fn generated_params(sources: diag.Sources, f: ast.FnDecl, g: Generated) -> Vec(String) {
+    let text = sources.files[f.name_span.file as i64].text.as_str()
+    var out = Vec(String).new()
+    match g.kind {
+        Inverse => for p in f.params { out.push(source_text(text, p.span).to_string()) }
+        Record | Undo => {
+            let (name, ty) = match g.kind {
+                Undo => ("y", f.ret.clone().unwrap())
+                _ => ("x", f.params[0].ty.clone().unwrap())
+            }
+            out.push(name + ": " + source_text(text, ty.span))
+            out.push("inout tape: erasure.Tape".to_string())
+        }
+    }
+    out
+}
+
+fn generated_signature(sources: diag.Sources, f: ast.FnDecl, public: bool, g: Generated) -> String {
     let text = sources.files[f.name_span.file as i64].text.as_str()
     var label = if public { String.from("pub fn ") } else { String.from("fn ") }
-    label.push_str(name)
+    label.push_str(g.name.as_str())
     label.push('(')
-    for i, p in f.params {
+    for i, p in generated_params(sources, f, g) {
         if i > 0 { label.push_str(", ") }
-        label.push_str(source_text(text, p.span))
+        label.push_str(p.as_str())
     }
     label.push(')')
-    match f.ret {
-        Some(t) => {
-            label.push_str(" -> ")
-            label.push_str(source_text(text, t.span))
+    match g.kind {
+        Undo => {
+            label.push_str(" -> Result(")
+            label.push_str(source_text(text, f.params[0].ty.clone().unwrap().span))
+            label.push_str(", erasure.UndoError)")
         }
-        None => {}
+        _ => match f.ret {
+            Some(t) => {
+                label.push_str(" -> ")
+                label.push_str(source_text(text, t.span))
+            }
+            None => {}
+        }
     }
     label
 }
@@ -1908,13 +1971,12 @@ fn module_candidates(
             kind: kind,
             detail: decl_line(sources, it.span)
         })
-        let Some(Some((name, _))) = sema.reversible_attr(it, true).ok() else { continue }
         let ast.ItemKind.Fn(f) = it.kind else { continue }
-        out.push(Candidate {
-            name: name.clone(),
-            kind: 3,
-            detail: inverse_signature(sources, f, it.public, name.as_str())
-        })
+        for g in generated_names(it) {
+            out.push(Candidate {
+                name: g.name.clone(), kind: 3, detail: generated_signature(sources, f, it.public, g)
+            })
+        }
     }
 }
 
@@ -2416,9 +2478,8 @@ fn items_named(
             None => {}
         }
         if !public || it.public {
-            match sema.reversible_attr(it, true).ok() {
-                Some(Some((n, sp))) if n == name => out.push(sp)
-                _ => {}
+            for g in generated_names(it) {
+                if g.name == name { out.push(g.span) }
             }
         }
     }

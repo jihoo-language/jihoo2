@@ -1,0 +1,13 @@
+// error: erasure budget of 12 bits exceeded: output 0xff has 6561 preimages and requires 13 bits
+import std.erasure
+
+#[erasure(12, record, undo)]
+fn status(x: u16) -> u8 {
+    var mask: u8 = 0
+    for i in 0..8 {
+        if ((x >> (2 * i)) & 3) != 0 { mask |= (1 as u8) << i }
+    }
+    mask
+}
+
+fn main() {}

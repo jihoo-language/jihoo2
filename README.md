@@ -136,6 +136,12 @@ swaps of owned state, and a `sink` slot threaded through paired calls
 and the result. The compiler checks for surviving drops in both
 directions. [Reversible functions](docs/language/reversible.md)
 
+`#[erasure(budget, record, undo)]` enumerates small scalar function domains
+and generates undo with the exact minimum number of extra bits for each
+output. An eight-channel telemetry frame needs zero bits when all channels
+are clear and 13 when all report alarms. A zero-bit budget certifies
+injectivity. [Exact erasure budgets](docs/language/erasure.md)
+
 `std.quantum` records unitary circuits for the threaded CPU simulator and
 the optional hardware Vulkan backend in `lib/gpu/`. The Vulkan backend
 uses `f32` by default and supports `f64` on devices with `shaderFloat64`.

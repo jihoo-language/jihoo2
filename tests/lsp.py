@@ -94,6 +94,51 @@ def position(text, offset, utf8):
     return {"line": line, "character": units}
 
 
+def erasure_symbols(compiler, directory):
+    library = directory / "eraser.jh"
+    main = directory / "erasure_use.jh"
+    declaration = (
+        "import std.erasure as bits\n"
+        "#[erasure(0, /* ↔ */ record_byte, undo_byte)]\n"
+        "pub fn permute(x: u8) -> u8 { x ^ 71 }\n"
+        "#[erasure(0, hidden_record, hidden_undo)]\n"
+        "fn private_byte(x: u8) -> u8 { x }\n"
+    )
+    source = (
+        "import eraser as e\n"
+        "import std.erasure\n"
+        "fn main() {\n"
+        "    var tape = erasure.Tape.new()\n"
+        "    let y = e.record_byte(9, &tape)\n"
+        "    let x = e.undo_byte(y, &tape).unwrap()\n"
+        "    println(x)\n"
+        "}\n"
+    )
+    library.write_text(declaration)
+    main.write_text(source)
+    client = Client(compiler, None)
+    for file, code in [(main, source), (library, declaration)]:
+        client.notify("textDocument/didOpen", {"textDocument": {
+            "uri": uri(file), "languageId": "jihoo", "version": 1, "text": code}})
+        assert client.diagnostics(uri(file)) == []
+    symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri(library)}})
+    for name, signature in [
+        ("record_byte", "pub fn record_byte(x: u8, inout tape: erasure.Tape) -> u8"),
+        ("undo_byte", "pub fn undo_byte(y: u8, inout tape: erasure.Tape) -> Result(u8, erasure.UndoError)"),
+    ]:
+        offset = declaration.encode().index(name.encode())
+        target = {"uri": uri(library), "range": {
+            "start": position(declaration, offset, False),
+            "end": position(declaration, offset + len(name), False),
+        }}
+        use = {"textDocument": {"uri": uri(main)},
+               "position": position(source, source.encode().index(name.encode()) + 1, False)}
+        assert client.request("textDocument/definition", use) == target
+        assert signature in client.request("textDocument/hover", use)["contents"]["value"]
+        assert next(s for s in symbols if s["name"] == name)["selectionRange"] == target["range"]
+    client.close()
+
+
 def reversible_symbols(compiler, directory):
     helper = directory / "steps.jh"
     main = directory / "reversal.jh"
@@ -636,6 +681,7 @@ def main():
             client.close()
 
         reversible_symbols(compiler, directory)
+        erasure_symbols(compiler, directory)
 
         # Requests before initialization fail; exit without shutdown is status 1.
         process = subprocess.Popen([str(compiler), "lsp"], stdin=subprocess.PIPE,

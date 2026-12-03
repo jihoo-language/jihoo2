@@ -1,0 +1,7 @@
+// error: erasure budget must name an integer const
+import std.erasure
+
+#[erasure(LIMIT, record, undo)]
+fn f(x: u8) -> u8 { x }
+
+fn main() {}
