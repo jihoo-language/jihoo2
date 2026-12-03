@@ -219,15 +219,16 @@ impl(T: type) Vec(T) {
     }
 
     pub fn swap(inout self, i: i64, j: i64) {
-        if i < 0 || i >= self.len || j < 0 || j >= self.len {
+        // Unsigned, as `index` compares: after `v[i]` and `v[j]`, LLVM
+        // knows these hold and removes them.
+        if (i as u64) >= (self.len as u64) || (j as u64) >= (self.len as u64) {
             panic("swap index out of bounds")
         }
-        if i != j {
-            unsafe {
-                let t = read(self.ptr + i)
-                write(self.ptr + i, read(self.ptr + j))
-                write(self.ptr + j, t)
-            }
+        // Without a branch for `i == j`: the bits read are written back.
+        unsafe {
+            let t = read(self.ptr + i)
+            write(self.ptr + i, read(self.ptr + j))
+            write(self.ptr + j, t)
         }
     }
 

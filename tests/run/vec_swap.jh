@@ -1,0 +1,19 @@
+// Vec.swap of owned values, an index with itself, and a negative index,
+// which the unsigned check rejects.
+// exit: 134
+
+fn main() {
+    var v = Vec(String).new()
+    v.push(String.from("a"))
+    v.push(String.from("b"))
+    v.swap(1, 1)
+    println(v[1].as_str())
+    v.swap(0, 1)
+    println(v[0].as_str())
+    println(v[1].as_str())
+    v.swap(-1, 0)
+    println("unreachable")
+}
+//> b
+//> b
+//> a
