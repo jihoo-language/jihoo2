@@ -1,0 +1,69 @@
+import helper
+
+fn matgen(n: i64) -> Vec(Vec(f64)) {
+    let tmp = 1.0 / n as f64 / n as f64
+    var a = Vec(Vec(f64)).with_capacity(n)
+    for i in 0..n {
+        var row = Vec.filled(n, 0.0)
+        for j in 0..n { row[j] = tmp * (i - j) as f64 * (i + j) as f64 }
+        a.push(row)
+    }
+    a
+}
+
+fn transpose(b: Vec(Vec(f64))) -> Vec(Vec(f64)) {
+    let n = b.len()
+    var t = Vec(Vec(f64)).with_capacity(n)
+    for j in 0..n {
+        var row = Vec.filled(n, 0.0)
+        for i in 0..n { row[i] = b[i][j] }
+        t.push(row)
+    }
+    t
+}
+
+fn matmul(a: Vec(Vec(f64)), b: Vec(Vec(f64))) -> Vec(Vec(f64)) {
+    let n = a.len()
+    let bt = transpose(b)
+    var c = Vec(Vec(f64)).with_capacity(n)
+    for i in 0..n {
+        let ai = a[i]
+        var row = Vec.filled(n, 0.0)
+        for j in 0..n {
+            let btj = bt[j]
+            var s = 0.0
+            for k in 0..n { s += ai[k] * btj[k] }
+            row[j] = s
+        }
+        c.push(row)
+    }
+    c
+}
+
+struct Matmul {
+    n: i64
+    result: u32
+    a: Vec(Vec(f64))
+    b: Vec(Vec(f64))
+}
+
+impl helper.Benchmark for Matmul {
+    fn prepare(inout self) {
+        self.a = matgen(self.n)
+        self.b = matgen(self.n)
+    }
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, it: i64) {
+        let c = matmul(self.a, self.b)
+        let h = self.n >> 1
+        self.result = self.result +% helper.checksum_f64(c[h][h])
+    }
+    fn checksum(self) -> u32 { self.result }
+}
+
+fn main() {
+    var b = Matmul { n: 900, result: 0, a: Vec.new(), b: Vec.new() }
+    helper.measure(Matmul, "Matmul::Single", &b, 10, helper.default_warmup(10), 3655420808)
+}

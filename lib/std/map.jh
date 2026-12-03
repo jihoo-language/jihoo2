@@ -3,13 +3,20 @@
 import std.mem
 
 pub struct Map(K: type, V: type) {
-    // Each slot: 0 empty, 1 full, 2 deleted.
+    // Each slot: 0 empty, 1 deleted, or full: 0x80 and the top seven bits of
+    // the key's hash, so that a probe passes most other keys without
+    // reading them.
     state: Vec(u8)
     keys: *K
     vals: *V
     cap: i64
     len: i64
     used: i64
+}
+
+// The state of a full slot whose key has the hash h.
+fn full(h: u64) -> u8 {
+    (h >> 57) as u8 | 0x80
 }
 
 impl(K: Hash + Eq, V: type) Map(K, V) {
@@ -31,13 +38,15 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
             return -1
         }
         let mask = self.cap - 1
-        var i = (k.hash() as i64) & mask
+        let h = k.hash()
+        let tag = full(h)
+        var i = (h as i64) & mask
         loop {
             let s = self.state[i]
             if s == 0 {
                 return -1
             }
-            if s == 1 && unsafe { (*(self.keys + i)).eq(k) } {
+            if s == tag && unsafe { (*(self.keys + i)).eq(k) } {
                 return i
             }
             i = (i + 1) & mask
@@ -91,17 +100,19 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
             self.grow()
         }
         let mask = self.cap - 1
-        var i = (k.hash() as i64) & mask
+        let h = k.hash()
+        let tag = full(h)
+        var i = (h as i64) & mask
         var tomb = -1
         loop {
             let s = self.state[i]
             if s == 0 {
                 break
             }
-            if s == 2 && tomb < 0 {
+            if s == 1 && tomb < 0 {
                 tomb = i
             }
-            if s == 1 && unsafe { (*(self.keys + i)).eq(k) } {
+            if s == tag && unsafe { (*(self.keys + i)).eq(k) } {
                 let old = unsafe { mem.replace(&*(self.vals + i), v) }
                 return (i, Some(old))
             }
@@ -112,7 +123,7 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
         } else {
             self.used += 1
         }
-        self.state[i] = 1
+        self.state[i] = tag
         unsafe {
             write(self.keys + i, k)
             write(self.vals + i, v)
@@ -126,7 +137,7 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
         if i < 0 {
             return None
         }
-        self.state[i] = 2
+        self.state[i] = 1
         self.len -= 1
         unsafe {
             mem.drop_at(K, self.keys + i)
@@ -134,12 +145,18 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
         }
     }
 
+    // Doubles the table when its keys fill half of it, and otherwise (most
+    // of the used slots are deleted ones) rehashes it at the same size.
     fn grow(inout self) {
         let old_cap = self.cap
-        let old_state = mem.replace(
-            &self.state,
-            Vec.filled(if old_cap == 0 { 8 } else { old_cap * 2 }, 0 as u8)
-        )
+        let new_cap = if old_cap == 0 {
+            8
+        } else if (self.len + 1) * 2 > old_cap {
+            old_cap * 2
+        } else {
+            old_cap
+        }
+        let old_state = mem.replace(&self.state, Vec.filled(new_cap, 0 as u8))
         let old_keys = self.keys
         let old_vals = self.vals
         self.cap = self.state.len()
@@ -151,14 +168,15 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
         self.used = 0
         let mask = self.cap - 1
         for i in 0..old_cap {
-            if old_state[i] == 1 {
+            if old_state[i] >= 0x80 {
                 unsafe {
                     let k = read(old_keys + i)
-                    var j = (k.hash() as i64) & mask
+                    let h = k.hash()
+                    var j = (h as i64) & mask
                     while self.state[j] != 0 {
                         j = (j + 1) & mask
                     }
-                    self.state[j] = 1
+                    self.state[j] = full(h)
                     write(self.keys + j, k)
                     write(self.vals + j, read(old_vals + i))
                 }
@@ -176,7 +194,7 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
     pub fn keys(self) -> Vec(ref K) {
         var out = Vec(ref K).with_capacity(self.len)
         for i in 0..self.cap {
-            if self.state[i] == 1 {
+            if self.state[i] >= 0x80 {
                 unsafe { out.push(*(self.keys + i)) }
             }
         }
@@ -187,7 +205,7 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
     pub fn values(self) -> Vec(ref V) {
         var out = Vec(ref V).with_capacity(self.len)
         for i in 0..self.cap {
-            if self.state[i] == 1 {
+            if self.state[i] >= 0x80 {
                 unsafe { out.push(*(self.vals + i)) }
             }
         }
@@ -213,7 +231,7 @@ impl(K: Hash + Eq, V: type) Map(K, V) {
     // Removes every entry, keeping the allocation.
     pub fn clear(inout self) {
         for i in 0..self.cap {
-            if self.state[i] == 1 {
+            if self.state[i] >= 0x80 {
                 unsafe {
                     mem.drop_at(K, self.keys + i)
                     mem.drop_at(V, self.vals + i)
@@ -242,7 +260,7 @@ impl(K: type, V: type) Iterator for Iter(K, V) {
         while self.next < self.state.len {
             let i = self.next
             self.next += 1
-            if self.state[i] == 1 {
+            if self.state[i] >= 0x80 {
                 return unsafe { Some((*(self.keys + i), *(self.vals + i))) }
             }
         }
@@ -253,7 +271,7 @@ impl(K: type, V: type) Iterator for Iter(K, V) {
 impl(K: type, V: type) Drop for Map(K, V) {
     fn drop(inout self) {
         for i in 0..self.cap {
-            if self.state[i] == 1 {
+            if self.state[i] >= 0x80 {
                 unsafe {
                     mem.drop_at(K, self.keys + i)
                     mem.drop_at(V, self.vals + i)
@@ -492,6 +510,24 @@ fn remove_keeps_the_rest() {
         assert(m.contains(i.to_string()) == (i % 3 != 0), "the others remain")
     }
     assert(m.keys().len() == 33, "keys")
+}
+
+#[test]
+fn churn_reuses_the_table() {
+    // A window of 100 keys slides over 100000: deleted slots are cleaned up
+    // by rehashing at the same size, not by doubling the table each time.
+    var m = Map(i64, i64).new()
+    for i in 0..100000 {
+        m.insert(i, i * 2)
+        if i >= 100 {
+            assert(m.remove(i - 100) == Some(i * 2 - 200), "removed")
+        }
+    }
+    assert(m.len() == 100 && m.cap <= 256, "size")
+    for i in 99900..100000 {
+        assert(m[i] == i * 2, "kept")
+    }
+    assert(!m.contains(99899), "gone")
 }
 
 #[test]

@@ -1,0 +1,102 @@
+import helper
+
+struct TreeNode {
+    left: Option(Box(TreeNode))
+    right: Option(Box(TreeNode))
+    item: i32
+}
+
+fn make(item: i32, depth: i32) -> Box(TreeNode) {
+    var node = Box.new(TreeNode { left: None, right: None, item: item })
+    if depth > 0 {
+        let half = (1 as i32) << (depth - 1)
+        node.left = Some(make(item - half, depth - 1))
+        node.right = Some(make(item + half, depth - 1))
+    }
+    node
+}
+
+fn sum(t: TreeNode) -> u32 {
+    var total = t.item as u32 +% 1
+    match t.left {
+        Some(l) => total = total +% sum(l)
+        None => {}
+    }
+    match t.right {
+        Some(r) => total = total +% sum(r)
+        None => {}
+    }
+    total
+}
+
+struct Obj {
+    n: i32
+    result: u32
+}
+
+impl helper.Benchmark for Obj {
+    fn prepare(inout self) {}
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, i: i64) {
+        let root = make(0, self.n)
+        self.result = self.result +% sum(root)
+    }
+    fn checksum(self) -> u32 { self.result }
+}
+
+struct Node {
+    item: i32
+    left: i32
+    right: i32
+}
+
+struct Arena {
+    arena: Vec(Node)
+    n: i32
+    result: u32
+}
+
+impl Arena {
+    fn build(inout self, item: i32, depth: i32) -> i32 {
+        let idx = self.arena.len() as i32
+        self.arena.push(Node { item: item, left: -1, right: -1 })
+        if depth > 0 {
+            let half = (1 as i32) << (depth - 1)
+            let l = self.build(item - half, depth - 1)
+            let r = self.build(item + half, depth - 1)
+            self.arena[idx as i64].left = l
+            self.arena[idx as i64].right = r
+        }
+        idx
+    }
+
+    fn sum(self, idx: i32) -> u32 {
+        let node = self.arena[idx as i64]
+        var total = node.item as u32 +% 1
+        if node.left >= 0 { total = total +% self.sum(node.left) }
+        if node.right >= 0 { total = total +% self.sum(node.right) }
+        total
+    }
+}
+
+impl helper.Benchmark for Arena {
+    fn prepare(inout self) {}
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, i: i64) {
+        self.arena = Vec.new()
+        self.build(0, self.n)
+        self.result = self.result +% self.sum(0)
+    }
+    fn checksum(self) -> u32 { self.result }
+}
+
+fn main() {
+    var a = Obj { n: 20, result: 0 }
+    helper.measure(Obj, "Binarytrees::Obj", &a, 30, helper.default_warmup(30), 75497436)
+    var b = Arena { arena: Vec.new(), n: 20, result: 0 }
+    helper.measure(Arena, "Binarytrees::Arena", &b, 30, helper.default_warmup(30), 75497436)
+}

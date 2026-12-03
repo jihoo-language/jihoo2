@@ -1,0 +1,44 @@
+import helper
+
+struct Words {
+    words: i64
+    word_len: i64
+    text: String
+    sum: u32
+}
+
+impl helper.Benchmark for Words {
+    fn prepare(inout self) {
+        var text = String.with_capacity(self.words * (self.word_len + 1))
+        for i in 0..self.words {
+            let len = helper.next_int(self.word_len) + helper.next_int(3) + 3
+            for _ in 0..len { text.push('a' + helper.next_int(26) as u8) }
+            if i < self.words - 1 { text.push(' ') }
+        }
+        self.text = text
+    }
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, it: i64) {
+        var freq = Map(str, u32).new()
+        for w in self.text.split_whitespace() {
+            freq.get_or_insert(w, 0) += 1
+        }
+        var max_word = ""
+        var max_count: u32 = 0
+        for (w, c) in freq.iter() {
+            if c > max_count {
+                max_count = c
+                max_word = w
+            }
+        }
+        self.sum = self.sum +% max_count +% helper.checksum_str(max_word) +% freq.len() as u32
+    }
+    fn checksum(self) -> u32 { self.sum }
+}
+
+fn main() {
+    var b = Words { words: 50000, word_len: 4, text: String.new(), sum: 0 }
+    helper.measure(Words, "Etc::Words", &b, 360, helper.default_warmup(360), 1998586832)
+}

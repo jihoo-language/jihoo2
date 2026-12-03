@@ -1,0 +1,63 @@
+import helper
+import std.fmt
+
+const ITER: i64 = 50
+const LIMIT: f64 = 2.0
+
+struct Mandelbrot {
+    w: i64
+    h: i64
+    out: Vec(u8)
+}
+
+impl helper.Benchmark for Mandelbrot {
+    fn prepare(inout self) {}
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, i: i64) {
+        let w = self.w
+        let h = self.h
+        let header = fmt.format("P4\n{} {}\n", (w, h))
+        self.out.extend_from_slice(header.as_bytes())
+        var bit_num = 0
+        var byte_acc: u8 = 0
+        for y in 0..h {
+            let ci = 2.0 * y as f64 / h as f64 - 1.0
+            for x in 0..w {
+                var zr = 0.0
+                var zi = 0.0
+                var tr = 0.0
+                var ti = 0.0
+                let cr = 2.0 * x as f64 / w as f64 - 1.5
+                var k = 0
+                while k < ITER && tr + ti <= LIMIT * LIMIT {
+                    zi = 2.0 * zr * zi + ci
+                    zr = tr - ti + cr
+                    tr = zr * zr
+                    ti = zi * zi
+                    k += 1
+                }
+                byte_acc = byte_acc << 1
+                if tr + ti <= LIMIT * LIMIT { byte_acc = byte_acc | 1 }
+                bit_num += 1
+                if bit_num == 8 {
+                    self.out.push(byte_acc)
+                    byte_acc = 0
+                    bit_num = 0
+                } else if x == w - 1 {
+                    byte_acc = byte_acc << (8 - w % 8) as u8
+                    self.out.push(byte_acc)
+                    byte_acc = 0
+                    bit_num = 0
+                }
+            }
+        }
+    }
+    fn checksum(self) -> u32 { helper.checksum_bytes(self.out.as_slice()) }
+}
+
+fn main() {
+    var b = Mandelbrot { w: 400, h: 400, out: Vec.new() }
+    helper.measure(Mandelbrot, "CLBG::Mandelbrot", &b, 100, helper.default_warmup(100), 3455988829)
+}
