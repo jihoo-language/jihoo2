@@ -67,3 +67,4 @@ same on GitHub.
 - [Self-hosting](internals/self-hosting.md)
 - [Testing](internals/testing.md)
 - [Roadmap](internals/roadmap.md)
+- [GPU roadmap](internals/gpu-roadmap.md)
