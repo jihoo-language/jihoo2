@@ -109,34 +109,30 @@ struct Outcome {
     // The cut points, of which the invariants the source states come first.
     cuts: i64
     written: i64
-    // The functions it calls directly, whether or not a path reached them.
-    callees: Vec(i64)
+    // Direct calls in block order, whether or not a path reached them.
+    calls: Vec((i64, i64, bool))
+    sites: Vec(vc.Site)
     // The types with an invariant it is a writer of.
     writes: Vec(i64)
 }
 
-fn outcome_of(f: vc.Function, obs: vc.Obligations) -> Outcome {
-    var results = Vec(Result1).new()
-    for o in obs.list {
-        results.push(Result1 {
-            proved: o.proved,
-            source: copy_source(o.source),
-            depends: o.depends.clone(),
-            used: o.used.clone(),
-            at: o.at,
-            known: o.known
-        })
+fn outcome_of(f: vc.Function, sink obs: vc.Obligations) -> Outcome {
+    var bundle = obs
+    let list = mem.take(&bundle.list)
+    var results = Vec(Result1).with_capacity(list.len())
+    for vc.Obligation { proved, source, depends, used, at, known, .. } in list.into_iter() {
+        results.push(Result1 { proved, source, depends, used, at, known })
     }
-    var callees = Vec(i64).new()
-    for b in f.blocks {
+    var calls = Vec((i64, i64, bool)).new()
+    for i, b in f.blocks {
         match b.term {
-            Call(_, _, site) => if site.callee >= 0 { callees.push(site.callee) }
+            Call(_, _, site) => if site.callee >= 0 { calls.push((i, site.callee, site.never)) }
             _ => {}
         }
     }
     Outcome {
-        whole: obs.errors.len() == 0, results, cuts: f.invariants.len(), written: 0, callees,
-        writes: f.writes.clone()
+        whole: bundle.errors.is_empty(), results, cuts: f.invariants.len(), written: 0, calls,
+        sites: sites(f), writes: f.writes.clone()
     }
 }
 
@@ -214,20 +210,6 @@ fn rests_on(p: mir.Program, a: Assumptions, f: i64, r: Result1) -> String {
         }
     }
     ": it rests on what is not proved".to_string()
-}
-
-fn copy_source(s: vc.Source) -> vc.Source {
-    match s {
-        Check(x) => vc.Source.Check(x)
-        Requires(b, f) => vc.Source.Requires(b, f)
-        Invariant(i, j) => vc.Source.Invariant(i, j)
-        Ensures(j) => vc.Source.Ensures(j)
-        Lift(b, f, s) => vc.Source.Lift(b, f, s)
-        TypeInvariant(t) => vc.Source.TypeInvariant(t)
-        Proof(k) => vc.Source.Proof(k)
-        Decreases(k) => vc.Source.Decreases(k)
-        Recursion(b, c) => vc.Source.Recursion(b, c)
-    }
 }
 
 // Each call contributes the exact contract and lift that VC generation can
@@ -567,7 +549,7 @@ fn site_what(p: mir.Program, b: mir.Body, block: i64, stmt: i64) -> String {
 
 // The checks in MIR that the model states: every `assert`, and every
 // checked `+ - *` whose result the model follows.
-fn sites(p: mir.Program, f: vc.Function) -> Vec((i64, i64)) {
+fn sites(f: vc.Function) -> Vec(vc.Site) {
     var out = Vec((i64, i64)).new()
     for i, b in f.blocks {
         for s in b.stmts {
@@ -730,7 +712,7 @@ pub fn verify(p: mir.Program, workers: i64, storage: cache.Config, checked: bool
     for i in 0..n {
         let Some(o) = outcomes[i] else { continue }
         if !o.whole {
-            for g in o.callees { a.requires[g] = false }
+            for (_, g, _) in o.calls { a.requires[g] = false }
             // Nor do the invariants of the types it writes: some
             // obligation may be missing.
             for ty in o.writes {
@@ -787,8 +769,7 @@ pub fn verify(p: mir.Program, workers: i64, storage: cache.Config, checked: bool
         let Some(b) = f.body else { continue }
         report.ensures[i] = o.whole && a.ensures[i]
         // Per check site: every obligation proved, and why one is not.
-        let model = obligations.model_of(p, f, ifaces.as_slice()).unwrap()
-        for s in sites(p, model) {
+        for s in o.sites {
             var all = true
             var any = false
             var depends = Vec(i64).new()
@@ -830,10 +811,8 @@ pub fn verify(p: mir.Program, workers: i64, storage: cache.Config, checked: bool
         }
         // Each call to a function with panics left for its callers: the
         // call proves them away when no path to them is possible from it.
-        for c, bl in model.blocks {
-            let Call(_, _, site) = bl.term else { continue }
-            let g = site.callee
-            if g < 0 || site.never || report.lifted[g].len() == 0 { continue }
+        for (c, g, never_returns) in o.calls {
+            if never_returns || report.lifted[g].len() == 0 { continue }
             var proved = o.whole
             var depends = Vec(i64).new()
             for s in report.lifted[g] {

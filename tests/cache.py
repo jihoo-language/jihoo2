@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def call(compiler, *args, cwd=ROOT, **settings):
     env = dict(os.environ)
-    for var in ["JIHOO_CACHE_DIR", "JIHOO_THREADS", "JIHOO_BACKEND", "JIHOO_TEST_CACHE", "JIHOO_TEST"]:
+    for var in ["JIHOO_CACHE_DIR", "JIHOO_BACKEND", "JIHOO_TEST_CACHE", "JIHOO_TEST"]:
         env.pop(var, None)
     env.update({k: str(v) for k, v in settings.items()})
     env.setdefault("JIHOO_PATH", str(ROOT / "lib"))
@@ -197,6 +197,37 @@ def dependencies(compiler, tmp):
     assert freestanding["profile"] == "freestanding"
     assert any(m["real"] == str(inc / "mylib.aarch64.freestanding.jh") for m in freestanding["modules"])
 
+    native_root = tmp / 'mixed"root.jh'
+    native_root.write_text("import mylib as m\n#[test]\nfn test_import() { assert(m.number() == 7, \"ok\") }\n")
+    (inc / "mylib.aarch64.jh").write_text("pub fn number() -> i64 { 7 }\n#[test]\nfn test_number() {}\n")
+    alias = tmp / "alias.jh"
+    alias.symlink_to(native_root)
+    malformed = tmp / "malformed.jh"
+    malformed.write_text("fn main(\n")
+    unresolved = tmp / "unresolved.jh"
+    unresolved.write_text("import no_such_module\nfn main() {}\n")
+    absent = tmp / "absent.jh"
+    paths = [source, native_root, malformed, alias, unresolved, absent, native_root]
+    for flags in [(), ("--tests",), ("--lib", "--no-prelude")]:
+        options = ("--target", "aarch64", "-I", inc, *flags)
+        out = okay(call(compiler, "deps", "--manifest-batch", *options, "--", *paths))
+        lines = out.stdout.splitlines(keepends=True)
+        assert not out.stderr and len(lines) == len(paths)
+        for path, line in zip(paths, lines):
+            single = call(compiler, "deps", "--manifest", *options, path)
+            if path in [malformed, unresolved, absent]:
+                row = json.loads(line)
+                assert single.returncode != 0 and row["path"] == str(path) and row["error"]
+                assert not single.stdout and row["error"].encode() in single.stderr
+            else:
+                assert okay(single).stdout == line, (path, flags)
+
+    # Recheck a higher-priority target variant on the next invocation.
+    override = tmp / "mylib.aarch64.jh"
+    override.write_text("pub fn number() -> i64 { 8 }\n")
+    out = okay(call(compiler, "deps", "--manifest-batch", "--target", "aarch64", "-I", inc, native_root))
+    assert any(m["real"] == str(override) for m in json.loads(out.stdout)["modules"])
+
 
 def runner(compiler, tmp):
     executable = tmp / "runner"
@@ -219,14 +250,31 @@ def runner(compiler, tmp):
     shutil.copy2(reported, copy)
 
     def trial(*args, **settings):
-        return call(executable, *args, "run", cwd=fixture, JIHOO_COMPILER=copy,
-                    JIHOO_TEST="cached_case", **settings)
+        settings.setdefault("JIHOO_TEST", "cached_case")
+        return call(executable, *args, "run", cwd=fixture, JIHOO_COMPILER=copy, **settings)
 
     inherited = tmp / "unexpected-compiler-cache"
     baseline = okay(trial(JIHOO_CACHE_DIR=inherited))
     assert b"cache:" not in baseline.stdout and not inherited.exists()
     assert b"0 input hits, 0 IR hits" in okay(trial("--cache")).stdout
+    default = fixture / "out/.jihoo-cache"
+    def entries(directory, kind):
+        return {p.name: p.stat().st_mtime_ns for p in (directory / kind).iterdir()}
+
+    saved_objects = entries(default, "objects")
+    saved_proofs = entries(default, "proofs")
+    assert saved_objects and saved_proofs
     assert b"1 input hits, 0 IR hits" in okay(trial(JIHOO_TEST_CACHE="1")).stdout
+    # A changed selection forces a runner miss for the same build. The
+    # compiler should use both caches without rewriting entries.
+    assert b"0 input hits, 0 IR hits" in okay(trial("--cache", JIHOO_TEST="cached")).stdout
+    assert entries(default, "objects") == saved_objects
+    assert entries(default, "proofs") == saved_proofs
+    explicit = tmp / "explicit-compiler-cache"
+    assert b"0 input hits, 0 IR hits" in okay(
+        trial("--cache", JIHOO_CACHE_DIR=explicit, JIHOO_TEST="case")
+    ).stdout
+    assert entries(explicit, "objects") and entries(explicit, "proofs")
     with copy.open("ab") as output:
         output.write(b"changed compiler identity")
     assert b"0 input hits, 2 IR hits" in okay(trial("--cache")).stdout
@@ -234,6 +282,8 @@ def runner(compiler, tmp):
     changed = trial("--cache")
     assert changed.returncode == 1 and b"got (exit 0):\n8" in changed.stderr, changed
     assert b"0 input hits, 0 IR hits" in changed.stdout
+    assert entries(default, "objects").keys() > saved_objects.keys()
+    assert all(entries(default, "objects").get(k) == v for k, v in saved_objects.items())
     dep.write_text("pub fn number() -> i64 { 7 }\n")
     case.write_text("//> 7\nimport value.dep\nimport std.env\nfn main() {\n"
                     "    let _ = env.get(\"UNTRACKED\")\n    println(dep.number())\n}\n")

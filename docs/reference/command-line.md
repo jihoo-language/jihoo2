@@ -3,6 +3,7 @@
 ```text
 jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout
 jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files
+jihoo deps --manifest-batch <files...>     write one manifest result per file
 jihoo check <file.jh> [--lib]                check without generating code
 jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio
 jihoo run <file.jh> [link inputs] [-- args]   compile and run a program
@@ -196,6 +197,14 @@ root, ordered module graph, and SHA-256 digests of the source bytes as loaded.
 Module records include their original and canonical paths and their resolved
 imports. Generated harness snippets have no physical dependency path. A
 load error is reported as it is for the other commands.
+
+`jihoo deps --manifest-batch [--target T] [--lib] [--tests] [-I DIR] -- <files...>`
+writes one JSON line per entry, in argument order. Successful lines have
+the same bytes as the corresponding single-file manifests. Failed lines
+contain `path` and `error`, and processing continues with the next entry.
+The batch shares a snapshot of file contents, parsed imports, digests and
+resolution probes for its flags. Start a new batch after editing sources.
+
 
 ## Tests
 

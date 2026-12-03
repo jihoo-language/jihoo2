@@ -39,7 +39,7 @@ import verify
 // the package version.
 const VERSION = "0.3.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-obligations <file.jh>              print MIR as the verification model\n  jihoo verify <file.jh> [--all]                list the checks verification cannot remove\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-cache        disable the compiler caches\n  --no-verify       keep every check and do not prove contracts\n  --audit-proved    keep the proved checks too, failing as verifier bugs\n  --verify          also prove contracts in `check`\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-obligations <file.jh>              print MIR as the verification model\n  jihoo verify <file.jh> [--all]                list the checks verification cannot remove\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-cache        disable the compiler caches\n  --no-verify       keep every check and do not prove contracts\n  --audit-proved    keep the proved checks too, failing as verifier bugs\n  --verify          also prove contracts in `check`\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
 fn main() {
     // The parser and sema recurse once per level of nesting, and a frame
@@ -106,6 +106,7 @@ fn drive() {
     var no_cache = false
     var deps_tests = false
     var deps_manifest = false
+    var deps_batch = false
     var build_key: Option(str) = None
     var verify_machine = false
     var format_check = false
@@ -174,6 +175,8 @@ fn drive() {
             verifying = true
         } else if a == "--tests" && cmd == "deps" {
             deps_tests = true
+        } else if a == "--manifest-batch" && cmd == "deps" {
+            deps_batch = true
         } else if a == "--manifest" && cmd == "deps" {
             deps_manifest = true
         } else if a == "--build-key" && cmd == "build" {
@@ -213,7 +216,7 @@ fn drive() {
         } else if a == "-h" || a == "--help" {
             println(USAGE)
             return
-        } else if cmd == "fmt" && !a.starts_with("-") {
+        } else if (cmd == "fmt" || cmd == "deps") && !a.starts_with("-") {
             paths.push(a)
         } else if a.ends_with(".jh") && file.is_none() {
             file = Some(a)
@@ -247,11 +250,32 @@ fn drive() {
         format_paths(paths, format_check, format_write, json_errors, format_width)
         return
     }
+    if cmd == "deps" {
+        if keep_ll || link.len() > 0 || (!deps_batch && prog_args.len() > 0) {
+            usage("deps does not accept output options, link inputs or program arguments")
+        }
+        if deps_batch {
+            paths.extend_from_slice(prog_args.as_slice())
+            if paths.is_empty() { usage_help("no source file") }
+            load.manifest_batch(
+                paths.as_slice(),
+                load.default_search(search),
+                tgt,
+                deps_tests,
+                no_prelude
+            )
+            return
+        }
+        if paths.len() != 1 || !paths[0].ends_with(".jh") {
+            usage_help("deps takes one source file")
+        }
+        file = Some(paths[0])
+    }
     let file = match file {
         Some(f) => f
         None => usage_help("no source file")
     }
-    if (cmd == "check" || cmd == "deps") && (keep_ll || link.len() > 0 || prog_args.len() > 0) {
+    if cmd == "check" && (keep_ll || link.len() > 0 || prog_args.len() > 0) {
         usage(cmd + " does not accept output options, link inputs or program arguments")
     }
     if cmd == "emit-tokens" || cmd == "emit-ast" {

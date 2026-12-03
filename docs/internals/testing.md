@@ -109,13 +109,15 @@ and executes the same fixture with `--release`.
 ## Incremental local runs
 
 ```sh
+export JIHOO_THREADS=4 JIHOO_CACHE_DIR=out/.jihoo-cache
 JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- --cache check run fail
 ```
 
 `--cache` or `JIHOO_TEST_CACHE=1` stores passing actions under
 `out/.test-cache`. The runner keys an action by the compiler executable,
-case and runner inputs, invocation environment, and a freshly resolved
-`jihoo deps --manifest`. Expected diagnostics can be cached when loading
+case and runner inputs, invocation environment, and a freshly resolved manifest. The runner batches cases with the same
+loader flags using `jihoo deps --manifest-batch`, which shares source reads,
+parsing, and hashing across those cases. Expected diagnostics can be cached when loading
 succeeds. Cases with unresolved dependencies run normally. Explicit link
 files are hashed, including the aggregate C fixture's header.
 
@@ -127,13 +129,19 @@ reuse a previous pass even when the compiler executable has changed.
 That key depends on the fresh LLVM IR and build recipe. The runner also
 keys the prior result by the expected outputs, arguments and environment.
 
-The runner clears inherited `JIHOO_CACHE_DIR` in child processes. Its
-default invocation runs every selected case. An incremental selfhost
-still builds stage 2, and may reuse a passing comparison only when both
-compiler identities, both dependency manifests and the target match.
-Use the default invocation for CI and full selfhost validation. The
-`backend` suite exercises cache hits, corruption recovery, dependency
-resolution and both runner cutoffs.
+With `--cache`, compiler calls in `check`, `fail`, `run`, `test`,
+`examples`, and `verify` use the configured `JIHOO_CACHE_DIR`, or
+`out/.jihoo-cache` if it is unset. Set it to an empty string to disable
+compiler-cache reuse while retaining the runner cache. Fixed diagnostic
+and differential checks can reuse passing results when their compiler,
+toolchain and local checkout inputs match. This shortcut requires a direct
+checkout compiler and `JIHOO_PATH` pointing to its single checkout library.
+
+The default runner executes every selected case and clears inherited
+`JIHOO_CACHE_DIR`. Backend and selfhost children always run with compiler
+caching cleared. An incremental selfhost still builds stage 2, and batches
+manifests by stage, target, and loader flags before checking previous passes.
+Use the default invocation for CI and full pre-commit validation.
 
 ## Differential testing
 
@@ -160,7 +168,8 @@ inputs it cannot know while compiling. Compiled code is built at `-O0`,
 at `-O2`, with `--release` and with `--audit-proved`, so a proved check
 that fails is a verifier bug. Nothing overflows a checked operation, and
 calls stay within the interpreter's step limit. Programs are checked in
-parallel, one per processor.
+parallel. When `JIHOO_THREADS` is set to an integer, the differential
+pool shares that budget across compiler processes.
 
 The `run` suite checks 12 seeds; more find more:
 

@@ -73,11 +73,155 @@ struct Loader {
 }
 
 // An import a module asks for, before it is loaded.
+#[derive(Clone)]
 struct Wanted {
     path: Vec(String)
     alias: Option(String)
     public: bool
     span: Span
+}
+
+// A dependency batch shares a snapshot of the files and resolution
+// probes. Each entry still gets its own module indices and import edges.
+struct SourceCache {
+    batch: bool
+    files: Vec(ParsedFile)
+    opened: Map(String, Result(u32, String))
+    keys: Map(String, Option(String))
+    resolutions: Map((String, String), Option(String))
+}
+
+struct ParsedFile {
+    profile: str
+    digest: String
+    imports: Vec(Wanted)
+    tests: Vec(String)
+    error: Option(Diag)
+}
+
+impl SourceCache {
+    fn new(batch: bool) -> SourceCache {
+        SourceCache {
+            batch,
+            files: Vec(ParsedFile).new(),
+            opened: Map(String, Result(u32, String)).new(),
+            keys: Map(String, Option(String)).new(),
+            resolutions: Map((String, String), Option(String)).new()
+        }
+    }
+
+    fn key(inout self, path: str) -> String {
+        self.canonical(path).unwrap_or_else(fn() { path.to_string() })
+    }
+
+    fn canonical(inout self, path: str) -> Option(String) {
+        if !self.batch { return os.canonical(path) }
+        let name = path.to_string()
+        match self.keys.get(name) {
+            Some(k) => k.clone()
+            None => {
+                let k = os.canonical(path)
+                self.keys.insert(name.clone(), k.clone())
+                k
+            }
+        }
+    }
+
+    fn open(
+        inout self,
+        path: str,
+        key: String,
+        inout sources: diag.Sources
+    ) -> Result(u32, String) {
+        match self.opened.get(key) {
+            Some(Ok(id)) => return Ok(id)
+            Some(Err(e)) => return Err(e.clone())
+            None => {}
+        }
+        let source = match os.read_file(path) {
+            Ok(text) => text
+            Err(e) => {
+                self.opened.insert(key.clone(), Err(e.clone()))
+                return Err(e)
+            }
+        }
+        let digest = sha256.hex(sha256.digest(source.as_bytes())[..])
+        let id = sources.add(path.to_string(), source)
+        var parsed = ParsedFile {
+            profile: "native", digest, imports: Vec(Wanted).new(),
+            tests: Vec(String).new(), error: None
+        }
+        match lex.lex(id, sources.files[id as i64].text.as_str()) {
+            Ok(tokens) => {
+                parsed.profile = profile_of_tokens(tokens.as_slice())
+                match parse.parse_module(id, tokens) {
+                    Ok(module) => {
+                        parsed.imports = import_requests(module)
+                        parsed.tests = test_names(module)
+                    }
+                    Err(d) => parsed.error = Some(d)
+                }
+            }
+            Err(d) => parsed.error = Some(d)
+        }
+        self.files.push(parsed)
+        self.opened.insert(key.clone(), Ok(id))
+        Ok(id)
+    }
+
+    fn find(inout self, base: str, arch: str, profile: str) -> Option(String) {
+        if !self.batch { return probe(base, arch, profile) }
+        // A snapshot belongs to a single target and search configuration.
+        let key = (base.to_string(), profile.to_string())
+        match self.resolutions.get(key) {
+            Some(found) => found.clone()
+            None => {
+                let found = probe(base, arch, profile)
+                self.resolutions.insert(key.clone(), found.clone())
+                found
+            }
+        }
+    }
+}
+
+fn probe(base: str, arch: str, profile: str) -> Option(String) {
+    let both = base + "." + arch + "." + profile + ".jh"
+    let platform = base + "." + profile + ".jh"
+    let target_path = base + "." + arch + ".jh"
+    let plain = base + ".jh"
+    for p in [both, platform, target_path, plain] {
+        if os.exists(p.as_str()) { return Some(p.clone()) }
+    }
+    None
+}
+
+fn import_requests(module: ast.Module) -> Vec(Wanted) {
+    var wanted = Vec(Wanted).new()
+    for it in module.items {
+        match it.kind {
+            Import(imp) => wanted.push(Wanted {
+                path: imp.path.clone(), alias: imp.alias.clone(), public: it.public, span: it.span
+            })
+            _ => {}
+        }
+    }
+    wanted
+}
+
+fn test_names(module: ast.Module) -> Vec(String) {
+    var names = Vec(String).new()
+    for it in module.items {
+        let Fn(f) = it.kind else { continue }
+        let plain = match f.kind { Normal => true, _ => false }
+        if !plain || f.is_unsafe || f.params.len() > 0 || f.ret.is_some() { continue }
+        for a in it.attrs {
+            if a.name == "test" {
+                names.push(f.name.clone())
+                break
+            }
+        }
+    }
+    names
 }
 
 pub fn default_search(extra: Vec(String)) -> Vec(String) {
@@ -139,7 +283,8 @@ pub fn load_tests(
     target: str,
     inout sources: diag.Sources
 ) -> Result(Ast, Diag) {
-    load_all(root, search, target, &sources, false, Map(String, String).new(), true)
+    var cache = SourceCache.new(false)
+    load_all(root, search, target, &sources, false, Map(String, String).new(), true, &cache)
 }
 
 // The key of a file in an overlay: its canonical path, or the path itself
@@ -161,7 +306,8 @@ pub fn load_with(
     no_prelude: bool,
     overlay: Map(String, String)
 ) -> Result(Ast, Diag) {
-    load_all(root, search, target, &sources, no_prelude, overlay, false)
+    var cache = SourceCache.new(false)
+    load_all(root, search, target, &sources, no_prelude, overlay, false, &cache)
 }
 
 fn load_all(
@@ -171,35 +317,45 @@ fn load_all(
     inout sources: diag.Sources,
     no_prelude: bool,
     overlay: Map(String, String),
-    tests: bool
+    tests: bool,
+    inout cache: SourceCache
 ) -> Result(Ast, Diag) {
     // The profile decides which files the standard library's modules come
     // from, so it is read from the root's attributes first.
-    let profile = match read(root, overlay) {
-        Ok(text) => profile_of(text.as_str())
-        Err(_) => "native"
+    let profile = if cache.batch {
+        let key = cache.key(root)
+        match cache.open(root, key, &sources) {
+            Ok(id) => cache.files[id as i64].profile
+            Err(_) => "native"
+        }
+    } else {
+        match read(root, overlay) {
+            Ok(text) => profile_of(text.as_str())
+            Err(_) => "native"
+        }
     }
     var l = Loader {
-        search: search,
+        search,
         target: target.to_string(),
         profile: profile.to_string(),
         by_path: Map(String, u32).new(),
         modules: Vec(ModuleAst).new()
     }
-    let name = l.root_name(root)
-    let root_idx = l.load_file(root, name.as_str(), Span.new(0, 0, 0), &sources, overlay)?
+    let name = l.root_name(root, &cache)
+    let root_idx = l.load_file(root, name.as_str(), Span.new(0, 0, 0), &sources, overlay, &cache)?
     var prelude: Option(u32) = None
     if !no_prelude {
         var p = Vec(String).new()
         p.push("std".to_string())
         p.push("prelude".to_string())
-        match l.find(p, root) {
+        match l.find(p, root, &cache) {
             Some(f) => prelude = Some(l.load_file(
                 f.as_str(),
                 "std.prelude",
                 Span.new(0, 0, 0),
                 &sources,
-                overlay
+                overlay,
+                &cache
             )?)
             None => return Err(Diag.new(
                 Span.new(0, 0, 0),
@@ -212,13 +368,14 @@ fn load_all(
         var p = Vec(String).new()
         p.push("std".to_string())
         p.push("derive".to_string())
-        match l.find(p, root) {
+        match l.find(p, root, &cache) {
             Some(f) => derive = Some(l.load_file(
                 f.as_str(),
                 "std.derive",
                 Span.new(0, 0, 0),
                 &sources,
-                overlay
+                overlay,
+                &cache
             )?)
             None => return Err(Diag.new(
                 Span.new(0, 0, 0),
@@ -229,14 +386,14 @@ fn load_all(
     var entry = String.from("main")
     var names = Vec(String).new()
     if tests {
-        names = l.add_tests(root_idx, root, &sources, overlay)?
+        names = l.add_tests(root_idx, root, &sources, overlay, &cache)?
         entry = String.from(TEST_ENTRY)
     }
-    let history = l.standard_module("std/history")
-    let divisor = l.standard_module("std/divisor")
-    let mem = l.standard_module("std/mem")
-    let quantum = l.standard_module("std/quantum")
-    let erasure = l.standard_module("std/erasure")
+    let history = l.standard_module("std/history", &cache)
+    let divisor = l.standard_module("std/divisor", &cache)
+    let mem = l.standard_module("std/mem", &cache)
+    let quantum = l.standard_module("std/quantum", &cache)
+    let erasure = l.standard_module("std/erasure", &cache)
     match l {
         Loader { modules, .. } => Ok(Ast {
             modules: modules,
@@ -261,8 +418,12 @@ fn profile_of(text: str) -> str {
         Ok(t) => t
         Err(_) => return "native"
     }
+    profile_of_tokens(tokens.as_slice())
+}
+
+fn profile_of_tokens(tokens: [lex.Token]) -> str {
     var i = 0
-    while i + 3 < tokens.len() && tokens[i].tok == lex.Tok.HashBang {
+    while i + 3 < tokens.len && tokens[i].tok == lex.Tok.HashBang {
         if tokens[i + 1].tok != lex.Tok.LBracket || tokens[i + 2].tok != lex.Tok.Ident ||
             tokens[i + 3].tok != lex.Tok.RBracket { return "native" }
         match target.Profile.parse(tokens[i + 2].text.as_str()) {
@@ -287,7 +448,8 @@ impl Loader {
         root_idx: u32,
         root: str,
         inout sources: diag.Sources,
-        overlay: Map(String, String)
+        overlay: Map(String, String),
+        inout cache: SourceCache
     ) -> Result(Vec(String), Diag) {
         var names = Vec(String).new()
         // `__jihoo_run_test` calls: the root's, then `__jihoo_m<i>.`'s.
@@ -300,30 +462,29 @@ impl Loader {
                 prefix = self.modules[i].name.clone()
                 prefix.push('.')
             }
-            var text = String.from("pub fn __jihoo_run_test(__jihoo_name: str) -> bool {\n")
-            var any = false
-            for it in self.modules[i].ast.items {
-                let Fn(f) = it.kind else { continue }
-                var test = false
-                for a in it.attrs {
-                    if a.name == "test" { test = true }
-                }
-                let plain = match f.kind { Normal => true, _ => false }
-                if !test || !plain || f.is_unsafe || f.params.len() > 0 || f.ret.is_some() {
-                    continue
-                }
-                let name = prefix.as_str() + f.name.as_str()
-                text.push_str("    if __jihoo_name == \"")
-                text.push_str(name.as_str())
-                text.push_str("\" {\n        ")
-                text.push_str(f.name.as_str())
-                text.push_str("()\n        return true\n    }\n")
-                names.push(name)
-                any = true
+            let tests = if cache.batch {
+                cache.files[self.modules[i].ast.file as i64].tests.clone()
+            } else { test_names(self.modules[i].ast) }
+            if tests.is_empty() { continue }
+            var text = String.new()
+            if !cache.batch {
+                text.push_str("pub fn __jihoo_run_test(__jihoo_name: str) -> bool {\n")
             }
-            if !any { continue }
-            text.push_str("    false\n}\n")
-            self.add_items(i, text, &sources)?
+            for t in tests {
+                let name = prefix.as_str() + t.as_str()
+                if !cache.batch {
+                    text.push_str("    if __jihoo_name == \"")
+                    text.push_str(name.as_str())
+                    text.push_str("\" {\n        ")
+                    text.push_str(t.as_str())
+                    text.push_str("()\n        return true\n    }\n")
+                }
+                names.push(name)
+            }
+            if !cache.batch {
+                text.push_str("    false\n}\n")
+                self.add_items(i, text, &sources)?
+            }
             if own {
                 calls.push(String.from("__jihoo_run_test"))
             } else {
@@ -343,17 +504,18 @@ impl Loader {
         path.push(String.from("std"))
         path.push(String.from("env"))
         let at = Span.new(self.modules[root_idx as i64].ast.file, 0, 0)
-        let p = match self.find(path, root) {
+        let p = match self.find(path, root, &cache) {
             Some(p) => p
             None => return Err(Diag.new(at, "cannot find module `std.env`, which tests need"))
         }
-        let m = self.load_file(p.as_str(), "std.env", at, &sources, overlay)?
+        let m = self.load_file(p.as_str(), "std.env", at, &sources, overlay, &cache)?
         self.modules[root_idx as i64].imports.push(ModImport {
             alias: String.from("__jihoo_env"),
             module: m,
             public: false,
             span: at
         })
+        if cache.batch { return Ok(names) }
         var text = String.from("fn ")
         text.push_str(TEST_ENTRY)
         text.push_str(
@@ -388,10 +550,10 @@ impl Loader {
     // The root module's name: `main`, or for a file of the standard library
     // its module's, such as `std.map` for `std/map.x86_64.jh`, so that it
     // sees the library's private items and is not loaded twice.
-    fn root_name(self, root: str) -> String {
-        let Some(file) = os.canonical(root) else { return String.from("main") }
+    fn root_name(self, root: str, inout cache: SourceCache) -> String {
+        let Some(file) = cache.canonical(root) else { return String.from("main") }
         for d in self.search {
-            let Some(dir) = os.canonical(os.join(d.as_str(), "std").as_str()) else { continue }
+            let Some(dir) = cache.canonical(os.join(d.as_str(), "std").as_str()) else { continue }
             let prefix = dir + "/"
             let f = file.as_str()
             if !f.starts_with(prefix.as_str()) { continue }
@@ -420,7 +582,7 @@ impl Loader {
         false
     }
 
-    fn find(self, path: Vec(String), from: str) -> Option(String) {
+    fn find(self, path: Vec(String), from: str, inout cache: SourceCache) -> Option(String) {
         var rel = String.new()
         for i, p in path {
             if i > 0 {
@@ -428,37 +590,28 @@ impl Loader {
             }
             rel.push_str(p.as_str())
         }
-        match self.find_in(os.parent(from), rel.as_str()) {
+        match self.find_in(os.parent(from), rel.as_str(), &cache) {
             Some(p) => return Some(p)
             None => {}
         }
         for d in self.search {
-            let Some(p) = self.find_in(d.as_str(), rel.as_str()) else { continue }
+            let Some(p) = self.find_in(d.as_str(), rel.as_str(), &cache) else { continue }
             return Some(p)
         }
         None
     }
 
-    fn find_in(self, dir: str, rel: str) -> Option(String) {
+    fn find_in(self, dir: str, rel: str, inout cache: SourceCache) -> Option(String) {
         let base = os.join(dir, rel)
-        // `a.x86_64.freestanding.jh`, `a.freestanding.jh`, `a.x86_64.jh`, `a.jh`
-        let both = base.as_str() + "." + self.target.as_str() + "." +
-            self.profile.as_str() + ".jh"
-        let profile = base.as_str() + "." + self.profile.as_str() + ".jh"
-        let target = base.as_str() + "." + self.target.as_str() + ".jh"
-        let plain = base.as_str() + ".jh"
-        for p in [both, profile, target, plain] {
-            if os.exists(p.as_str()) { return Some(p.clone()) }
-        }
-        None
+        cache.find(base.as_str(), self.target.as_str(), self.profile.as_str())
     }
 
-    fn standard_module(self, rel: str) -> Option(u32) {
+    fn standard_module(self, rel: str, inout cache: SourceCache) -> Option(u32) {
         for d in self.search {
-            let Some(p) = self.find_in(d.as_str(), rel) else { continue }
-            let key = file_key(p.as_str())
-            let Some(module) = self.by_path.get(key) else { return None }
-            return Some(module)
+            let Some(p) = self.find_in(d.as_str(), rel, &cache) else { continue }
+            let key = cache.key(p.as_str())
+            let Some(id) = self.by_path.get(key) else { return None }
+            return Some(id)
         }
         None
     }
@@ -469,34 +622,48 @@ impl Loader {
         name: str,
         at: Span,
         inout sources: diag.Sources,
-        overlay: Map(String, String)
+        overlay: Map(String, String),
+        inout cache: SourceCache
     ) -> Result(u32, Diag) {
-        let key = file_key(path)
+        let key = cache.key(path)
         match self.by_path.get(key) {
             Some(i) => return Ok(i)
             None => {}
         }
-        let text = match read(path, overlay) {
-            Ok(t) => t
-            Err(e) => return Err(Diag.new(at, ("cannot read " + path + ": " + e.as_str()).as_str()))
+        let (module, wanted) = if cache.batch {
+            let file = match cache.open(path, key, &sources) {
+                Ok(id) => id
+                Err(e) => return Err(Diag.new(
+                    at,
+                    ("cannot read " + path + ": " + e.as_str()).as_str()
+                ))
+            }
+            let parsed = cache.files[file as i64]
+            match parsed.error {
+                Some(d) => return Err(Diag.new(d.span, d.msg.as_str()))
+                None => {}
+            }
+            // Only the cached physical file index is needed for manifests.
+            (
+                ast.Module { file, attrs: Vec(String).new(), items: Vec(ast.Item).new() },
+                parsed.imports.clone()
+            )
+        } else {
+            let text = match read(path, overlay) {
+                Ok(t) => t
+                Err(e) => return Err(Diag.new(
+                    at,
+                    ("cannot read " + path + ": " + e.as_str()).as_str()
+                ))
+            }
+            let file = sources.add(path.to_string(), text)
+            let toks = lex.lex(file, sources.files[file as i64].text.as_str())?
+            let module = parse.parse_module(file, toks)?
+            let wanted = import_requests(module)
+            (module, wanted)
         }
-        let file = sources.add(path.to_string(), text)
-        let toks = lex.lex(file, sources.files[file as i64].text.as_str())?
-        let module = parse.parse_module(file, toks)?
         let idx = self.modules.len() as u32
         self.by_path.insert(key, idx)
-        var wanted = Vec(Wanted).new()
-        for it in module.items {
-            match it.kind {
-                Import(imp) => wanted.push(Wanted {
-                    path: imp.path.clone(),
-                    alias: imp.alias.clone(),
-                    public: it.public,
-                    span: it.span
-                })
-                _ => {}
-            }
-        }
         self.modules.push(ModuleAst {
             name: name.to_string(),
             path: path.to_string(),
@@ -506,12 +673,12 @@ impl Loader {
         var imports = Vec(ModImport).new()
         for w in wanted {
             let dotted = dots(w.path)
-            let p = match self.find(w.path, path) {
+            let p = match self.find(w.path, path, &cache) {
                 Some(p) => p
                 None => return Err(Diag.new(w.span, ("cannot find module `" + dotted.as_str() +
                     "`").as_str()))
             }
-            let m = self.load_file(p.as_str(), dotted.as_str(), w.span, &sources, overlay)?
+            let m = self.load_file(p.as_str(), dotted.as_str(), w.span, &sources, overlay, &cache)?
             let alias = match w.alias {
                 Some(a) => a.clone()
                 None => w.path[w.path.len() - 1].clone()
@@ -548,44 +715,8 @@ fn dots(path: Vec(String)) -> String {
 // consumers. Synthetic harness snippets never enter the physical file list.
 pub fn dependencies(a: Ast, sources: diag.Sources, tgt: target.Target, manifest: bool) -> String {
     if manifest {
-        var modules = Vec(json.Json).new()
-        for m in a.modules {
-            var edges = Vec(json.Json).new()
-            for imp in m.imports {
-                edges.push(json.obj().with("alias", json.text(imp.alias.as_str())).with(
-                    "module", json.int(imp.module as i64)
-                ).with("public", json.Json.Bool(imp.public)))
-            }
-            modules.push(
-                json.obj().with("name", json.text(m.name.as_str())).with(
-                    "path", json.text(m.path.as_str())
-                ).with("real", json.text(file_key(m.path.as_str()).as_str())).with(
-                    "imports",
-                    json.Json.Arr(edges)
-                )
-            )
-        }
-        var files = Vec(json.Json).new()
-        for f in sources.files {
-            if f.path == "<tests>" { continue }
-            let sum = sha256.hex(sha256.digest(f.text.as_bytes())[..])
-            files.push(json.obj().with("path", json.text(f.path.as_str())).with(
-                "sha256", json.text(sum.as_str())
-            ))
-        }
-        var implicit = Vec(json.Json).new()
-        for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure] {
-            implicit.push(match slot { Some(id) => json.int(id as i64), None => json.Json.Null })
-        }
-        var tests = Vec(json.Json).new()
-        for name in a.tests { tests.push(json.text(name.as_str())) }
-        return json.obj().with("schema", json.int(1)).with("target", json.text(tgt.name())).with(
-            "profile", json.text(profile_of(sources.files[0].text.as_str()))
-        ).with("root", json.int(a.root as i64)).with("modules", json.Json.Arr(modules)).with(
-            "files", json.Json.Arr(files)
-        ).with("implicit", json.Json.Arr(implicit)).with("tests", json.Json.Arr(tests)).with(
-            "entry", json.text(a.entry.as_str())
-        ).to_text() + "\n"
+        var cache = SourceCache.new(false)
+        return manifest_text(a, sources, tgt, &cache)
     }
     var paths = Vec(String).new()
     for m in a.modules { paths.push(file_key(m.path.as_str())) }
@@ -597,4 +728,85 @@ pub fn dependencies(a: Ast, sources: diag.Sources, tgt: target.Target, manifest:
         out.push('\n')
     }
     out
+}
+
+fn manifest_text(
+    a: Ast,
+    sources: diag.Sources,
+    tgt: target.Target,
+    inout cache: SourceCache
+) -> String {
+    var modules = Vec(json.Json).new()
+    for m in a.modules {
+        var edges = Vec(json.Json).new()
+        for imp in m.imports {
+            edges.push(json.obj().with("alias", json.text(imp.alias.as_str())).with(
+                "module", json.int(imp.module as i64)
+            ).with("public", json.Json.Bool(imp.public)))
+        }
+        modules.push(
+            json.obj().with("name", json.text(m.name.as_str())).with(
+                "path", json.text(m.path.as_str())
+            ).with("real", json.text(cache.key(m.path.as_str()).as_str())).with(
+                "imports",
+                json.Json.Arr(edges)
+            )
+        )
+    }
+    var files = Vec(json.Json).new()
+    for m in a.modules {
+        let id = m.ast.file as i64
+        let sum = if cache.batch { cache.files[id].digest.clone() } else {
+            sha256.hex(sha256.digest(sources.files[id].text.as_bytes())[..])
+        }
+        files.push(json.obj().with("path", json.text(m.path.as_str())).with(
+            "sha256", json.text(sum.as_str())
+        ))
+    }
+    let root_file = a.modules[a.root as i64].ast.file as i64
+    let profile = if cache.batch { cache.files[root_file].profile } else {
+        profile_of(sources.files[root_file].text.as_str())
+    }
+    var implicit = Vec(json.Json).new()
+    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure] {
+        implicit.push(match slot { Some(id) => json.int(id as i64), None => json.Json.Null })
+    }
+    var tests = Vec(json.Json).new()
+    for name in a.tests { tests.push(json.text(name.as_str())) }
+    json.obj().with("schema", json.int(1)).with("target", json.text(tgt.name())).with(
+        "profile", json.text(profile)
+    ).with("root", json.int(a.root as i64)).with("modules", json.Json.Arr(modules)).with(
+        "files", json.Json.Arr(files)
+    ).with("implicit", json.Json.Arr(implicit)).with("tests", json.Json.Arr(tests)).with(
+        "entry", json.text(a.entry.as_str())
+    ).to_text() + "\n"
+}
+
+pub fn manifest_batch(
+    paths: [str],
+    search: Vec(String),
+    tgt: target.Target,
+    tests: bool,
+    no_prelude: bool
+) {
+    var cache = SourceCache.new(true)
+    var sources = diag.Sources.new()
+    let overlay = Map(String, String).new()
+    for path in paths {
+        match load_all(
+            path,
+            search.clone(),
+            tgt.name(),
+            &sources,
+            no_prelude && !tests,
+            overlay,
+            tests,
+            &cache
+        ) {
+            Ok(a) => print(manifest_text(a, sources, tgt, &cache))
+            Err(d) => println(json.obj().with("path", json.text(path)).with(
+                "error", json.text(d.msg.as_str())
+            ).to_text())
+        }
+    }
 }
