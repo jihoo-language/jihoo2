@@ -1,0 +1,21 @@
+// A temporary made for an argument inside a loop takes stack once: before
+// its alloca moved to the entry block, a loop of a million calls ran out of
+// the 8 MB stack.
+struct Cell {
+    n: Vec((i64, i64))
+}
+
+fn main() {
+    var cells = Vec(Cell).new()
+    cells.push(Cell { n: Vec.new() })
+    var total = 0
+    for k in 0..1000000 {
+        cells[0].n.push((k, k))
+        if cells[0].n.len() == 8 {
+            total += cells[0].n.len()
+            cells[0].n.clear()
+        }
+    }
+    println(total)
+}
+//> 1000000
