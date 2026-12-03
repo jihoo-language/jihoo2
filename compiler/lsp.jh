@@ -58,6 +58,7 @@ struct Doc {
 }
 
 struct Server {
+    workers: i64
     search: Vec(String)
     tgt: target.Target
     version: String
@@ -90,7 +91,8 @@ impl UsesCache {
         inout self,
         a: load.Ast,
         sources: diag.Sources,
-        tgt: target.Target
+        tgt: target.Target,
+        workers: i64
     ) -> Vec((Span, Span)) {
         // FNV-1a over the paths and texts of the loaded files.
         var h: u64 = 14695981039346656037
@@ -103,7 +105,7 @@ impl UsesCache {
             }
         }
         if !self.valid || self.key != h {
-            self.uses = sema.member_uses(a, tgt)
+            self.uses = sema.member_uses(a, tgt, workers)
             self.key = h
             self.valid = true
         }
@@ -211,8 +213,9 @@ fn ascii_lower(s: str) -> String {
     out
 }
 
-pub fn serve(sink search: Vec(String), tgt: target.Target, version: str) -> i32 {
+pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers: i64) -> i32 {
     var s = Server {
+        workers,
         search: search,
         tgt: tgt,
         version: version.to_string(),
@@ -733,7 +736,7 @@ impl Server {
     // The errors of checking `path` as a library, each on its own.
     fn diagnostics(self, path: str, inout sources: diag.Sources) -> Vec(Diag) {
         let overlay = self.overlay()
-        let result = analyze(path, self.search.clone(), self.tgt, &sources, overlay)
+        let result = analyze(path, self.search.clone(), self.tgt, self.workers, &sources, overlay)
         var out = Vec(Diag).new()
         match result {
             Ok(_) => {}
@@ -1005,7 +1008,7 @@ impl Server {
             Ok(a) => a
             Err(_) => return Json.Null
         }
-        let uses = cache.get(a, sources, self.tgt)
+        let uses = cache.get(a, sources, self.tgt, self.workers)
         var found = typed_members(a, sources, uses, offset)
         if found.len() == 0 { found = resolve(a, sources, offset) }
         var locations = Vec(Json).new()
@@ -1038,7 +1041,7 @@ impl Server {
             Ok(a) => a
             Err(_) => return Json.Null
         }
-        let uses = cache.get(a, sources, self.tgt)
+        let uses = cache.get(a, sources, self.tgt, self.workers)
         var found = typed_members(a, sources, uses, offset)
         if found.len() == 0 { found = resolve(a, sources, offset) }
         if found.len() == 0 { return Json.Null }
@@ -1052,6 +1055,7 @@ impl Server {
             true,
             target.Codegen.default(),
             false,
+            self.workers,
             &reports
         ).ok()
         var parts = Vec(String).new()
@@ -1148,7 +1152,7 @@ impl Server {
             Ok(a) => a
             Err(_) => return None
         }
-        let uses = cache.get(a, sources, self.tgt)
+        let uses = cache.get(a, sources, self.tgt, self.workers)
         let Some((name, _)) = word_at(sources, a, offset) else { return None }
         // Declarations by their names, however each was found.
         let defs = names_in(sources, definitions(a, sources, uses, offset), name.as_str())
@@ -1327,10 +1331,24 @@ impl Server {
         // A program that checked must still check.
         let path = self.docs[i].path.clone()
         var before = diag.Sources.new()
-        let was = analyze(path.as_str(), self.search.clone(), self.tgt, &before, self.overlay())
+        let was = analyze(
+            path.as_str(),
+            self.search.clone(),
+            self.tgt,
+            self.workers,
+            &before,
+            self.overlay()
+        )
         if was.is_ok() {
             var after = diag.Sources.new()
-            match analyze(path.as_str(), self.search.clone(), self.tgt, &after, overlay) {
+            match analyze(
+                path.as_str(),
+                self.search.clone(),
+                self.tgt,
+                self.workers,
+                &after,
+                overlay
+            ) {
                 Ok(_) => {}
                 Err(d) => return Err("the renamed program would not check: " + d.msg.as_str())
             }
@@ -1382,7 +1400,7 @@ impl Server {
             Ok(t) => t
             Err(_) => return Json.Null
         }
-        let (fns, types) = sema.lowered(a, self.tgt)
+        let (fns, types) = sema.lowered(a, self.tgt, self.workers)
         var out = Vec(Json).new()
         for k in 2..toks.len() {
             let kw = toks[k - 2].tok
@@ -1527,7 +1545,7 @@ impl Server {
             Ok(a) => a
             Err(_) => return Json.Null
         }
-        let uses = cache.get(a, sources, self.tgt)
+        let uses = cache.get(a, sources, self.tgt, self.workers)
         var signatures = Vec(Json).new()
         var active = 0
         for sp in definitions(a, sources, uses, name_start) {
@@ -1807,7 +1825,7 @@ impl Server {
         match binding {
             Some(sp) => {
                 // A value: its type's fields and methods taking `self`.
-                let (fns, types) = sema.lowered(a, self.tgt)
+                let (fns, types) = sema.lowered(a, self.tgt, self.workers)
                 for t in lowered_local_types(fns, types, sp, q) {
                     let ty = bare_type(t.as_str())
                     for k, m in a.modules {
@@ -2227,14 +2245,15 @@ pub fn analyze(
     path: str,
     sink search: Vec(String),
     tgt: target.Target,
+    workers: i64,
     inout sources: diag.Sources,
     overlay: Map(String, String)
 ) -> Result((), Diag) {
     let a = load.load_with(path, load.default_search(search), tgt.name(), &sources, false, overlay)?
     var reports = Vec(interp.Report).new()
-    var prog = sema.compile(a, tgt, true, true, target.Codegen.default(), false, &reports)?
+    var prog = sema.compile(a, tgt, true, true, target.Codegen.default(), false, workers, &reports)?
     var timer = timing.Timer.start()
-    check.program(&prog, &timer)
+    check.program(&prog, workers, &timer)
 }
 
 // Where an error is shown for a check of the document at `path`: at its

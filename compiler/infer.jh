@@ -374,14 +374,14 @@ pub const MAX_WORK: i64 = 500000
 // dropped. The cut points in `joins`, where many paths meet, get the facts
 // of the written invariants: one inside a loop must carry them on to the
 // loop's head.
-pub fn infer(inout f: vc.Function, heads: [i64], joins: [i64], contracts: [Option(vc.Callee)]) {
+pub fn propose(inout f: vc.Function, heads: [i64], joins: [i64]) -> Vec(i64) {
     let proposed = candidates(f)
     let snapshots = vc.snapshot_candidates(f)
     var written = Vec(vc.Fact).new()
     for inv in f.invariants {
         for x in inv.1 { written.push(x.clone()) }
     }
-    if proposed.len() == 0 && written.len() == 0 && snapshots.len() == 0 { return }
+    if proposed.len() == 0 && written.len() == 0 && snapshots.len() == 0 { return Vec(i64).new() }
     // Per invariant, the index of its first fact this adds (its length if
     // none).
     var first = Vec(i64).new()
@@ -401,6 +401,49 @@ pub fn infer(inout f: vc.Function, heads: [i64], joins: [i64], contracts: [Optio
         }
         for x in snapshots {
             if x.0 == f.invariants[i].0 { f.invariants[i].1.push(x.1.clone()) }
+        }
+    }
+    first
+}
+
+pub fn apply_selection(inout f: vc.Function, first: [i64], chosen: [Vec(i64)]) -> bool {
+    if first.len != chosen.len { return false }
+    for i, row in chosen {
+        var last = first[i] - 1
+        for j in row {
+            if j <= last || j >= f.invariants[i].1.len() { return false }
+            last = j
+        }
+    }
+    for i, row in chosen {
+        let facts = f.invariants[i].1
+        var kept = Vec(vc.Fact).new()
+        for j in 0..first[i] { kept.push(facts[j].clone()) }
+        for j in row { kept.push(facts[j].clone()) }
+        f.invariants[i].1 = kept
+    }
+    true
+}
+
+pub fn discard_proposals(inout f: vc.Function, first: [i64]) {
+    for i, n in first { f.invariants[i].1.truncate(n) }
+}
+
+pub fn infer(
+    inout f: vc.Function,
+    heads: [i64],
+    joins: [i64],
+    contracts: [Option(vc.Callee)],
+    record: bool
+) -> Vec(Vec(i64)) {
+    let first = propose(&f, heads, joins)
+    var chosen = Vec(Vec(i64)).new()
+    if first.is_empty() { return chosen }
+    if record {
+        for i, n in first {
+            var row = Vec(i64).new()
+            for j in n..f.invariants[i].1.len() { row.push(j) }
+            chosen.push(row)
         }
     }
     var work = 0
@@ -436,7 +479,7 @@ pub fn infer(inout f: vc.Function, heads: [i64], joins: [i64], contracts: [Optio
                 _ => {}
             }
         }
-        if !any { return }
+        if !any { return chosen }
         if work > MAX_WORK { break }
         for i in 0..f.invariants.len() {
             var kept = Vec(vc.Fact).new()
@@ -444,8 +487,17 @@ pub fn infer(inout f: vc.Function, heads: [i64], joins: [i64], contracts: [Optio
                 if !failed[i][j] { kept.push(x.clone()) }
             }
             f.invariants[i].1 = kept
+            if record {
+                var indices = Vec(i64).new()
+                for j, original in chosen[i] {
+                    if !failed[i][first[i] + j] { indices.push(original) }
+                }
+                chosen[i] = indices
+            }
         }
     }
     // Not settled: drop what was proposed, which leaves the cut points.
-    for i in 0..f.invariants.len() { f.invariants[i].1.truncate(first[i]) }
+    discard_proposals(&f, first.as_slice())
+    for i in 0..chosen.len() { chosen[i].clear() }
+    chosen
 }

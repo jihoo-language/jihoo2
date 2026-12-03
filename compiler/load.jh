@@ -6,6 +6,9 @@
 
 import std.env
 import std.mem
+import std.sha256
+import std.sort
+import json
 import ast
 import diag
 import lex
@@ -539,4 +542,59 @@ fn dots(path: Vec(String)) -> String {
         s.push_str(p.as_str())
     }
     s
+}
+
+// Paths as opened, for the manifest, and canonical paths for dependency
+// consumers. Synthetic harness snippets never enter the physical file list.
+pub fn dependencies(a: Ast, sources: diag.Sources, tgt: target.Target, manifest: bool) -> String {
+    if manifest {
+        var modules = Vec(json.Json).new()
+        for m in a.modules {
+            var edges = Vec(json.Json).new()
+            for imp in m.imports {
+                edges.push(json.obj().with("alias", json.text(imp.alias.as_str())).with(
+                    "module", json.int(imp.module as i64)
+                ).with("public", json.Json.Bool(imp.public)))
+            }
+            modules.push(
+                json.obj().with("name", json.text(m.name.as_str())).with(
+                    "path", json.text(m.path.as_str())
+                ).with("real", json.text(file_key(m.path.as_str()).as_str())).with(
+                    "imports",
+                    json.Json.Arr(edges)
+                )
+            )
+        }
+        var files = Vec(json.Json).new()
+        for f in sources.files {
+            if f.path == "<tests>" { continue }
+            let sum = sha256.hex(sha256.digest(f.text.as_bytes())[..])
+            files.push(json.obj().with("path", json.text(f.path.as_str())).with(
+                "sha256", json.text(sum.as_str())
+            ))
+        }
+        var implicit = Vec(json.Json).new()
+        for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure] {
+            implicit.push(match slot { Some(id) => json.int(id as i64), None => json.Json.Null })
+        }
+        var tests = Vec(json.Json).new()
+        for name in a.tests { tests.push(json.text(name.as_str())) }
+        return json.obj().with("schema", json.int(1)).with("target", json.text(tgt.name())).with(
+            "profile", json.text(profile_of(sources.files[0].text.as_str()))
+        ).with("root", json.int(a.root as i64)).with("modules", json.Json.Arr(modules)).with(
+            "files", json.Json.Arr(files)
+        ).with("implicit", json.Json.Arr(implicit)).with("tests", json.Json.Arr(tests)).with(
+            "entry", json.text(a.entry.as_str())
+        ).to_text() + "\n"
+    }
+    var paths = Vec(String).new()
+    for m in a.modules { paths.push(file_key(m.path.as_str())) }
+    sort.sort_by(&paths, fn(x, y) { x.as_str() < y.as_str() })
+    paths.dedup()
+    var out = String.new()
+    for p in paths {
+        out.push_str(p.as_str())
+        out.push('\n')
+    }
+    out
 }

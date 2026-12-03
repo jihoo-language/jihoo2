@@ -39,6 +39,7 @@ def main():
         parser.error("repeat counts must be positive")
     compiler = str(Path(args.compiler).resolve())
     env = {**os.environ, "JIHOO_PATH": str(ROOT / "lib")}
+    env.pop("JIHOO_CACHE_DIR", None)
     env.setdefault("JIHOO_CC", "clang")  # use the same linker for both paths
     envs = {b: {**env, "JIHOO_BACKEND": b} for b in ("clang", "llvm")}
     report = {"compiler": compiler, "host": platform.platform(), "llvm_major": 23,

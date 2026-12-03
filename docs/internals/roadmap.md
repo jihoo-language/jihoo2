@@ -433,6 +433,17 @@ emission about 6.7 s on the same IR). Every phase ran on one CPU.
   once, freed memory is returned before the threads start, and the syntax
   trees are dropped before the backend.
 
+Repeated local builds now support a compiler worker limit and two
+content-addressed cutoffs. `JIHOO_THREADS` caps workers while preserving
+codegen unit boundaries. `JIHOO_CACHE_DIR` enables LLVM object reuse and
+checked per-function proof replay, including reuse of selected invariant
+candidates. `jihoo deps --manifest` supplies actual source inputs for
+incremental tests. The runner can also cut off pure test executions when
+a rebuilt compiler produces the same IR and build recipe. Cold runs and
+the default selfhost comparison remain the baseline.
+[Compiler caches](../reference/command-line.md#compiler-caches) ·
+[Incremental tests](testing.md#incremental-local-runs)
+
 Remaining for 0.3.0, in this order. Each step keeps the full test suite,
 the self-hosting comparison and the recorded baseline
 (`benchmarks/compile/baseline-x86_64.json`) green, and states its measured

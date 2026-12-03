@@ -8,6 +8,7 @@ import std.mem
 import fm
 import forms
 import linear
+import proof_cache
 
 type Lin = linear.Lin
 
@@ -452,12 +453,15 @@ pub const LIFT: i64 = 3
 // Every goal is proved by the untrusted prover, with a certificate the
 // trusted checker accepts; and what the facts that certificates weigh
 // rest on (the path itself left out).
-pub fn settle(goals: [linear.Goal], tags: [Vec(Tag)]) -> (bool, Vec(Tag)) {
+fn settle(
+    goals: [linear.Goal],
+    tags: [Vec(Tag)],
+    inout proofs: proof_cache.Proofs
+) -> (bool, Vec(Tag)) {
     var used = Vec(Tag).new()
     for i, goal in goals {
-        let Ok(c) = fm.prove(goal) else { return (false, used) }
-        if linear.check(goal, c).is_err() { return (false, used) }
-        for k, w in fm.uses(c, goal.facts.len() + 1) {
+        let Some(c) = proofs.prove(goal) else { return (false, used) }
+        for k, w in proof_cache.uses(c, goal.facts.len() + 1) {
             if w && i < tags.len && k < tags[i].len() {
                 match tags[i][k] {
                     Path => {}
@@ -586,6 +590,7 @@ pub const MAX_DISJUNCTS: i64 = 8
 
 struct Gen {
     out: Vec(Obligation)
+    proofs: proof_cache.Proofs
     mode: i64
     // With `INVARIANTS`, per cut point and fact, whether to prove it; a
     // fact one of whose obligations fails is no longer wanted.
@@ -752,7 +757,7 @@ impl Gen {
         }
         var size = 0
         for x in goals { size += x.facts.len() }
-        let (proved, used) = settle(goals.as_slice(), goal_tags.as_slice())
+        let (proved, used) = settle(goals.as_slice(), goal_tags.as_slice(), &self.proofs)
         if !proved && cut.0 >= 0 { self.wanted[cut.0][cut.1] = false }
         var known: (Option(i128), Option(i128)) = (None, None)
         if !proved {
@@ -2466,6 +2471,7 @@ fn walk(
 }
 
 pub struct Obligations {
+    pub proofs: proof_cache.Proofs
     pub list: Vec(Obligation)
     pub errors: Vec(String)
     // For a liftable function, what its callers need (None if it was not
@@ -2484,8 +2490,15 @@ pub fn generate(
     mode: i64,
     sink wanted: Vec(Vec(bool))
 ) -> Obligations {
+    generate_with_proofs(f, contracts, lifts, mode, wanted, proof_cache.Proofs.fresh(false))
+}
+
+pub fn generate_with_proofs(
+    f: Function, contracts: [Option(Callee)], lifts: [Option(Lift)], mode: i64,
+    sink wanted: Vec(Vec(bool)), sink proofs: proof_cache.Proofs
+) -> Obligations {
     var g = Gen {
-        out: Vec(Obligation).new(), mode, wanted, errors: Vec(String).new(),
+        out: Vec(Obligation).new(), proofs, mode, wanted, errors: Vec(String).new(),
         ranges: f.kinds.clone(),
         origins: Vec(i64).filled(f.kinds.len(), WHY_OTHER), mark: Vec(i64).filled(f.kinds.len(), 0),
         stamp: 0, at: nowhere(), source: Source.Ensures(0), panics: Vec(Panic).new(),
@@ -2533,6 +2546,6 @@ pub fn generate(
         lift = Some(Lift { sites, paths, fresh, callee: f.callee.clone() })
     }
     match g {
-        Gen { out, errors, .. } => Obligations { list: out, errors, lift }
+        Gen { out, errors, proofs, .. } => Obligations { list: out, errors, lift, proofs }
     }
 }

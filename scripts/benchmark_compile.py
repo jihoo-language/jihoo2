@@ -218,6 +218,7 @@ def main():
     if not time_cmd:
         parser.error("GNU time is needed to measure peak memory (it is in the dev shell)")
     env = {**os.environ, "JIHOO_PATH": str(ROOT / "lib")}
+    env.pop("JIHOO_CACHE_DIR", None)
     targets = args.target or [HOST]
     workloads = {name: WORKLOADS[name] for name in (args.workload or WORKLOADS)}
     sources = {}

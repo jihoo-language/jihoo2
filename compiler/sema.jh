@@ -408,6 +408,7 @@ pub struct ComptimeClosure {
 }
 
 pub struct Sema {
+    pub workers: i64
     pub ast: *load.Ast
     pub types: Types
     pub history: history.History
@@ -505,7 +506,7 @@ fn no_span() -> Span {
 }
 
 impl Sema {
-    pub fn new(a: load.Ast, tgt: target.Target, checked: bool) -> Sema {
+    pub fn new(a: load.Ast, tgt: target.Target, checked: bool, workers: i64) -> Sema {
         var profile = target.Profile.Native
         for at in a.modules[a.root as i64].ast.attrs {
             match target.Profile.parse(at.as_str()) {
@@ -517,6 +518,7 @@ impl Sema {
             }
         }
         Sema {
+            workers,
             ast: &a
             types: Types.new()
             history: history.History.new()
@@ -4470,9 +4472,10 @@ pub fn compile(
     library: bool,
     codegen: target.Codegen,
     profile: bool,
+    workers: i64,
     inout reports: Vec(interp.Report)
 ) -> Result(mir.Program, Diag) {
-    var s = Sema.new(a, tgt, checked)
+    var s = Sema.new(a, tgt, checked, workers)
     s.profile_comptime = profile
     let result = compile_inner(&s, a, tgt, checked, library, codegen)
     reports = mem.replace(&s.evaluations, Vec(interp.Report).new())
@@ -4482,8 +4485,8 @@ pub fn compile(
 // The members of `x.name` and `x.name(...)` the program uses, each with
 // the declaration it resolved to (in every generic instance), as far as
 // the program could be lowered: for editors.
-pub fn member_uses(a: load.Ast, tgt: target.Target) -> Vec((Span, Span)) {
-    var s = Sema.new(a, tgt, true)
+pub fn member_uses(a: load.Ast, tgt: target.Target, workers: i64) -> Vec((Span, Span)) {
+    var s = Sema.new(a, tgt, true, workers)
     s.record_uses = true
     let _ = compile_inner(&s, a, tgt, true, true, target.Codegen.default())
     mem.replace(&s.uses, Vec((Span, Span)).new())
@@ -4491,8 +4494,8 @@ pub fn member_uses(a: load.Ast, tgt: target.Target) -> Vec((Span, Span)) {
 
 // The functions lowered from the program, and their types, as far as it
 // could be lowered (a function with an error has no body): for editors.
-pub fn lowered(a: load.Ast, tgt: target.Target) -> (Vec(mir.Function), Types) {
-    var s = Sema.new(a, tgt, true)
+pub fn lowered(a: load.Ast, tgt: target.Target, workers: i64) -> (Vec(mir.Function), Types) {
+    var s = Sema.new(a, tgt, true, workers)
     match compile_inner(&s, a, tgt, true, true, target.Codegen.default()) {
         // The program took them.
         Ok(p) => match p {

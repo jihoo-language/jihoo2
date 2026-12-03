@@ -8386,7 +8386,7 @@ impl sema.Sema {
         }
         let errors = elab.diagnostics(functions, failures)
         if errors.len() > 0 { return Err(Diag.several(errors)) }
-        let effects = check.infer_effects(self.types, functions)
+        let effects = check.infer_effects(self.types, functions, self.workers)
         for f in functions {
             check.run_with_effects(self.types, f, effects)?
         }

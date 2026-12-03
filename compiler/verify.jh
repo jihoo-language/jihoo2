@@ -10,6 +10,9 @@ import std.env
 import std.io
 import std.mem
 import std.sort
+import std.sha256
+import cache
+import proof_cache
 import std.thread
 import diag
 import fm
@@ -112,8 +115,7 @@ struct Outcome {
     writes: Vec(i64)
 }
 
-fn prove_all(f: vc.Function, contracts: [Option(vc.Callee)], lifts: [Option(vc.Lift)]) -> Outcome {
-    let obs = vc.generate(f, contracts, lifts, vc.PROVE, Vec(Vec(bool)).new())
+fn outcome_of(f: vc.Function, obs: vc.Obligations) -> Outcome {
     var results = Vec(Result1).new()
     for o in obs.list {
         results.push(Result1 {
@@ -228,22 +230,103 @@ fn copy_source(s: vc.Source) -> vc.Source {
     }
 }
 
-// Generates and proves, with inferred invariants at loop heads, and cut
-// points where too many paths would meet.
+// Each call contributes the exact contract and lift that VC generation can
+// see, including the absence of either. Caller and writer validity is
+// recomputed after every function has been checked.
+fn proof_key(
+    f: vc.Function, contracts: [Option(vc.Callee)], lifts: [Option(vc.Lift)], checked: bool
+) -> String {
+    var out = cache.Writer.new()
+    proof_cache.encode(&out, f)
+    for b in f.blocks {
+        let Call(_, _, site) = b.term else { continue }
+        let id = site.callee
+        if id >= 0 && id < contracts.len {
+            proof_cache.encode(&out, contracts[id])
+            proof_cache.encode(&out, lifts[id])
+        }
+    }
+    var h = sha256.Sha256.new()
+    h.field("jihoo verification model and prover v1".as_bytes())
+    h.field((if checked { "checked" } else { "wrapping" }).as_bytes())
+    h.field(out.bytes.as_slice())
+    sha256.hex(h.finish()[..])
+}
+
+fn replay(
+    inout g: vc.Function, heads: [i64], joins: [i64], contracts: [Option(vc.Callee)],
+    lifts: [Option(vc.Lift)], sink bytes: Vec(u8)
+) -> Option(Outcome) {
+    var r = cache.Reader.new(bytes.as_slice())
+    let chosen = proof_cache.selection(&r, g.invariants.len())?
+    let at = r.at
+    let first = infer.propose(&g, heads, joins)
+    if infer.apply_selection(&g, first.as_slice(), chosen.as_slice()) {
+        let obs = vc.generate_with_proofs(
+            g,
+            contracts,
+            lifts,
+            vc.PROVE,
+            Vec(Vec(bool)).new(),
+            proof_cache.Proofs.replay(bytes, at)
+        )
+        if obs.proofs.complete() && obs.errors.is_empty() { return Some(outcome_of(g, obs)) }
+    }
+    infer.discard_proposals(&g, first.as_slice())
+    None
+}
+
 fn outcome(
-    sink f: vc.Function,
-    contracts: [Option(vc.Callee)],
-    lifts: [Option(vc.Lift)]
+    sink f: vc.Function, contracts: [Option(vc.Callee)], lifts: [Option(vc.Lift)],
+    storage: cache.Config, checked: bool
 ) -> Outcome {
+    let key = if storage.enabled() { proof_key(f, contracts, lifts, checked) } else { String.new() }
     var g = f
     let written = g.invariants.len()
     let heads = infer.loop_heads(g)
     infer.cut(&g, heads.as_slice())
-    let more = infer.bounded(g, heads.as_slice())
-    infer.cut(&g, more.as_slice())
+    let joins = infer.bounded(g, heads.as_slice())
+    infer.cut(&g, joins.as_slice())
     vc.snapshot(&g)
-    infer.infer(&g, heads.as_slice(), more.as_slice(), contracts)
-    var o = prove_all(g, contracts, lifts)
+    if storage.enabled() {
+        match storage.read("proofs", key.as_str(), proof_cache.LIMIT) {
+            Some(data) => match replay(
+                &g,
+                heads.as_slice(),
+                joins.as_slice(),
+                contracts,
+                lifts,
+                data
+            ) {
+                Some(result) => {
+                    var o = result
+                    o.written = written
+                    return o
+                }
+                None => {}
+            }
+            None => {}
+        }
+    }
+    let chosen = infer.infer(&g, heads.as_slice(), joins.as_slice(), contracts, storage.enabled())
+    let obs = vc.generate_with_proofs(
+        g,
+        contracts,
+        lifts,
+        vc.PROVE,
+        Vec(Vec(bool)).new(),
+        proof_cache.Proofs.fresh(storage.enabled())
+    )
+    if storage.enabled() && obs.errors.is_empty() && !obs.proofs.writer.bytes.is_empty() {
+        let proof_size = obs.proofs.writer.bytes.len()
+        var data = cache.Writer.new()
+        proof_cache.encode(&data, chosen)
+        if proof_size <= proof_cache.LIMIT - data.bytes.len() {
+            data.bytes.extend_from_slice(obs.proofs.writer.bytes.as_slice())
+            storage.write("proofs", key.as_str(), data.bytes.as_slice())
+        }
+    }
+    var o = outcome_of(g, obs)
     o.written = written
     o
 }
@@ -522,7 +605,7 @@ fn job_cost(f: vc.Function) -> i64 {
     stmts *% f.kinds.len()
 }
 
-pub fn verify(p: mir.Program) -> Report {
+pub fn verify(p: mir.Program, workers: i64, storage: cache.Config, checked: bool) -> Report {
     let n = p.fns.len()
     let trace = env.get("JIHOO_VERIFY_TRACE").is_some()
     var models = Vec(Option(vc.Function)).new()
@@ -599,10 +682,10 @@ pub fn verify(p: mir.Program) -> Report {
     sort.sort_by(&jobs, fn(a, b) { a.cost > b.cost })
     let cs = contracts.as_slice()
     let ls = lifts.as_slice()
-    thread.each_mut_uneven(&jobs, fn(j) {
+    thread.each_mut_uneven_with_workers(&jobs, workers, fn(j) {
         let begin = timing.now()
         let Some(f) = mem.replace(&j.model, None) else { return }
-        j.outcome = Some(outcome(f, cs, ls))
+        j.outcome = Some(outcome(f, cs, ls, storage, checked))
         j.ms = (timing.now() - begin) / 1000000
     })
     sort.sort_by(&jobs, fn(a, b) { a.index < b.index })

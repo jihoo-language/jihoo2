@@ -130,6 +130,12 @@ freestanding (no libc, static) programs for x86_64 and aarch64 Linux, and
 [UEFI applications](docs/language/profiles.md#uefi) (PE32+ images) for
 both machines.
 
+Local builds can reuse LLVM objects and checked verification certificates
+with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
+`tests/runner.jh --cache` to reuse eligible passing tests.
+[Compiler options](docs/reference/command-line.md#compiler-caches) ·
+[Incremental tests](docs/internals/testing.md#incremental-local-runs)
+
 Functions marked `#[reversible(inv)]` synthesize an ordinary callable
 inverse. The reversible subset supports integer updates, whole-value
 swaps of owned state, and a `sink` slot threaded through paired calls

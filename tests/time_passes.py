@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate `--time-passes`: phases on standard error, every other output unchanged."""
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,7 +16,10 @@ VERIFIED = FRONT + ["verification"]
 
 
 def run(compiler, *args):
-    return subprocess.run([str(compiler), *map(str, args)], cwd=ROOT, capture_output=True, timeout=120)
+    env = dict(os.environ)
+    env.pop("JIHOO_CACHE_DIR", None)
+    return subprocess.run([str(compiler), *map(str, args)], env=env, cwd=ROOT,
+                          capture_output=True, timeout=120)
 
 
 def phases(text):

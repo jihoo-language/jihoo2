@@ -2,6 +2,7 @@
 
 ```text
 jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout
+jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files
 jihoo check <file.jh> [--lib]                check without generating code
 jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio
 jihoo run <file.jh> [link inputs] [-- args]   compile and run a program
@@ -38,6 +39,7 @@ once the program has none.
 | `-O0` … `-O3` | LLVM optimization (default `-O2`) |
 | `-g` | [line tables](#debug-information) for debuggers and profilers (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
 | `--release` | integer overflow wraps instead of trapping |
+| `--no-cache` | disable reads and writes for the [compiler caches](#compiler-caches) |
 | `--no-verify` | skip [verification](#verification): keep every check, and do not prove contracts (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
 | `--verify` | also prove contracts in `check` (code generation always does, unless `--no-verify`) |
 | `--audit-proved` | keep the checks verification proves, each failing with the message of a verifier bug instead of the program's (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
@@ -180,6 +182,21 @@ interpreter's limits. Checking does not establish that backend code
 generation or linking will succeed. `JIHOO_NO_ELAB`, the debug switch for
 unelaborated MIR dumps, never disables move or borrow checking in this mode.
 
+## Source dependencies
+
+`jihoo deps <file.jh>` loads the program and prints the entry and all
+transitive source files as sorted, deduplicated absolute paths. It includes
+the implicit standard prelude and derive module. It uses the same
+`--target`, `-I`, `JIHOO_PATH` and root profile selection as compilation.
+`--lib` is accepted with the same source discovery as a library compile.
+`--tests` uses test loading, including imports for the generated harness.
+
+`--manifest` writes one JSON object with its schema version, target, profile,
+root, ordered module graph, and SHA-256 digests of the source bytes as loaded.
+Module records include their original and canonical paths and their resolved
+imports. Generated harness snippets have no physical dependency path. A
+load error is reported as it is for the other commands.
+
 ## Tests
 
 ```sh
@@ -311,6 +328,28 @@ the phases that ran come first and the diagnostics, text or JSON, follow
 unchanged; `run` reports before the program starts, so the program's own
 output comes after the table. The option works with `check`, `build`, `run`,
 `emit-mir`, `emit-llvm` and `emit-obj`.
+
+## Compiler caches
+
+Set `JIHOO_CACHE_DIR` to a private local directory to reuse per-function
+[verification certificates](../internals/verification.md#proof-certificate-cache)
+and LLVM object files. The compiler creates the directory if its parent
+exists. Leaving the variable unset or empty disables caching. `--no-cache`
+disables both reads and writes even when the directory is set.
+
+The object cache keys exact emitted IR, target, profile, optimization,
+sanitizer, codegen units and the resolved LLVM installation. An explicit
+`JIHOO_LLVM` file is identified before loading it by its canonical path and
+file metadata, including size and modification time. Soname search bypasses
+the object cache. Cached objects can be used by `emit-obj`, `build`, `run`
+and `test`. The clang pipeline continues to compile and link as before.
+Linking and execution still happen on an object hit.
+
+Entries are published atomically and validated before use. An unreadable or
+corrupt entry falls back to compilation. The `--time-passes` table shows
+`LLVM cache` when it materializes cached objects, and `object store` when
+it looks up and records a missed object set. Verification timings include
+key construction, cache I/O, and replay.
 
 ## Structured source diagnostics
 
@@ -739,7 +778,9 @@ the instrumentation sees it, as it may for C; `-O0` keeps every access.
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | freestanding and UEFI linker (default `ld.lld`; UEFI images use its COFF linker, `-flavor link`) |
 | `JIHOO_BACKEND` | `llvm` (default), or `clang` for comparison with the previous backend |
-| `JIHOO_CODEGEN_UNITS` | the number of code generation units for `build` and `run`, instead of one per 20,000 LLVM instructions (at most 8) |
+| `JIHOO_CODEGEN_UNITS` | override the number of code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
+| `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
+| `JIHOO_CACHE_DIR` | optional local [compiler cache](#compiler-caches) directory |
 | `JIHOO_PATH` | more directories to find modules in, separated by `:` |
 
 The compiler builds LLVM IR in memory, parses and verifies it through LLVM
@@ -758,6 +799,10 @@ for one unit is emitted exactly as by `emit-obj`. In split modules, local
 functions and variables become hidden symbols, which the linker makes
 local again in the executable; unnamed constants are copied into each unit
 that uses them. `emit-obj` always writes a single object.
+`JIHOO_THREADS` controls scheduling while keeping the units and link order
+the same. It also limits workers in elaboration, borrow-effect inference,
+borrow checking and verification. Linkers and compiled programs manage
+their own workers.
 
 Native objects are linked by `JIHOO_CC`, including libc startup code, libm
 and libdl. Freestanding objects are linked directly with `JIHOO_LD`,

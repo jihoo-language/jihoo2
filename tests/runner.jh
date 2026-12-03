@@ -54,6 +54,7 @@
 import std.env
 import std.fs
 import std.process
+import incremental
 
 struct Tests {
     // the compiler under test
@@ -64,6 +65,7 @@ struct Tests {
     filter: String
     failures: Vec(String)
     count: i64
+    cache: incremental.Cache
 }
 
 // ---- running programs ----
@@ -71,14 +73,7 @@ struct Tests {
 // What a program wrote and how it ended; a program that cannot start ends
 // with status 127, the reason in its standard error.
 fn exec(program: str, args: [str]) -> process.Output {
-    match process.output(program, args) {
-        Ok(o) => o
-        Err(e) => process.Output {
-            status: process.Exit.Code(127),
-            stdout: String.new(),
-            stderr: e.to_string()
-        }
-    }
+    incremental.exec(program, args)
 }
 
 // The exit status as a shell reports it.
@@ -268,10 +263,62 @@ impl Tests {
         Ok(out)
     }
 
-    fn run_one(self, path: str) -> Result((), String) { self.run_with(path, []) }
+    fn cached_pass(inout self, key: Option(String)) -> bool {
+        let Some(k) = key else { return false }
+        if !self.cache.has(k.as_str()) { return false }
+        self.cache.input_hits += 1
+        true
+    }
+
+    fn record(inout self, what: str, result: Result((), String), key: Option(String)) {
+        if result.is_ok() {
+            match key {
+                Some(k) => self.cache.store(k.as_str())
+                None => {}
+            }
+        }
+        self.check(what, result)
+    }
+
+    fn build_for_case(
+        inout self,
+        path: str,
+        kind: str,
+        eligible: bool,
+        opt: str,
+        flags: [str],
+        src: str,
+        sink args: Vec(str)
+    ) -> Result(Option((String, String)), String) {
+        var slot = String.new()
+        var previous = String.new()
+        if eligible && directives(src, "// link:").is_empty() {
+            var expected = Vec(str).new()
+            for prefix in ["//>", "// exit:", "// args:"] {
+                expected.push(prefix)
+                let values = directives(src, prefix)
+                expected.extend_from_slice(values.as_slice())
+            }
+            slot = self.cache.ir_slot(kind, path, opt, flags, expected.as_slice())
+            previous = self.cache.previous(slot.as_str()).unwrap_or(String.new())
+        }
+        var args = args
+        if !slot.is_empty() {
+            args.push("--build-key")
+            args.push(previous.as_str())
+        }
+        let result = exec(self.compiler.as_str(), args.as_slice())
+        if !previous.is_empty() && status(result) == 3 &&
+            result.stdout.as_str().trim() == previous.as_str() && result.stderr.is_empty() {
+            self.cache.ir_hits += 1
+            return Ok(None)
+        }
+        if !result.status.success() { return Err("does not compile:\n" + result.stderr.as_str()) }
+        Ok(Some((slot.clone(), result.stdout.as_str().trim().to_string())))
+    }
 
     // The program built with more options, which must not change what it does.
-    fn run_with(self, path: str, options: [str]) -> Result((), String) {
+    fn run_with(inout self, path: str, options: [str], eligible: bool) -> Result((), String) {
         let src = read_file(path)?
         let lines = directives(src.as_str(), "//>")
         var want = Vec(str).new()
@@ -296,25 +343,28 @@ impl Tests {
         words(src.as_str(), "// link:", &a)
         a.push("-o")
         a.push(exe.as_str())
-        let built = exec(self.compiler.as_str(), a.as_slice())
-        if !built.status.success() {
-            return Err("does not compile:\n" + built.stderr.as_str())
-        }
-        var args = Vec(str).new()
-        words(src.as_str(), "// args:", &args)
-        let r = exec(exe.as_str(), args.as_slice())
-        fs.remove_file(exe.as_str())
-        let got = r.stdout.as_str().lines()
-        let st = status(r)
-        if !same(got, want) || st != code {
-            return Err(
-                "expected (exit " + code.to_string().as_str() + "):\n" + join(want).as_str() +
-                    "\ngot (exit " + st.to_string().as_str() + "):\n" + join(got).as_str() +
-                    "\nstderr:\n" + r.stderr.as_str()
-            )
+        match self.build_for_case(path, "run", eligible, opt, options, src.as_str(), a)? {
+            Some((slot, key)) => {
+                var args = Vec(str).new()
+                words(src.as_str(), "// args:", &args)
+                let r = exec(exe.as_str(), args.as_slice())
+                fs.remove_file(exe.as_str())
+                let got = r.stdout.as_str().lines()
+                let st = status(r)
+                if !same(got, want) || st != code {
+                    return Err(
+                        "expected (exit " + code.to_string().as_str() + "):\n" +
+                            join(want).as_str() +
+                            "\ngot (exit " + st.to_string().as_str() + "):\n" + join(got).as_str() +
+                            "\nstderr:\n" + r.stderr.as_str()
+                    )
+                }
+                if !slot.is_empty() { self.cache.store_ir(slot.as_str(), key.as_str()) }
+            }
+            None => {}
         }
         if options.len == 0 && !directives(src.as_str(), "// run-release").is_empty() {
-            self.run_with(path, ["--release"])?
+            self.run_with(path, ["--release"], eligible)?
         }
         Ok(())
     }
@@ -363,13 +413,18 @@ impl Tests {
                 }
             }
             if !src.as_str().contains("#[test]") { continue }
+            let key = self.case_key("std-test", f.as_str())
+            if self.cached_pass(key) {
+                self.check(f.as_str(), Ok(()))
+                continue
+            }
             let o = exec(self.compiler.as_str(), ["test", "-O1", f.as_str()])
             let r: Result((), String) = if o.status.success() {
                 Ok(())
             } else {
                 Err("tests failed:\n" + o.stdout.as_str() + o.stderr.as_str())
             }
-            self.check(f.as_str(), r)
+            self.record(f.as_str(), r, key)
         }
     }
 
@@ -567,7 +622,7 @@ impl Tests {
         Ok(())
     }
 
-    fn example_one(self, path: str) -> Result((), String) {
+    fn example_one(inout self, path: str, eligible: bool) -> Result((), String) {
         let src = read_file(path)?
         if src.as_str().starts_with("#![uefi]") {
             return self.uefi_build(path, "x86_64", self.temp("example.efi").as_str())
@@ -578,9 +633,16 @@ impl Tests {
         a.push(path)
         a.push("-o")
         a.push(exe.as_str())
-        let built = exec(self.compiler.as_str(), a.as_slice())
-        if !built.status.success() {
-            return Err("does not compile:\n" + built.stderr.as_str())
+        let Some((slot, key)) = self.build_for_case(
+            path,
+            "examples",
+            eligible,
+            "-O2",
+            [],
+            src.as_str(),
+            a
+        )? else {
+            return Ok(())
         }
         var args = Vec(str).new()
         words(src.as_str(), "// args:", &args)
@@ -592,7 +654,27 @@ impl Tests {
             )
             Code(_) => {}
         }
+        if !slot.is_empty() { self.cache.store_ir(slot.as_str(), key.as_str()) }
         Ok(())
+    }
+
+    fn case_key(self, kind: str, path: str) -> Option(String) {
+        if !self.cache.enabled() { return None }
+        let source = fs.read_file(path).ok()?
+        let source_text = source.as_str()
+        var extra = Vec(str).new()
+        if kind == "run" || kind == "unverified" {
+            words(source_text, "// link:", &extra)
+            for p in extra {
+                if p.starts_with("-") || p.starts_with("@") { return None }
+            }
+            if path == "tests/run/ffi_aggregates.jh" { extra.push("tests/ffi/aggregates.h") }
+        }
+        let compiler = self.compiler.as_str()
+        if kind == "test" || kind == "std-test" {
+            return self.cache.input(compiler, kind, path, ["--tests"], extra.as_slice(), "", "")
+        }
+        self.cache.input(compiler, kind, path, [], extra.as_slice(), "", "")
     }
 
     fn suite_files(inout self, dir: str, kind: str) {
@@ -602,10 +684,15 @@ impl Tests {
             if !self.selected(f.as_str()) {
                 continue
             }
+            let key = self.case_key(kind, f.as_str())
+            if self.cached_pass(key) {
+                self.check(f.as_str(), Ok(()))
+                continue
+            }
             let r = if kind == "run" {
-                self.run_one(f.as_str())
+                self.run_with(f.as_str(), [], key.is_some())
             } else if kind == "unverified" {
-                self.run_with(f.as_str(), ["--no-verify"])
+                self.run_with(f.as_str(), ["--no-verify"], key.is_some())
             } else if kind == "verify" {
                 self.verify_one(f.as_str())
             } else if kind == "fail" {
@@ -615,9 +702,9 @@ impl Tests {
             } else if kind == "check" {
                 self.check_one(f.as_str(), [])
             } else {
-                self.example_one(f.as_str())
+                self.example_one(f.as_str(), key.is_some())
             }
-            self.check(f.as_str(), r)
+            self.record(f.as_str(), r, key)
         }
     }
 
@@ -1371,6 +1458,12 @@ impl Tests {
     }
 
     fn backend(inout self) {
+        let caches = exec("python3", ["tests/cache.py", "--compiler", self.compiler.as_str()])
+        let cache_result: Result((), String) = if caches.status.success() {
+            Ok(())
+        } else { Err("cache tests failed:\n" + caches.stdout.as_str() + caches.stderr.as_str()) }
+        self.check("backend: worker limits, dependency manifests and caches", cache_result)
+
         let r = self.c_abi()
         self.check("backend: C ABI", r)
         let r = self.c_links_export()
@@ -1588,6 +1681,9 @@ impl Tests {
                 return
             }
         }
+        let stage_digest = if self.cache.enabled() {
+            incremental.compiler_digest(next.as_str()).unwrap_or(String.new())
+        } else { String.new() }
         var files = Vec(String).new()
         for d in ["compiler", "examples", "lib", "tests"] {
             jh_files(d, true, &files)
@@ -1602,11 +1698,29 @@ impl Tests {
                 Err(_) => String.new()
             }
             for t in ["x86_64", "aarch64"] {
+                var load = Vec(str).new()
+                load.push("--target")
+                load.push(t)
+                words(src.as_str(), "// load-args:", &load)
+                let what = "selfhost: emit-llvm --target " + t + " " + f.as_str()
+                let key: Option(String) = if stage_digest.is_empty() { None } else {
+                    self.cache.input(
+                        self.compiler.as_str(),
+                        "selfhost",
+                        f.as_str(),
+                        load.as_slice(),
+                        [],
+                        next.as_str(),
+                        stage_digest.as_str()
+                    )
+                }
+                if self.cached_pass(key) {
+                    self.check(what.as_str(), Ok(()))
+                    continue
+                }
                 var a = Vec(str).new()
                 a.push("emit-llvm")
-                a.push("--target")
-                a.push(t)
-                words(src.as_str(), "// load-args:", &a)
+                a.extend_from_slice(load.as_slice())
                 a.push(f.as_str())
                 let want = exec(self.compiler.as_str(), a.as_slice())
                 let got = exec(next.as_str(), a.as_slice())
@@ -1619,8 +1733,7 @@ impl Tests {
                             "--- built by it\n" + got.stderr.as_str()
                     )
                 }
-                let what = "selfhost: emit-llvm --target " + t + " " + f.as_str()
-                self.check(what.as_str(), r)
+                self.record(what.as_str(), r, key)
             }
         }
         fs.remove_file(next.as_str())
@@ -1724,8 +1837,9 @@ fn main() -> i32 {
     }
     let args = env.args()
     var suites = Vec(str).new()
+    var use_cache = env.get("JIHOO_TEST_CACHE") == Some("1")
     for i in 1..args.len() {
-        suites.push(args[i])
+        if args[i] == "--cache" { use_cache = true } else { suites.push(args[i]) }
     }
     if suites.len() == 0 {
         for s in [
@@ -1757,7 +1871,8 @@ fn main() -> i32 {
         tmp: made.stdout.as_str().trim().to_string(),
         filter: filter.to_string(),
         failures: Vec(String).new(),
-        count: 0
+        count: 0,
+        cache: incremental.Cache.new()
     }
     match env.get("JIHOO_COMPILER") {
         Some(c) => t.compiler = c.to_string()
@@ -1771,6 +1886,7 @@ fn main() -> i32 {
             }
         }
     }
+    if use_cache { t.cache.start(t.compiler.as_str()) }
     for s in suites {
         if s == "format" {
             let r = t.formatting()
@@ -1806,8 +1922,16 @@ fn main() -> i32 {
                 Ok(())
             } else { Err("tests failed:\n" + o.stdout.as_str() + o.stderr.as_str()) }
             t.check("verify: the compiler's #[test] functions", r)
-            let sv = t.self_verify()
-            t.check("verify: the compiler verifies itself", sv)
+            let self_key = t.cache.input(
+                t.compiler.as_str(), "verify-self", "compiler/main.jh", [],
+                ["tests/verify/compiler.proved"], "", ""
+            )
+            let sv: Result((), String) = if t.cached_pass(self_key) {
+                Ok(())
+            } else {
+                t.self_verify()
+            }
+            t.record("verify: the compiler verifies itself", sv, self_key)
             let e = t.erased()
             t.check("verify: proved checks are absent from the IR", e)
             let au = t.audited()
@@ -1837,6 +1961,11 @@ fn main() -> i32 {
             return 2
         }
     }
+    if use_cache && t.cache.enabled() {
+        println("cache: " + t.cache.input_hits.to_string().as_str() + " input hits, " +
+            t.cache.ir_hits.to_string().as_str() + " IR hits")
+    }
+    t.cache.finish()
     exec("rm", ["-rf", t.tmp.as_str()])
     if t.failures.len() > 0 {
         eprintln(

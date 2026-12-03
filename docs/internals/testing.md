@@ -106,6 +106,35 @@ every way the borrow rules can be broken.
 For a `tests/run` fixture with `// run-release`, the run suite also compiles
 and executes the same fixture with `--release`.
 
+## Incremental local runs
+
+```sh
+JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- --cache check run fail
+```
+
+`--cache` or `JIHOO_TEST_CACHE=1` stores passing actions under
+`out/.test-cache`. The runner keys an action by the compiler executable,
+case and runner inputs, invocation environment, and a freshly resolved
+`jihoo deps --manifest`. Expected diagnostics can be cached when loading
+succeeds. Cases with unresolved dependencies run normally. Explicit link
+files are hashed, including the aggregate C fixture's header.
+
+Execution is eligible for skipping only for cases listed in
+`tests/cache-pure.txt`, with identified toolchain paths. Keep that list
+limited to programs with known build and runtime inputs. For listed
+`run` and `examples` cases without extra link inputs, a matching build key can
+reuse a previous pass even when the compiler executable has changed.
+That key depends on the fresh LLVM IR and build recipe. The runner also
+keys the prior result by the expected outputs, arguments and environment.
+
+The runner clears inherited `JIHOO_CACHE_DIR` in child processes. Its
+default invocation runs every selected case. An incremental selfhost
+still builds stage 2, and may reuse a passing comparison only when both
+compiler identities, both dependency manifests and the target match.
+Use the default invocation for CI and full selfhost validation. The
+`backend` suite exercises cache hits, corruption recovery, dependency
+resolution and both runner cutoffs.
+
 ## Differential testing
 
 [`tests/differential.py`](../../tests/differential.py) writes random

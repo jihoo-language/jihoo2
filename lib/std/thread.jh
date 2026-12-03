@@ -198,21 +198,35 @@ pub fn each_mut(comptime T: type, inout xs: Vec(T), comptime f: fn(inout T)) {
 // costs an atomic addition, so `each` suits many cheap, similar calls
 // better.
 pub fn each_uneven(lo: i64, hi: i64, comptime f: fn(i64)) {
+    each_uneven_with_workers(lo, hi, cpu_count(), f)
+}
+
+pub fn each_uneven_with_workers(lo: i64, hi: i64, workers: i64, comptime f: fn(i64)) {
     inline if captures_mut(f) {
         compile_error("`thread.each_uneven` calls its closure on several threads at once, so the closure cannot change what it captures or capture a closure")
     }
-    take_each(lo, hi, f)
+    take_each(lo, hi, workers, f)
 }
 
 // `f` of each element of `xs`, in order, computed as `each_uneven` does.
 pub fn map_uneven(comptime T: type, comptime U: type, xs: [T], comptime f: fn(T) -> U) -> Vec(U) {
+    map_uneven_with_workers(xs, cpu_count(), f)
+}
+
+pub fn map_uneven_with_workers(
+    comptime T: type,
+    comptime U: type,
+    xs: [T],
+    workers: i64,
+    comptime f: fn(T) -> U
+) -> Vec(U) {
     inline if captures_mut(f) {
         compile_error("`thread.map_uneven` calls its closure on several threads at once, so the closure cannot change what it captures or capture a closure")
     }
     var out = Vec(U).with_capacity(xs.len)
     let p = out.ptr
     // Each index is written once, by one thread.
-    take_each(0, xs.len, fn(i) { unsafe { write(p + i, f(xs[i])) } })
+    take_each(0, xs.len, workers, fn(i) { unsafe { write(p + i, f(xs[i])) } })
     out.len = xs.len
     out
 }
@@ -220,18 +234,31 @@ pub fn map_uneven(comptime T: type, comptime U: type, xs: [T], comptime f: fn(T)
 // Calls `f` on each element of `xs`, which it may change, as `each_uneven`
 // does.
 pub fn each_mut_uneven(comptime T: type, inout xs: Vec(T), comptime f: fn(inout T)) {
+    each_mut_uneven_with_workers(&xs, cpu_count(), f)
+}
+
+pub fn each_mut_uneven_with_workers(
+    comptime T: type,
+    inout xs: Vec(T),
+    workers: i64,
+    comptime f: fn(inout T)
+) {
     inline if captures_mut(f) {
         compile_error("`thread.each_mut_uneven` calls its closure on several threads at once, so the closure cannot change what it captures or capture a closure")
     }
     let p = xs.ptr
     // Each element is lent to one thread.
-    take_each(0, xs.len, fn(i) { unsafe { f(&p[i]) } })
+    take_each(0, xs.len, workers, fn(i) { unsafe { f(&p[i]) } })
 }
 
 // Each index of `lo..hi` taken once, by whichever worker asks first.
-fn take_each(lo: i64, hi: i64, comptime f: fn(i64)) {
+fn take_each(lo: i64, hi: i64, budget: i64, comptime f: fn(i64)) {
+    if budget <= 1 {
+        for i in lo..hi { f(i) }
+        return
+    }
     let next = sync.Atomic(i64).new(lo)
-    workers(min(cpu_count(), hi - lo), fn() {
+    workers(min(budget, hi - lo), fn() {
         var i = next.add(1)
         while i < hi {
             f(i)
