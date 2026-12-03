@@ -88,7 +88,6 @@ struct Timespec {
 }
 
 extern fn clock_gettime(clock: i32, ts: *Timespec) -> i32
-extern fn memset(p: *u8, byte: i32, size: u64) -> *u8
 
 pub fn monotonic_ns() -> u64 {
     var ts = Timespec { seconds: 0, nanos: 0 }
@@ -104,7 +103,14 @@ struct PushConstants(T: type) {
     matrix: [T; 8]
 }
 
-unsafe fn dispatch(comptime T: type, job: vulkan.Job, gate: q.Gate, pairs: u32, x: u32, y: u32) {
+fn dispatch(
+    comptime T: vulkan.Scalar,
+    inout job: vulkan.Job,
+    gate: q.Gate,
+    pairs: u32,
+    x: u32,
+    y: u32
+) -> Result((), GpuError) {
     let u = gate.matrix
     let push = PushConstants(T) {
         pair_count: pairs, target_bit: 1 << gate.target,
@@ -112,11 +118,11 @@ unsafe fn dispatch(comptime T: type, job: vulkan.Job, gate: q.Gate, pairs: u32, 
         matrix: [u.u00.re as T, u.u00.im as T, u.u01.re as T, u.u01.im as T,
             u.u10.re as T, u.u10.im as T, u.u11.re as T, u.u11.im as T]
     }
-    job.dispatch(&push as *u8, x, y)
+    job.dispatch(PushConstants(T), push, x, y)
 }
 
-unsafe fn leakage(comptime T: type, ptr: *u8, count: i64, wire: u32) -> f64 {
-    let scalars = ptr as *T
+// The probability that `wire` is |1>, from interleaved (re, im) scalars.
+fn leakage(comptime T: vulkan.Scalar, scalars: [T], count: i64, wire: u32) -> f64 {
     let bit = 1 as i64 << wire
     var sum = 0.0
     for base in 0..count / (2 * bit) {
@@ -130,8 +136,7 @@ unsafe fn leakage(comptime T: type, ptr: *u8, count: i64, wire: u32) -> f64 {
     sum
 }
 
-unsafe fn read_state(comptime T: type, ptr: *u8, count: i64) -> (Vec(q.Complex), f64) {
-    let scalars = ptr as *T
+fn read_state(comptime T: vulkan.Scalar, scalars: [T], count: i64) -> (Vec(q.Complex), f64) {
     var amplitudes = Vec(q.Complex).with_capacity(count)
     var norm = 0.0
     for i in 0..count {
@@ -140,6 +145,77 @@ unsafe fn read_state(comptime T: type, ptr: *u8, count: i64) -> (Vec(q.Complex),
         amplitudes.push(a)
     }
     (amplitudes, norm)
+}
+
+// What one run on a job gives back, before the device's details are added.
+struct Simulation {
+    amplitudes: Vec(q.Complex)
+    norm: f64
+    zero_leakages: Vec(f64)
+    upload_start: u64
+    upload_ns: u64
+    compute_ns: u64
+    readback_ns: u64
+}
+
+fn simulate(
+    comptime T: vulkan.Scalar,
+    inout job: vulkan.Job,
+    circuit: q.Circuit,
+    count: i64,
+    x: u32,
+    y: u32,
+    zero_limit: f64
+) -> Result(Simulation, GpuError) {
+    let gates = circuit.gates()
+    let checks = circuit.zero_checks()
+    let pairs = (count / 2) as u32
+    let upload_start = monotonic_ns()
+    job.write(T, [1.0 as T])?
+    let upload_ns = monotonic_ns() - upload_start
+
+    // Bound both command count and nominal shader read/write traffic per submission.
+    let chunk = min(MAX_GATES_PER_SUBMIT, max(1, (MAX_BYTES_PER_SUBMIT / (2 * job.size())) as i64))
+    var applied = 0
+    var downloaded = -1
+    var compute_ns: u64 = 0
+    var readback_ns: u64 = 0
+    var zero_leakages = Vec(f64).with_capacity(checks.len)
+    while true {
+        var next = zero_leakages.len()
+        if next < checks.len && checks[next].after_gate == applied {
+            let start = monotonic_ns()
+            job.download()?
+            downloaded = applied
+            let state = job.view(T)?
+            while next < checks.len && checks[next].after_gate == applied {
+                let wire = checks[next].wire
+                let p = leakage(T, state, count, wire)
+                if !(p < zero_limit) { return Err(GpuError.AncillaLeakage(applied, wire, p)) }
+                zero_leakages.push(p)
+                next += 1
+            }
+            readback_ns += monotonic_ns() - start
+        }
+        if applied == gates.len { break }
+        let boundary = if next < checks.len { checks[next].after_gate } else { gates.len }
+        let end = applied + min(chunk, boundary - applied)
+        let start = monotonic_ns()
+        job.begin_gates()?
+        for i in applied..end { dispatch(T, &job, gates[i], pairs, x, y)? }
+        job.submit()?
+        compute_ns += monotonic_ns() - start
+        applied = end
+    }
+    let start = monotonic_ns()
+    if downloaded != applied { job.download()? }
+    let (amplitudes, norm) = read_state(T, job.view(T)?, count)
+    readback_ns += monotonic_ns() - start
+    Ok(Simulation {
+        amplitudes: amplitudes, norm: norm, zero_leakages: zero_leakages,
+        upload_start: upload_start, upload_ns: upload_ns, compute_ns: compute_ns,
+        readback_ns: readback_ns
+    })
 }
 
 pub struct Gpu {
@@ -169,85 +245,38 @@ impl Gpu {
                 31
             ))
         }
-        let gates = circuit.gates()
-        let checks = circuit.zero_checks()
         let count = 1 as i64 << wires
-        let pairs = (count / 2) as u32
         let wide = match self.precision { F32 => false, F64 => true }
         let size = count as u64 * (if wide { 16 } else { 8 })
         let push_size = if wide { size_of(PushConstants(f64)) } else { size_of(PushConstants(f32)) }
         let shader = spirv.pair_shader(wide)
-        let (x, y) = self.device.grid(pairs)?
+        let (x, y) = self.device.grid((count / 2) as u32)?
         let device_name = self.device.name.clone()
         let id = self.device.id
         let precision = self.precision
-        var job = unsafe {
-            vulkan.Job.new(&self.device, size, shader.as_slice(), push_size as u32)
+        // The pair shader reads one state buffer of `size` bytes and a push block
+        // of `push_size`, and the grid covers exactly the `count / 2` pairs.
+        let run = unsafe {
+            self.device.with_job(Simulation, size, shader.as_slice(), push_size as u32,
+                fn(job) {
+                    if wide { simulate(f64, &job, circuit, count, x, y, 1e-12) }
+                    else { simulate(f32, &job, circuit, count, x, y, 1e-10) }
+            })
         }?
-        let upload_start = monotonic_ns()
-        let mapped = unsafe { job.mapping() }
-        unsafe {
-            memset(mapped, 0, size)
-            if wide { *(mapped as *f64) = 1.0 }
-            else { *(mapped as *f32) = 1.0 }
-            job.upload()?
-        }
-        let upload_ns = monotonic_ns() - upload_start
-
-        // Bound both command count and nominal shader read/write traffic per submission.
-        let chunk = min(MAX_GATES_PER_SUBMIT, max(1, (MAX_BYTES_PER_SUBMIT / (2 * size)) as i64))
-        var applied = 0
-        var downloaded = -1
-        var compute_ns: u64 = 0
-        var readback_ns: u64 = 0
-        var zero_leakages = Vec(f64).with_capacity(checks.len)
-        let zero_limit = if wide { 1e-12 } else { 1e-10 }
-        while true {
-            var next = zero_leakages.len()
-            if next < checks.len && checks[next].after_gate == applied {
-                let start = monotonic_ns()
-                unsafe { job.download()? }
-                downloaded = applied
-                while next < checks.len && checks[next].after_gate == applied {
-                    let wire = checks[next].wire
-                    let p = unsafe {
-                        if wide { leakage(f64, mapped, count, wire) }
-                        else { leakage(f32, mapped, count, wire) }
+        match run {
+            Simulation { amplitudes, norm, zero_leakages, upload_start, upload_ns, compute_ns,
+                readback_ns } => Ok(GpuRunResult {
+                    amplitudes: amplitudes, norm: norm, zero_leakages: zero_leakages,
+                    device_name: device_name, vendor_id: id.vendor_id, device_id: id.device_id,
+                    precision: precision, gate_count: circuit.gates().len, state_bytes: size,
+                    timings: GpuTimings {
+                        setup_ns: upload_start - setup_start,
+                        upload_ns: upload_ns,
+                        compute_ns: compute_ns,
+                        readback_ns: readback_ns
                     }
-                    if !(p < zero_limit) { return Err(GpuError.AncillaLeakage(applied, wire, p)) }
-                    zero_leakages.push(p)
-                    next += 1
-                }
-                readback_ns += monotonic_ns() - start
-            }
-            if applied == gates.len { break }
-            let boundary = if next < checks.len { checks[next].after_gate } else { gates.len }
-            let end = applied + min(chunk, boundary - applied)
-            let start = monotonic_ns()
-            unsafe {
-                job.begin_gates()?
-                for i in applied..end {
-                    if wide { dispatch(f64, job, gates[i], pairs, x, y) }
-                    else { dispatch(f32, job, gates[i], pairs, x, y) }
-                }
-                job.submit()?
-            }
-            compute_ns += monotonic_ns() - start
-            applied = end
+                })
         }
-        let start = monotonic_ns()
-        if downloaded != applied { unsafe { job.download()? } }
-        let (amplitudes, norm) = unsafe {
-            if wide { read_state(f64, mapped, count) } else { read_state(f32, mapped, count) }
-        }
-        readback_ns += monotonic_ns() - start
-        Ok(GpuRunResult {
-            amplitudes: amplitudes, norm: norm, zero_leakages: zero_leakages,
-            device_name: device_name, vendor_id: id.vendor_id, device_id: id.device_id,
-            precision: precision, gate_count: gates.len, state_bytes: size,
-            timings: GpuTimings { setup_ns: upload_start - setup_start, upload_ns: upload_ns,
-                compute_ns: compute_ns, readback_ns: readback_ns }
-        })
     }
 }
 
