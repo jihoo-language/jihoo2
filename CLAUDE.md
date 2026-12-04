@@ -62,12 +62,16 @@ the previous pipeline for comparison. `import` searches the importing file's dir
 
 ```sh
 jihoo run tests/runner.jh                          # everything (tests compiler/ built by the seed)
-jihoo run tests/runner.jh -- check fail            # suites: format check run test fail examples backend selfhost uefi
+jihoo run tests/runner.jh -- check fail            # suites: format check run test fail verify examples backend lsp selfhost uefi
 JIHOO_TEST=maps jihoo run tests/runner.jh          # those whose path contains `maps`
 JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh # with a compiler already built
-graft task test -- format check run test fail      # what CI's core job runs (after bootstrap)
+graft task test -- format check run test fail verify lsp  # CI's core job (after bootstrap)
 graft task test                                    # every suite against out/jihoo (CI's full job)
 ```
+
+CI runs core (the `graft task test -- ...` line) on every pull request and full (every suite, both
+machines) on main and on pull requests labeled `full-ci`; label those that
+change the backend, targets, threads, UEFI or the seed.
 
 - `tests/run/*.jh`: `//> text` lines are expected stdout in order, `// exit: N`
   the exit status (a trap is 132), `// args: a b` the arguments.
