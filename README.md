@@ -64,27 +64,23 @@ fn main() {
 
 ## Install
 
-```sh
-nix run github:jihoo-language/jihoo2 -- run hello.jh     # try it
-nix profile install github:jihoo-language/jihoo2         # install `jihoo`
-```
-
-Without Nix, each [release](https://github.com/jihoo-language/jihoo2/releases)
-has the compiler for x86_64 and aarch64 Linux with its standard library; it
-needs glibc and LLVM 23 (libLLVM, clang, lld).
+Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
+compiler for x86_64 and aarch64 Linux with its standard library; it needs
+glibc 2.38 or later and LLVM 23 (libLLVM, clang, lld).
 
 ## Build from source
 
-jihoo is written in jihoo. Everything comes from `flake.nix` (libLLVM,
-clang and lld from LLVM 23, and the seed: the compiler of the latest
-selected release, bundled in `bootstrap/` with pinned hashes). Building does
-not download the seed from GitHub Releases; Nix may still download its other
-dependencies. `nix build` bootstraps the compiler: the seed builds
-`compiler/`, which builds itself again and is installed.
+jihoo is written in jihoo. Everything comes from `graft.graft`, pinned by
+`graft.lock` ([graft](https://github.com/graft-os/graft): Debian 13 packages,
+LLVM 23's release tarball, and the seed: the compiler of the latest selected
+release, bundled in `bootstrap/` with pinned hashes). Building does not
+download the seed from GitHub Releases. `graft build` bootstraps the
+compiler: the seed builds `compiler/`, which builds itself again; both must
+write the same IR.
 
 ```sh
-nix build                                    # ./result/bin/jihoo
-nix develop                                  # `jihoo` is the seed
+graft build -o result                        # ./result/bin/jihoo
+graft develop                                # `jihoo` is the seed
 jihoo build -O2 compiler/main.jh -o out/jihoo
 out/jihoo run examples/hello.jh
 out/jihoo check examples/hello.jh              # no code generation or linking

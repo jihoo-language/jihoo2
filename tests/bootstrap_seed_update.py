@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Offline regression tests for the seed updater; requires Python, Bash and Git."""
-import base64
 import hashlib
 import io
 import os
@@ -16,8 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHES = {'x86_64': 62, 'aarch64': 183}
 
 
-def sri(data):
-    return 'sha256-' + base64.b64encode(hashlib.sha256(data).digest()).decode()
+def sums(archives):
+    return ''.join(f'{hashlib.sha256(data).hexdigest()}  jihoo-{arch}-linux.tar.gz\n'
+                   for arch, data in archives.items())
 
 
 def archive(version, arch, machine=None):
@@ -52,12 +52,8 @@ class SeedUpdate(unittest.TestCase):
             shutil.copyfile(ROOT / name, self.repo / name)
         self.old = {arch: archive('0.1.0', arch) for arch in ARCHES}
         self.new = {arch: archive('0.2.0', arch) for arch in ARCHES}
-        self.flake = ('{\n      version = "9.9.9";\n      seed = {\n'
-                      '        version = "0.1.0";\n        hash = {\n' +
-                      ''.join(f'          {arch}-linux = "{sri(data)}";\n'
-                              for arch, data in self.old.items()) +
-                      '        };\n      };\n}\n')
-        (self.repo / 'flake.nix').write_text(self.flake)
+        (self.repo / 'bootstrap' / 'VERSION').write_text('0.1.0\n')
+        (self.repo / 'bootstrap' / 'SHA256SUMS').write_text(sums(self.old))
         for arch, data in self.old.items():
             (self.repo / 'bootstrap' / f'jihoo-{arch}-linux.tar.gz').write_bytes(data)
         for arch, data in self.new.items():
@@ -77,10 +73,6 @@ if args[1] == 'download':
             if not source.is_file():
                 sys.exit('missing release asset: ' + source.name)
             shutil.copyfile(source, target / source.name)
-''')
-        self.stub('nix', '''import base64, hashlib, pathlib, sys
-assert sys.argv[1:6] == ['hash', 'file', '--type', 'sha256', '--sri'], sys.argv
-print('sha256-' + base64.b64encode(hashlib.sha256(pathlib.Path(sys.argv[6]).read_bytes()).digest()).decode())
 ''')
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith('GIT_')}
@@ -128,16 +120,15 @@ print('sha256-' + base64.b64encode(hashlib.sha256(pathlib.Path(sys.argv[6]).read
     def test_success_updates_both_archives_pins_and_commits(self):
         result = self.update()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        flake = (self.repo / 'flake.nix').read_text()
-        self.assertIn('      version = "9.9.9";', flake)
-        self.assertIn('        version = "0.2.0";', flake)
+        self.assertEqual((self.repo / 'bootstrap/VERSION').read_text(), '0.2.0\n')
+        self.assertEqual((self.repo / 'bootstrap/SHA256SUMS').read_text(), sums(self.new))
         for arch, data in self.new.items():
-            self.assertIn(f'{arch}-linux = "{sri(data)}";', flake)
             self.assertEqual((self.repo / 'bootstrap' / f'jihoo-{arch}-linux.tar.gz').read_bytes(), data)
         self.assertEqual(self.git('log', '-1', '--format=%s').stdout.strip(), 'Bootstrap from 0.2.0')
         self.assertEqual(self.git('rev-list', '--count', 'HEAD').stdout.strip(), '2')
         self.assertEqual(set(self.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').stdout.splitlines()),
-                         {'flake.nix', *(f'bootstrap/jihoo-{arch}-linux.tar.gz' for arch in ARCHES)})
+                         {'bootstrap/VERSION', 'bootstrap/SHA256SUMS',
+                          *(f'bootstrap/jihoo-{arch}-linux.tar.gz' for arch in ARCHES)})
         self.assertEqual(self.git('status', '--porcelain').stdout, '')
 
     def test_second_arch_checksum_mismatch_does_not_modify_checkout(self):
@@ -168,7 +159,7 @@ print('sha256-' + base64.b64encode(hashlib.sha256(pathlib.Path(sys.argv[6]).read
     def test_validator_rejects_wrong_elf_architecture_even_with_matching_hash(self):
         data = archive('0.1.0', 'aarch64', machine=62)
         (self.repo / 'bootstrap/jihoo-aarch64-linux.tar.gz').write_bytes(data)
-        (self.repo / 'flake.nix').write_text(self.flake.replace(sri(self.old['aarch64']), sri(data)))
+        (self.repo / 'bootstrap/SHA256SUMS').write_text(sums({**self.old, 'aarch64': data}))
         result = self.run_command(sys.executable, 'tests/bootstrap_seed.py')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('compiler architecture differs from aarch64-linux', result.stderr)

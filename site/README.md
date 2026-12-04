@@ -37,7 +37,7 @@ Syntax highlighting for jihoo code comes from
 `title="..."` becomes the bar above it.
 
 ```sh
-nix develop .#site     # Node.js
+graft develop .#site   # Node.js
 cd site
 npm ci
 npm run dev            # http://localhost:4321/jihoo2/

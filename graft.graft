@@ -1,11 +1,11 @@
 -- Graft build recipe and dev shell for jihoo2: Debian 13 (trixie) binaries,
--- unpatched, plus LLVM 23 from its official release tarball. Experimental;
--- flake.nix is still the reference (both use LLVM 23.1.3).
+-- unpatched, plus LLVM 23 from its official release tarball.
 --   graft build .#libllvm     # libLLVM-23.so from LLVM's static archives
 --   graft build .#jihoo_seed  # unpack the bootstrap seed compiler
 --   graft build               # seed -> stage 1 -> stage 2, which must write the same IR
 --   graft develop             # dev shell (#dev): LLVM 23, the seed as `jihoo`, test tools
---   graft task                # bootstrap, test (what .github/workflows/test-graft.yml runs)
+--   graft develop .#site      # Node.js for the website (site/)
+--   graft task                # bootstrap, test (what .github/workflows/test.yml runs)
 import debian from registry.debian { release = "trixie" }
 
 let llvm = github {
@@ -95,7 +95,8 @@ let default = build {
 }
 
 -- Besides the compiler, tests/runner.jh and the scripts call python3
--- (tests/*.py), gdb (pretty printers), time (benchmark memory) and git; on
+-- (tests/*.py), gdb (pretty printers), time (benchmark memory), valgrind
+-- (docs/internals/testing.md, scripts/fuzz_compiler.py) and git; on
 -- x86_64, the uefi suite runs UEFI programs in QEMU with OVMF and the UEFI
 -- shell.
 let uefi = optionals(
@@ -105,7 +106,7 @@ let uefi = optionals(
 
 let dev = shell {
   env = toolchain & compose(
-    debian.{ gawk, tar, gzip, git, python3, gdb, time, ca-certificates } ++ uefi,
+    debian.{ gawk, tar, gzip, git, python3, gdb, time, valgrind, ca-certificates } ++ uefi,
   ),
   inputs = [libllvm, jihoo_seed],
   vars = {
@@ -130,8 +131,33 @@ let dev = shell {
       desc = "Seed -> stage 1 -> stage 2 (out/jihoo), which must write the same IR",
     },
     test = {
-      exec = "JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh",
-      desc = "Run tests/runner.jh against out/jihoo (UEFI programs in QEMU on x86_64)",
+      exec = "JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- \"$@\"",
+      desc = "Run tests/runner.jh against out/jihoo, all suites or those named (UEFI programs in QEMU on x86_64)",
     },
   },
+}
+
+-- The website (site/) needs a newer Node.js than Debian's: the official build.
+let nodejs = archive {
+  name = "nodejs",
+  version = "24.23.0",
+  url = {
+    x86_64 = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz",
+    aarch64 = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-arm64.tar.xz",
+  },
+  sha256 = {
+    x86_64 = "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369",
+    aarch64 = "2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b",
+  },
+  strip = 1,
+  domain = debian,
+}
+
+let site = shell {
+  env = compose(
+    debian.{ bash, coreutils, findutils, grep, sed, git, ca-certificates } ++ [
+      debian."libstdc++6",
+      nodejs,
+    ],
+  ),
 }

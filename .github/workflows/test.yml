@@ -1,81 +1,99 @@
-# Builds the toolchain with Nix and runs the compiler tests: `nix flake check`
-# bootstraps the compiler from the released seed (stage 1, then stage 2, which
-# must write the same IR), runs tests/runner.jh with it, and builds and runs
-# the examples with the packaged toolchain, on x86_64 and aarch64 Linux.
-# The fusion benchmark's deterministic checks and the compilation workloads'
-# structural checks (scripts/benchmark_compile.py --check-only) then run with
-# the packaged compiler.
+# Tests in the environment graft.graft describes (Debian trixie binaries and
+# LLVM 23's release tarball, pinned by graft.lock), in two tiers:
+#
+# - core, on every pull request: x86_64 bootstraps the compiler (seed,
+#   stage 1, stage 2, which must write the same IR) and runs the suites that
+#   catch most mistakes in minutes: format, check, run, test and fail.
+# - full, on main and on pull requests labeled `full-ci`: both machines run
+#   every suite (examples, backend, selfhost and, on x86_64, uefi in QEMU), the
+#   fusion benchmark's deterministic checks and the compilation workloads'
+#   structural checks. A failure here after merging is fixed by the next
+#   pull request; it does not hold the merged change back.
 name: Test
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request cancels the older run.
+# A newer push to the same branch or pull request cancels the older run; adding
+# the label starts a run of its own, which cancels no other.
 concurrency:
-  group: test-${{ github.ref }}
+  group: test-${{ github.ref }}${{ github.event.action == 'labeled' && '-labeled' || '' }}
   cancel-in-progress: true
 
+env:
+  GRAFT_VERSION: v0.3.1
+
 jobs:
-  flake-check:
-    name: flake-check (${{ matrix.system }})
+  scripts:
+    name: seed and release scripts
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 tests/bootstrap_seed.py
+      - run: python3 tests/bootstrap_seed_update.py
+      - run: python3 tests/release_version.py
+
+  core:
+    name: core (x86_64)
+    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/graft
+        with:
+          arch: x86_64
+      - name: Lock is current
+        run: graft lock --check
+      - name: Bootstrap (seed, stage 1, stage 2)
+        run: graft task bootstrap --locked
+      - name: Suites format, check, run, test and fail
+        run: graft task test --locked -- format check run test fail
+
+  full:
+    name: full (${{ matrix.arch }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'full-ci')) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'full-ci')
     strategy:
       fail-fast: false
       matrix:
         include:
-          - system: x86_64-linux
+          - arch: x86_64
             runner: ubuntu-latest
-          - system: aarch64-linux
+          - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Verify bundled bootstrap archives
-        run: |
-          python3 tests/bootstrap_seed.py
-          python3 tests/bootstrap_seed_update.py
-          python3 tests/release_version.py
-      - uses: cachix/install-nix-action@v31
-      # --keep-going: a failing check does not hide the others' results.
-      - name: nix flake check
-        run: nix flake check -L --keep-going 2>&1 | tee flake-check.log
-      # The runner ends with "N of M tests failed:" and the failed tests;
-      # show them on the run's page instead of only in the log.
-      - name: Summarize failures
-        if: failure()
-        run: |
-          {
-            echo "## flake-check (${{ matrix.system }})"
-            echo '```'
-            sed -n 's/^.*jihoo-tests> //p' flake-check.log | sed -n '/^[0-9]* of [0-9]* tests failed:$/,$p' | head -100
-            grep -E "^error: (failed to build|builder for)" flake-check.log | head -20
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Source isolation checks
-        run: python3 scripts/check_nix_sources.py --offline --system ${{ matrix.system }}
+      - uses: ./.github/actions/graft
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Bootstrap (seed, stage 1, stage 2)
+        run: graft task bootstrap --locked
+      - name: tests/runner.jh, every suite
+        run: graft task test --locked
       - name: Fusion benchmark checks
-        run: |
-          nix build .#jihoo
-          nix develop --command python3 benchmarks/functional-fusion/run.py --check-only --compiler ./result/bin/jihoo
-      - name: Preserve fusion reports
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: functional-fusion-${{ matrix.system }}
-          path: out/functional-fusion/results
-          if-no-files-found: ignore
+        run: graft develop --locked -q -c python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
       - name: Compilation baseline checks
-        run: nix develop --command python3 scripts/benchmark_compile.py --check-only --target x86_64 --target aarch64 --compiler ./result/bin/jihoo --json out/compile/check.json
-      - name: Preserve compilation measurements
+        run: graft develop --locked -q -c python3 scripts/benchmark_compile.py --check-only --target x86_64 --target aarch64 --compiler out/jihoo --json out/compile/check.json
+      - name: Preserve benchmark reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: compile-${{ matrix.system }}
-          path: out/compile
+          name: benchmarks-${{ matrix.arch }}
+          path: |
+            out/functional-fusion/results
+            out/compile
           if-no-files-found: ignore

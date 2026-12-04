@@ -11,8 +11,9 @@ page is how it got there and how it stays there.
 
 - **Stage 0**, the seed, is the compiler of a selected
   [release](https://github.com/jihoolang/jihoo/releases). Exact x86_64 and
-  aarch64 release archives are checked into `bootstrap/`; `jihoo-seed` in
-  `flake.nix` verifies the selected archive's pinned SHA-256 hash. Builds do
+  aarch64 release archives are checked into `bootstrap/`, with their version in
+  `bootstrap/VERSION` and SHA-256 hashes in `bootstrap/SHA256SUMS`;
+  `jihoo_seed` in `graft.graft` unpacks the one for the machine. Builds do
   not fetch the seed from GitHub Releases.
 - **Stage 1** is `compiler/main.jh` compiled by the seed.
 - **Stage 2** is `compiler/main.jh` compiled by stage 1.
@@ -23,27 +24,27 @@ for `compiler/main.jh`, stages 1 and 2 write the same IR, a fixed point.
 
 ## Bootstrap and packaging
 
-`nix build` makes the compiler in three steps: the seed builds
-`compiler/main.jh` at `-O2` (stage 1), stage 1 builds it again (stage 2),
-and stage 2 is installed as `jihoo` once stages 1 and 2 write the same IR
-for `compiler/main.jh`. `nix flake check` runs
-[the tests](testing.md) with the installed compiler; their `selfhost`
-suite has it build itself once more and compares the IR the two write for
-every `.jh` file. By hand, in the dev shell, where `jihoo` is the seed:
+`graft build` (and, into `out/`, `graft task bootstrap`) makes the compiler
+in three steps: the seed builds `compiler/main.jh` at `-O2` (stage 1),
+stage 1 builds it again (stage 2), and stage 2 is installed as `jihoo` once
+stages 1 and 2 write the same IR for `compiler/main.jh`. `graft task test`
+runs [the tests](testing.md) with that compiler; their `selfhost` suite has
+it build itself once more and compares the IR the two write for every `.jh`
+file. By hand, in the dev shell (`graft develop`), where `jihoo` is the seed:
 
 ```sh
 jihoo build -O2 compiler/main.jh -o out/jihoo1          # stage 1
 out/jihoo1 build -O2 compiler/main.jh -o out/jihoo2     # stage 2
-JIHOO_COMPILER=/home/jihoo/jihoo/out/jihoo2 jihoo run tests/runner.jh
+JIHOO_COMPILER=out/jihoo2 jihoo run tests/runner.jh
 ```
 
 ## The seed and releases
 
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
-the compiler of that tag with Nix on x86_64 and aarch64, and attaches
+the compiler of that tag with `graft build` on x86_64 and aarch64 (Debian 13,
+so it needs glibc 2.38 or later), smoke-tests the archive, and attaches
 `jihoo-vX.Y.Z-<arch>-linux.tar.gz` (`bin/jihoo` and `share/jihoo/lib`) to
-the release. The binary uses the system's dynamic loader, so it runs
-outside Nix too; the flake patches it back for Nix.
+the release. The binary is not patched: it uses the system's dynamic loader.
 
 `compiler/`, and the parts of `lib/std` it imports, may use only what the
 seed knows. To use a new language feature or library function in the
@@ -55,19 +56,20 @@ compiler:
 3. Run `scripts/bump-version.sh seed X.Y.Z` from a clean checkout. It downloads
    both release archives and their published `.sha256` files, verifies both
    before replacing the bundled copies, and commits the archives with the
-   new version and hashes in `flake.nix`. It does not push. Review the diff
-   and run `nix build` and `nix flake check` on both supported systems.
+   new `bootstrap/VERSION` and `bootstrap/SHA256SUMS`. It does not push.
+   Review the diff, run `graft build`, and open a pull request with the
+   `full-ci` label so that both machines run every suite.
 4. Use the feature in `compiler/`.
 
-A released archive is never replaced, since the flake pins its hash.
+A released archive is never replaced, since `bootstrap/SHA256SUMS` pins its hash.
 
 Only a seed update needs the release download service. Each checked-out
 revision carries its own seed, so a cold CI runner is not blocked by a Release
-download outage. Nix still needs its other dependencies, such as LLVM,
-unless those are already cached. `python3 tests/bootstrap_seed.py`
-checks both archive hashes, versioned layouts and compiler architectures
-without Nix or network access; CI runs it before bootstrapping. This also
-detects a changed local archive when Nix already has the expected seed cached.
+download outage. graft still needs its other dependencies, such as LLVM and
+the Debian packages, unless its store already has them (CI caches it by
+`graft.lock`). `python3 tests/bootstrap_seed.py` checks both archive hashes,
+versioned layouts and compiler architectures without graft or network access;
+CI runs it on every pull request.
 
 The v0.3.0 archives together add about 2.10 MiB to a checkout. Each seed update
 adds binary data to Git history, so keep only the current pair in the working

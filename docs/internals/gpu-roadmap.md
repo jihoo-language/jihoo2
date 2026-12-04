@@ -20,9 +20,9 @@ compute).
 
 - Accept software devices (Lavapipe) behind an opt-in variable such as
   `JIHOO_GPU_ALLOW_SOFTWARE=1`. Selection keeps rejecting them by default.
-  Then `nix flake check` can run `examples/quantum_gpu.jh` against the CPU
+  Then CI's full job can run `examples/quantum_gpu.jh` against the CPU
   simulator on every change.
-- Validate the emitted shaders with `spirv-val` (nixpkgs `spirv-tools`).
+- Validate the emitted shaders with `spirv-val` (Debian's `spirv-tools`).
   The tests in `lib/gpu/spirv.jh` check the module's structure only.
 - Run the Vulkan validation layers in that job, so that synchronization
   mistakes fail the build.

@@ -11,7 +11,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = 'site/src/content/docs/start/getting-started.md'
-FILES = ['flake.nix', 'compiler/main.jh', PAGE]
+SITE = 'site/src/lib/site.ts'
+FILES = ['compiler/main.jh', PAGE, SITE]
 REAL_GIT = shutil.which('git')
 
 
@@ -33,11 +34,11 @@ class ReleaseVersion(unittest.TestCase):
             # Simulate an already-bumped checkout without running a release or
             # changing the repository's actual version or bootstrap seed.
             substitutions = {
-                'flake.nix': (r'^      version = "[0-9.]+";$',
-                              f'      version = "{self.fixture_version}";'),
                 'compiler/main.jh': (r'^const VERSION = "[0-9.]+"$',
                                      f'const VERSION = "{self.fixture_version}"'),
                 PAGE: (r'v[0-9]+\.[0-9]+\.[0-9]+', f'v{self.fixture_version}'),
+                SITE: (r"^export const RELEASE = '[0-9.]+';$",
+                       f"export const RELEASE = '{self.fixture_version}';"),
             }
             for name, (pattern, replacement) in substitutions.items():
                 path = self.repo / name
@@ -125,10 +126,11 @@ if sys.argv[1:3] == ['run', 'list']:
                 result = self.update(version)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 expected = {
-                    'flake.nix': before['flake.nix'].replace(f'\n      version = "{old}";', f'\n      version = "{new}";'),
                     'compiler/main.jh': before['compiler/main.jh'].replace(f'const VERSION = "{old}"', f'const VERSION = "{new}"'),
                     # Published downloads can lag the compiler during release preparation.
                     PAGE: re.sub(r'v[0-9]+\.[0-9]+\.[0-9]+', f'v{new}', before[PAGE]),
+                    SITE: re.sub(r"^export const RELEASE = '[0-9.]+';$", f"export const RELEASE = '{new}';",
+                                 before[SITE], flags=re.M),
                 }
                 for name in FILES:
                     self.assertEqual((self.repo / name).read_text(), expected[name])
@@ -144,13 +146,12 @@ if sys.argv[1:3] == ['run', 'list']:
 
     def test_malformed_inputs(self):
         cases = [
-            ('flake.nix', '', 'package version'),
-            ('flake.nix', f'      version = "{self.current_version}";\n' * 2, 'package version'),
             ('compiler/main.jh', '', 'compiler VERSION'),
             ('compiler/main.jh', f'const VERSION = "{self.current_version}"\n' * 2, 'compiler VERSION'),
-            ('compiler/main.jh', f'const VERSION = "{self.next_version}"\n', 'compiler VERSION'),
             (PAGE, '', 'missing release references'),
             (PAGE, f'releases/download/v{self.current_version}/jihoo-v{self.current_version}-', 'missing release references'),
+            (SITE, '', 'expected one RELEASE'),
+            (SITE, f"export const RELEASE = '{self.current_version}';\n" * 2, 'expected one RELEASE'),
         ]
         for name, content, error in cases:
             with self.subTest(name=name, content=content):
