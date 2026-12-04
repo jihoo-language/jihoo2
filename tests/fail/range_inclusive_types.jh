@@ -1,0 +1,6 @@
+// error: a range needs two integers of the same type
+fn main() {
+    let lo: i8 = 0
+    let hi: u8 = 2
+    for i in lo..=hi { println(i) }
+}

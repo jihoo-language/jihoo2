@@ -1,0 +1,35 @@
+#[reversible(unmix)]
+fn mix(inout x: u8, lo: i8, hi: i8) {
+    for i in lo..=hi {
+        x *%= 3
+        x +%= i as u8
+    }
+}
+
+fn check(lo: i8, hi: i8, expected: u8) {
+    var x: u8 = 7
+    mix(&x, lo, hi)
+    assert(x == expected, "visit both endpoints in increasing order")
+    unmix(&x, lo, hi)
+    assert(x == 7, "undo the noncommuting steps in decreasing order")
+}
+
+#[reversible(undo_literal_bounds)]
+fn literal_bounds(inout x: u8, narrow: i8, wide: u128) {
+    for i in -128..=narrow { x ^= i as u8 }
+    for i in 18446744073709551617..wide { x +%= i as u8 }
+}
+
+fn main() {
+    check(-128, -126, 66)
+    check(126, 127, 56)
+    check(-1, 1, 181)
+    check(-128, -128, 149)
+    check(127, 127, 148)
+    check(127, -128, 7)
+    var x: u8 = 0
+    literal_bounds(&x, -127, 18446744073709551618)
+    assert(x == 2, "literal lower bounds take the type of their upper bound")
+    undo_literal_bounds(&x, -127, 18446744073709551618)
+    assert(x == 0, "inverse replay retains contextual literal types")
+}

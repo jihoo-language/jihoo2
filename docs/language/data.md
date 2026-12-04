@@ -69,7 +69,7 @@ variants `Some(x)`, and structs `Point { x, y: 0.0 }` or `Point { x, .. }`.
 Patterns see through `Box`: `Add(Num(a), b)`.
 
 A range pattern includes its end however it is written: `1..9` and `1..=9`
-both match 9, while the range `0..n` of a `for` loop stops before `n`.
+both match 9. In a `for` loop, only `1..=9` visits 9.
 
 How bindings get their values:
 
@@ -106,12 +106,19 @@ the parts of a new value (`let Some(line) = lines.next() else { break }`).
 ## Loops
 
 ```jihoo
-for i in 0..n { ... }              // 0 up to n - 1
+for i in 0..n { ... }              // 0 up to, but not including, n
+for i in 0..=n { ... }             // 0 through n
 for x in v { ... }                 // a Vec, slice, array or str, by element
 for i, x in v { ... }              // with the index
 while cond { ... }
 loop { ... break }
 ```
+
+An integer range loop evaluates its lower bound, then its upper bound,
+once before the first iteration. The bounds have the same integer type.
+If `lo > hi`, neither `lo..hi` nor `lo..=hi` runs; `hi..=hi` runs once.
+An inclusive loop ends after `hi` even when `hi` is the type's maximum: it
+does not need `hi + 1`. A `continue` on that last iteration also ends the loop.
 
 `for` borrows a collection and gives each element (borrowed, or copied if
 plain). A type with `next(inout self) -> Option(T)` is an iterator and is

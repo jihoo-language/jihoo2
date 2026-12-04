@@ -1,0 +1,5 @@
+// error: `inline for` repeats its body at most 65536 times
+fn main() {
+    // Reject 65537 copies before starting to expand the body.
+    inline for i in -32768..=32768 { must_not_expand() }
+}

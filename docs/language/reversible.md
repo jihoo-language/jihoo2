@@ -128,10 +128,11 @@ excluded.
   inverse recomputes the lets in declaration order when it enters the block.
 - An `if` condition can read bindings that neither branch writes. An
   omitted `else` is an empty branch. An `else if` is allowed.
-- A `for i in lo..hi` loop (or `for _ in lo..hi`) uses same-type integer
-  bounds that the body never writes. The inverse evaluates the bounds once
-  and visits the same indices in descending order. Empty and descending
-  ranges execute zero iterations in either direction.
+- `for i in lo..hi` and `for i in lo..=hi` use same-type integer bounds
+  that the body never writes; `_` may stand for the index. The inverse
+  evaluates the bounds once and visits the same indices in descending order.
+  For `lo..=hi` it starts at `hi` and ends at `lo`, even at the integer
+  type's limits. If `lo > hi`, neither direction runs.
 - A direct call to either member of a reversible pair is inverted by calling
   its partner. Each `inout` argument must be a distinct `&name` naming a
   mutable slot of the caller. A read-only aggregate argument must be a

@@ -1,0 +1,70 @@
+// Check every index, and stop on the first extra trip if the counter wraps.
+fn check_range(comptime T: Int, lo: T, hi: T, trips: i64) {
+    var n = 0
+    for i in lo..=hi {
+        assert(n < trips && i == lo + n as T, "unexpected index")
+        n += 1
+        if i == hi { continue }
+        assert(n < trips, "continue missed the last index")
+    }
+    assert(n == trips, "missing index")
+}
+
+fn near_max(comptime T: Int, hi: T) {
+    check_range(T, hi - 1, hi, 2)
+}
+
+fn advance(inout x: i64) -> i64 {
+    x += 1
+    x
+}
+
+fn bounds() {
+    var x = 3
+    var n = 0
+    for i in x..=advance(&x) {
+        assert(n < 2 && i == 3 + n, "left bound read after right bound")
+        n += 1
+    }
+    assert(n == 2 && x == 4, "right bound not evaluated once")
+
+    for i in advance(&x)..=x {
+        assert(n == 2 && i == 5, "bounds not captured before the loop")
+        x = 20
+        n += 1
+    }
+    assert(n == 3 && x == 20, "left bound not evaluated once")
+
+    var visits = 0
+    for i in x..advance(&x) {
+        assert(i == 20, "wrong half-open lower bound")
+        visits += 1
+    }
+    assert(visits == 1, "half-open lower bound not captured before upper bound")
+}
+
+fn first_two(lo: i128, hi: i128) -> i64 {
+    var n = 0
+    for i in lo..=hi {
+        n += 1
+        assert(n <= 2, "break missed its index")
+        if i == lo + 1 { break }
+    }
+    n
+}
+
+fn main() {
+    near_max(u8, 255)
+    near_max(u16, 65535)
+    near_max(u32, 0xffffffff)
+    near_max(u64, 0xffffffffffffffff)
+    near_max(u128, 0 -% 1)
+    let min: i128 = -170141183460469231731687303715884105728
+    let max: i128 = 170141183460469231731687303715884105727
+    near_max(i128, max)
+    check_range(i128, min, min, 1)
+    check_range(i128, max, min, 0)
+    check_range(i8, -1, 1, 3)
+    assert(first_two(min, max) == 2, "break across full signed range")
+    bounds()
+}

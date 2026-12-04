@@ -2746,7 +2746,7 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
             expr_locals(x, off, &out)
             expr_locals(y, off, &out)
         }
-        Range(x, y) => {
+        Range(x, y, _) => {
             opt_locals(x, off, &out)
             opt_locals(y, off, &out)
         }

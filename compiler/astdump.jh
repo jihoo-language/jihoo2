@@ -741,8 +741,8 @@ impl Dump {
             }
             Break => self.open("break", sp)
             Continue => self.open("continue", sp)
-            Range(lo, hi) => {
-                self.open("range", sp)
+            Range(lo, hi, inclusive) => {
+                self.open(if inclusive { "range-inclusive" } else { "range" }, sp)
                 self.opt_box(lo)
                 self.opt_box(hi)
             }

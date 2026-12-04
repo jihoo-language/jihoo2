@@ -1,0 +1,13 @@
+// A continue may change the state as long as it preserves the invariant.
+fn main() {
+    var state = 0
+    for i in 0..=1
+        invariant 0 <= state && state <= 1
+    {
+        if i == 1 {
+            state = 1
+            continue
+        }
+        state = 0
+    }
+}

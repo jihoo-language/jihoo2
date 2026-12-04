@@ -40,8 +40,7 @@ sep        a `,`, a `;`, or a newline before the next element
   except in patterns. So are `requires`, `ensures`, `invariant`, `decreases` and `prove`, which
   start [contract](../language/contracts.md) clauses only where a clause
   can stand, and `result` and `old`, which are special only inside them.
-- Some tokens are made of others: `..=` is `..` then `=`, which is how range
-  patterns take either spelling.
+- `..=` is two tokens: `..` then `=`.
 
 ## Files
 
@@ -159,6 +158,7 @@ end of its value.
 ```text
 expr     = range | binary
 range    = [ binary ] ".." [ binary ]               only as a whole expression
+         | binary ".." "=" binary
 binary   = unary { binop unary }                    by precedence, below
          | binary "as" type
 unary    = ( "-" | "!" | "*" | "&" | "move" ) unary
@@ -190,6 +190,10 @@ cond     = expr, where a struct literal cannot start (write `(P { x: 1 })`)
 invariant = "invariant" cond
 ```
 
+In an integer `for` or `inline for`, `lo..hi` excludes `hi` and `lo..=hi`
+includes it. Both loop forms require both bounds. A slice uses only `..`,
+with either bound optional.
+
 A clause's expression is a `cond`, so the `{` of the body ends it; the
 [contracts](../language/contracts.md#what-a-clause-says) page says which
 expressions a clause may be.
@@ -200,7 +204,7 @@ From loosest to tightest. Binary operators are left-associative.
 
 | level | operators |
 |-------|-----------|
-| 0 | `a..b` (a whole expression only) |
+| 0 | `a..b`, `a..=b` (a whole expression only) |
 | 1 | `\|\|` |
 | 2 | `&&` |
 | 3 | `== != < <= > >=` (they do not chain: `a < b < c` is an error, except in a [contract clause](../language/contracts.md#what-a-clause-says), where `< <= > >=` chain) |
@@ -231,7 +235,8 @@ rules:
   start each line with `.method()`.
 - `(`, `[` and `?` at the start of a line do not apply to what came before:
   `f\n(x)` is `f`, then `(x)`.
-- `as`, `..`, `=` and `op=` must be on the line of their left side.
+- `as`, `..`, `..=`, `=` and `op=` must be on the line of their left side.
+  In `lo..=hi`, the upper bound must start on that line too.
 - `return` takes a value only on its own line: `return\nx` returns nothing.
 - Inside `( )`, `[ ]` and `{ }` lists (arguments, arrays, struct fields,
   enum variants, `match` arms), a newline separates elements like a comma.
@@ -270,8 +275,7 @@ lit      = [ "-" ] integer | char
 ```
 
 - A range pattern includes both ends whichever way it is written: `0..9`
-  and `0..=9` both match 9. (A range *expression*, `0..9` in a `for` loop
-  or a slice, leaves out its end.)
+  and `0..=9` both match 9. (In a `for` loop, only `0..=9` visits 9.)
 - A single name is a variant if the matched type has a variant of that name
   without payload (`Stop`, `None`); otherwise it binds.
 - The alternatives of `A | B` bind the same names, with the same types

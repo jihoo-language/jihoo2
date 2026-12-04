@@ -343,8 +343,8 @@ pub enum ExprKind {
     Return(Option(Box(Expr)))
     Break
     Continue
-    // `a..b`, `a..`, `..b`: in `for` and slices.
-    Range(Option(Box(Expr)), Option(Box(Expr)))
+    // Lower and upper bounds, and whether the upper bound is included.
+    Range(Option(Box(Expr)), Option(Box(Expr)), bool)
     // A type written where an expression was expected (`fn(i64) -> i64`).
     Type(Ty)
 }
@@ -623,7 +623,7 @@ impl Clone for ExprKind {
             Return(e) => ExprKind.Return(e.clone())
             Break => ExprKind.Break
             Continue => ExprKind.Continue
-            Range(a, b) => ExprKind.Range(a.clone(), b.clone())
+            Range(a, b, inclusive) => ExprKind.Range(a.clone(), b.clone(), inclusive)
             Type(t) => ExprKind.Type(t.clone())
         }
     }

@@ -183,9 +183,6 @@ fn rust_hint(toks: [Token], i: i64) -> Option(str) {
             "jihoo has no macros: `println(x)`, `fmt.format(\"{}\", (x,))`, `[1, 2].to_vec()`"
         )
     }
-    if t == Tok.Assign && before == Tok.DotDot {
-        return Some("`..=` exists only in patterns; a range up to `n` inclusive is `0..n + 1`")
-    }
     if t == Tok.Pipe || t == Tok.OrOr {
         return Some("a closure is written `fn(x) { x + 1 }`")
     }
@@ -1067,13 +1064,9 @@ impl Parser {
         self.enter()?
         let start = self.span()
         if self.at(Tok.DotDot) {
-            self.bump()
-            var hi: Option(Box(Expr)) = None
-            if !self.range_end() {
-                hi = Some(Box.new(self.expr_bp(1, ns)?))
-            }
+            let e = self.range_expr(start, None, ns)?
             self.depth -= 1
-            return Ok(Expr { kind: ExprKind.Range(None, hi), span: start.to(self.prev_span()) })
+            return Ok(e)
         }
         var lhs = self.unary(ns)?
         loop {
@@ -1085,13 +1078,7 @@ impl Parser {
                 continue
             }
             if min == 0 && self.at(Tok.DotDot) && !self.nl() {
-                self.bump()
-                var hi: Option(Box(Expr)) = None
-                if !self.range_end() {
-                    hi = Some(Box.new(self.expr_bp(1, ns)?))
-                }
-                let sp = start.to(self.prev_span())
-                lhs = Expr { kind: ExprKind.Range(Some(Box.new(lhs)), hi), span: sp }
+                lhs = self.range_expr(start, Some(Box.new(lhs)), ns)?
                 break
             }
             var op = Op.Add
@@ -1163,9 +1150,26 @@ impl Parser {
         Ok(all)
     }
 
-    fn range_end(self) -> bool {
-        self.at(Tok.RBracket) || self.at(Tok.RParen) || self.at(Tok.LBrace) ||
-            self.at(Tok.Comma) || self.nl()
+    fn range_expr(
+        inout self,
+        start: Span,
+        sink lo: Option(Box(Expr)),
+        ns: bool
+    ) -> Result(Expr, Diag) {
+        let dots = self.bump()
+        let inclusive = !self.nl() && self.eat(Tok.Assign)
+        let open = match self.tok() {
+            RBracket | RParen | LBrace | Comma => true
+            // Diagnose a missing inclusive bound at a statement or file end too.
+            RBrace | Semi | FatArrow | Eof if inclusive => true
+            _ => self.nl()
+        }
+        if inclusive && (lo.is_none() || open) {
+            return Err(Diag.new(dots.to(self.prev_span()), "an inclusive range needs both ends"))
+        }
+        var hi: Option(Box(Expr)) = None
+        if !open { hi = Some(Box.new(self.expr_bp(1, ns)?)) }
+        Ok(Expr { kind: ExprKind.Range(lo, hi, inclusive), span: start.to(self.prev_span()) })
     }
 
     fn unary(inout self, ns: bool) -> Result(Expr, Diag) {

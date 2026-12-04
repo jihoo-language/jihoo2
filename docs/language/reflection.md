@@ -28,12 +28,14 @@ sum_fields((i64, i64), (1, 2))              // 3
 
 ## `inline for` and `inline if`
 
-`inline for i in a..b { ... }` repeats its body once for each `i` from `a`
-up to `b`. Both bounds are compile-time integers. In each copy, `i` is a
-compile-time constant, as a `comptime` parameter is. It can be a field index,
-an array length or a compile-time argument, and its type comes from where
-it is used. The body may use `return`; `break` and `continue` belong to an
-enclosing runtime loop. The body is repeated at most 65536 times.
+`inline for i in a..b { ... }` repeats its body for each `i` from `a` up
+to but not including `b`. Use `a..=b` to include `b`. The bounds are
+compile-time integers that fit in `i128`; a reversed range makes no copies.
+In each copy, `i` is a compile-time constant, as a `comptime` parameter
+is. It can be a field index, an array length or a compile-time argument,
+and its type comes from where it is used. The body may use `return`;
+`break` and `continue` belong to an enclosing runtime loop. Either spelling
+allows at most 65536 copies.
 
 `inline if c { ... } else { ... }` takes a compile-time `bool` and compiles
 only the branch it selects. The other branch is not checked, so it may

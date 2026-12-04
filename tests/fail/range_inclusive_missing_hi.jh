@@ -1,0 +1,4 @@
+// error: an inclusive range needs both ends
+fn main() {
+    for i in 0..= { println(i) }
+}

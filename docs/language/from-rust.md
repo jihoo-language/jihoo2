@@ -8,9 +8,8 @@ differs are easy to miss. This page lists them: read it before writing jihoo
 if you know Rust, and check here when code that "should work" does not. The
 [Grammar](../reference/grammar.md) is the exact syntax. The compiler
 recognizes the most common Rust spellings (`::`, `Vec<T>`, `fn f<T>`,
-`let mut`, `&mut`, `&self`, `if let`, `while let`, macros, `..=` in a
-`for`, `|x|` closures, `usize`) and adds a note saying how jihoo writes
-them.
+`let mut`, `&mut`, `&self`, `if let`, `while let`, macros, `|x|` closures,
+`usize`) and adds a note saying how jihoo writes them.
 
 ## Side by side
 
@@ -36,7 +35,7 @@ them.
 | `move \|x\| x + n` | `move fn(x) { x + n }`: owns its captures, no allocation |
 | `Box<dyn Fn(i64) -> i64>` | `dyn fn(i64) -> i64`, `fn(x) { x + n }` where one is expected |
 | `usize`, `char` | `i64` for lengths and indices; `u8` for bytes (`'a'` is a `u8`) |
-| `0..=n` in a `for` | `0..n + 1` (`..=` exists only in patterns) |
+| `for i in 0..=n` | the same; `..=` includes `n`, even at the integer type's maximum |
 | `if let Some(x) = o { ... }` | `match o { Some(x) => ..., None => {} }` |
 | `while let Some(x) = it.next()` | `loop { let Some(x) = it.next() else { break } ... }` |
 | `let Some(x) = o else { return }` | the same; `x` borrows when `o` is a place |
@@ -155,8 +154,9 @@ Rust struct with a lifetime parameter, without the annotation
 ## Pattern differences
 
 - **Range patterns include their end**, whichever way they are written:
-  `'0'..'9'` and `'0'..='9'` both match `'9'`. A range expression
-  (`for i in 0..9`, `s[0..9]`) leaves the end out.
+  `'0'..'9'` and `'0'..='9'` both match `'9'`. In a `for` loop,
+  `0..9` leaves 9 out and `0..=9` includes it. Slices are half-open
+  only: `s[0..9]`.
 - A bare name is a variant if the matched type has a payload-less variant of
   that name, and a binding otherwise. There is no `Tok::Eq` vs `eq`
   distinction by case: `Eq =>` matches the variant `Eq` if `Tok` has one.

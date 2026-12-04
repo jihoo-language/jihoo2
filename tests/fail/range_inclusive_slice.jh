@@ -1,0 +1,5 @@
+// error: inclusive ranges are not supported in slices
+fn main() {
+    let xs = [4, 5, 6]
+    println(xs[0..=1].len)
+}

@@ -16,6 +16,7 @@ fn main() {
     assert(syntax("fn f(){value[0]}") != syntax("fn f(){value\n[0]}"), "index newline changes syntax")
     assert(syntax("fn f(){\"1:2\"}") != syntax("fn f(){\"1:3\"}"), "literal contents are retained")
     assert(syntax("fn f(x:i64){}") != syntax("fn f(inout x:i64){}"), "parameter modes are retained")
+    assert(syntax("fn f(){for i in 1..2{}}") != syntax("fn f(){for i in 1..=2{}}"), "range end kind is retained")
     assert(syntax("fn f(){(1+2)}") == syntax("// comment\nfn f () { (1 + 2) }"), "positions and comments do not change syntax")
     println("syntax comparison checks passed")
 }

@@ -132,6 +132,10 @@ with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
 [Compiler options](docs/reference/command-line.md#compiler-caches) ·
 [Incremental tests](docs/internals/testing.md#incremental-local-runs)
 
+Integer [range loops](docs/language/data.md#loops) now accept `lo..=hi`
+to include both ends, even when `hi` is the type's maximum. `inline for`
+and reversible functions accept this spelling too.
+
 Functions marked `#[reversible(inv)]` synthesize an ordinary callable
 inverse. The reversible subset supports integer updates, whole-value
 swaps of owned state, and a `sink` slot threaded through paired calls

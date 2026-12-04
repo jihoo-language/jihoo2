@@ -23,6 +23,7 @@ println(total)
 println(value- -1)
 let pair=(1,2)
 println(pair.0)
+for i in -1 ..= 1{println(i)}
 match value{-2..=9=>println(value),_=>{}}
 println(match value{
 3=>30

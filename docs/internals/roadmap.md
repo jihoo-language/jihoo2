@@ -88,8 +88,8 @@ connects the two through a verified data exchange.
    `x = (x << k) | (x >> (n - k))` (or reversed operands) and
    `std.mem.swap(&a, &b)`; pure read-only `let` bindings whose dependencies are
    not written later in the block; `if` whose condition reads nothing either
-   branch writes; `for i in lo..hi` (or `for _`) with bounds untouched by the
-   body; and non-recursive calls to either member of a reversible pair with
+   branch writes; range loops (`lo..hi` or `lo..=hi`) with bounds untouched by
+   the body; and non-recursive calls to either member of a reversible pair with
    distinct `&name` mutable actuals and read-only actuals independent of every
    mutable actual. Everything else fails with an erasure, replay or
    unsupported-construct diagnostic. Wrapping operations give total bijections
@@ -868,7 +868,8 @@ Done ([reflection and derive](../language/reflection.md)), with `Default`
 and `field_type`; derived bounds on generic types and user-written derives
 are left:
 
-- `inline for i in a..b` repeats its body once per compile-time index.
+- `inline for` accepts the same exclusive (`a..b`) and inclusive (`a..=b`)
+  ranges as ordinary integer loops, with at most 65536 compile-time indices.
   `inline if c` compiles only the branch its compile-time condition
   selects.
 - Builtins that describe a type (`field_count`, `field_name`,

@@ -1,0 +1,8 @@
+// error: `inline for` repeats its body at most 65536 times
+const MIN: i128 = -170141183460469231731687303715884105728
+const MAX: i128 = 170141183460469231731687303715884105727
+
+fn main() {
+    // Even the difference between the bounds is too large for signed i128.
+    inline for i in MIN..=MAX { must_not_expand() }
+}

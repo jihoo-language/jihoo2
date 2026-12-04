@@ -1,0 +1,29 @@
+fn sum_tail(hi: u8) -> i64 {
+    var sum = 0
+    var n = 0
+    for i in hi - 1..=hi {
+        n += 1
+        assert(n <= 2, "loop passed its end")
+        sum += i as i64
+    }
+    sum
+}
+
+const MAX: i128 = 170141183460469231731687303715884105727
+const MIN: i128 = -170141183460469231731687303715884105728
+
+fn main() {
+    println(comptime sum_tail(255))
+    //> 509
+    inline for i in -1..=1 { println(i) }
+    //> -1
+    //> 0
+    //> 1
+    inline for i in MAX..=MAX {
+        // A wrapped index must fail during expansion, not expand forever.
+        inline if MAX != i { unexpected_index() }
+        println("once")
+    }
+    //> once
+    inline for i in MAX..=MIN { unexpected_index() }
+}

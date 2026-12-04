@@ -3237,7 +3237,11 @@ impl sema.Sema {
                 fb.term(Term.Goto(target))
                 Ok(val_never())
             }
-            Range(_, _) => Err(err(
+            Range(_, _, true) => Err(err(
+                span,
+                "an inclusive range expression only goes in a `for` or `inline for` loop"
+            ))
+            Range(_, _, false) => Err(err(
                 span,
                 "a range only goes in a `for` loop or a slice (`xs[a..b]`)"
             ))
@@ -4099,7 +4103,11 @@ impl sema.Sema {
         }
         // Slicing: `xs[a..b]`.
         match idx.kind {
-            Range(lo, hi) => {
+            Range(_, _, true) => return Err(err(
+                idx.span,
+                "inclusive ranges are not supported in slices; use `xs[a..b]` with an exclusive end"
+            ))
+            Range(lo, hi, false) => {
                 var l: Option(ast.Expr) = None
                 var h: Option(ast.Expr) = None
                 match lo {
@@ -4914,11 +4922,11 @@ impl sema.Sema {
         body: ast.Block,
         span: Span
     ) -> Result(Val, Diag) {
-        let bad = "`inline for` goes over a range with both ends, `a..b`"
-        let (lo, hi) = match it.kind {
-            Range(a, b) => match a {
+        let bad = "`inline for` goes over a range with both ends, `a..b` or `a..=b`"
+        let (lo, hi, inclusive) = match it.kind {
+            Range(a, b, inclusive) => match a {
                 Some(a) => match b {
-                    Some(b) => (a.deref().clone(), b.deref().clone())
+                    Some(b) => (a.deref().clone(), b.deref().clone(), inclusive)
                     None => return Err(err(it.span, bad))
                 }
                 None => return Err(err(it.span, bad))
@@ -4933,20 +4941,24 @@ impl sema.Sema {
         let env = fb.env.clone()
         let a = self.const_int(lo, env)?
         let b = self.const_int(hi, env)?
-        if b - a > 65536 {
+        if a > b { return Ok(val_unit()) }
+        // The distance fits in u128 even across zero from i128::MIN to MAX.
+        // Compare it directly; adding one for an inclusive count may overflow.
+        let distance = (b -% a) as u128
+        let limit: u128 = if inclusive { 65535 } else { 65536 }
+        if distance > limit {
             return Err(err(it.span, "`inline for` repeats its body at most 65536 times"))
         }
         let n = fb.env.names.len()
         var diverged = false
-        var i = a
-        while i < b {
-            fb.env.push(name, CVal.Int(i))
+        let count = distance as i64 + (if inclusive { 1 } else { 0 })
+        for offset in 0..count {
+            fb.env.push(name, CVal.Int(a + offset as i128))
             let v = self.block(&fb, body, Some(types.UNIT), false)
             fb.env.names.truncate(n)
             if v?.ty == types.NEVER {
                 diverged = true
             }
-            i += 1
         }
         Ok(if diverged { val_never() } else { val_unit() })
     }
@@ -5125,7 +5137,7 @@ impl sema.Sema {
         fb.push_scope(false)
         // `for i in a..b`
         match it.kind {
-            Range(lo, hi) => match lo {
+            Range(lo, hi, inclusive) => match lo {
                 Some(lo) => match hi {
                     Some(hi) => return self.for_range(
                         &fb,
@@ -5133,6 +5145,7 @@ impl sema.Sema {
                         pat,
                         lo.deref(),
                         hi.deref(),
+                        inclusive,
                         it.span,
                         inv,
                         body,
@@ -5160,31 +5173,37 @@ impl sema.Sema {
         pat: ast.Pat,
         lo: ast.Expr,
         hi: ast.Expr,
+        inclusive: bool,
         it_span: Span,
         inv: [ast.Expr],
         body: ast.Block,
         span: Span
     ) -> Result(Val, Diag) {
-        var lv = self.expr(&fb, lo, None)?
-        let hv = self.expr(&fb, hi, Some(lv.ty))?
-        let is_int_lit = match lo.kind {
-            Int(_) => true
-            _ => false
-        }
-        if is_int_lit && hv.ty != lv.ty {
-            lv = self.expr(&fb, lo, Some(hv.ty))?
-        }
+        // A literal has no runtime evaluation: let the upper bound type it.
+        // Otherwise copy the lower bound now, before the upper can change it.
+        let (hint, upper) = if is_integer_literal(lo) {
+            let v = self.expr(&fb, hi, Some(types.I64))?
+            let hint = if self.types.is_int(v.ty) { Some(v.ty) } else { None }
+            (hint, Some(v))
+        } else { (None, None) }
+        let lv = self.expr(&fb, lo, hint)?
         let t = lv.ty
+        let i = fb.scope_local(t, true, span)
+        if self.types.is_int(t) {
+            let o = self.operand(&fb, lv, lo.span)?
+            fb.assign(Place.local(i), Rvalue.Use(o), span)
+        }
+        let hv = match upper {
+            Some(v) => v
+            None => self.expr(&fb, hi, Some(t))?
+        }
         if !self.types.is_int(t) || hv.ty != t {
             return Err(err(it_span, ("a range needs two integers of the same type, found `" +
                 self.types.show(t).as_str() + "` and `" + self.types.show(hv.ty).as_str() +
                 "`").as_str()))
         }
-        let lo_o = self.operand(&fb, lv, lo.span)?
         let hi_o = self.operand(&fb, hv, hi.span)?
-        let i = fb.scope_local(t, true, span)
         let end = fb.scope_local(t, false, span)
-        fb.assign(Place.local(i), Rvalue.Use(lo_o), span)
         fb.assign(Place.local(end), Rvalue.Use(hi_o), span)
         let head = fb.new_block()
         let step = fb.new_block()
@@ -5192,7 +5211,8 @@ impl sema.Sema {
         fb.goto(head)
         self.invariants(&fb, head, inv)?
         let c = fb.temp(types.BOOL, span)
-        fb.assign(Place.local(c), Rvalue.Bin(Op.Lt, copy_of(i), copy_of(end)), span)
+        let cmp = if inclusive { Op.Le } else { Op.Lt }
+        fb.assign(Place.local(c), Rvalue.Bin(cmp, copy_of(i), copy_of(end)), span)
         let bb = fb.new_block()
         fb.term(Term.Switch(copy_of(c), switch1(0, exit), bb))
         fb.switch_to(bb)
@@ -5213,8 +5233,17 @@ impl sema.Sema {
         fb.loops.pop()
         self.pop_scope(&fb)
         fb.goto(step)
+        if inclusive {
+            // Every completed iteration (including `continue`) reaches this
+            // check before it can exit on the final value. `break` skips it.
+            self.invariants(&fb, step, inv)?
+            let advance = fb.new_block()
+            fb.assign(Place.local(c), Rvalue.Bin(Op.Lt, copy_of(i), copy_of(end)), span)
+            fb.term(Term.Switch(copy_of(c), switch1(0, exit), advance))
+            fb.switch_to(advance)
+        }
         fb.assign(Place.local(i), Rvalue.Bin(Op.AddWrap, copy_of(i), int_const(1, t)), span)
-        fb.goto(head)
+        fb.goto(if inclusive { bb } else { head })
         fb.switch_to(exit)
         self.pop_scope(&fb)
         Ok(val_unit())
@@ -7761,6 +7790,14 @@ fn is_self_path(t: ast.Ty) -> bool {
     }
 }
 
+fn is_integer_literal(e: ast.Expr) -> bool {
+    match e.kind {
+        Int(_) => true
+        Unary(Neg, x) => match x.kind { Int(_) => true, _ => false }
+        _ => false
+    }
+}
+
 fn is_literal(e: ast.Expr) -> bool {
     match e.kind {
         Int(_) | Float(_) | Char(_) => true
@@ -7928,7 +7965,7 @@ pub fn collect_names(e: ast.Expr, inout out: Vec(String)) {
             Some(v) => collect_names(v.deref(), &out)
             None => {}
         }
-        Range(a, b) => {
+        Range(a, b, _) => {
             match a {
                 Some(a) => collect_names(a.deref(), &out)
                 None => {}
@@ -8043,7 +8080,7 @@ impl sema.Sema {
                 self.written_names_block(b, &out)
             }
             Return(v) => self.written_names_opt(v, &out)
-            Range(a, b) => {
+            Range(a, b, _) => {
                 self.written_names_opt(a, &out)
                 self.written_names_opt(b, &out)
             }
@@ -8863,7 +8900,7 @@ enum RevKind {
     Update(u32, u32, RevUpdate)
     Block(RevBlock)
     If(RevValue, RevBlock, RevBlock)
-    For(Option(RevBinding), RevValue, RevValue, RevBlock)
+    For(Option(RevBinding), RevValue, RevValue, bool, RevBlock)
     Call(u32, u32, Vec(ast.Expr), Option(u32))
 }
 
@@ -9596,18 +9633,20 @@ impl sema.Sema {
                 Ok(RevKind.If(cond, a, b))
             }
             For(index, pat, range, inv, body) => {
-                let msg = "a reversible for loop needs an exclusive integer range and one name or `_`"
+                let msg = "a reversible for loop needs a bounded integer range and one name or `_`"
                 if index.is_some() || inv.len() > 0 { return Err(err(e.span, msg)) }
-                let ast.ExprKind.Range(Some(lo), Some(hi)) = range.kind else {
+                let ast.ExprKind.Range(Some(lo), Some(hi), inclusive) = range.kind else {
                     return Err(err(range.span, msg))
                 }
-                var a = self.rev_value(&fb, deps, lo.deref(), None)?
-                let b = self.rev_value(&fb, deps, hi.deref(), Some(a.ty))?
-                if a.ty != b.ty {
-                    match lo.kind {
-                        Int(_) => a = self.rev_value(&fb, deps, lo.deref(), Some(b.ty))?
-                        _ => {}
-                    }
+                let (a, b) = if is_integer_literal(lo.deref()) {
+                    let b = self.rev_value(&fb, deps, hi.deref(), Some(types.I64))?
+                    let hint = if self.types.is_int(b.ty) { Some(b.ty) } else { None }
+                    let a = self.rev_value(&fb, deps, lo.deref(), hint)?
+                    (a, b)
+                } else {
+                    let a = self.rev_value(&fb, deps, lo.deref(), None)?
+                    let b = self.rev_value(&fb, deps, hi.deref(), Some(a.ty))?
+                    (a, b)
                 }
                 if !self.types.is_int(a.ty) || a.ty != b.ty {
                     return Err(err(
@@ -9634,7 +9673,7 @@ impl sema.Sema {
                     ))
                 }
                 rev_extend(&writes, body.writes)
-                Ok(RevKind.For(binding, a, b, body))
+                Ok(RevKind.For(binding, a, b, inclusive, body))
             }
             Call(c, args) => self.rev_call(&fb, deps, c.deref(), args, e.span, None, &writes)
             Return(_) => Err(err(e.span, "early return is not allowed in a reversible body"))
@@ -9876,11 +9915,12 @@ impl sema.Sema {
                 self.emit_rev_block(&fb, b, inverse)?
                 fb.goto(done)
             }
-            For(binding, a, b, body) => self.emit_rev_for(
+            For(binding, a, b, inclusive, body) => self.emit_rev_for(
                 &fb,
                 binding,
                 a,
                 b,
+                inclusive,
                 body,
                 s.span,
                 inverse
@@ -9896,6 +9936,7 @@ impl sema.Sema {
         binding: Option(RevBinding),
         a: RevValue,
         b: RevValue,
+        inclusive: bool,
         body: RevBlock,
         span: Span,
         inverse: bool
@@ -9916,10 +9957,11 @@ impl sema.Sema {
         let done = fb.new_block()
         fb.goto(head)
         let (left, right) = if inverse { (end, cursor) } else { (cursor, end) }
-        fb.assign(Place.local(cond), Rvalue.Bin(Op.Lt, copy_of(left), copy_of(right)), span)
+        let cmp = if inclusive { Op.Le } else { Op.Lt }
+        fb.assign(Place.local(cond), Rvalue.Bin(cmp, copy_of(left), copy_of(right)), span)
         fb.term(Term.Switch(copy_of(cond), switch1(0, done), next))
         fb.switch_to(next)
-        if inverse {
+        if inverse && !inclusive {
             fb.assign(
                 Place.local(cursor),
                 Rvalue.Bin(Op.SubWrap, copy_of(cursor), int_const(1, ty)),
@@ -9936,14 +9978,19 @@ impl sema.Sema {
         }
         self.emit_rev_block(&fb, body, inverse)?
         self.pop_scope(&fb)
-        if !inverse {
-            fb.assign(
-                Place.local(cursor),
-                Rvalue.Bin(Op.AddWrap, copy_of(cursor), int_const(1, ty)),
-                span
-            )
+        if inclusive {
+            // Stop on the last value itself: its successor (or predecessor
+            // during inverse replay) need not be representable.
+            let step = fb.new_block()
+            fb.assign(Place.local(cond), Rvalue.Bin(Op.Eq, copy_of(cursor), copy_of(end)), span)
+            fb.term(Term.Switch(copy_of(cond), switch1(0, step), done))
+            fb.switch_to(step)
         }
-        fb.goto(head)
+        if !inverse || inclusive {
+            let op = if inverse { Op.SubWrap } else { Op.AddWrap }
+            fb.assign(Place.local(cursor), Rvalue.Bin(op, copy_of(cursor), int_const(1, ty)), span)
+        }
+        fb.goto(if inclusive { next } else { head })
         fb.switch_to(done)
         Ok(())
     }
