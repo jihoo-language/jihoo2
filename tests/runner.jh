@@ -1561,9 +1561,9 @@ impl Tests {
         let esp = self.temp("esp")
         exec("mkdir", ["-p", (esp.as_str() + "/EFI/BOOT").as_str()])
         // The shell runs startup.nsh: each program with its standard output
-        // and error in files, then its status, then it turns QEMU off. A FAT
-        // root directory holds at most 512 entries, so the programs and
-        // their files go in directories of 64 programs each.
+        // and error in files, then its status, then it turns QEMU off. The
+        // directory is packed into a raw FAT32 image (avoiding QEMU vvfat's
+        // read-write crashes) and unpacked after QEMU exits.
         var script = String.from("@echo -off\r\nfs0:\r\n")
         var names = Vec(String).new()
         var paths = Vec(String).new()
@@ -1580,14 +1580,6 @@ impl Tests {
                 Err(e) => {
                     self.check(("uefi: " + f.as_str()).as_str(), Err(e))
                     continue
-                }
-            }
-            // vvfat is unreliable when the shell adds entries to a directory,
-            // so the files it writes exist already, empty.
-            for ext in [".out", ".err", ".st"] {
-                let r = write_file((esp.as_str() + "/" + name.as_str() + ext).as_str(), "")
-                if r.is_err() {
-                    self.check("uefi: output files", r)
                 }
             }
             let n = name.replace("/", "\\")
@@ -1613,12 +1605,29 @@ impl Tests {
         exec("cp", [shell.unwrap(), boot.as_str()])
         let r = write_file((esp.as_str() + "/startup.nsh").as_str(), script.as_str())
         self.check("uefi: startup.nsh", r)
-        let disk = "format=raw,file=fat:rw:" + esp.as_str()
+        let img = self.temp("esp.img")
+        let packed = exec("python3", ["tests/uefi_fat.py", "pack", esp.as_str(), img.as_str()])
+        if !packed.status.success() {
+            self.check(
+                "uefi: pack esp image",
+                Err("uefi_fat.py pack failed:\n" + packed.stderr.as_str())
+            )
+            return
+        }
+        let disk = "format=raw,file=" + img.as_str()
         let console = exec(
             "timeout",
             ["900", qemu.unwrap(), "-accel", "kvm", "-accel", "tcg", "-m", "512", "-nographic",
                 "-no-reboot", "-bios", ovmf.unwrap(), "-drive", disk.as_str(), "-net", "none"]
         )
+        let unpacked = exec("python3", ["tests/uefi_fat.py", "unpack", img.as_str(), esp.as_str()])
+        if !unpacked.status.success() {
+            self.check(
+                "uefi: unpack esp image",
+                Err("uefi_fat.py unpack failed:\n" + unpacked.stderr.as_str())
+            )
+            return
+        }
         for i, name in names {
             let r = self.uefi_result(
                 paths[i].as_str(),
