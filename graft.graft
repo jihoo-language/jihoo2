@@ -126,7 +126,7 @@ let dev = shell {
   hook = "export JIHOO_PATH=\"$PWD/lib\"",
   scripts = {
     bootstrap = {
-      exec = "set -e; jihoo build -O2 compiler/main.jh -o out/stage1; out/stage1 build -O2 compiler/main.jh -o out/jihoo; out/stage1 emit-llvm compiler/main.jh -o out/stage1.ll; out/jihoo emit-llvm compiler/main.jh -o out/stage2.ll; cmp -s out/stage1.ll out/stage2.ll || { echo 'stages 1 and 2 write different IR for compiler/main.jh' >&2; exit 1; }",
+      exec = "set -e; mkdir -p out; jihoo build -O2 compiler/main.jh -o out/stage1; out/stage1 build -O2 compiler/main.jh -o out/jihoo; out/stage1 emit-llvm compiler/main.jh -o out/stage1.ll; out/jihoo emit-llvm compiler/main.jh -o out/stage2.ll; cmp -s out/stage1.ll out/stage2.ll || { echo 'stages 1 and 2 write different IR for compiler/main.jh' >&2; exit 1; }",
       desc = "Seed -> stage 1 -> stage 2 (out/jihoo), which must write the same IR",
     },
     test = {
