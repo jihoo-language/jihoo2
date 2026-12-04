@@ -1,0 +1,80 @@
+# Experimental: the same bootstrap and tests as test.yml, in the environment
+# graft.graft describes (Debian trixie binaries and LLVM 23's release
+# tarball, through graft) instead of Nix. It does not block merging while we
+# compare the two; flake.nix stays the reference.
+name: Test (graft)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-graft-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GRAFT_VERSION: v0.3.1
+
+jobs:
+  graft:
+    name: graft (${{ matrix.arch }})
+    continue-on-error: true
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify bundled bootstrap archives
+        run: python3 tests/bootstrap_seed.py
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor;
+      # graft's sandboxes (unshare/bwrap) need them.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The uefi suite runs QEMU, at native speed when it can open /dev/kvm.
+      - name: Allow KVM
+        if: matrix.arch == 'x86_64'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install graft
+        run: |
+          asset=graft-${{ matrix.arch }}-linux
+          base=https://github.com/graft-os/graft/releases/download/$GRAFT_VERSION
+          curl -fsSL -o "$asset" "$base/$asset"
+          curl -fsSL -o "$asset.sha256" "$base/$asset.sha256"
+          sha256sum -c "$asset.sha256"
+          mkdir -p "$HOME/.local/bin"
+          install -m755 "$asset" "$HOME/.local/bin/graft"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: graft doctor
+        run: graft doctor
+      # graft.lock pins every target of graft.graft for both machines; the
+      # x86_64 job checks the whole file.
+      - name: Lock is current
+        if: matrix.arch == 'x86_64'
+        run: graft lock --check
+      # The CAS holds the Debian packages, the LLVM tarball and the libLLVM
+      # build, all pinned by graft.lock.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.graft
+          key: graft-${{ matrix.arch }}-${{ env.GRAFT_VERSION }}-${{ hashFiles('graft.lock') }}
+          restore-keys: graft-${{ matrix.arch }}-${{ env.GRAFT_VERSION }}-
+      # --locked replays graft.lock and never resolves anew.
+      - name: Bootstrap (seed, stage 1, stage 2)
+        run: graft task bootstrap --locked
+      - name: tests/runner.jh
+        run: graft task test --locked

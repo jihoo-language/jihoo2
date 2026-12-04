@@ -14,6 +14,19 @@ nix flake check --max-jobs 1 -L                  # what CI runs
 Run them from the checkout, in the dev shell (`nix develop`), where
 `jihoo` is the seed and `JIHOO_PATH` the checkout's `lib`.
 
+[graft](https://github.com/graft-os/graft) gives the same environment
+without Nix, from Debian 13 packages and LLVM 23's release tarball
+([`graft.graft`](../../graft.graft), pinned for x86_64 and aarch64 by
+`graft.lock`); `.github/workflows/test-graft.yml` runs it in CI beside
+`nix flake check`, as an experiment that does not block merging:
+
+```sh
+graft develop                  # the dev shell: `jihoo` is the seed, UEFI tools on x86_64
+graft task bootstrap           # seed -> stage 1 -> stage 2 (out/jihoo), same IR
+graft task test                # tests/runner.jh against out/jihoo
+graft lock --arch x86_64 --arch aarch64   # after changing graft.graft
+```
+
 ## The runner
 
 [`tests/runner.jh`](../../tests/runner.jh) tests a compiler:
@@ -95,6 +108,8 @@ shell with them:
 ```sh
 nix develop .#uefi -c jihoo run tests/runner.jh -- uefi
 ```
+
+The graft dev shell has them too, on x86_64.
 
 Unit tests of the standard library are `#[test]` functions at the end of
 its files (`out/jihoo test lib/std/string.jh`).

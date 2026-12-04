@@ -33,6 +33,7 @@ jobs:
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Verify bundled bootstrap archives
@@ -41,8 +42,21 @@ jobs:
           python3 tests/bootstrap_seed_update.py
           python3 tests/release_version.py
       - uses: cachix/install-nix-action@v31
+      # --keep-going: a failing check does not hide the others' results.
       - name: nix flake check
-        run: nix flake check -L
+        run: nix flake check -L --keep-going 2>&1 | tee flake-check.log
+      # The runner ends with "N of M tests failed:" and the failed tests;
+      # show them on the run's page instead of only in the log.
+      - name: Summarize failures
+        if: failure()
+        run: |
+          {
+            echo "## flake-check (${{ matrix.system }})"
+            echo '```'
+            sed -n 's/^.*jihoo-tests> //p' flake-check.log | sed -n '/^[0-9]* of [0-9]* tests failed:$/,$p' | head -100
+            grep -E "^error: (failed to build|builder for)" flake-check.log | head -20
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Source isolation checks
         run: python3 scripts/check_nix_sources.py --offline --system ${{ matrix.system }}
       - name: Fusion benchmark checks
