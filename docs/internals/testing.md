@@ -1,27 +1,70 @@
 # Testing
 
+## Focused local feedback
+
+For ordinary development, including AI agent work, run the smallest set of
+cases that covers the change. Do not routinely bootstrap or run full suites;
+documentation-only edits need no compiler build or tests.
+
 ```sh
-jihoo run tests/runner.jh                       # everything
-jihoo run tests/runner.jh -- run fail           # some suites
-jihoo run tests/runner.jh -- check fail         # checking and diagnostics
-jihoo run tests/runner.jh -- format             # formatting and syntax preservation
-JIHOO_TEST=maps jihoo run tests/runner.jh       # the files whose path has `maps`
-JIHOO_TEST_OPT=-O0 jihoo run tests/runner.jh -- run
-JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh  # with this compiler
+graft task dev   # prepare out/dev-jihoo; no tests and no runner build
+graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
+# In an open graft develop shell, skip starting another shell:
+python3 scripts/dev.py tests/run/basics.jh
 ```
 
-Run them from the checkout, in the dev shell, where `jihoo` is the seed and
-`JIHOO_PATH` the checkout's `lib`. The environment is
-[graft](https://github.com/graft-os/graft)'s, from Debian 13 packages and
-LLVM 23's release tarball ([`graft.graft`](../../graft.graft), pinned for
-x86_64 and aarch64 by `graft.lock`):
+The task builds `out/dev-jihoo` from the seed when needed, and builds
+`out/dev-runner` only if tests are requested. Both builds use `-O0 --no-verify`
+and the seed's single-unit clang backend. This skips proving the dev tools'
+own contracts, not their runtime checks. The settings are pinned for tool
+builds only: selected cases and CI keep their normal verifier, backend, and
+ownership checks.
+
+Name exact paths relative to the checkout: direct
+`tests/{run,test,fail,verify}/*.jh` and `examples/*.jh` files, or `lib/` files
+with `#[test]` functions. Helper modules, UEFI cases, and suite-wide checks
+aren't supported. The task runs with `--cache` in a deliberately clean,
+pinned runtime environment; use the direct runner if you need specialized
+environment settings. Runs are serialized per checkout, reuse private local
+artifacts, and default to one allowed CPU (`JIHOO_THREADS` overrides the limit).
+CI uses `out/jihoo` and doesn't share the local task's cache or CPU settings.
+
+For a syntax, type, and borrow check without building a compiler:
+
+```sh
+graft develop -c jihoo check compiler/main.jh
+```
+
+For changes to compiler contracts, explicitly prove them in an open dev
+shell (after preparing `out/dev-jihoo`), or use full validation when needed:
+
+```sh
+JIHOO_THREADS=1 out/dev-jihoo check --verify compiler/main.jh
+```
+
+## Explicit suite and release validation
+
+Run the direct runner from the checkout in the dev shell, where `jihoo` is
+the seed and `JIHOO_PATH` is the checkout's `lib`. The environment comes from
+[graft](https://github.com/graft-os/graft): Debian 13 packages and LLVM 23's
+release tarball ([`graft.graft`](../../graft.graft), pinned for x86_64 and
+aarch64 by `graft.lock`).
 
 ```sh
 graft develop                  # the dev shell: `jihoo` is the seed, UEFI tools on x86_64
 graft task bootstrap           # seed -> stage 1 -> stage 2 (out/jihoo), same IR
 graft task test                # tests/runner.jh against out/jihoo, every suite
-graft task test -- run fail    # some suites
+graft task test -- check fail  # only checking and diagnostics suites
+graft task test -- format      # formatting and syntax preservation
 graft lock --arch x86_64 --arch aarch64   # after changing graft.graft
+```
+
+For targeted use of the direct runner, `JIHOO_TEST=maps` filters by a
+substring of the case path (unlike the local task's exact paths), and
+`JIHOO_TEST_OPT=-O0` sets the optimization level for run cases. For example:
+
+```sh
+JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo jihoo run tests/runner.jh -- run
 ```
 
 ## CI
@@ -29,8 +72,8 @@ graft lock --arch x86_64 --arch aarch64   # after changing graft.graft
 `.github/workflows/test.yml` runs in the same environment, in two tiers:
 
 - **core**, on every pull request: on x86_64, the bootstrap and the suites
-  format, check, run, test, fail, verify and lsp; with the seed and release script
-  tests, a few minutes. This is what a pull request waits for.
+  format, check, run, test, fail, verify and lsp; with the seed, release, and
+  dev script tests, a few minutes. This is what a pull request waits for.
 - **full**, on every push to main and on pull requests with the `full-ci`
   label: on x86_64 and aarch64, every suite (examples, backend, selfhost and,
   on x86_64, uefi), and the benchmarks' deterministic checks. A failure
@@ -119,7 +162,7 @@ graft task test -- uefi
 ```
 
 Unit tests of the standard library are `#[test]` functions at the end of
-its files (`out/jihoo test lib/std/string.jh`).
+its files (`out/dev-jihoo test lib/std/string.jh`).
 
 Add a `tests/run` program for every feature and every bug fixed, and a
 `tests/fail` one for every error the compiler should give, in particular
@@ -130,9 +173,11 @@ and executes the same fixture with `--release`.
 
 ## Incremental local runs
 
+When explicitly using the direct runner outside CI, it also accepts
+`--cache`, for example:
+
 ```sh
-export JIHOO_THREADS=4 JIHOO_CACHE_DIR=out/.jihoo-cache
-JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- --cache check run fail
+JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo jihoo run tests/runner.jh -- --cache run
 ```
 
 `--cache` or `JIHOO_TEST_CACHE=1` stores passing actions under
@@ -163,7 +208,7 @@ The default runner executes every selected case and clears inherited
 `JIHOO_CACHE_DIR`. Backend and selfhost children always run with compiler
 caching cleared. An incremental selfhost still builds stage 2, and batches
 manifests by stage, target, and loader flags before checking previous passes.
-Use the default invocation for CI and full pre-commit validation.
+Use the uncached invocation for CI and explicit full validation.
 
 ## Differential testing
 
@@ -256,7 +301,7 @@ Programs should neither leak nor touch memory they do not own. Build with
 `-O0` and run them under valgrind:
 
 ```sh
-jihoo build -O0 tests/run/maps.jh -o /tmp/maps
+out/dev-jihoo build -O0 tests/run/maps.jh -o /tmp/maps
 valgrind --leak-check=full --error-exitcode=9 /tmp/maps
 ```
 

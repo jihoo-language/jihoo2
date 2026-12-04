@@ -5,7 +5,7 @@
 --   graft build               # seed -> stage 1 -> stage 2, which must write the same IR
 --   graft develop             # dev shell (#dev): LLVM 23, the seed as `jihoo`, test tools
 --   graft develop .#site      # Node.js for the website (site/)
---   graft task                # bootstrap, test (what .github/workflows/test.yml runs)
+--   graft task                # local dev, plus bootstrap and test for CI
 import debian from registry.debian { release = "trixie" }
 
 let llvm = github {
@@ -126,6 +126,10 @@ let dev = shell {
   -- `jihoo` is the seed (/inputs/jihoo_seed/bin), with the checkout's library.
   hook = "export JIHOO_PATH=\"$PWD/lib\"",
   scripts = {
+    dev = {
+      exec = "python3 scripts/dev.py \"$@\"",
+      desc = "Prepare the local compiler and run only the named test cases, if any",
+    },
     bootstrap = {
       exec = "set -e; mkdir -p out; jihoo build -O2 compiler/main.jh -o out/stage1; out/stage1 build -O2 compiler/main.jh -o out/jihoo; out/stage1 emit-llvm compiler/main.jh -o out/stage1.ll; out/jihoo emit-llvm compiler/main.jh -o out/stage2.ll; cmp -s out/stage1.ll out/stage2.ll || { echo 'stages 1 and 2 write different IR for compiler/main.jh' >&2; exit 1; }",
       desc = "Seed -> stage 1 -> stage 2 (out/jihoo), which must write the same IR",

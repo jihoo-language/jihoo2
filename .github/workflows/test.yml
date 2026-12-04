@@ -42,6 +42,7 @@ jobs:
       - run: python3 tests/bootstrap_seed.py
       - run: python3 tests/bootstrap_seed_update.py
       - run: python3 tests/release_version.py
+      - run: python3 tests/dev.py
 
   core:
     name: core (x86_64)

@@ -16,35 +16,44 @@ x86_64 the UEFI variables) are set. Without entering the shell, run one
 command in it with `graft develop -c <cmd>`. After changing `graft.graft`,
 run `graft lock --arch x86_64 --arch aarch64` and commit `graft.lock`.
 
-```sh
-graft task bootstrap      # seed -> stage 1 -> stage 2 (out/jihoo), same IR
-graft task test           # every suite against out/jihoo
-graft task test -- check fail   # some suites
-```
-
 ## Fast, quiet iteration
 
-After building `out/jihoo` from the seed once, use the current compiler and
-opt-in caches for ordinary edits. Select the affected suites or use
-`JIHOO_TEST` to filter cases by path. In the dev shell:
+For ordinary development, including work by AI agents, run only the smallest
+set of cases that covers the change. Do not routinely bootstrap or run entire
+suites. Documentation-only changes need no compiler build or tests.
 
 ```sh
-export JIHOO_THREADS=4 JIHOO_CACHE_DIR=out/.jihoo-cache
-out/jihoo build -O2 compiler/main.jh -o out/next
-mv out/next out/jihoo
-out/jihoo fmt compiler lib --write
-JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- --cache check fail
-JIHOO_TEST=erasure JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- --cache run
+graft task dev   # prepare out/dev-jihoo; no tests and no runner build
+graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
+# Inside an open graft develop shell, skip starting another shell:
+python3 scripts/dev.py tests/run/basics.jh
+out/dev-jihoo fmt compiler/main.jh --write  # format an edited file
 ```
 
-## Before pushing, and CI
+The task reuses private local tools (`out/dev-jihoo` and, only when needed,
+`out/dev-runner`). It runs only the exact cases named, with `--cache` and a
+clean, pinned environment. Runs are serialized per checkout and default to
+one allowed CPU; set `JIHOO_THREADS` to override that limit.
 
-Rebuild with the seed and run the uncached suites once after iteration. The
-selfhost suite compares stage 1 and stage 2 LLVM output and diagnostics on
-x86_64 and aarch64; uefi runs only on x86_64 (QEMU).
+The seed builds only the dev tools with `-O0 --no-verify` and the single-unit
+clang backend. Their contracts aren't proved, but runtime checks remain.
+Requested cases and CI still use their normal verifier, backend, and ownership
+checks. For a quick syntax, type, and borrow check without building a compiler,
+use `graft develop -c jihoo check compiler/main.jh`. For compiler contract
+changes, run `JIHOO_THREADS=1 out/dev-jihoo check --verify compiler/main.jh`
+inside the dev shell, or do explicit full validation when needed. See
+[Testing](docs/internals/testing.md#focused-local-feedback) for supported cases
+and the direct runner for specialized environments.
+
+## Before pushing code, and CI
+
+For explicit pre-push validation of code changes, rebuild with the seed and
+run the uncached suites once after iteration. The selfhost suite compares
+stage 1 and stage 2 LLVM output and diagnostics on x86_64 and aarch64; uefi
+runs only on x86_64 (QEMU).
 
 ```sh
-env -u JIHOO_CACHE_DIR graft task bootstrap
+env -u JIHOO_CACHE_DIR graft task bootstrap  # seed -> stage 1 -> stage 2 (out/jihoo), same IR
 out/jihoo fmt compiler lib --write
 env -u JIHOO_CACHE_DIR -u JIHOO_TEST_CACHE -u JIHOO_TEST graft task test
 ```

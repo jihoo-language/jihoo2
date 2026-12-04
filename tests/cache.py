@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 
 from time_passes import phases
@@ -234,6 +235,7 @@ def dependencies(compiler, tmp):
 def runner(compiler, tmp):
     executable = tmp / "runner"
     okay(call(compiler, "build", "-O1", ROOT / "tests/runner.jh", "-o", executable))
+    okay(call(sys.executable, ROOT / "tests/dev_cases.py", executable))
     fixture = tmp / "checkout"
     (fixture / "tests/run").mkdir(parents=True)
     (fixture / "compiler").mkdir()

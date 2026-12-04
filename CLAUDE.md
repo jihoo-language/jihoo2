@@ -34,20 +34,20 @@ not in the dev shell use `graft run debian#<pkg> -- <cmd>`, or add them to
 `graft.graft` and run `graft lock --arch x86_64 --arch aarch64`.
 
 ```sh
-jihoo build -O2 compiler/main.jh -o out/jihoo    # the current compiler, built by the seed
-out/jihoo run examples/hello.jh                  # compile + run
-out/jihoo check examples/hello.jh                # check without code generation
-out/jihoo check examples/hello.jh --error-format=json  # source diagnostics for editors
-out/jihoo fmt examples/hello.jh                  # formatted source on stdout
-out/jihoo fmt examples/hello.jh --check          # check layout without rewriting
-out/jihoo fmt examples/hello.jh --width 80       # change the soft byte width
-out/jihoo fmt compiler lib --write               # rewrite every file that needs it
-out/jihoo lsp                                    # language server on stdio
-out/jihoo run examples/calc.jh -- a b            # args after --
-out/jihoo test f.jh -- name                      # f.jh's #[test] functions (with `name`)
-out/jihoo build examples/freestanding.jh -o out/hello
-out/jihoo emit-mir examples/hello.jh             # the compiler's MIR
-out/jihoo emit-llvm examples/hello.jh            # the LLVM IR it writes
+python3 scripts/dev.py                          # in the dev shell: prepare out/dev-jihoo; no tests
+out/dev-jihoo run examples/hello.jh              # compile + run
+out/dev-jihoo check examples/hello.jh            # check without code generation
+out/dev-jihoo check examples/hello.jh --error-format=json  # source diagnostics for editors
+out/dev-jihoo fmt examples/hello.jh              # formatted source on stdout
+out/dev-jihoo fmt examples/hello.jh --check      # check layout without rewriting
+out/dev-jihoo fmt examples/hello.jh --width 80   # change the soft byte width
+out/dev-jihoo fmt compiler lib --write           # rewrite every file that needs it
+out/dev-jihoo lsp                                # language server on stdio
+out/dev-jihoo run examples/calc.jh -- a b        # args after --
+out/dev-jihoo test f.jh -- name                  # f.jh's #[test] functions (with `name`)
+out/dev-jihoo build examples/freestanding.jh -o out/hello
+out/dev-jihoo emit-mir examples/hello.jh          # the compiler's MIR
+out/dev-jihoo emit-llvm examples/hello.jh         # the LLVM IR it writes
 graft task bootstrap                             # seed → stage 1 → stage 2 (out/jihoo), same IR
 graft build -o result                            # the same, as ./result/bin/jihoo with its lib/
 ```
@@ -60,24 +60,42 @@ the previous pipeline for comparison. `import` searches the importing file's dir
 
 ## Tests
 
+For ordinary development and AI agent work, test the smallest relevant set of
+cases. Skip compiler builds and tests for docs-only changes. Do not bootstrap
+or run whole suites as a routine check.
+
 ```sh
-jihoo run tests/runner.jh                          # everything (tests compiler/ built by the seed)
-jihoo run tests/runner.jh -- check fail            # suites: format check run test fail verify examples backend lsp selfhost uefi
-JIHOO_TEST=maps jihoo run tests/runner.jh          # those whose path contains `maps`
-JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh # with a compiler already built
-graft task test -- format check run test fail verify lsp  # CI's core job (after bootstrap)
-graft task test                                    # every suite against out/jihoo (CI's full job)
+graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
+# In an open graft develop shell:
+python3 scripts/dev.py tests/run/basics.jh
 ```
 
-CI runs core (the `graft task test -- ...` line) on every pull request and full (every suite, both
-machines) on main and on pull requests labeled `full-ci`; label those that
-change the backend, targets, threads, UEFI or the seed.
+`graft task dev` prepares `out/dev-jihoo` and builds `out/dev-runner` only
+when needed. The seed builds these tools with `-O0 --no-verify` and a
+single-unit clang backend: their contracts aren't proved, but runtime checks
+remain. Selected cases keep the normal verifier, backend, and ownership
+checks. The task runs only named cases with `--cache` in a clean, pinned
+environment. Runs are serialized per checkout and default to one allowed
+CPU (`JIHOO_THREADS` overrides the limit). This is focused feedback, not CI.
+
+For a syntax, type, and borrow check without building a compiler, run
+`graft develop -c jihoo check compiler/main.jh`. For compiler contract
+changes, use `JIHOO_THREADS=1 out/dev-jihoo check --verify compiler/main.jh`
+in the dev shell or explicit full validation if needed.
+
+CI uses `out/jihoo` from `graft task bootstrap`, then runs core
+(`graft task test -- format check run test fail verify lsp`) on every pull
+request and full (`graft task test`, every suite on both architectures) on
+main and on pull requests labeled `full-ci`. Label changes to the backend,
+targets, threads, UEFI or the seed. See [Testing](docs/internals/testing.md)
+for the direct runner and scenario-specific checks, and [AGENTS.md](AGENTS.md)
+for explicit pre-push code validation.
 
 - `tests/run/*.jh`: `//> text` lines are expected stdout in order, `// exit: N`
   the exit status (a trap is 132), `// args: a b` the arguments.
 - `compiler/` and `lib/` are formatted: the `format` suite runs
-  `fmt --check` on them, so after editing run
-  `out/jihoo fmt compiler lib --write`; it breaks long expressions
+  `fmt --check` on them, so format the files you edit with
+  `out/dev-jihoo fmt`; it breaks long expressions
   after their operators (`+`, `&&`) as well as long lists.
 - `tests/test/*.jh`: run with `jihoo test`, with the same directives; the
   output is the list of tests and results. `lib/` files keep `#[test]`
@@ -88,8 +106,8 @@ change the backend, targets, threads, UEFI or the seed.
   Add one for every error the compiler should give, especially borrow rules.
 - `selfhost`: the tested compiler builds `compiler/main.jh`, and the result must
   write the same `emit-llvm` (both targets, errors included) for every `.jh` file.
-- After changing ownership, drops or the std library, run programs under
-  valgrind (`-O0`, see `docs/internals/testing.md`).
+- After changing ownership, drops or the std library, run relevant programs
+  under valgrind (`-O0`, see `docs/internals/testing.md`).
 - `JIHOO_NO_ELAB=1 jihoo emit-mir f.jh` prints MIR before elaboration and
   checking, to debug those passes.
 

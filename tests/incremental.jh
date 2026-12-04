@@ -110,23 +110,39 @@ fn toolchain(inout h: sha256.Sha256) -> bool {
     true
 }
 
+// Use the optimized coreutils implementation for large executable identities.
+fn executable_digest(path: str) -> Option(String) {
+    let o = cold_exec("sha256sum", ["--zero", "--", path])
+    if !o.status.success() || !o.stderr.is_empty() { return None }
+    let record = o.stdout.as_str()
+    if record.len < 66 || !digest_name(record[..64]) || record[64..66] != "  " { return None }
+    if record[66..].strip_suffix("\0")? != path { return None }
+    Some(record[..64].to_string())
+}
+
 // A wrapper script and the executable it actually starts can change
 // independently. The temporary selfhost executable's path is immaterial.
-pub fn compiler_digest(invocation: str) -> Option(String) {
-    let path = process.find(invocation)?
+fn compiler_identity(invocation: str) -> Option((String, String, bool)) {
+    let found = process.find(invocation)?
+    let path = real(found.as_str())?
     let o = cold_exec(invocation, ["--compiler-executable"])
-    if !o.status.success() || o.stdout.as_str().trim().len == 0 || !o.stderr.is_empty() {
-        return None
-    }
-    let invoked = fs.read_bytes(path.as_str()).ok()?
-    let program = o.stdout.as_str().trim()
+    if !o.status.success() || !o.stderr.is_empty() { return None }
+    let reported = o.stdout.as_str().strip_suffix("\n")?
+    let direct = path == reported
+    let actual = real(reported)?
     var h = sha256.Sha256.new()
-    h.field(sha256.digest(invoked.as_slice())[..])
-    if path.as_str() != program {
-        let actual = fs.read_bytes(program).ok()?
-        h.field(sha256.digest(actual.as_slice())[..])
+    let invoked = executable_digest(path.as_str())?
+    field(&h, invoked.as_str())
+    if path != actual {
+        let digest = executable_digest(actual.as_str())?
+        field(&h, digest.as_str())
     }
-    Some(sha256.hex(h.finish()[..]))
+    Some((sha256.hex(h.finish()[..]), path, direct))
+}
+
+pub fn compiler_digest(invocation: str) -> Option(String) {
+    let (digest, _, _) = compiler_identity(invocation)?
+    Some(digest)
 }
 
 fn real(path: str) -> Option(String) {
@@ -140,16 +156,11 @@ fn real(path: str) -> Option(String) {
 // The Python fixtures generate temporary sources and resolve std imports
 // from the checkout. Only reuse their passes with a direct local compiler
 // and this single library root, so wrappers and extra search roots stay live.
-fn script_context(inout h: sha256.Sha256, compiler: str) -> Option(()) {
+fn script_context(inout h: sha256.Sha256, file_path: str) -> Option(()) {
     let cwd = real(".")?
     let library = env.get("JIHOO_PATH")?
     let root = real(library)?
     if root != (cwd.as_str() + "/lib").as_str() { return None }
-    let program = process.find(compiler)?
-    let path = real(program.as_str())?
-    let result = cold_exec(compiler, ["--compiler-executable"])
-    if !result.status.success() || result.stdout.as_str().trim() != path.as_str() { return None }
-    let file_path = path.as_str()
     let prefix = cwd.as_str() + "/"
     if !file_path.starts_with(prefix.as_str()) { return None }
     let relative = file_path[prefix.len()..]
@@ -170,9 +181,9 @@ impl Cache {
         }
     }
 
-    pub fn start(inout self, compiler: str) {
+    pub fn start(inout self, compiler: str, scripts: bool) {
         self.compiler_cache = env.get("JIHOO_CACHE_DIR").unwrap_or("out/.jihoo-cache").to_string()
-        let Some(digest) = compiler_digest(compiler) else { return }
+        let Some((digest, path, direct)) = compiler_identity(compiler) else { return }
         if !cold_exec("mkdir", ["-p", "-m", "700", ROOT]).status.success() { return }
         let staging = cold_exec("mktemp", ["-d", "-p", ROOT, ".stage-XXXXXX"])
         if !staging.status.success() { return }
@@ -183,7 +194,8 @@ impl Cache {
         field(&h, compiler)
         environment(&h)
         self.runtime = toolchain(&h)
-        self.local_scripts = self.runtime && script_context(&h, compiler).is_some()
+        self.local_scripts = scripts && self.runtime && direct &&
+            script_context(&h, path.as_str()).is_some()
         let a = file(&h, "tests/runner.jh")
         let b = file(&h, "tests/incremental.jh")
         if a.is_none() || b.is_none() { return }

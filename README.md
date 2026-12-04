@@ -74,20 +74,23 @@ jihoo is written in jihoo. Everything comes from `graft.graft`, pinned by
 `graft.lock` ([graft](https://github.com/graft-os/graft): Debian 13 packages,
 LLVM 23's release tarball, and the seed: the compiler of the latest selected
 release, bundled in `bootstrap/` with pinned hashes). Building does not
-download the seed from GitHub Releases. `graft build` bootstraps the
-compiler: the seed builds `compiler/`, which builds itself again; both must
-write the same IR.
+download the seed from GitHub Releases.
+
+For local development, no release build is needed:
 
 ```sh
-graft build -o result                        # ./result/bin/jihoo
-graft develop                                # `jihoo` is the seed
-jihoo build -O2 compiler/main.jh -o out/jihoo
-out/jihoo run examples/hello.jh
-out/jihoo check examples/hello.jh              # no code generation or linking
-out/jihoo fmt examples/hello.jh                # formatted source on stdout
-out/jihoo emit-mir examples/hello.jh
-jihoo run tests/runner.jh                    # the tests
+graft task dev                          # prepare out/dev-jihoo without running tests
+graft task dev -- tests/run/basics.jh   # run only this case
 ```
+
+Inside `graft develop`, run `python3 scripts/dev.py` with the same arguments,
+then use `out/dev-jihoo` to check, run, or format your code. See
+[Testing](docs/internals/testing.md#focused-local-feedback) for the local
+build shortcuts and supported cases.
+
+To build the self-hosted compiler for installation, run `graft build -o result`
+(`./result/bin/jihoo`). The seed builds `compiler/`, which builds itself again;
+both stages must write the same IR.
 
 ## Layout
 

@@ -3,6 +3,7 @@
 //
 //   jihoo run tests/runner.jh                    every suite
 //   jihoo run tests/runner.jh -- check fail      some of them
+//   jihoo run tests/runner.jh -- --cache --case tests/run/maps.jh  exact files
 //   JIHOO_TEST=maps jihoo run tests/runner.jh    the files whose path has `maps`
 //   JIHOO_TEST_OPT=-O0 jihoo run tests/runner.jh -- run
 //   JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh
@@ -54,11 +55,17 @@
 import std.env
 import std.fs
 import std.process
+import std.sha256
 import incremental
 
 struct ManifestGroup {
     args: Vec(String)
     paths: Vec(String)
+}
+
+struct ExplicitCase {
+    path: String
+    kind: String
 }
 
 struct Tests {
@@ -68,6 +75,7 @@ struct Tests {
     tmp: String
     // JIHOO_TEST: only the files whose path contains it
     filter: String
+    exact: bool
     failures: Vec(String)
     count: i64
     cache: incremental.Cache
@@ -230,6 +238,81 @@ fn jh_files(dir: str, deep: bool, inout out: Vec(String)) {
         }
         Err(_) => {}
     }
+}
+
+// Only direct suite entry files, or library files with their own tests.
+fn explicit_kind(path: str) -> Option(str) {
+    let parts = path.split("/")
+    for part in parts {
+        if part.len == 0 || part == "." || part == ".." { return None }
+    }
+    let name = parts[parts.len() - 1]
+    if name.len <= 3 || !name.ends_with(".jh") || name == "..jh" || name == "...jh" { return None }
+    if parts[0] == "tests" && parts.len() == 3 {
+        match parts[1] {
+            "run" => Some("run")
+            "test" => Some("test")
+            "fail" => Some("fail")
+            "verify" => Some("verify")
+            _ => None
+        }
+    } else if parts[0] == "examples" && parts.len() == 2 {
+        Some("examples")
+    } else if parts[0] == "lib" && parts.len() >= 2 {
+        Some("std-test")
+    } else { None }
+}
+
+fn explicit_cases(paths: [str]) -> Result(Vec(ExplicitCase), String) {
+    if paths.len == 0 { return Err(String.from("--case needs at least one path")) }
+    var cases = Vec(ExplicitCase).new()
+    var seen = Map(String, ()).new()
+    var real = Vec(str).new()
+    for arg in ["--relative-to=.", "-e", "-z", "--"] { real.push(arg) }
+    var stat = Vec(str).new()
+    for arg in ["--format=%f", "--"] { stat.push(arg) }
+    for path in paths {
+        let Some(kind) = explicit_kind(path) else {
+            return Err("unsupported case path: " + path)
+        }
+        let name = path.to_string()
+        if seen.contains(name) { continue }
+        seen.insert(name.clone(), ())
+        cases.push(ExplicitCase { path: name, kind: kind.to_string() })
+        real.push(path)
+        stat.push(path)
+    }
+    // Reject aliases (including symlinked parents) and special files before
+    // reading case sources or starting the compiler. Both queries are batched.
+    let resolved = exec("realpath", real.as_slice())
+    if !resolved.status.success() {
+        return Err("cannot resolve case paths:\n" + resolved.stderr.as_str())
+    }
+    let canonical = resolved.stdout.as_str().split("\0")
+    if canonical.len() != cases.len() + 1 {
+        return Err(String.from("cannot resolve every case path"))
+    }
+    let kinds = exec("stat", stat.as_slice())
+    if !kinds.status.success() { return Err("cannot stat case paths:\n" + kinds.stderr.as_str()) }
+    let modes = kinds.stdout.as_str().lines()
+    if modes.len() != cases.len() {
+        return Err(String.from("cannot stat every case path"))
+    }
+    for i, case in cases {
+        let path = case.path.as_str()
+        if canonical[i] != path { return Err("noncanonical case path: " + path) }
+        // stat's %f is the raw hexadecimal st_mode; type 8 is a regular file.
+        if !modes[i].starts_with("8") { return Err("case is not a regular file: " + path) }
+        let src = read_file(path)?
+        if case.kind == "std-test" && directives(src.as_str(), "#[test]").is_empty() {
+            return Err("library case has no #[test]: " + path)
+        }
+    }
+    Ok(cases)
+}
+
+fn runtime_case(kind: str) -> bool {
+    kind == "run" || kind == "unverified" || kind == "examples" || kind == "test" || kind == "std-test"
 }
 
 // ---- the tests ----
@@ -427,19 +510,19 @@ impl Tests {
                 }
             }
             if !src.as_str().contains("#[test]") { continue }
-            let key = self.case_key("std-test", f.as_str())
-            if self.cached_pass(key) {
-                self.check(f.as_str(), Ok(()))
-                continue
-            }
-            let o = self.exec(self.compiler.as_str(), ["test", "-O1", f.as_str()])
-            let r: Result((), String) = if o.status.success() {
-                Ok(())
-            } else {
-                Err("tests failed:\n" + o.stdout.as_str() + o.stderr.as_str())
-            }
-            self.record(f.as_str(), r, key)
+            self.case_file("std-test", f.as_str())
         }
+    }
+
+    fn std_test_one(self, path: str) -> Result((), String) {
+        let o = self.exec(self.compiler.as_str(), ["test", "-O1", path])
+        if !o.status.success() {
+            return Err("tests failed:\n" + o.stdout.as_str() + o.stderr.as_str())
+        }
+        if self.exact && o.stdout.as_str().starts_with("running 0 tests\n") {
+            return Err(String.from("no library tests ran"))
+        }
+        Ok(())
     }
 
     fn fail_one(self, path: str) -> Result((), String) {
@@ -464,6 +547,11 @@ impl Tests {
         let o = self.exec(self.compiler.as_str(), a.as_slice())
         if o.status.success() {
             return Err(String.from("compiles, but should not"))
+        }
+        if self.exact && status(o) != 1 {
+            return Err(
+                "unexpected compiler exit " + status(o).to_string().as_str() + ":\n" + o.stderr.as_str()
+            )
         }
         for w in want {
             if !o.stderr.as_str().contains(w.trim()) {
@@ -668,7 +756,7 @@ impl Tests {
         a.push(exe.as_str())
         let Some((slot, key)) = self.build_for_case(
             path,
-            "examples",
+            if self.exact { "exact-examples" } else { "examples" },
             eligible,
             "-O2",
             [],
@@ -685,7 +773,11 @@ impl Tests {
             Signal(s) => return Err(
                 "stopped by signal " + s.to_string().as_str() + ":\n" + r.stderr.as_str()
             )
-            Code(_) => {}
+            Code(c) => {
+                if self.exact && c != 0 {
+                    return Err("exited with " + c.to_string().as_str() + ":\n" + r.stderr.as_str())
+                }
+            }
         }
         if !slot.is_empty() { self.cache.store_ir(slot.as_str(), key.as_str()) }
         Ok(())
@@ -704,16 +796,23 @@ impl Tests {
             if path == "tests/run/ffi_aggregates.jh" { extra.push("tests/ffi/aggregates.h") }
         }
         let compiler = self.compiler.as_str()
-        if kind == "test" || kind == "std-test" {
-            return self.cache.input(compiler, kind, path, ["--tests"], extra.as_slice(), "", "")
+        let key = if kind == "test" || kind == "std-test" {
+            self.cache.input(compiler, kind, path, ["--tests"], extra.as_slice(), "", "")
+        } else {
+            self.cache.input(compiler, kind, path, [], extra.as_slice(), "", "")
+        }?
+        // Do not reuse suite outcomes with looser exit or test count checks.
+        if self.exact && (kind == "examples" || kind == "verify" || kind == "fail" ||
+            kind == "std-test") {
+            let exact = "exact outcome:" + key.as_str()
+            return Some(sha256.hex(sha256.digest(exact.as_str().as_bytes())[..]))
         }
-        self.cache.input(compiler, kind, path, [], extra.as_slice(), "", "")
+        Some(key)
     }
 
     fn cache_paths(self, files: Vec(String), kind: str) -> Vec(String) {
         var selected = Vec(String).new()
-        let runtime = kind == "run" || kind == "unverified" || kind == "examples" ||
-            kind == "test" || kind == "std-test"
+        let runtime = runtime_case(kind)
         for f in files {
             let path = f.as_str()
             if self.selected(path) && (!runtime || self.cache.executable_case(path)) {
@@ -733,31 +832,53 @@ impl Tests {
             } else { self.cache.prefetch(self.compiler.as_str(), candidates.as_slice(), []) }
         }
         for f in files {
-            if !self.selected(f.as_str()) {
-                continue
-            }
-            let key = self.case_key(kind, f.as_str())
-            if self.cached_pass(key) {
-                self.check(f.as_str(), Ok(()))
-                continue
-            }
-            let r = if kind == "run" {
-                self.run_with(f.as_str(), [], key.is_some())
-            } else if kind == "unverified" {
-                self.run_with(f.as_str(), ["--no-verify"], key.is_some())
-            } else if kind == "verify" {
-                self.verify_one(f.as_str())
-            } else if kind == "fail" {
-                self.fail_one(f.as_str())
-            } else if kind == "test" {
-                self.test_one(f.as_str())
-            } else if kind == "check" {
-                self.check_one(f.as_str(), [])
-            } else {
-                self.example_one(f.as_str(), key.is_some())
-            }
-            self.record(f.as_str(), r, key)
+            if self.selected(f.as_str()) { self.case_file(kind, f.as_str()) }
         }
+    }
+
+    fn run_explicit(inout self, cases: Vec(ExplicitCase)) {
+        if self.cache.enabled() {
+            var ordinary = Vec(String).new()
+            var tests = Vec(String).new()
+            for case in cases {
+                let kind = case.kind.as_str()
+                if runtime_case(kind) && !self.cache.executable_case(case.path.as_str()) {
+                    continue
+                }
+                if kind == "test" || kind == "std-test" {
+                    tests.push(case.path.clone())
+                } else { ordinary.push(case.path.clone()) }
+            }
+            self.cache.prefetch(self.compiler.as_str(), ordinary.as_slice(), [])
+            self.cache.prefetch(self.compiler.as_str(), tests.as_slice(), ["--tests"])
+        }
+        for case in cases { self.case_file(case.kind.as_str(), case.path.as_str()) }
+    }
+
+    fn case_file(inout self, kind: str, path: str) {
+        let key = self.case_key(kind, path)
+        if self.cached_pass(key) {
+            self.check(path, Ok(()))
+            return
+        }
+        let r = if kind == "run" {
+            self.run_with(path, [], key.is_some())
+        } else if kind == "unverified" {
+            self.run_with(path, ["--no-verify"], key.is_some())
+        } else if kind == "verify" {
+            self.verify_one(path)
+        } else if kind == "fail" {
+            self.fail_one(path)
+        } else if kind == "test" {
+            self.test_one(path)
+        } else if kind == "std-test" {
+            self.std_test_one(path)
+        } else if kind == "check" {
+            self.check_one(path, [])
+        } else {
+            self.example_one(path, key.is_some())
+        }
+        self.record(path, r, key)
     }
 
     // `jihoo verify compiler/main.jh`: per kind of check (the summary's
@@ -908,7 +1029,9 @@ impl Tests {
         for w in want {
             if w.contains("unproved") || w.contains("`requires` of a function") { unproved = true }
         }
-        if o.status.success() == unproved || o.stderr.len() > 0 {
+        let wanted_status = if unproved { 1 } else { 0 }
+        if o.status.success() == unproved || o.stderr.len() > 0 ||
+            (self.exact && status(o) != wanted_status) {
             return Err("verify failed:\n" + o.stderr.as_str())
         }
         let prefix = path.to_string() + ":"
@@ -1936,12 +2059,30 @@ fn main() -> i32 {
         return 2
     }
     let args = env.args()
+    var case_at = 0
+    for i in 1..args.len() {
+        if args[i] == "--case" { case_at = i; break }
+    }
+    let exact = case_at != 0
     var suites = Vec(str).new()
     var use_cache = env.get("JIHOO_TEST_CACHE") == Some("1")
-    for i in 1..args.len() {
-        if args[i] == "--cache" { use_cache = true } else { suites.push(args[i]) }
+    var cases = Vec(ExplicitCase).new()
+    if exact {
+        if case_at != 1 && !(case_at == 2 && args[1] == "--cache") {
+            eprintln("usage: runner [--cache] --case PATH [PATH ...] (no suites)")
+            return 2
+        }
+        if case_at == 2 { use_cache = true }
+        cases = match explicit_cases(args.as_slice()[case_at + 1..]) {
+            Ok(c) => c
+            Err(e) => { eprintln(e); return 2 }
+        }
+    } else {
+        for i in 1..args.len() {
+            if args[i] == "--cache" { use_cache = true } else { suites.push(args[i]) }
+        }
     }
-    if suites.len() == 0 {
+    if !exact && suites.len() == 0 {
         for s in [
             "format",
             "check",
@@ -1962,14 +2103,13 @@ fn main() -> i32 {
         eprintln("cannot make a temporary directory: " + made.stderr.as_str())
         return 2
     }
-    let filter = match env.get("JIHOO_TEST") {
-        Some(f) => f
-        None => ""
-    }
+    // Exact paths take precedence over the suite's substring filter.
+    let filter = if exact { "" } else { env.get("JIHOO_TEST").unwrap_or("") }
     var t = Tests {
         compiler: String.new(),
         tmp: made.stdout.as_str().trim().to_string(),
         filter: filter.to_string(),
+        exact,
         failures: Vec(String).new(),
         count: 0,
         cache: incremental.Cache.new()
@@ -1986,7 +2126,8 @@ fn main() -> i32 {
             }
         }
     }
-    if use_cache { t.cache.start(t.compiler.as_str()) }
+    if use_cache { t.cache.start(t.compiler.as_str(), !exact) }
+    if exact { t.run_explicit(cases) }
     for s in suites {
         if s == "format" {
             let r = t.formatting()
