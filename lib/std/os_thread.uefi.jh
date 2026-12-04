@@ -1,0 +1,27 @@
+// Threads under UEFI: boot services run on one processor, so a "thread"
+// runs to completion where it is started and `wait` has nothing to do.
+// `std.thread`'s scopes, joins and workers keep their meaning (every job is
+// done when it is waited for), with one worker; a job that waits for
+// another one started after it never returns.
+
+import std.mem
+
+// Runs `*f` now.
+pub unsafe fn start(f: *fn()) -> u64 {
+    let job = read(f)
+    job()
+    0
+}
+
+// Runs `entry(arg)` now.
+pub unsafe fn start_raw(entry: fnptr(*u8), arg: *u8) -> u64 {
+    entry(arg)
+    0
+}
+
+pub unsafe fn wait(t: u64) {}
+
+// One processor.
+pub fn cpu_count() -> i64 {
+    1
+}

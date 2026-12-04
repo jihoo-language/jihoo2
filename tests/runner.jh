@@ -1633,13 +1633,19 @@ impl Tests {
         let esp = self.temp("esp")
         exec("mkdir", ["-p", (esp.as_str() + "/EFI/BOOT").as_str()])
         // The shell runs startup.nsh: each program with its standard output
-        // and error in files, then its status, then it turns QEMU off.
+        // and error in files, then its status, then it turns QEMU off. A FAT
+        // root directory holds at most 512 entries, so the programs and
+        // their files go in directories of 64 programs each.
         var script = String.from("@echo -off\r\nfs0:\r\n")
         var names = Vec(String).new()
         var paths = Vec(String).new()
         for f in files {
             if !self.selected(f.as_str()) { continue }
-            let name = "t" + names.len().to_string().as_str()
+            let dir = "b" + (names.len() / 64).to_string().as_str()
+            if names.len() % 64 == 0 {
+                exec("mkdir", ["-p", (esp.as_str() + "/" + dir.as_str()).as_str()])
+            }
+            let name = dir + "/t" + names.len().to_string().as_str()
             let out = esp.as_str() + "/" + name.as_str() + ".efi"
             match self.uefi_build(f.as_str(), "x86_64", out.as_str(), false) {
                 Ok(_) => {}
@@ -1648,7 +1654,16 @@ impl Tests {
                     continue
                 }
             }
-            let n = name.as_str()
+            // vvfat is unreliable when the shell adds entries to a directory,
+            // so the files it writes exist already, empty.
+            for ext in [".out", ".err", ".st"] {
+                let r = write_file((esp.as_str() + "/" + name.as_str() + ext).as_str(), "")
+                if r.is_err() {
+                    self.check("uefi: output files", r)
+                }
+            }
+            let n = name.replace("/", "\\")
+            let n = n.as_str()
             script.push_str(n + ".efi > " + n + ".out 2> " + n + ".err\r\n")
             script.push_str("echo %lasterror% > " + n + ".st\r\n")
             names.push(name)
