@@ -29,7 +29,7 @@ graft lock --arch x86_64 --arch aarch64   # after changing graft.graft
 `.github/workflows/test.yml` runs in the same environment, in two tiers:
 
 - **core**, on every pull request: on x86_64, the bootstrap and the suites
-  format, check, run, test and fail; with the seed and release script
+  format, check, run, test, fail, verify and lsp; with the seed and release script
   tests, a few minutes. This is what a pull request waits for.
 - **full**, on every push to main and on pull requests with the `full-ci`
   label: on x86_64 and aarch64, every suite (examples, backend, selfhost and,
