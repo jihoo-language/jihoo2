@@ -4,7 +4,9 @@ import nav from '../generated/nav.json';
 
 export const GITHUB = 'https://github.com/jihoo-language/jihoo2';
 export const VERSION = '0.1.0';
-export const INSTALL = 'nix run github:jihoo-language/jihoo2 -- run hello.jh';
+// The release the install command downloads; scripts/bump-version.sh moves it.
+export const RELEASE = '0.3.0';
+export const INSTALL = `curl -L ${GITHUB}/releases/download/v${RELEASE}/jihoo-v${RELEASE}-x86_64-linux.tar.gz | tar xz`;
 
 export type NavPage = { label: string; slug: string; badge?: string };
 export type NavGroup = { label: string; items: (NavPage | NavGroup)[] };

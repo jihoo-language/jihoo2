@@ -47,8 +47,8 @@
 //   nothing UEFI lacks, built as `#![uefi]` programs for x86_64 and run in
 //   QEMU with OVMF and the UEFI shell, given JIHOO_QEMU (the
 //   qemu-system-x86_64 to use), JIHOO_OVMF (its firmware) and
-//   JIHOO_UEFI_SHELL (the shell's .efi), as `nix develop .#uefi` sets
-//   them; without them they are only built. Some are also built for
+//   JIHOO_UEFI_SHELL (the shell's .efi), as the dev shell (graft.graft)
+//   sets them on x86_64; without them they are only built. Some are also built for
 //   aarch64.
 
 import std.env
@@ -1429,8 +1429,8 @@ impl Tests {
                 Some(cc) => cc
                 None => "clang"
             }
-            // The Nix wrapper's hardening flags (-fPIC) do not apply to
-            // Windows triples.
+            // A Nix clang wrapper's hardening flags (-fPIC) do not apply
+            // to Windows triples.
             let o = exec(
                 "env",
                 ["NIX_HARDENING_ENABLE=", cc, "-target", triple.as_str(), "-ffreestanding",
@@ -1511,7 +1511,7 @@ impl Tests {
         if qemu.is_none() || ovmf.is_none() || shell.is_none() || names.len() == 0 {
             if names.len() > 0 {
                 eprintln(
-                    "uefi: built, not run: set JIHOO_QEMU, JIHOO_OVMF and JIHOO_UEFI_SHELL (nix develop .#uefi)"
+                    "uefi: built, not run: set JIHOO_QEMU, JIHOO_OVMF and JIHOO_UEFI_SHELL (graft develop, on x86_64)"
                 )
             }
             return

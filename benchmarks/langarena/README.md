@@ -16,7 +16,7 @@ LANGARENA=../LangArena C_BINS=gcc=../LangArena/c-gcc-bench,clang=../LangArena/c-
 ```
 
 The C binaries are LangArena's `c/` built with `make prod` (`-O2`, with its
-`deps/` cloned and `uthash`, `pcre2` from `nix-shell -p uthash pcre2`), once
+`deps/` cloned and `uthash`, `pcre2` from Debian's `uthash-dev` and `libpcre2-dev`), once
 with `CC=gcc` and once with `CC=clang`. Left out: the benchmarks of libraries
 (Base64, JSON, CSV, regular expressions), threads (`Matmul::T4`...), and the
 larger programs (compression, graphs, mazes, calculators, text).

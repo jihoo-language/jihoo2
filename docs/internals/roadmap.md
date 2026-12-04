@@ -920,7 +920,7 @@ pointer without `(*p)`.
   user-written derives, when concrete library users need them.
 - **Dynamic dispatch extensions**: traits with parameters, methods returning
   borrows, and borrowed trait objects without allocation.
-- **Project tooling**: use the existing Nix setup while collecting concrete
+- **Project tooling**: use the existing graft setup while collecting concrete
   requirements for project manifests, dependency management and caching.
   A package registry is not an immediate milestone.
 - **The standard library on another operating system**: a library object
