@@ -9,9 +9,9 @@ C compilers (default: `clang` and `gcc`; one that is missing is left out)
 and RUNS the number of runs (default: 3). clang shares jihoo's backend,
 LLVM; GCC optimizes some programs differently (it unrolls `fib`'s
 recursion). jihoo builds with
-`-O2` (overflow checks on, except those the verifier proves) and with
-`-O2 --release` (`+ - *` wrap, as C's do or are undefined); both keep bounds
-checks that are not proved. The programs come from the sibling languages
+`-O2` (checked integer arithmetic) and `-O2 --release` (wrapping
+`+ - *`). Both retain runtime checks for ordinary bounds and division by zero.
+The programs come from the sibling languages
 Ruach (fib, sieve, nbody, trees, sort) and Shalem (collatz, matmul), whose
 C versions are copied here unchanged except for matmul's output format.
 """

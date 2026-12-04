@@ -44,13 +44,7 @@ pub fn source(file: u32, text: str, width: i64) -> Result(String, Diag) {
     let groups = list_groups(tokens, parsed.lists, parsed.separators)
     let (next, prev) = else_links(tokens, groups)
     var breaks = Vec(bool).filled(tokens.len(), false)
-    var clauses = Vec(bool).filled(tokens.len(), false)
-    for i, t in tokens {
-        for c in parsed.clauses {
-            if t.span.lo == c { clauses[i] = true }
-        }
-    }
-    var formatted = layout(file, text, tokens, breaks, clauses)
+    var formatted = layout(file, text, tokens, breaks)
     loop {
         let current = lex.lex(file, formatted.as_str())?
         if !same_tokens(text, tokens, formatted.as_str(), current) {
@@ -63,7 +57,7 @@ pub fn source(file: u32, text: str, width: i64) -> Result(String, Diag) {
         if selected.is_empty() {
             // Lines still too long once the lists fit: break after operators.
             if !break_operators(formatted.as_str(), current, &breaks, width) { break }
-            formatted = layout(file, text, tokens, breaks, clauses)
+            formatted = layout(file, text, tokens, breaks)
             continue
         }
         // The blocks of an `if ... else` chain expand together.
@@ -85,7 +79,7 @@ pub fn source(file: u32, text: str, width: i64) -> Result(String, Diag) {
             for separator in g.separators { breaks[separator + 1] = true }
             breaks[g.close] = true
         }
-        formatted = layout(file, text, tokens, breaks, clauses)
+        formatted = layout(file, text, tokens, breaks)
     }
     let checked = lex.lex(file, formatted.as_str())?
     let after = match parse.parse_module(file, checked) {
@@ -101,14 +95,11 @@ pub fn source(file: u32, text: str, width: i64) -> Result(String, Diag) {
     Ok(formatted)
 }
 
-// `clauses` marks the words that start contract clauses: a line starting
-// with one is indented once more than the signature or loop head.
 fn layout(
     file: u32,
     text: str,
     tokens: Vec(Token),
-    breaks: Vec(bool),
-    clauses: Vec(bool)
+    breaks: Vec(bool)
 ) -> String {
     var f = Layout { out: String.with_capacity(text.len), depth: 0, line_start: true }
     var end = 0
@@ -142,16 +133,13 @@ fn layout(
             // it nests from the statement's level.
             line_indent = indent
             let hugged = !opens.is_empty() && opens[opens.len() - 1].hugging
-            if !is_close(kind) && (kind == Tok.Dot || continues(previous) || clauses[i]) &&
-                !hugged {
+            if !is_close(kind) && (kind == Tok.Dot || continues(previous)) && !hugged {
                 indent += 1
             }
         }
         let range_end = i >= 2 && previous == Tok.Assign && tokens[i - 2].tok == Tok.DotDot
         var spaced = comment || (!range_end && needs_space(previous, kind, previous_prefix))
         if closed_impl && kind == Tok.LBracket { spaced = true }
-        // A clause word is not called: `decreases (m, n)`.
-        if i > 0 && clauses[i - 1] && kind == Tok.LParen { spaced = true }
         if !spaced && !f.line_start && i > 0 {
             // Removing a gap must not turn two operators into one, make a
             // comment, or turn a tuple field followed by a dot into a float.

@@ -10,15 +10,11 @@ pub struct String {
 }
 
 impl String {
-    pub fn new() -> String
-        ensures result.len() == 0
-    {
+    pub fn new() -> String {
         String { bytes: Vec(u8).new() }
     }
 
-    pub fn with_capacity(n: i64) -> String
-        ensures result.len() == 0
-    {
+    pub fn with_capacity(n: i64) -> String {
         String { bytes: Vec(u8).with_capacity(n) }
     }
 
@@ -34,9 +30,7 @@ impl String {
         r
     }
 
-    pub fn len(self) -> i64
-        ensures result == self.bytes.len
-    {
+    pub fn len(self) -> i64 {
         self.bytes.len
     }
 
@@ -44,27 +38,19 @@ impl String {
         self.bytes.len == 0
     }
 
-    pub fn as_str(self) -> str
-        ensures result.len == self.len()
-    {
+    pub fn as_str(self) -> str {
         unsafe { make_str(self.bytes.ptr, self.bytes.len) }
     }
 
-    pub fn as_bytes(self) -> [u8]
-        ensures result.len == self.len()
-    {
+    pub fn as_bytes(self) -> [u8] {
         self.bytes.as_slice()
     }
 
-    pub fn push(inout self, b: u8)
-        ensures self.len() == old(self.len()) + 1
-    {
+    pub fn push(inout self, b: u8) {
         self.bytes.push(b)
     }
 
-    pub fn push_str(inout self, s: str)
-        ensures self.len() == old(self.len()) + s.len
-    {
+    pub fn push_str(inout self, s: str) {
         self.bytes.reserve(s.len)
         unsafe {
             mem_copy(self.bytes.ptr + self.bytes.len, s.ptr, s.len)
@@ -233,9 +219,7 @@ fn show_128(neg: bool, bits: u128, inout out: String) {
 
 impl str {
     // The bytes, as a slice.
-    pub fn as_bytes(self) -> [u8]
-        ensures result.len == self.len
-    {
+    pub fn as_bytes(self) -> [u8] {
         unsafe { make_slice(self.ptr, self.len) }
     }
 

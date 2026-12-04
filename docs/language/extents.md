@@ -4,10 +4,11 @@ Use `extent_at(xs, position)` to copy a Plain element from `[T]`.
 Use `extent_slice(xs, start, count)` to borrow a subrange of `[T]` with
 `count` elements. Slicing supports owning elements such as `String` because
 it copies only the slice header. Both builtins require a proof during type
-checking, including under `check` and `--no-verify`. They emit the same
+checking, including under `jihoo check`. They emit the same
 pointer offset and load or view construction as ordinary indexing and
 slicing, without a bounds assertion. The usual borrow rules still track the
-backing storage and any loans carried by copied elements.
+backing storage and any loans carried by copied elements. Certified accesses
+can be used in functions marked [`#[no_panic]`](effects.md).
 
 ## Shapes and coordinates
 
@@ -15,6 +16,8 @@ Check the shape of flat storage in `u128`, then bound the coordinates in
 `u64`.
 
 ```jihoo
+import std.extent
+
 #[no_panic]
 fn cell(xs: [i64], height: u64, width: u64, i: u64, j: u64) -> Option(i64) {
     if xs.len as u128 == (height as u128) *% (width as u128) &&

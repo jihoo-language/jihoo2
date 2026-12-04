@@ -78,7 +78,7 @@ const features = [
     c: 'var(--teal)',
     wide: true,
     icon: '<path d="M13 2 4 14h7l-1 8 9-12h-7Z"/>',
-    text: 'LLVM compiles every program, with no runtime and no hidden copies. On the benchmarks jihoo matches C compiled by clang, with bounds checks on. <code>inout</code> parameters cannot alias, so they are marked <code>noalias</code>.',
+    text: 'LLVM compiles every program, with no runtime and no hidden copies. <code>inout</code> parameters cannot alias, so they are marked <code>noalias</code>.',
   },
   {
     title: 'Safe without lifetimes',
@@ -94,10 +94,10 @@ const features = [
     text: '<code>comptime T: type</code> parameters, inferred at calls, with traits as bounds. One copy of the code per instance, checked per instance.',
   },
   {
-    title: 'Contracts, proved',
+    title: 'Checked effects and extents',
     c: 'var(--pink)',
     icon: '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
-    text: '<code>requires</code>, <code>ensures</code> and loop <code>invariant</code>s are proved while compiling. A proved bounds check is removed; an unproved contract is an error.',
+    text: '<code>#[no_alloc]</code> and <code>#[no_panic]</code> are checked through calls. Certified slice accesses establish their bounds at compile time.',
   },
   {
     title: 'Down to the metal',
@@ -161,7 +161,7 @@ const stages = [
   { n: '03', s: 'MIR', d: 'one IR for every pass after' },
   { n: '04', s: 'elab', d: 'use after move, drop flags' },
   { n: '05', s: 'borrow kernel', d: 'loans checked on MIR', hot: true },
-  { n: '06', s: 'verify', d: 'checks proved and removed' },
+  { n: '06', s: 'attributes', d: 'allocation and panic checks' },
   { n: '07', s: 'LLVM', d: 'object, linked, static if asked' },
 ];
 ---

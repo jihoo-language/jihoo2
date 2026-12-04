@@ -272,10 +272,10 @@ impl Cache {
         stage_digest: str
     ) -> Option(String) {
         if !self.enabled() { return None }
-        if (kind == "run" || kind == "unverified" || kind == "test" || kind == "std-test" ||
+        if (kind == "run" || kind == "test" || kind == "std-test" ||
             kind == "examples") && !self.executable_case(path) { return None }
         let manifest = self.manifest(compiler, path, load)?
-        if (kind == "run" || kind == "unverified" || kind == "examples") && !manifest.pure {
+        if (kind == "run" || kind == "examples") && !manifest.pure {
             return None
         }
         var h = sha256.Sha256.new()

@@ -103,69 +103,6 @@ def object_cache(compiler, tmp):
     assert executables[0] == executables[1] == executables[2]
 
 
-def compare(result, want):
-    assert (result.returncode, result.stdout, result.stderr) == (
-        want.returncode, want.stdout, want.stderr), result.args
-
-
-def frame(data):
-    return struct.pack("<Q", len(data)) + data
-
-
-def kernel_invalid(entry):
-    payload = entry.read_bytes()[32:]
-    rows, = struct.unpack_from("<q", payload)
-    at = 8
-    for _ in range(rows):
-        size, = struct.unpack_from("<q", payload, at)
-        at += 8 + 8 * size
-    if len(payload) <= at + 17 or payload[at] != 1:
-        return None
-    cuts, weights = struct.unpack_from("<qq", payload, at + 1)
-    if cuts or weights <= 0:
-        return None
-    # Zero weighted sum passes the decoder but is rejected by the kernel.
-    bad = payload[:at + 9] + b"\0" * 8 + payload[at + 17 + 24 * weights:]
-    checksum = hashlib.sha256(frame(b"jihoo cache entry v1")
-                              + frame(entry.name.encode()) + frame(bad)).digest()
-    return checksum + bad
-
-
-def certificate_cache(compiler, tmp):
-    for i, flags in enumerate([(), ("--release",), ("--audit-proved",)]):
-        cache = tmp / f"proofs-{i}"
-        source = ROOT / "tests/verify/slices.jh"
-        args = ("emit-llvm", source, *flags)
-        baseline = okay(call(compiler, *args))
-        compare(call(compiler, *args, JIHOO_CACHE_DIR=cache), baseline)
-        entries = sorted((cache / "proofs").iterdir())
-        before = [p.stat().st_mtime_ns for p in entries]
-        assert entries
-        compare(call(compiler, *args, JIHOO_CACHE_DIR=cache), baseline)
-        assert before == [p.stat().st_mtime_ns for p in entries]
-        compare(call(compiler, *args, "--no-cache", JIHOO_CACHE_DIR=cache), baseline)
-        entry, malformed = next((p, bad) for p in entries if (bad := kernel_invalid(p)))
-        original = entry.read_bytes()
-        entry.write_bytes(malformed)
-        compare(call(compiler, *args, JIHOO_CACHE_DIR=cache), baseline)
-        assert entry.read_bytes() == original
-        entry.write_bytes(original[:20])
-        compare(call(compiler, *args, JIHOO_CACHE_DIR=cache), baseline)
-        assert entry.read_bytes() == original
-
-        verify_flags = tuple(f for f in flags if f != "--audit-proved")
-        bad = tmp / "bad-contract.jh"
-        bad.write_text("fn f(x: i64) -> i64\n    ensures result == 0\n{ x }\n"
-                       "fn main() { println(f(1)) }\n")
-        for source in [ROOT / "tests/verify/slices.jh", bad]:
-            for cmd, opts in [("verify", ("--all",)), ("emit-llvm", ("--error-format=json",))]:
-                verify = (cmd, *opts, source, *verify_flags)
-                want = call(compiler, *verify)
-                compare(call(compiler, *verify, JIHOO_CACHE_DIR=cache), want)
-                compare(call(compiler, *verify, JIHOO_CACHE_DIR=cache), want)
-                compare(call(compiler, *verify, "--no-cache", JIHOO_CACHE_DIR=cache), want)
-
-
 def dependencies(compiler, tmp):
     source = tmp / "deps.jh"
     source.write_text("import mylib\nfn main() { println(mylib.number()) }\n")
@@ -264,23 +201,22 @@ def runner(compiler, tmp):
     assert b"cache:" not in baseline.stdout and not inherited.exists()
     assert b"0 input hits, 0 IR hits" in okay(trial("--cache")).stdout
     default = fixture / "out/.jihoo-cache"
-    def entries(directory, kind):
-        return {p.name: p.stat().st_mtime_ns for p in (directory / kind).iterdir()}
+    def objects(directory):
+        return {p.name: p.stat().st_mtime_ns for p in (directory / "objects").iterdir()}
 
-    saved_objects = entries(default, "objects")
-    saved_proofs = entries(default, "proofs")
-    assert saved_objects and saved_proofs
+    saved_objects = objects(default)
+    assert saved_objects
+    assert not (default / "proofs").exists()
     assert b"1 input hits, 0 IR hits" in okay(trial(JIHOO_TEST_CACHE="1")).stdout
     # A changed selection forces a runner miss for the same build. The
-    # compiler should use both caches without rewriting entries.
+    # compiler should reuse the cached objects without rewriting them.
     assert b"0 input hits, 0 IR hits" in okay(trial("--cache", JIHOO_TEST="cached")).stdout
-    assert entries(default, "objects") == saved_objects
-    assert entries(default, "proofs") == saved_proofs
+    assert objects(default) == saved_objects
     explicit = tmp / "explicit-compiler-cache"
     assert b"0 input hits, 0 IR hits" in okay(
         trial("--cache", JIHOO_CACHE_DIR=explicit, JIHOO_TEST="case")
     ).stdout
-    assert entries(explicit, "objects") and entries(explicit, "proofs")
+    assert objects(explicit)
     with copy.open("ab") as output:
         output.write(b"changed compiler identity")
     assert b"0 input hits, 2 IR hits" in okay(trial("--cache")).stdout
@@ -288,8 +224,9 @@ def runner(compiler, tmp):
     changed = trial("--cache")
     assert changed.returncode == 1 and b"got (exit 0):\n8" in changed.stderr, changed
     assert b"0 input hits, 0 IR hits" in changed.stdout
-    assert entries(default, "objects").keys() > saved_objects.keys()
-    assert all(entries(default, "objects").get(k) == v for k, v in saved_objects.items())
+    updated_objects = objects(default)
+    assert updated_objects.keys() > saved_objects.keys()
+    assert all(updated_objects.get(k) == v for k, v in saved_objects.items())
     dep.write_text("pub fn number() -> i64 { 7 }\n")
     case.write_text("//> 7\nimport value.dep\nimport std.env\nfn main() {\n"
                     "    let _ = env.get(\"UNTRACKED\")\n    println(dep.number())\n}\n")
@@ -304,9 +241,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="jihoo-cache-") as temp:
         tmp = Path(temp)
         dependencies(compiler, tmp)
-        certificate_cache(compiler, tmp)
         # LLVM caching deliberately requires an explicit shared-library path.
-        # Toolchain tests set it on Nix and in the development environment.
+        # The development environment supplies it.
         if "/" in os.environ.get("JIHOO_LLVM", ""):
             object_cache(compiler, tmp)
             runner(compiler, tmp)

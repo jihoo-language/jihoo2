@@ -1,9 +1,7 @@
 // `#[no_alloc]` and `#[no_panic]`: a function, and everything it can
-// call, does not allocate, or cannot stop the program. Checked on the
-// program as it is compiled, after verification removed the checks it
-// proved, so a function whose bounds and overflow checks are all proved
-// can be `#[no_panic]`. A call through a pointer or a closure value, or a
-// drop of a `dyn` value, may do anything, and so breaks both.
+// call, does not allocate, or cannot stop the program. Checked on elaborated
+// MIR, including its remaining runtime checks. A call through a pointer or
+// closure value, or a drop of a `dyn` value, may have either effect.
 
 import diag
 import lex
@@ -178,12 +176,9 @@ fn nonzero(o: mir.Operand) -> bool {
 
 // The marked functions that have the effect they rule out, as errors,
 // each with the chain of calls that leads to it.
-// `panics`: check `#[no_panic]` too (not with `--no-verify`, which keeps
-// every check).
-pub fn check(p: mir.Program, panics: bool) -> Vec(diag.Diag) {
+pub fn check(p: mir.Program) -> Vec(diag.Diag) {
     var out = Vec(diag.Diag).new()
     for kind in [NO_ALLOC, NO_PANIC] {
-        if kind == NO_PANIC && !panics { continue }
         var marked = false
         for e in p.effects {
             if e.1 == kind { marked = true }

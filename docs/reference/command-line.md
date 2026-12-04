@@ -10,8 +10,6 @@ jihoo run <file.jh> [link inputs] [-- args]   compile and run a program
 jihoo build <file.jh> [-o out] [link inputs]  compile a program
 jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions
 jihoo emit-mir <file.jh>                      print the compiler's MIR
-jihoo emit-obligations <file.jh>              print MIR as the verification model
-jihoo verify <file.jh> [--all]                list the checks verification cannot remove
 jihoo emit-llvm <file.jh> [-o out]            print LLVM IR
 jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM
 jihoo emit-tokens <file.jh>                   print the tokens of one file
@@ -41,9 +39,6 @@ once the program has none.
 | `-g` | [line tables](#debug-information) for debuggers and profilers (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
 | `--release` | integer overflow wraps instead of trapping |
 | `--no-cache` | disable reads and writes for the [compiler caches](#compiler-caches) |
-| `--no-verify` | skip [verification](#verification): keep every check, and do not prove contracts (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
-| `--verify` | also prove contracts in `check` (code generation always does, unless `--no-verify`) |
-| `--audit-proved` | keep the checks verification proves, each failing with the message of a verifier bug instead of the program's (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
 | `--target x86_64\|aarch64` | the machine to compile for (Linux, or UEFI for a `#![uefi]` program) |
 | `-I <dir>` | also look for modules in `<dir>` |
 | `-o <file>` | the output |
@@ -111,7 +106,7 @@ the line's outermost level of nesting that bind most loosely (`||`, then
 
 ```jihoo
 let m = msg.as_str() +
-    ", which verification proved impossible: a verifier bug, please report it"
+    " while loading the imported module and its dependencies"
 if (int_kind && !is_int_name(name)) ||
     (spec.kind == 'e' && name != "f64" && name != "f32") {
 ```
@@ -160,12 +155,11 @@ jihoo check --lib src/parser.jh
 ```
 
 `check` loads the root module and its imports, checks types, evaluates
-compile-time expressions, elaborates moves and drops, and checks borrowing.
+compile-time expressions, elaborates moves and drops, and checks borrowing
+and [effect attributes](../language/effects.md).
 As with a build, non-generic functions are checked even when unused;
 generic bodies are checked for the instances the program requests.
 By default the root module must have a `main`; `--lib` removes that requirement.
-`check` does not run [verification](#verification), which a build does;
-`check --verify` does, and reports unproved contracts as errors.
 
 A successful check exits with status 0 and writes nothing by default. Source errors
 exit with status 1 and use the same diagnostics as compilation. A name,
@@ -180,8 +174,8 @@ Checking does not emit LLVM IR, load libLLVM, or invoke a C compiler or
 linker. External function declarations need no linked implementation for
 checking. Compile-time obligations still execute and may fail or reach the
 interpreter's limits. Checking does not establish that backend code
-generation or linking will succeed. `JIHOO_NO_ELAB`, the debug switch for
-unelaborated MIR dumps, never disables move or borrow checking in this mode.
+generation or linking will succeed. `JIHOO_NO_ELAB` applies only to
+`emit-mir`, where it prints MIR before move, borrow and attribute checking.
 
 ## Source dependencies
 
@@ -306,6 +300,7 @@ sema                0.256s    0.254s  170.4 MiB
 elaboration         0.112s    0.112s  172.9 MiB
 effects             0.168s    0.168s  185.0 MiB
 borrows             0.618s    0.617s  258.0 MiB
+attributes          0.000s    0.000s  258.0 MiB
 IR generation       0.193s    0.192s  258.0 MiB
 LLVM parse          0.462s    0.460s  258.0 MiB
 LLVM optimize      11.765s   11.693s  274.6 MiB
@@ -318,10 +313,10 @@ total              15.831s   23.280s  373.5 MiB
 on standard error when compilation ends: `load` (reading and parsing every
 module), `sema` (names, types, generic instances, compile-time evaluation
 and lowering to MIR), `elaboration` (moves and drops), `effects` (what each
-function's borrows may store or return), `borrows` (the borrow checks), `IR
-generation` (`llvm.jh`), then LLVM's `parse`, `optimize` and `emit` (object
+function's borrows may store or return), `borrows` (the borrow checks),
+`attributes` (checking `#[no_alloc]` and `#[no_panic]`), `IR generation` (`llvm.jh`), then LLVM's `parse`, `optimize` and `emit` (object
 emission, in several threads for a large module), and `link`. `check` stops
-after `borrows`, `emit-llvm` after `IR generation` and `emit-mir` after
+after `attributes`, `emit-llvm` after `IR generation` and `emit-mir` after
 `MIR text`; with `JIHOO_BACKEND=clang`, `clang` replaces the LLVM phases
 and the link. Writing a `--comptime-report` is a phase of its own.
 
@@ -336,13 +331,11 @@ diagnostics are the same with or without the option. When compilation fails,
 the phases that ran come first and the diagnostics, text or JSON, follow
 unchanged; `run` reports before the program starts, so the program's own
 output comes after the table. The option works with `check`, `build`, `run`,
-`emit-mir`, `emit-llvm` and `emit-obj`.
+`test`, `emit-mir`, `emit-llvm` and `emit-obj`.
 
 ## Compiler caches
 
-Set `JIHOO_CACHE_DIR` to a private local directory to reuse per-function
-[verification certificates](../internals/verification.md#proof-certificate-cache)
-and LLVM object files. The compiler creates the directory if its parent
+Set `JIHOO_CACHE_DIR` to a private local directory to reuse LLVM object files. The compiler creates the directory if its parent
 exists. Leaving the variable unset or empty disables caching. `--no-cache`
 disables both reads and writes even when the directory is set.
 
@@ -357,8 +350,7 @@ Linking and execution still happen on an object hit.
 Entries are published atomically and validated before use. An unreadable or
 corrupt entry falls back to compilation. The `--time-passes` table shows
 `LLVM cache` when it materializes cached objects, and `object store` when
-it looks up and records a missed object set. Verification timings include
-key construction, cache I/O, and replay.
+it looks up and records a missed object set.
 
 ## Structured source diagnostics
 
@@ -526,162 +518,6 @@ the document is checked again. Hover and go to definition on `value.name`
 lower the document themselves, on the server's thread. The server exits with status 0 after `shutdown`
 and `exit`, and 1 when its input ends or `exit` comes first.
 
-## Verification
-
-```sh
-jihoo verify app.jh                  # the checks that stay, and why
-jihoo verify app.jh --all            # every check, proved or kept
-jihoo build app.jh                   # proves contracts, removes proved checks
-jihoo build --no-verify app.jh       # every check kept, contracts not proved
-```
-
-[Verification](../internals/verification.md) proves that checks the
-compiler inserts cannot fail: bounds checks (`assert` in MIR) and, in debug
-builds, the overflow checks of `+ - *`. A call to a function that never
-returns (`panic`, `abort`) and `trap()` are checks too: that the path
-cannot be taken. A call to a small function that may panic is a check at
-the call, named by the panic's message: that the callee does not reach its
-panic from there, as a call `v[i]` to `Vec.index` in a loop over `v`
-does not. It also proves [contracts](../language/contracts.md). `verify`
-prints one line per check that stays, at the check's position, with what
-it is, the function, and where the values it depends on come from (the
-reasons of the [model](#verification-model), plus `argument`, `loop` and
-`call`), and what is known of the checked value: the range the facts on
-the path give the result of `+ - *` or the index, as far as propagating
-bounds through them finds it, with numbers near a power of two past 2^32
-written as `2^k` plus or minus the rest. A range wider than the type says
-what a `requires` or `invariant` would have to rule out:
-
-```text
-app.jh:9:9: kept integer overflow in sum (loop, load), known 0..=2^33 - 2
-app.jh:12:5: kept index out of bounds in first (argument, call), known 2..=12
-app.jh:14:5: unproved `requires` of bump in unchecked
-app.jh:56:13: unproved `ensures` in wrong
-42 of 57 checks proved in 31 functions (0 not followed everywhere)
-```
-
-A contract clause that is not proved is listed too: an `ensures`, a
-written `invariant`, or a call whose callee's `requires` it does not meet.
-A proof counts only when everything it rests on is proved: a function's
-`requires` when every call to it meets it (a function that is exported,
-the entry, a destructor or used as a value is never assumed to be called
-that way), a callee's `ensures`, and the invariants of loops, inferred or
-written. `--machine` prints the verdicts of the root file's functions in
-a line format for tools that compare them with other results. `verify` exits
-with status 1 when a contract is not proved.
-
-Every command that generates code (`build`, `run`, `test`, `emit-llvm`,
-`emit-obj`) runs the same verification, unless `--no-verify` is given. An
-unproved contract is then a compile error, with the message `verify`
-lists; a clause proved only under another that is not proved says what it
-rests on, and is reported only when no clause fails on its own. The build
-compiles without the proved checks:
-an `assert` becomes a jump, a checked `+ - *` wraps, a call that never
-returns becomes `unreachable` (so its branch goes away), and a call that
-proved its callee's panics away calls a copy of the callee without them.
-The program does the same, without their cost. `JIHOO_VERIFY_TRACE=1`
-prints the time each function took on standard error.
-
-`--audit-proved` tests the verifier instead: the build proves the program
-as usual but keeps every check, and a proved one that fails says
-`..., which verification proved impossible: a verifier bug, please report
-it`. A program and its tests built this way and run on real inputs check
-the proofs on those inputs.
-
-## Verification model
-
-`emit-obligations` prints each function's MIR as the integer model that
-[verification](../internals/verification.md) proves things about, one
-S-expression per function: its name and symbol, its argument count, a kind
-per variable (`(int lo hi)` with the type's range, `bool` or `other`), its
-[contract](../language/contracts.md), and its blocks, numbered as `emit-mir`
-numbers them, of `(set variable value)` statements and one terminator.
-
-The variables are the locals, then extra ones: a `str` or slice local's
-length (`lengths`, pairs of local and variable), the integer an `inout`
-integer parameter points to (`derefs`), when the pointer is used only to
-read, write or lend it, integer fields (`fields`, each
-`(VAR LOCAL [*] FIELD...)`: the fields below the local, through it when
-`*` says it is a borrow), and the value on entry of each parameter's
-variables (`entries`, pairs of variable and entry variable).
-
-A field is a variable when the model sees everything that changes it: its
-local's address is never taken (`&raw`), every mutable borrow of the local
-or its parts is passed to one call, and no part of its type is
-`#[interior]`. An assignment to it, or to a place that contains it, gives
-it a value (`set`); so does an assignment to the borrow it is reached
-through. A call that is lent such a place, is given a mutable borrow it
-reaches, or writes its result there, gives it a new one. Nothing else can
-change it: the borrow kernel lets no other borrow change what a borrow
-reaches while it lives, a shared borrow promises that nothing changes,
-and unsafe code that writes through a raw pointer to a place held under a
-borrow, or to a local whose address it was not given, breaks the same
-promise that `noalias` on borrowed parameters already relies on.
-
-```text
-(function clamp main.clamp.1
-  (args 3)
-  (locals (int -9223372036854775808 9223372036854775807) ... bool bool ...)
-  (lengths)
-  (derefs)
-  (entries (1 7) (2 8) (3 9))
-  (requires (le (lin 0 (2 1)) (lin 0 (3 1))) (at 55 63))
-  (ensures (le (lin 0 (8 1)) (lin 0 (0 1))) (at 76 88))
-  (ensures (le (lin 0 (0 1)) (lin 0 (9 1))) (at 92 104))
-  (block 0
-    (set 4 (cmp lt (local 1) (local 2)))
-    (switch 4 2 1))
-  ...
-```
-
-Each clause is `(requires (op A B) (at lo hi))`, `(ensures ...)` or
-`(invariant BLOCK (op A B) (at lo hi))`, where `BLOCK` is the loop's head
-and `op` one of `lt le gt ge eq ne`; a clause with `||` has
-`(or (and (op A B)...)...)` in place of `(op A B)`, one of whose
-conjunctions holds. Types' [invariants](../language/contracts.md#type-invariants)
-are `(holds-in (TYPE FACT)...)`, assumed on entry, and in a writer
-`(holds-out ...)`, proved on return, after the clauses; a call has
-`(before ...)` (a writer's obligations) and `(after ...)` (what holds once
-it returns), and a writer's drop `(check (TYPE FACT) (at lo hi))`. `TYPE` is
-the type's number, and `FACT` a comparison or `(or ...)` as in a clause,
-over the variables themselves, with `(opaque escaped)` for a case the model
-cannot state. A side is `(lin c (v k)...)`, the
-constant `c` plus `k` times each variable `v`, computed exactly: `result`
-is variable 0, and a parameter in `ensures` or `old(x)` is its entry
-variable. A side over a variable the model does not have is
-`(opaque escaped)`. A call is
-`(call DST NEXT (fn SYMBOL) (args A...) [(never)] [(changes V...)] [(fields (P V FIELD...)...)] (at lo hi))`,
-without `fn` through a pointer or closure. An argument is an operand,
-`(view n)` for a slice or `str` with length variable `n`, or `(lent v)` for
-a variable lent to an `inout` parameter, which the call may change.
-`(never)` marks a callee that never returns: the call is a check that it
-is not reached. `changes` lists the other variables the call gives new
-values: fields inside what it is lent or where its result goes, and a
-slice result's length. `fields` maps the callee's fields named by its
-contract, or read by a small function whose panics calls may prove away,
-to the caller's variables: field `FIELD...` of parameter `P` (through it
-if it is a borrow; `P` 0 is the result) is variable `V` here. `trap()` is
-`(trap (at lo hi))`.
-
-The model follows integer and bool locals, `+ - *` that check for overflow,
-`+% -%` and, with `--release`, `+ -` (`(add-wrap A B)` and `(sub-wrap A B)`:
-the exact result if it fits the type, and otherwise the result minus or
-plus the type's size), comparisons, `!`, `&&`, integer casts, `switch` on a
-bool, `assert`, calls and returns. Everything else is `(opaque why)`, a value known only to be in
-its type's range, with the reason it is not followed: `load` (through a
-pointer or borrow), `field`, `variant`, `element`, `aggregate` (a local that
-is not an integer), `escaped` (a local whose address is taken, `&x` for an
-`inout` parameter or `&raw`, since it may change through that pointer,
-except a borrow only passed to one call, as `bump(&x)` passes it),
-`wrap` (`*%`, and `*` with `--release`), `div`, `rem` (which
-`jihoo verify` follows for a positive constant divisor, as a quotient and
-a remainder; this format does not yet),
-`shift`, `bits`, `neg`, `bool`, `pointer`, `tag`, `constant` and `length`. A `switch`
-the model does not follow is `(any blocks...)`. Each check ends with
-`(at lo hi)`, the byte range where compile-time evaluation reports it
-failing: an `assert`, and a `set` whose `+ - *` checks for overflow. The format is research and
-may change.
-
 ## Debug information
 
 `-g` writes DWARF 5 debug information: the line and column of the
@@ -809,8 +645,8 @@ functions and variables become hidden symbols, which the linker makes
 local again in the executable; unnamed constants are copied into each unit
 that uses them. `emit-obj` always writes a single object.
 `JIHOO_THREADS` controls scheduling while keeping the units and link order
-the same. It also limits workers in elaboration, borrow-effect inference,
-borrow checking and verification. Linkers and compiled programs manage
+the same. It also limits workers in elaboration, borrow-effect inference
+and borrow checking. Linkers and compiled programs manage
 their own workers.
 
 Native objects are linked by `JIHOO_CC`, including libc startup code, libm

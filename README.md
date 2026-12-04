@@ -6,7 +6,7 @@ lifetime annotations or a garbage collector.
 This repository, jihoo2, is [jihoo](https://github.com/jihoo-language/jihoo)
 without dependent types: the dependent core (`#![dependent_core]`, `jihoo core`,
 `.jhc` files), its `lib/dependent` libraries and its Lean proofs are not part
-of it. Contracts are still proved by the verifier over MIR.
+of it.
 
 - **Ownership without lifetimes.** Every value has one owner. Functions
   borrow their arguments (`x: T`), borrow them to change them (`inout x: T`)
@@ -14,8 +14,8 @@ of it. Contracts are still proved by the verifier over MIR.
   compiler sees all of them and needs no annotations.
 - **No hidden costs.** No GC, no reference counting, no implicit copies of
   anything that owns memory: those move, and `.clone()` copies them.
-- **As fast as C.** Programs compile through LLVM; on the benchmarks they
-  match C compiled by clang, with bounds checks on.
+- **Native code through LLVM.** jihoo emits objects for x86_64 and aarch64.
+  The [C benchmarks](benchmarks/versus-c/README.md) include historical timings.
 - **Generics at compile time**, as in Zig: `comptime T: type` parameters,
   inferred at calls, with traits as bounds.
 - **A standard library written in jihoo** (`Vec`, `String`, `Map`, `Box`,
@@ -115,8 +115,8 @@ versions starting again at 0.1.0 ([roadmap](docs/internals/roadmap.md#direction)
 0.2 adds to 0.1 the library ordinary programs reach for first (`Map`
 iteration, `Set`, iterator adapters, `Option` and `Result` combinators,
 string methods, correctly rounded `parse_float`), "did you mean" notes and
-notes on Rust's syntax in diagnostics, `decreases` across inner loops and
-mutual recursion, and a fix for `sink` parameters moved on only some paths,
+notes on Rust's syntax in diagnostics, and a fix for `sink` parameters moved
+on only some paths,
 which were not dropped on the others. 0.2.1 fixes two holes in borrow
 checking that 0.2.0 had: a part of a view (`s[a..b]`) and a slice of an
 array carried no loans, so they could outlive what they point into. 0.3.0
@@ -129,8 +129,7 @@ freestanding (no libc, static) programs for x86_64 and aarch64 Linux, and
 [UEFI applications](docs/language/profiles.md#uefi) (PE32+ images) for
 both machines.
 
-Local builds can reuse LLVM objects and checked verification certificates
-with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
+Local builds can reuse LLVM objects with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
 `tests/runner.jh --cache` to reuse eligible passing tests.
 [Compiler options](docs/reference/command-line.md#compiler-caches) ·
 [Incremental tests](docs/internals/testing.md#incremental-local-runs)
@@ -249,24 +248,11 @@ External calls remain unavailable during evaluation.
 records evaluator steps, cumulative allocations and per-function costs;
 failures report resource use and the originating compile-time obligation.
 
-[Verification](docs/reference/command-line.md#verification)
-is in the compiler: `jihoo verify` proves bounds and overflow checks,
-panics that cannot be reached (also at each call to a small function that
-may panic, such as `v[i]`), and
-[contracts](docs/language/contracts.md) (`requires`, `ensures`, loop
-`invariant`s and structs' type invariants, over integers, fields and
-lengths, with `&&`, `||` and `!`) with linear certificates
-that a small trusted checker accepts. Every build verifies: it removes
-the proved checks, and an unproved contract is a compile error
-(`--no-verify` keeps every check). It runs on the compiler's own source
-(`jihoo verify compiler/main.jh`), and CI fails if it proves fewer; no
-check is left in the trusted checker itself. Certificates may round over
-the integers (Chvátal–Gomory cuts), `/` and `%` by constants are followed,
-clauses chain order comparisons (`0 <= lo <= i < xs.len`), and a kept check
-says what is known of its value (`known 0..=2^33 - 2`). The verifier is
-not proved sound; `--audit-proved` keeps the checks it proves, failing as
-verifier bugs, to test it on real inputs. `#[no_alloc]` and `#[no_panic]`
-are checked through every call, after the proved checks are gone.
+[Effect attributes](docs/language/effects.md) are checked on elaborated MIR
+after ownership checking. `#[no_alloc]` rules out allocation and
+`#[no_panic]` rules out panic checks and traps through the call graph.
+Certified slice accesses can be used in functions marked `#[no_panic]`.
+
 `std.modint` has the integers modulo `N`, and `Box.map` rewrites a value
 in its own allocation. [Benchmarks against C](benchmarks/versus-c/README.md)
 compare with clang and GCC on the programs Ruach and Shalem use.

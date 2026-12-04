@@ -36,12 +36,10 @@ clean, pinned environment. Runs are serialized per checkout and default to
 one allowed CPU; set `JIHOO_THREADS` to override that limit.
 
 The seed builds only the dev tools with `-O0 --no-verify` and the single-unit
-clang backend. Their contracts aren't proved, but runtime checks remain.
-Requested cases and CI still use their normal verifier, backend, and ownership
-checks. For a quick syntax, type, and borrow check without building a compiler,
-use `graft develop -c jihoo check compiler/main.jh`. For compiler contract
-changes, run `JIHOO_THREADS=1 out/dev-jihoo check --verify compiler/main.jh`
-inside the dev shell, or do explicit full validation when needed. See
+clang backend. The verification flag belongs to the 0.3.0 seed.
+Requested cases and CI use the new compiler's ownership checks, effect
+checks and backend. For a quick syntax, type and borrow check without
+building a compiler, use `graft develop -c jihoo check compiler/main.jh`. See
 [Testing](docs/internals/testing.md#focused-local-feedback) for supported cases
 and the direct runner for specialized environments.
 
@@ -59,8 +57,7 @@ env -u JIHOO_CACHE_DIR -u JIHOO_TEST_CACHE -u JIHOO_TEST graft task test
 ```
 
 CI (`.github/workflows/test.yml`) has two tiers. **core**, on every pull
-request (x86_64: bootstrap, then format, check, run, test, fail, verify and
-lsp), is what a pull request waits for. **full**, on main and on pull
+request (x86_64: bootstrap, then format, check, run, test, fail and lsp), is what a pull request waits for. **full**, on main and on pull
 requests labeled `full-ci`, runs every suite on x86_64 and aarch64 plus the
 benchmark checks; a failure there after merging is fixed by a following pull
 request. Add the `full-ci` label to pull requests that change the backend,

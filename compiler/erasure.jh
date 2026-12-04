@@ -50,9 +50,6 @@ pub fn attribute(item: ast.Item, free: bool) -> Result(Option(Attribute), Diag) 
             f.params[0].mode != ast.Mode.Let {
             return Err(Diag.new(a.span, msg))
         }
-        if f.requires.len() != 0 || f.ensures.len() != 0 || f.decreases.len() != 0 {
-            return Err(Diag.new(a.span, "an erasure function must be total without contracts"))
-        }
         found = Some(Attribute {
             literal: a.integer_arg, budget: a.args[0].clone(), budget_span: a.arg_spans[0],
             record: a.args[1].clone(), record_span: a.arg_spans[1],
@@ -276,13 +273,6 @@ impl Batch {
     pub fn prepare(inout self, t: types.Types, f: mir.Function, id: u32,
         assert_id: Option(u32), panic_id: Option(u32)) -> Result(Vec(u32), Diag) {
             let Some(b) = f.body else { return Err(unsupported(f.span)) }
-            if b.contract.requires.len() != 0 || b.contract.ensures.len() != 0 ||
-                b.contract.invariants.len() != 0 || b.contract.proofs.len() != 0 {
-                return Err(Diag.new(
-                    f.span,
-                    "contracts and proof clauses are unsupported in erasure functions"
-                ))
-            }
             for local in b.locals {
                 if !scalar(t, local.ty) { return Err(unsupported(local.span)) }
             }

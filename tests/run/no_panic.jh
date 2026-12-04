@@ -1,26 +1,23 @@
-// Functions that neither allocate nor stop the program, everything they
-// call included: the verifier proves their bounds and overflow checks,
-// which are then gone, so `#[no_panic]` holds.
+// Certified slice accesses and wrapping arithmetic leave no panic checks.
+
+import std.extent
 
 #[no_panic]
 #[no_alloc]
 fn sum(xs: [i64]) -> i64 {
     var s = 0
-    for i in 0..xs.len { s +%= xs[i] }
+    let n = xs.len as u64
+    for i in 0..n { s +%= extent_at(xs, i) }
     s
 }
 
 #[no_panic]
-fn first(xs: [i64]) -> i64
-    requires xs.len > 0
-{
-    xs[0]
+fn first(xs: [i64]) -> i64 {
+    if 0 < xs.len as u64 { extent_at(xs, 0) } else { 0 }
 }
 
 #[no_panic]
-fn clamp(x: i64, lo: i64, hi: i64) -> i64
-    requires lo <= hi
-{
+fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
     if x < lo { lo } else if x > hi { hi } else { x }
 }
 

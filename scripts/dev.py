@@ -15,13 +15,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path("out/.dev")
+# The 0.3.0 seed still accepts --no-verify. Only use it to build the dev tools.
 BUILD = ("build", "-O0", "--no-verify")
 BUILD_BACKEND = "clang"
 # Bump for build changes not already represented by the flags, env or inputs.
 BUILD_RECIPE = 1
 SYSTEM_PATH = "/usr/bin:/bin"
 # These are runner data, not loader roots. Keep runner imports outside them.
-FIXTURES = frozenset("diagnostics fail ffi format run selfhost test uefi verify".split())
+FIXTURES = frozenset("diagnostics fail ffi format run selfhost test uefi".split())
 
 
 def arguments():
@@ -29,8 +30,8 @@ def arguments():
         description=__doc__,
         epilog="Run in graft develop. With no cases, only build or reuse out/dev-jihoo. "
         f"Private seed builds use {' '.join(BUILD)} with the {BUILD_BACKEND} backend. "
-        "Runtime safety checks and case verification are unchanged. "
-        "Name files in tests/{run,test,fail,verify}, examples/, or lib/ (with #[test]) "
+        "The verification flag is seed-only. The new compiler handles case verification. "
+        "Name files in tests/{run,test,fail}, examples/, or lib/ (with #[test]) "
         "relative to the checkout. JIHOO_THREADS overrides the one-CPU default.",
         allow_abbrev=False,
     )
@@ -42,7 +43,7 @@ def arguments():
         # Cheap preflight only; the runner owns validation and dispatch.
         parts = name.split("/")
         direct_suite = (len(parts) == 3 and parts[0] == "tests"
-                        and parts[1] in {"run", "test", "fail", "verify"})
+                        and parts[1] in {"run", "test", "fail"})
         if not (direct_suite or (len(parts) == 2 and parts[0] == "examples")
                 or (len(parts) >= 2 and parts[0] == "lib")):
             parser.error(f"unsupported case path: {name}")

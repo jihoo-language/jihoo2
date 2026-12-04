@@ -5,10 +5,8 @@
 jihoo2 is [jihoo](https://github.com/jihoo-language/jihoo) without
 dependent types. The dependent core (`#![dependent_core]`, `jihoo core`,
 `.jhc` files), its `lib/dependent` libraries and its Lean proofs were
-removed rather than switched off; they continue in jihoo. Ordinary code,
-type families, histories and divisor types are unchanged, and the
-[verifier over MIR](#6-verification-05) is the only way programs are
-proved.
+removed and continue in jihoo. jihoo2 retains type families, histories and
+divisor types, and checks effect attributes structurally on MIR.
 
 jihoo2 should make real systems programs easy to develop while retaining
 memory safety without lifetime annotations, a garbage collector or implicit
@@ -19,8 +17,8 @@ Versions start again at 0.1.0. jihoo2 0.1.0, released as
 jihoo's development line after 0.5.0 without the dependent core, built
 from the jihoo 0.5.0 seed, and it was jihoo2's first seed. jihoo2 0.2.0,
 released as [v0.2.0](https://github.com/jihoo-language/jihoo2/releases/tag/v0.2.0),
-adds the library, diagnostics and verification work of sections 2, 6 and
-7 and the drop fix for `sink` parameters; 0.2.1 fixes two holes in
+adds library and diagnostic improvements and the drop fix for `sink`
+parameters; 0.2.1 fixes two holes in
 borrow checking of slices, and 0.3.0, which builds with LLVM 23 instead of
 LLVM 21, is now the seed. The versions in the headings below (0.1
 to 0.5) are jihoo's releases, whose work jihoo2 inherits; jihoo2's own
@@ -34,8 +32,8 @@ within that model before adding more language mechanisms.
 Use complementary applications to guide changes: the self-hosted
 compiler exercises large programs and generic data structures; Banana, the
 sibling `../banana` terminal, exercises C callbacks, graphics resources,
-streaming binary input and PTYs; the compiler's own source is also the
-largest program the verifier proves. The sibling languages (Shalem, Ruach, Tekel, Aporia, Tohu, ASL)
+streaming binary input and PTYs. The sibling languages (Shalem, Ruach,
+Tekel, Aporia, Tohu, ASL)
 are a source of [ideas](#7-ideas-from-the-sibling-languages), taken one
 at a time with tests. A need found in an application starts as a
 small reproducer. Fix it in a library when possible, and change the language
@@ -57,8 +55,7 @@ The unnumbered section below is the direction new work grows in; the numbered
 sections are maintenance and the record of what is done, with completion
 criteria rather than release dates. Safety and runtime performance checks apply
 throughout. The reversible and quantum compilation ladder and sections 4
-and 5 are complete. The open work is in sections 1 to 3, the self-verification
-and release steps of section 6, and section 7.
+to 6 are complete. The open work is in sections 1 to 3 and section 7.
 
 ### Reversible and quantum compilation
 
@@ -387,7 +384,7 @@ specialized library work; they do not by themselves require new syntax.
   structural `--check-only` mode on both targets.
 - Done: [differential testing](testing.md#differential-testing). Random
   integer programs run in Python, in the compile-time interpreter and
-  compiled at four settings (`--audit-proved` among them) must agree; the
+  compiled at four settings (including freestanding) must agree; the
   `run` suite checks fixed seeds. The programs also use a struct with a
   method, an enum with guards, `Vec(i64)`, capturing closures, `String`
   generic functions, `f64` math, `Option`, `Result` with `?`, `while`
@@ -435,9 +432,8 @@ emission about 6.7 s on the same IR). Every phase ran on one CPU.
 
 Repeated local builds now support a compiler worker limit and two
 content-addressed cutoffs. `JIHOO_THREADS` caps workers while preserving
-codegen unit boundaries. `JIHOO_CACHE_DIR` enables LLVM object reuse and
-checked per-function proof replay, including reuse of selected invariant
-candidates. `jihoo deps --manifest` supplies actual source inputs for
+codegen unit boundaries. `JIHOO_CACHE_DIR` enables LLVM object reuse.
+`jihoo deps --manifest` supplies actual source inputs for
 incremental tests. The runner can also cut off pure test executions when
 a rebuilt compiler produces the same IR and build recipe. Cold runs and
 the default selfhost comparison remain the baseline.
@@ -592,205 +588,34 @@ compiling with a diagnostic, on both targets in both profiles; the
 fusion benchmark and the compile-time baseline show no regression;
 README's Status and the language pages describe 0.4.
 
-### 6. Verification (0.5)
+### 6. Structural effect checks and certified extents
 
-Programs state contracts (`requires`, `ensures`, `invariant`), and the
-compiler proves while compiling that the checks MIR inserts cannot fail and
-that functions meet their contracts. jihoo2 has no dependent types. [Certified slice extents](../language/extents.md)
-are checked during lowering using exact shapes and lexical order cuts. They
-produce no bounds assertions for the MIR verifier to remove.
+[`#[no_alloc]` and `#[no_panic]`](../language/effects.md) are checked on
+elaborated MIR after ownership checking. The checks follow calls and drops
+and report a chain to the operation that violates the attribute. CLI
+checking, code generation and the language server share this pipeline.
 
-Research ([design](verification.md)): 0.5 proves, while compiling, that
-the checks MIR inserts cannot fail and that functions meet their contracts.
-Proofs are checked and erased; a proved check is removed. A small trusted
-checker accepts certificates that untrusted provers produce, and the
-obligations come from MIR after `elab` and `check`. The work started as
-an experiment outside the compiler and moved into it once its trust
-boundary was stated.
-
-1. Started: obligations from a model of MIR's integer part, proved by
-   Fourier–Motzkin and checked as Farkas certificates. `clamp`'s
-   `ensures` and `sum`'s bounds and counter-overflow checks (from
-   `emit-mir`, by hand) are proved, `s + xs[i]` is not, and ten rejection
-   cases pass. The finding: the two functions take 1.35 and 3.96 million
-   interpreter steps, against 1 million per compile-time evaluation.
-2. The generator on real MIR. Started:
-   [`emit-obligations`](../reference/command-line.md#verification-model)
-   prints each function's MIR as the model (`compiler/obligations.jh`),
-   with every `assert` and checked `+ - *`, in the debug and `--release`
-   overflow modes; what it cannot follow, including locals whose address is
-   taken, is opaque. `tests/obligations.py` checks it with an independent
-   reader, and the compiler's output gets the same verdicts as the
-   hand-written models, plus an off-by-one loop and a local changed
-   through `inout` that must stay unproved. Started: the generator
-   against the interpreter. Each check carries its span; a differential
-   test evaluates random inputs that meet a function's
-   `requires` at compile time and fails if a check it proved fails there,
-   or a proved `ensures` does not hold, in debug and `--release` builds. Two
-   deliberately wrong models are caught. The test runs over all 98 programs
-   of `tests/run` and `examples` (317 checks, 25 proved, no proved check
-   failing; 69 proved with the untrusted invariant inference that step 4
-   needs, started early). Each unproved check reports why: most depend on
-   a value loaded from memory or a call's result, which contracts (steps 4
-   and 5) address. Done: contracts in the source (step 4), which
-   `emit-obligations` prints over MIR's locals.
-3. The checker in the compiler: a pass after `check` that runs the trusted
-   checker as compiled code, outside the interpreter's budget, and removes
-   proved checks. Started:
-   [`jihoo verify`](../reference/command-line.md#verification) lists each
-   check that stays and each unproved contract clause (`--all` the proved
-   ones too), and `--verify` builds without the proved checks. A proof
-   counts only when what it rests on (a `requires`, a callee's `ensures`,
-   a cut point) is proved, and cut points where paths meet keep the work
-   linear, so it runs on the compiler itself: 378 of 2,489 checks proved
-   in 22 seconds. The `verify` suite runs `tests/run` with `--verify`. Done: verification in parallel, proving each
-   obligation as it is generated, which takes it on the compiler from 25
-   to 3.5 seconds and 1.6 GB to 530 MB
-   ([design](verification.md#verification-in-parallel)). Done:
-   verification by default ([design](verification.md#unproved-contracts-are-errors)):
-   every command that generates code proves the program and removes the
-   proved checks, `--no-verify` keeps them all, and an unproved contract
-   is a compile error.
-4. Contracts: `requires`/`ensures` on functions, `invariant` on loops, and
-   `old(x)` for `inout` parameters. A call proves the callee's `requires`
-   and assumes its `ensures`. An unproved contract is a compile error;
-   untrusted inference proposes the invariants of loops over `0..n`.
-   Started ([contracts](../language/contracts.md)): the syntax, linear
-   clauses over integers and lengths, which sema checks and
-   `emit-obligations` prints, proved modularly at calls, with `inout`
-   integers and locals lent to a call as variables. `tests/fail` has a case for each malformed
-   contract. Fields, `Vec` lengths (`v.len()`) and `old` of them are
-   part of clauses (step 5), and so are `||` and `!`: a clause is then a
-   few cases, assumed one at a time and proved by refuting them all
-   failing. Done: unproved contracts are compile errors (with step 3),
-   and `tests/fail` has a case for each kind of rejected contract.
-5. `std` contracts: `Vec.index`, `Vec.push`, slicing and `str` lengths,
-   so that ordinary loops over vectors and slices have no bounds checks
-   left. Started ([design](verification.md#fields-panics-and-calls)):
-   integer fields of locals and borrowed parameters are variables, so
-   clauses name them (`self.len`, `old(self.len)`, `x.len()`); a call to a
-   function that never returns is a check, removed when proved; and a call
-   to a small function that may panic proves the panic away itself, so
-   `Vec.index` states no `requires` and each `v[i]` keeps or loses its own
-   check. `std` states `ensures` on `Vec` (`new`, `len`, `reserve`,
-   `push`, `pop`, `insert`, `remove`, `as_slice`) and `String`, all proved.
-   On the compiler, bounds and overflow checks proved went from 378 to
-   720, and 120 calls prove `Vec.index`'s panic away (746 and 125 once the
-   prover also looks for a case that contradicts the path, below the
-   claim). Started: type invariants
-   ([design](verification.md#type-invariants)), `invariant` clauses on a
-   struct that every function assumes of the values it is given and every
-   writer of the type proves; stating `Vec`'s found three ways to give it
-   a negative length. `std` states `0 <= len && 0 <= cap` for `Vec`, and
-   the compiler proves 939 bounds and overflow checks. Done: slicing
-   ([design](verification.md#slices)): its checks compare `hi <= len` and
-   `lo <= hi` without a `+ 1` that could overflow, and a slice's length
-   keeps a length's range, so slicing after a length test keeps no check.
-6. Self-verification: jihoo verifies jihoo, as lean4lean
-   checks Lean with a kernel written in Lean and proves that kernel's
-   properties in Lean. First, the compiler verifies its own source:
-   `jihoo verify compiler/main.jh` runs in CI and every check it keeps is
-   listed with its reason, while `std` and compiler contracts raise the
-   share proved; the `verify` suite fails when it proves fewer of any kind
-   than `tests/verify/compiler.proved` records. Then the trusted parts verify themselves: the checker
-   (`linear.jh`) and the generator (`vc.jh`) state contracts, proved by the
-   compiler they are part of, until no check is left in the checker. Started
-   ([design](verification.md#the-checkers-own-checks)): `linear.jh`'s
-   loops state invariants and every bounds check in the checker is proved,
-   once the verifier follows wrapping `+%` (range `for` counters), infers
-   that a range's end equals the length it copies, and its prover looks
-   for a negative cycle among difference facts before elimination; the
-   compiler proves 969 bounds and overflow checks and 155 calls' panics.
-   Done: no check is left in the checker. Its sums are exact, with
-   arithmetic that reports overflow, and a certificate whose sum does not
-   fit an i128 is rejected; the `verify` suite fails if a check in
-   `linear.jh` is kept. The compiler proves 1,145 of its bounds and
-   overflow checks, and its contracts and `std`'s hold in both overflow
-   modes.
-   Done: integers and division
-   ([design](verification.md#open-questions)). Certificates may list
-   Chvátal–Gomory cuts, which the checker checks (still with no check
-   kept in it), so parity and rounding goals are no longer lost, and `/`
-   and `%` by a positive constant are a quotient and a remainder instead
-   of opaque values, which proves a binary search's midpoint in bounds
-   (`tests/verify/division.jh`, the approach of the sibling Shalem's
-   prover). The compiler proves 1,239 of its bounds and overflow checks
-   (1,228 without them).
-7. The releases. In jihoo, a 0.4.x release that parsed contracts let
-   `lib/std` state its contracts (step 5) before 0.5.0, and contracts'
-   syntax has been fixed since; 0.4.6 verified every build and made an
-   unproved contract an error. jihoo2's first seed, the released jihoo2
-   0.1.0, had all of that, so stage 1 is verified and `compiler/` states
-   contracts itself (`linear.jh`'s invariants). What came after 0.1.0
-   (`prove`, `decreases`, `/` and `%` in clauses, `#[no_alloc]`,
-   `#[no_panic]`, `--audit-proved`, and the library of 0.2) is released in
-   0.2.0, 0.2.1 has its borrow-checking fixes, and 0.3.0 (the same
-   language, built with LLVM 23) is now the seed, so
-   `compiler/` and `lib/std` may use it.
-
-Status of the completion criteria: the `verify` suite runs `tests/run`
-with and without verification, and checks that the proved checks of
-`tests/verify/slices.jh` are absent from its IR while the unproved one
-stays; `tests/fail` has a case for each rejected contract (`unproved_*`);
-`--audit-proved` checks proved checks on real inputs; the design lists the
-trusted parts and their sizes.
-
-Completion: every `tests/run` program compiles with the same output, with
-or without verification; proved checks are absent from optimized IR and
-unproved ones remain. `tests/fail` has a case for every rejected contract
-(wrong `ensures`, missing `requires` at a call, an invariant that fails on
-entry or is not preserved, an off-by-one loop). The `verify` suite runs
-in CI on both targets, and the trusted parts and their sizes are listed
-in the design.
+[Certified slice extents](../language/extents.md) check a restricted set of
+shape and order facts during lowering. Accepted `extent_at` and
+`extent_slice` accesses generate no bounds assertion. Ordinary indexing
+and slicing retain their runtime safety checks.
 
 ### 7. Ideas from the sibling languages
 
 The sibling repositories (Shalem, Ruach, Tekel, Aporia, Tohu, ASL) solve
 some of jihoo's problems from other directions. Done, each with its tests:
 
-- From Shalem: integer cuts in certificates and constant division in the
-  model ([design](verification.md#open-questions)); what is known of a
-  kept check's value; chained comparisons in clauses; `std.modint`.
+- From Shalem: `std.modint`.
 - From Ruach: `Box.map`, reuse of an allocation that ownership already
   says nothing else refers to, as a library function rather than a
   compiler pass. Ruach's and Shalem's C benchmarks, compared with clang
   and GCC ([versus C](../../benchmarks/versus-c/README.md)).
-- From Tekel and Aporia, which audit every run against what was claimed
-  of it: `--audit-proved`.
-- `#[no_alloc]` and `#[no_panic]`
-  ([contracts](../language/contracts.md#functions-that-do-not-allocate-or-panic)),
-  a first step toward Tekel's costs in types: a fact about everything a
-  function calls, checked over the call graph after verification.
+- From Tekel: [effect attributes](../language/effects.md) that apply
+  through the call graph.
 
-Next, in order:
-
-1. Done: `prove p` statements and `decreases` on `while` loops
-   ([contracts](../language/contracts.md#steps-and-termination)), with
-   `/` and `%` by a variable followed (the result has the sign of what is
-   divided, and a remainder is smaller than the divisor), so Euclid's
-   loop is proved to end. The compiler proves 1,262 of its bounds and
-   overflow checks. Done: `decreases` on functions, proved at each call
-   to itself against the parameters' values on entry. Done: measures
-   that are tuples, compared in order, for loops and functions
-   (Ackermann's function is proved to end). Done: an outer loop's
-   `decreases` across an inner loop's head. Each part of the measure has
-   a snapshot variable, equal to it where an iteration starts, and
-   inference proposes at the cut points inside the loop that the measure
-   is equal to it, no larger or smaller (in order for a tuple), keeping
-   what is proved (`tests/verify/decreases.jh`,
-   `tests/fail/decreases_outer_undone.jh`). Done: recursion through
-   other functions: a call to a function in the same strongly connected
-   component of the call graph, when both state `decreases`, proves the
-   callee's measure smaller over the parts both have
-   (`tests/verify/recursion.jh`, `tests/fail/decreases_mutual.jh`).
-2. Done: `/` and `%` by constants in clauses (`invariant i % 2 == 0`).
-   A quotient is a variable of the function's model (`SpecVar.Quot`,
-   `Contract.quots`) that each use of the clause defines anew with the
-   facts of division (`vc.Fact.defs`), so the cuts prove loops that step
-   by two (`tests/verify/clause_division.jh`).
-3. Compile-time cost bounds: Tekel's amortized analysis over the MIR
-   interpreter's steps, so that `comptime` work states its budget and a
-   bound is known before evaluation starts.
+Tekel's amortized analysis suggests compile-time cost bounds over the MIR
+interpreter's steps. A `comptime` workload could state its budget and have a
+bound checked before evaluation starts.
 
 ## 0.1: the rewrite
 
@@ -958,14 +783,9 @@ Left: files (the simple file system protocol), program arguments from the
 loaded image's options, and calling a service through a field of a raw
 pointer without `(*p)`.
 
-## Verification boundaries and deferred features
+## Deferred features
 
-- **Contracts** (which v0 had) are [0.5](#6-verification-05): obligations
-  from MIR, whose semantics the generator states, checked by a small kernel.
-- **Dependent types** are not part of jihoo2: no dependent core, proof
-  terms or `.jhc` files. A property the verifier over MIR cannot state is
-  a reason to extend contracts, not to bring the dependent core back;
-  that work continues in jihoo.
+- **Dependent types** and Lean proofs continue in jihoo.
 - **Generic derives**: inferred derived bounds on generic types and
   user-written derives, when concrete library users need them.
 - **Dynamic dispatch extensions**: traits with parameters, methods returning

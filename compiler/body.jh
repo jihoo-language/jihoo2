@@ -220,174 +220,6 @@ fn err(span: Span, msg: str) -> Diag {
     Diag.new(span, msg)
 }
 
-// Where a contract clause stands, which decides what its names mean.
-enum ClauseAt {
-    Requires
-    Ensures
-    Invariant
-    // A struct's `invariant`, over `self`.
-    Type
-}
-
-impl Eq for ClauseAt {
-    fn eq(self, other: ClauseAt) -> bool {
-        self as i64 == other as i64
-    }
-}
-
-// What a clause that names `self` alone may not name.
-fn only_self(at: ClauseAt) -> str {
-    if at == ClauseAt.Type {
-        "a type's `invariant` can only name `self`, its fields and `len()`"
-    } else {
-        "the `ensures` of a `len` that a contract calls can only name `self`"
-    }
-}
-
-// Conjunctions a clause with `||` may have, at most: the verifier splits
-// a proof into a case per conjunction.
-const MAX_CLAUSE_CASES: i64 = 8
-
-fn negate_cmp(op: Op) -> Op {
-    match op {
-        Lt => Op.Ge
-        Le => Op.Gt
-        Gt => Op.Le
-        Ge => Op.Lt
-        Eq => Op.Ne
-        _ => Op.Eq
-    }
-}
-
-// Both hold: each conjunction of one with each of the other.
-fn clause_and(x: [Vec(mir.Compare)], y: [Vec(mir.Compare)]) -> Vec(Vec(mir.Compare)) {
-    var out = Vec(Vec(mir.Compare)).new()
-    for a in x {
-        for b in y {
-            var c = a.clone()
-            for z in b { c.push(z.clone()) }
-            out.push(c)
-        }
-    }
-    out
-}
-
-// The parts of a `decreases` measure: `(a, b)` is compared in order.
-fn measure_parts(e: ast.Expr) -> Vec(ast.Expr) {
-    match e.kind {
-        Tuple(xs) => return xs.clone()
-        _ => {}
-    }
-    var one = Vec(ast.Expr).new()
-    one.push(e.clone())
-    one
-}
-
-fn spec_number(c: i128) -> mir.Spec {
-    mir.Spec { constant: c, terms: Vec(mir.SpecTerm).new() }
-}
-
-fn spec_var(sink v: mir.SpecVar, old: bool) -> mir.Spec {
-    var terms = Vec(mir.SpecTerm).new()
-    terms.push(mir.SpecTerm { coef: 1, name: v, old: old })
-    mir.Spec { constant: 0, terms: terms }
-}
-
-fn same_spec_var(a: mir.SpecTerm, b: mir.SpecTerm) -> bool {
-    if a.old != b.old { return false }
-    match a.name {
-        Local(x) => match b.name {
-            Local(y) => x == y
-            _ => false
-        }
-        Deref(x) => match b.name {
-            Deref(y) => x == y
-            _ => false
-        }
-        Len(x) => match b.name {
-            Len(y) => x == y
-            _ => false
-        }
-        Field(x, px) => match b.name {
-            Field(y, py) => x == y && px == py
-            _ => false
-        }
-        Quot(x) => match b.name {
-            Quot(y) => x == y
-            _ => false
-        }
-    }
-}
-
-// A field a clause names: a local, then the fields below it, through the
-// local's borrow if it is one; `ty` is the last field's type. `module` is
-// where the fields are named, whose privacy applies: the clause's, or that
-// of a `len` method whose `ensures` the clause's `x.len()` expands, and
-// `depth` how many such expansions led here.
-struct SpecPlace {
-    local: u32
-    path: Vec(u32)
-    ty: u32
-    module: u32
-    depth: i64
-}
-
-impl Clone for SpecPlace {
-    fn clone(self) -> SpecPlace {
-        SpecPlace {
-            local: self.local, path: self.path.clone(), ty: self.ty, module: self.module,
-            depth: self.depth
-        }
-    }
-}
-
-// `x.len()` expansions inside one another, at most: a `len` whose
-// `ensures` calls `len()` again would never end.
-const MAX_LEN_DEPTH: i64 = 8
-
-// The verifier's numbers stay within 2^64 either way.
-fn spec_fits(v: i128) -> bool {
-    let limit: i128 = 1 << 64
-    v <= limit && v >= 0 - limit
-}
-
-// `a * ka + b * kb`, or None if a number grows too large.
-fn spec_combine(a: mir.Spec, ka: i128, b: mir.Spec, kb: i128) -> Option(mir.Spec) {
-    if !spec_fits(ka) || !spec_fits(kb) || !spec_fits(a.constant) || !spec_fits(b.constant) {
-        return None
-    }
-    var out = spec_number(a.constant * ka + b.constant * kb)
-    if !add_terms(&out, a, ka) || !add_terms(&out, b, kb) || !spec_fits(out.constant) {
-        return None
-    }
-    for t in out.terms {
-        if !spec_fits(t.coef) { return None }
-    }
-    Some(out)
-}
-
-fn add_terms(inout out: mir.Spec, x: mir.Spec, k: i128) -> bool {
-    for t in x.terms {
-        if !spec_fits(t.coef) { return false }
-        var found = false
-        for i in 0..out.terms.len() {
-            if same_spec_var(out.terms[i], t) {
-                out.terms[i].coef = out.terms[i].coef + t.coef * k
-                found = true
-            }
-        }
-        if !found && k != 0 {
-            out.terms.push(mir.SpecTerm { coef: t.coef * k, name: t.name.clone(), old: t.old })
-        }
-    }
-    true
-}
-
-// The local is one of the function's parameters.
-fn is_arg(fb: Fb, l: u32) -> bool {
-    l >= 1 && l as i64 <= fb.body.arg_count
-}
-
 fn is_ret_value(m: ast.RetMode) -> bool {
     match m {
         Value => true
@@ -402,8 +234,7 @@ impl Fb {
             body: mir.Body {
                 locals: Vec(mir.LocalDecl).new(),
                 blocks: Vec(mir.Block).new(),
-                arg_count: 0,
-                contract: mir.Contract.new()
+                arg_count: 0
             }
             cur: 0
             scopes: Vec(Scope).new()
@@ -1159,7 +990,6 @@ impl sema.Sema {
         } else {
             self.types.pointee(sig.ret).unwrap()
         }
-        self.contract(&fb, d)?
         match d.body {
             Some(body) => self.lower_body(&fb, body, ret_val_ty)?
             None => {}
@@ -1327,541 +1157,6 @@ impl sema.Sema {
         self.exit_to(&fb, 0)
         fb.term(Term.Return)
         Ok(())
-    }
-
-    // ---- contracts ----
-
-    // A function's `requires` and `ensures`, over its parameters' locals
-    // (docs/language/contracts.md).
-    fn contract(inout self, inout fb: Fb, d: ast.FnDecl) -> Result((), Diag) {
-        if d.requires.len() == 0 && d.ensures.len() == 0 {
-            return Ok(())
-        }
-        if d.body.is_none() {
-            return Err(err(d.name_span, "a function without a body cannot have a contract"))
-        }
-        if d.ensures.len() > 0 {
-            for p in d.params {
-                if p.name == "result" {
-                    return Err(err(
-                        p.span,
-                        "a parameter named `result` hides the result in `ensures`"
-                    ))
-                }
-            }
-        }
-        var requires = Vec(mir.Clause).new()
-        for e in d.requires { self.clauses(fb, e, ClauseAt.Requires, None, &requires)? }
-        var ensures = Vec(mir.Clause).new()
-        for e in d.ensures { self.clauses(fb, e, ClauseAt.Ensures, None, &ensures)? }
-        fb.body.contract.requires = requires
-        fb.body.contract.ensures = ensures
-        for e in d.decreases {
-            for x in measure_parts(e) {
-                let m = self.spec_in(fb, x, ClauseAt.Requires, None)?
-                fb.body.contract.measure.push((m, e.span))
-            }
-        }
-        self.take_quots(&fb)
-        Ok(())
-    }
-
-    // The quotients the clauses just lowered divide by, into the body's.
-    fn take_quots(inout self, inout fb: Fb) {
-        let qs = mem.replace(&self.spec_quots, Vec((mir.Spec, i128)).new())
-        for q in qs.into_iter() { fb.body.contract.quots.push(q) }
-    }
-
-    // A loop's `invariant` clauses, at its head: the names they see are
-    // those declared before the loop.
-    fn invariants(inout self, inout fb: Fb, head: u32, es: [ast.Expr]) -> Result((), Diag) {
-        var out = Vec(mir.Clause).new()
-        for e in es { self.clauses(fb, e, ClauseAt.Invariant, None, &out)? }
-        for c in out.into_iter() { fb.body.contract.invariants.push((head, c)) }
-        self.take_quots(&fb)
-        Ok(())
-    }
-
-    // A clause: a comparison, or several joined by `&&`, or with `||` and
-    // `!` one of a few conjunctions of comparisons.
-    fn clauses(
-        inout self,
-        fb: Fb,
-        e: ast.Expr,
-        at: ClauseAt,
-        this: Option(SpecPlace),
-        inout out: Vec(mir.Clause)
-    ) -> Result((), Diag) {
-        match e.kind {
-            Binary(op, a, b) => if op == Op.LogAnd {
-                self.clauses(fb, a.deref(), at, this.clone(), &out)?
-                return self.clauses(fb, b.deref(), at, this, &out)
-            }
-            _ => {}
-        }
-        var d = self.clause_dnf(fb, e, at, this, false)?
-        // A conjunction, as from `!(a || b)`, is a clause per comparison.
-        if d.len() == 1 {
-            for c in d.pop().unwrap().into_iter() {
-                var one = Vec(Vec(mir.Compare)).new()
-                one.push(Vec(mir.Compare).new())
-                let span = c.span
-                one[0].push(c)
-                out.push(mir.Clause { ors: one, span })
-            }
-            return Ok(())
-        }
-        out.push(mir.Clause { ors: d, span: e.span })
-        Ok(())
-    }
-
-    // A clause as conjunctions of comparisons, one of which holds (of
-    // which none holds, when `negated`).
-    fn clause_dnf(
-        inout self,
-        fb: Fb,
-        e: ast.Expr,
-        at: ClauseAt,
-        this: Option(SpecPlace),
-        negated: bool
-    ) -> Result(Vec(Vec(mir.Compare)), Diag) {
-        let what = "a contract clause compares integers, or joins comparisons with `&&`, `||` and `!`"
-        match e.kind {
-            Unary(op, x) => match op {
-                Not => return self.clause_dnf(fb, x.deref(), at, this, !negated)
-                _ => {}
-            }
-            Binary(op, a, b) => {
-                if op == Op.LogAnd || op == Op.LogOr {
-                    let x = self.clause_dnf(fb, a.deref(), at, this.clone(), negated)?
-                    let y = self.clause_dnf(fb, b.deref(), at, this, negated)?
-                    let d = if (op == Op.LogAnd) != negated {
-                        clause_and(x.as_slice(), y.as_slice())
-                    } else {
-                        var both = x
-                        for c in y.into_iter() { both.push(c) }
-                        both
-                    }
-                    if d.len() > MAX_CLAUSE_CASES {
-                        return Err(err(
-                            e.span,
-                            "a contract clause has more than " + MAX_CLAUSE_CASES.to_string() +
-                                " cases; split it"
-                        ))
-                    }
-                    return Ok(d)
-                }
-                if op == Op.Lt || op == Op.Le || op == Op.Gt || op == Op.Ge || op == Op.Eq ||
-                    op == Op.Ne {
-                    let x = self.spec_in(fb, a.deref(), at, this.clone())?
-                    let y = self.spec_in(fb, b.deref(), at, this)?
-                    let o = if negated { negate_cmp(op) } else { op }
-                    var one = Vec(mir.Compare).new()
-                    one.push(mir.Compare { op: o, a: x, b: y, span: e.span })
-                    var d = Vec(Vec(mir.Compare)).new()
-                    d.push(one)
-                    return Ok(d)
-                }
-            }
-            _ => {}
-        }
-        Err(err(e.span, what))
-    }
-
-    // An integer term of a clause, as a constant plus multiples of what it
-    // names.
-    // A struct's `invariant` clauses for its instance `t`, over `self` as
-    // local 0, naming fields as the struct's module may.
-    pub fn type_invariant(
-        inout self,
-        t: u32,
-        module: u32,
-        es: [ast.Expr],
-        span: Span
-    ) -> Result(Vec(mir.Clause), Diag) {
-        let env = Env { module, names: Vec(sema.EnvName).new(), self_ty: Some(t) }
-        let fb = Fb.new(0, env, t, ast.RetMode.Value, span)
-        let this = SpecPlace { local: mir.RET, path: Vec(u32).new(), ty: t, module, depth: 0 }
-        var out = Vec(mir.Clause).new()
-        for e in es { self.clauses(fb, e, ClauseAt.Type, Some(this.clone()), &out)? }
-        Ok(out)
-    }
-
-    // `this` is what `self` names in the `ensures` of a `len` method that a
-    // clause calls; nothing else can be named there.
-    fn spec_in(
-        inout self,
-        fb: Fb,
-        e: ast.Expr,
-        at: ClauseAt,
-        this: Option(SpecPlace)
-    ) -> Result(mir.Spec, Diag) {
-        let r = match e.kind {
-            Int(v) => Some(Some(spec_number(v as i128)))
-            Unary(op, x) => match op {
-                Neg => Some(spec_combine(
-                    self.spec_in(fb, x.deref(), at, this.clone())?,
-                    -1,
-                    spec_number(0),
-                    0
-                ))
-                _ => None
-            }
-            Binary(op, a, b) => {
-                if op == Op.Add || op == Op.Sub {
-                    let x = self.spec_in(fb, a.deref(), at, this.clone())?
-                    let y = self.spec_in(fb, b.deref(), at, this.clone())?
-                    Some(spec_combine(x, 1, y, if op == Op.Add { 1 } else { -1 }))
-                } else if op == Op.Mul {
-                    let x = self.spec_in(fb, a.deref(), at, this.clone())?
-                    let y = self.spec_in(fb, b.deref(), at, this.clone())?
-                    if y.terms.len() == 0 {
-                        Some(spec_combine(x, y.constant, spec_number(0), 0))
-                    } else if x.terms.len() == 0 {
-                        Some(spec_combine(y, x.constant, spec_number(0), 0))
-                    } else {
-                        return Err(err(e.span, "a contract multiplies only by a constant"))
-                    }
-                } else if op == Op.Div || op == Op.Rem {
-                    // `a / k` is a quotient `q`, and `a % k` is `a - k * q`.
-                    let x = self.spec_in(fb, a.deref(), at, this.clone())?
-                    let y = self.spec_in(fb, b.deref(), at, this.clone())?
-                    if y.terms.len() > 0 || y.constant < 1 || y.constant > 1 << 32 {
-                        return Err(err(
-                            e.span,
-                            "a contract divides only by a constant from 1 to 2^32"
-                        ))
-                    }
-                    if at == ClauseAt.Type {
-                        return Err(err(e.span, "a type's `invariant` cannot divide yet"))
-                    }
-                    let i = fb.body.contract.quots.len() + self.spec_quots.len()
-                    self.spec_quots.push((x.clone(), y.constant))
-                    let q = spec_var(mir.SpecVar.Quot(i as u32), false)
-                    if op == Op.Div { Some(Some(q)) } else { Some(spec_combine(
-                        x,
-                        1,
-                        q,
-                        0 - y.constant
-                    )) }
-                } else { None }
-            }
-            Name(n) => {
-                if this.is_some() {
-                    return Err(err(
-                        e.span,
-                        only_self(at)
-                    ))
-                }
-                return self.spec_name(fb, n.as_str(), e.span, at, false)
-            }
-            Call(f, args) => match f.kind {
-                Name(n) => if n == "old" && fb.lookup("old").is_none() && this.is_none() {
-                    if at == ClauseAt.Requires {
-                        return Err(err(
-                            e.span,
-                            "`old` is for `ensures` and `invariant`; in `requires` a parameter is its value on entry"
-                        ))
-                    }
-                    if args.len() == 1 {
-                        match args[0].kind {
-                            Name(x) => return self.spec_name(fb, x.as_str(), args[0].span, at, true)
-                            Field(_, _) => return self.spec_field_term(fb, args[0], at, None, true)
-                            Call(_, _) => return self.spec_len_call(fb, args[0], at, None, true)
-                            _ => {}
-                        }
-                    }
-                    return Err(err(
-                        e.span,
-                        "`old` takes the name of an `inout` parameter, or a field or length of one"
-                    ))
-                } else { None }
-                Field(_, _) => return self.spec_len_call(fb, e, at, this, false)
-                _ => None
-            }
-            Field(_, _) => return self.spec_field_term(fb, e, at, this, false)
-            _ => None
-        }
-        match r {
-            Some(Some(s)) => Ok(s)
-            Some(None) => Err(err(e.span, "a number in this contract is too large to verify"))
-            None => Err(err(
-                e.span,
-                "a contract can only use integers, parameters, variables, `result`, `old(x)`, fields, `.len` and `.len()`, and `+ - *`"
-            ))
-        }
-    }
-
-    // The local or field a place expression in a clause names, if it is one.
-    fn spec_path(
-        inout self,
-        fb: Fb,
-        e: ast.Expr,
-        at: ClauseAt,
-        this: Option(SpecPlace)
-    ) -> Result(Option(SpecPlace), Diag) {
-        match e.kind {
-            Name(n) => {
-                match this {
-                    Some(p) => {
-                        if n == "self" { return Ok(Some(p.clone())) }
-                        return Err(err(
-                            e.span,
-                            only_self(at)
-                        ))
-                    }
-                    None => {}
-                }
-                var l = mir.RET
-                if n == "result" && fb.lookup("result").is_none() {
-                    if at != ClauseAt.Ensures {
-                        return Err(err(e.span, "`result` is only known in `ensures`"))
-                    }
-                    if !is_ret_value(fb.ret_mode) { return Ok(None) }
-                } else { l = self.spec_local(fb, n.as_str(), e.span)? }
-                let ty = fb.ty_of(l)
-                let inner = match self.types.kind(ty) {
-                    Ref(x) | RefMut(x) => x
-                    _ => ty
-                }
-                Ok(Some(SpecPlace {
-                    local: l, path: Vec(u32).new(), ty: inner, module: fb.env.module, depth: 0
-                }))
-            }
-            Field(x, name) => {
-                let Some(base) = self.spec_path(fb, x.deref(), at, this)? else { return Ok(None) }
-                self.spec_field(fb, base, name.as_str(), e.span)
-            }
-            _ => Ok(None)
-        }
-    }
-
-    // Field `name` below a place: a struct's field, or a view's `len`.
-    fn spec_field(
-        inout self,
-        fb: Fb,
-        sink base: SpecPlace,
-        name: str,
-        span: Span
-    ) -> Result(Option(SpecPlace), Diag) {
-        var p = base
-        match self.types.kind(p.ty) {
-            Slice(_) | Str => {
-                if name != "len" { return Ok(None) }
-                p.path.push(1)
-                p.ty = types.I64
-                return Ok(Some(p))
-            }
-            _ => {}
-        }
-        let Some(a) = self.types.adt_index(p.ty) else { return Ok(None) }
-        var found: Option((u32, u32, bool)) = None
-        match self.types.adts[a as i64].body {
-            Struct(fs) => {
-                for i, f in fs {
-                    if f.name == name { found = Some((i as u32, f.ty, f.public)) }
-                }
-            }
-            _ => {}
-        }
-        let Some(f) = found else { return Ok(None) }
-        self.check_field_visibility(p.module, a, name, f.2, span)?
-        p.path.push(f.0)
-        p.ty = f.1
-        Ok(Some(p))
-    }
-
-    // A field or `.len` in a clause: an integer field of a parameter or
-    // variable, or below it. A parameter's in `ensures` is its value on
-    // entry, except an `inout` parameter's, which `old` gives.
-    fn spec_field_term(
-        inout self,
-        fb: Fb,
-        e: ast.Expr,
-        at: ClauseAt,
-        this: Option(SpecPlace),
-        old: bool
-    ) -> Result(mir.Spec, Diag) {
-        let Some(p) = self.spec_path(fb, e, at, this)? else {
-            return Err(err(
-                e.span,
-                "a contract can only use fields of parameters, variables and `result`"
-            ))
-        }
-        self.spec_place_var(fb, p, at, old, e.span)
-    }
-
-    fn spec_place_var(
-        inout self,
-        fb: Fb,
-        p: SpecPlace,
-        at: ClauseAt,
-        old: bool,
-        span: Span
-    ) -> Result(mir.Spec, Diag) {
-        if !self.types.is_int(p.ty) || p.path.len() == 0 {
-            return Err(err(span, ("a contract reads integers, and this is a `" +
-                self.types.show(p.ty).as_str() + "`").as_str()))
-        }
-        let ty = fb.ty_of(p.local)
-        let inout_arg = match self.types.kind(ty) {
-            RefMut(_) => is_arg(fb, p.local)
-            _ => false
-        }
-        if old && (!is_arg(fb, p.local) || !inout_arg) {
-            return Err(err(
-                span,
-                "`old` is for `inout` parameters; in `ensures` the others are their values on entry"
-            ))
-        }
-        let entry = old || (at == ClauseAt.Ensures && is_arg(fb, p.local) && !inout_arg)
-        // A view's length keeps its own name.
-        let view = match self.types.kind(ty) {
-            Slice(_) | Str => true
-            _ => false
-        }
-        if view && p.path.len() == 1 { return Ok(spec_var(mir.SpecVar.Len(p.local), entry)) }
-        Ok(spec_var(mir.SpecVar.Field(p.local, p.path.clone()), entry))
-    }
-
-    // `x.len()` in a clause: of a view, its length; of another type, what
-    // its `len` method's `ensures result == ...` says, with `self` as `x`.
-    fn spec_len_call(
-        inout self,
-        fb: Fb,
-        e: ast.Expr,
-        at: ClauseAt,
-        this: Option(SpecPlace),
-        old: bool
-    ) -> Result(mir.Spec, Diag) {
-        let Call(f, args) = e.kind else {
-            return Err(err(e.span, "a contract can only call `len()`"))
-        }
-        let Field(x, name) = f.kind else {
-            return Err(err(e.span, "a contract can only call `len()`"))
-        }
-        if name != "len" || args.len() > 0 {
-            return Err(err(e.span, "a contract can only call `len()`"))
-        }
-        let Some(p) = self.spec_path(fb, x.deref(), at, this)? else {
-            return Err(err(
-                e.span,
-                "a contract calls `len()` of parameters, variables and their fields"
-            ))
-        }
-        match self.types.kind(p.ty) {
-            Slice(_) | Str => {
-                var q = p.clone()
-                q.path.push(1)
-                q.ty = types.I64
-                return self.spec_place_var(fb, q, at, old, e.span)
-            }
-            _ => {}
-        }
-        let what = "`len()` in a contract needs the `len` method to say `ensures result == ...`"
-        let Some(hit) = self.find_method(p.ty, "len")? else { return Err(err(e.span, what)) }
-        if p.depth >= MAX_LEN_DEPTH {
-            return Err(err(
-                e.span,
-                "this `len()` expands into itself: a `len` method's `ensures` calls `len()` again"
-            ))
-        }
-        // The method's term names fields as the method's module may.
-        var p = p
-        p.module = self.fns[hit.imp as i64].module
-        p.depth += 1
-        let d = sema.at(self.fns[hit.imp as i64].decl)
-        for c in d.ensures {
-            match c.kind {
-                Binary(op, a, b) => if op == Op.Eq {
-                    let rhs = match a.kind {
-                        Name(n) => if n == "result" { Some(b.deref().clone()) } else { None }
-                        _ => None
-                    }
-                    match rhs {
-                        Some(r) => {
-                            // `old(x.len())` is the method's term with `old` on its fields.
-                            if old { return self.spec_old_in(fb, r, at, p) }
-                            return self.spec_in(fb, r, at, Some(p))
-                        }
-                        None => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        Err(err(e.span, what))
-    }
-
-    // A `len` method's term for `old(x.len())`: a field or `len()` of `self`.
-    fn spec_old_in(
-        inout self,
-        fb: Fb,
-        e: ast.Expr,
-        at: ClauseAt,
-        this: SpecPlace
-    ) -> Result(mir.Spec, Diag) {
-        match e.kind {
-            Field(_, _) => self.spec_field_term(fb, e, at, Some(this.clone()), true)
-            Call(_, _) => self.spec_len_call(fb, e, at, Some(this.clone()), true)
-            _ => Err(err(
-                e.span,
-                "`old(x.len())` needs `len` to say `ensures result == self.field`"
-            ))
-        }
-    }
-
-    // A name in a clause: `result`, or a parameter or variable.
-    fn spec_name(
-        inout self,
-        fb: Fb,
-        n: str,
-        span: Span,
-        at: ClauseAt,
-        old: bool
-    ) -> Result(mir.Spec, Diag) {
-        if n == "result" && !old && fb.lookup("result").is_none() {
-            if at != ClauseAt.Ensures {
-                return Err(err(span, "`result` is only known in `ensures`"))
-            }
-            if !is_ret_value(fb.ret_mode) || !self.types.is_int(fb.ty_of(mir.RET)) {
-                return Err(err(
-                    span,
-                    "`result` in a contract is an integer, and this function does not return one"
-                ))
-            }
-            return Ok(spec_var(mir.SpecVar.Local(mir.RET), false))
-        }
-        let l = self.spec_local(fb, n, span)?
-        let ty = fb.body.locals[l as i64].ty
-        if self.types.is_int(ty) {
-            if old {
-                return Err(err(
-                    span,
-                    "`old` is for `inout` parameters; in `ensures` the others are their values on entry"
-                ))
-            }
-            return Ok(spec_var(mir.SpecVar.Local(l), at == ClauseAt.Ensures && is_arg(fb, l)))
-        }
-        match self.types.kind(ty) {
-            RefMut(inner) => if self.types.is_int(inner) && is_arg(fb, l) {
-                return Ok(spec_var(mir.SpecVar.Deref(l), old))
-            }
-            _ => {}
-        }
-        Err(err(span, ("a contract reads integers, and `" + n + "` is a `" +
-            self.types.show(ty).as_str() + "`").as_str()))
-    }
-
-    fn spec_local(self, fb: Fb, n: str, span: Span) -> Result(u32, Diag) {
-        let Some(v) = fb.lookup(n) else {
-            return Err(err(span, ("`" + n + "` is not a parameter or variable here").as_str()))
-        }
-        match v.kind {
-            Capture(_) => return Err(err(span, "a contract cannot name a captured variable"))
-            _ => {}
-        }
-        Ok(v.local)
     }
 
     // The result type of a function declared `-> impl ...`: the type of
@@ -2219,16 +1514,6 @@ impl sema.Sema {
             }
             Let(l) => {
                 self.let_stmt(&fb, l.kind, l.pat, l.ty, l.value, l.els, s.span)?
-                Ok(false)
-            }
-            // A new block, at whose start verification proves the clause.
-            Prove(e) => {
-                var out = Vec(mir.Clause).new()
-                self.clauses(fb, e, ClauseAt.Invariant, None, &out)?
-                let at = fb.new_block()
-                fb.goto(at)
-                for c in out.into_iter() { fb.body.contract.proofs.push((at, c)) }
-                self.take_quots(&fb)
                 Ok(false)
             }
             Assign(place, value) => {
@@ -3572,18 +2857,10 @@ impl sema.Sema {
                 Ok(val_op(Operand.Const(r.c.clone()), r.ty))
             }
             If(c, then, els) => self.if_expr(&fb, c.deref(), then, els, exp, span)
-            While(c, inv, dec, body) => {
+            While(c, body) => {
                 let head = fb.new_block()
                 let exit = fb.new_block()
                 fb.goto(head)
-                self.invariants(&fb, head, inv)?
-                for d in dec {
-                    for x in measure_parts(d) {
-                        let m = self.spec_in(fb, x, ClauseAt.Invariant, None)?
-                        fb.body.contract.decreases.push((head, m, d.span))
-                    }
-                    self.take_quots(&fb)
-                }
                 let cv = self.expr(&fb, c.deref(), Some(types.BOOL))?
                 let cv = self.coerce(&fb, cv, types.BOOL, c.span)?
                 let co = self.operand(&fb, cv, c.span)?
@@ -3597,11 +2874,10 @@ impl sema.Sema {
                 fb.switch_to(exit)
                 Ok(val_unit())
             }
-            Loop(inv, body) => {
+            Loop(body) => {
                 let head = fb.new_block()
                 let exit = fb.new_block()
                 fb.goto(head)
-                self.invariants(&fb, head, inv)?
                 fb.loops.push(LoopCtx { brk: exit, cont: head, depth: fb.depth() })
                 self.block(&fb, body, Some(types.UNIT), false)?
                 fb.loops.pop()
@@ -3670,9 +2946,7 @@ impl sema.Sema {
             Try(inner) => self.try_expr(&fb, inner.deref(), span)
             StructLit(path, fields) => self.struct_lit(&fb, path.deref(), fields, exp, span)
             Match(scrut, arms) => self.match_expr(&fb, scrut.deref(), arms, exp, span)
-            For(index, pat, it, inv, body) => {
-                self.for_expr(&fb, index, pat, it.deref(), inv, body, span)
-            }
+            For(index, pat, it, body) => self.for_expr(&fb, index, pat, it.deref(), body, span)
             InlineFor(name, it, body) => self.inline_for(&fb, name.as_str(), it.deref(), body, span)
             InlineIf(c, then, els) => self.inline_if(&fb, c.deref(), then, els, exp, span)
             Lambda(params, ret, body) => self.lambda(&fb, params, ret, body, exp, None, span)
@@ -3912,12 +3186,6 @@ impl sema.Sema {
             return Err(err(
                 span,
                 "a generic function cannot be used as a value without its compile-time arguments"
-            ))
-        }
-        if d.requires.len() > 0 {
-            return Err(err(
-                span,
-                "a function with `requires` cannot be used as a value: its callers must prove it"
             ))
         }
         let id = self.instance(f, args, span)?
@@ -5582,7 +4850,6 @@ impl sema.Sema {
         index: Option(ast.ForIndex),
         pat: ast.Pat,
         it: ast.Expr,
-        inv: [ast.Expr],
         body: ast.Block,
         span: Span
     ) -> Result(Val, Diag) {
@@ -5599,7 +4866,6 @@ impl sema.Sema {
                         hi.deref(),
                         inclusive,
                         it.span,
-                        inv,
                         body,
                         span
                     )
@@ -5608,12 +4874,6 @@ impl sema.Sema {
                 None => return Err(err(it.span, "a `for` range needs both ends"))
             }
             _ => {}
-        }
-        if inv.len > 0 {
-            return Err(err(
-                inv[0].span,
-                "an `invariant` is not supported yet on a `for` loop over an iterator; use a range or `while`"
-            ))
         }
         self.for_iter(&fb, index, pat, it, body, span)
     }
@@ -5627,7 +4887,6 @@ impl sema.Sema {
         hi: ast.Expr,
         inclusive: bool,
         it_span: Span,
-        inv: [ast.Expr],
         body: ast.Block,
         span: Span
     ) -> Result(Val, Diag) {
@@ -5662,7 +4921,6 @@ impl sema.Sema {
         let step = fb.new_block()
         let exit = fb.new_block()
         fb.goto(head)
-        self.invariants(&fb, head, inv)?
         let c = fb.temp(types.BOOL, span)
         let cmp = if inclusive { Op.Le } else { Op.Lt }
         fb.assign(Place.local(c), Rvalue.Bin(cmp, copy_of(i), copy_of(end)), span)
@@ -5700,7 +4958,6 @@ impl sema.Sema {
         if inclusive {
             // Every completed iteration (including `continue`) reaches this
             // check before it can exit on the final value. `break` skips it.
-            self.invariants(&fb, step, inv)?
             let advance = fb.new_block()
             fb.assign(Place.local(c), Rvalue.Bin(Op.Lt, copy_of(i), copy_of(end)), span)
             fb.term(Term.Switch(copy_of(c), switch1(0, exit), advance))
@@ -8342,7 +7599,7 @@ pub fn collect_names_block(b: ast.Block, inout out: Vec(String)) {
                 collect_names(a, &out)
                 collect_names(v, &out)
             }
-            Expr(e) | Prove(e) => collect_names(e, &out)
+            Expr(e) => collect_names(e, &out)
         }
     }
     match b.tail {
@@ -8396,7 +7653,7 @@ pub fn collect_names(e: ast.Expr, inout out: Vec(String)) {
         }
         Block(b) => collect_names_block(b, &out)
         Unsafe(b) => collect_names_block(b, &out)
-        Loop(_, b) => collect_names_block(b, &out)
+        Loop(b) => collect_names_block(b, &out)
         If(c, t, e2) => {
             collect_names(c.deref(), &out)
             collect_names_block(t, &out)
@@ -8415,11 +7672,11 @@ pub fn collect_names(e: ast.Expr, inout out: Vec(String)) {
                 collect_names(a.body, &out)
             }
         }
-        While(c, _, _, b) => {
+        While(c, b) => {
             collect_names(c.deref(), &out)
             collect_names_block(b, &out)
         }
-        For(_, _, it, _, b) => {
+        For(_, _, it, b) => {
             collect_names(it.deref(), &out)
             collect_names_block(b, &out)
         }
@@ -8481,7 +7738,7 @@ impl sema.Sema {
                     self.written_names(a, &out)
                     self.written_names(v, &out)
                 }
-                Expr(e) | Prove(e) => self.written_names(e, &out)
+                Expr(e) => self.written_names(e, &out)
             }
         }
         match b.tail {
@@ -8534,7 +7791,7 @@ impl sema.Sema {
                     self.written_names(x, &out)
                 }
             }
-            Block(b) | Unsafe(b) | Loop(_, b) | Lambda(_, _, b) => self.written_names_block(b, &out)
+            Block(b) | Unsafe(b) | Loop(b) | Lambda(_, _, b) => self.written_names_block(b, &out)
             If(c, t, e2) | InlineIf(c, t, e2) => {
                 self.written_names(c.deref(), &out)
                 self.written_names_block(t, &out)
@@ -8550,7 +7807,7 @@ impl sema.Sema {
                     self.written_names(a.body, &out)
                 }
             }
-            While(c, _, _, b) | InlineFor(_, c, b) | For(_, _, c, _, b) => {
+            While(c, b) | InlineFor(_, c, b) | For(_, _, c, b) => {
                 self.written_names(c.deref(), &out)
                 self.written_names_block(b, &out)
             }
@@ -9791,7 +9048,6 @@ impl sema.Sema {
                 }
                 OpAssign(op, p, e) => self.rev_update(&fb, deps, Some(op), p, e, &writes)?
                 Expr(e) => self.rev_expr_stmt(&fb, &deps, e, &writes)?
-                _ => return Err(err(s.span, "unsupported statement in a reversible body"))
             }
             block.steps.push(RevStep { kind: kind, span: s.span })
             effects.push(writes)
@@ -10108,9 +9364,9 @@ impl sema.Sema {
                 if rev_intersects(cond.reads, writes) { return Err(err(c.span, mutates_condition)) }
                 Ok(RevKind.If(cond, a, b))
             }
-            For(index, pat, range, inv, body) => {
+            For(index, pat, range, body) => {
                 let msg = "a reversible for loop needs a bounded integer range and one name or `_`"
-                if index.is_some() || inv.len() > 0 { return Err(err(e.span, msg)) }
+                if index.is_some() { return Err(err(e.span, msg)) }
                 let ast.ExprKind.Range(Some(lo), Some(hi), inclusive) = range.kind else {
                     return Err(err(range.span, msg))
                 }

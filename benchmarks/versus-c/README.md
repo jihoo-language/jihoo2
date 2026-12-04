@@ -12,14 +12,12 @@ python3 benchmarks/versus-c/run.py            # all of them, best of three runs
 python3 benchmarks/versus-c/run.py fib trees  # some
 ```
 
-`run.py` builds each program with `jihoo build -O2` (overflow checks on,
-except those the verifier proves away), with `-O2 --release` (`+ - *`
-wrap) and each C program with `clang -O2` and `gcc -O2`, checks that all
-of them print the same thing, and prints the best wall-clock time of each. Bounds checks stay on in both
-jihoo builds unless they are proved. The C programs are built with clang,
-which shares jihoo's backend (LLVM 23), and with GCC. `JIHOO`, `CLANG`,
-`GCC` and `RUNS` choose the compilers and the number of runs. In the dev
-shell `CC` is GCC, so a comparison with "C" must say which compiler.
+`run.py` builds each program with `jihoo build -O2` (checked integer
+arithmetic) and `-O2 --release` (wrapping `+ - *`). Both builds retain
+runtime checks for ordinary bounds and division by zero. The script also
+builds each C program with `clang -O2` and `gcc -O2`, checks that all builds
+print the same output, and reports the best wall-clock times. `JIHOO`,
+`CLANG`, `GCC` and `RUNS` select the compilers and number of runs.
 
 | benchmark | what it exercises |
 | --- | --- |
@@ -31,11 +29,12 @@ shell `CC` is GCC, so a comparison with "C" must say which compiler.
 | `collatz` | the longest Collatz chain below 5 million: `u64` arithmetic in a loop |
 | `matmul` | a 1000×1000 `f64` product: indexing `i * n + j` |
 
-## Results
+## Historical results
 
-x86_64, best of three runs, 2026-11-24 (jihoo 0.5 from this checkout,
-clang 21.1.8, GCC 16.2.0), under WSL2; the ratios are of the `--release`
-build:
+These measurements are from 2026-11-24, before the MIR contract verifier
+was removed. They used jihoo 0.5, clang 21.1.8 and GCC 16.2.0 on x86_64
+under WSL2. Times are the best of three runs and ratios use the jihoo
+`--release` build.
 
 | benchmark | jihoo `-O2` | `--release` | clang `-O2` | GCC `-O2` | / clang | / GCC |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,9 +55,7 @@ What the numbers say:
 - `sort` is twice as fast because `sort.sort_by` takes its comparison as a
   `comptime` closure and inlines it; `qsort` calls a function pointer per
   comparison.
-- The checked build pays for the overflow checks the verifier cannot
-  remove: `fib(n - 1) + fib(n - 2)` adds two results of calls, and
-  `collatz`'s `3 * m + 1` has no bound. Elsewhere it costs little or
-  nothing.
+- The checked build spent more time on overflow checks in `fib` and
+  `collatz` in these runs.
 - `trees` allocates a 24-byte node (a tag and two boxes) where C's is 16
   bytes, and frees each node through the drop glue of `Box(Tree)`.

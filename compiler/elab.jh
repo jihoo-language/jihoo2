@@ -892,7 +892,7 @@ fn erasure_fn(inverse: bool, conditional: bool, projected: bool, moves: bool) ->
     if projected { drop_place = drop_place.with(Proj.Field(0)) }
     stmts.push(Stmt.Drop(drop_place, at))
     blocks.push(mir.Block { stmts, term: Term.Return })
-    let body = Body { locals, blocks, arg_count: 1, contract: mir.Contract.new() }
+    let body = Body { locals, blocks, arg_count: 1 }
     mir.Function {
         symbol: String.new(), name: String.new(),
         sig: types.Sig { params: Vec(u32).new(), ret: types.I64, c_abi: false, variadic: false },

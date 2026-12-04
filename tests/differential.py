@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run random integer programs three ways and compare: in Python, in the
 compiler's MIR interpreter (a `const` table) and compiled (at several
-optimization levels, with `--release`, with `--audit-proved`, and as a
+optimization levels, with `--release`, and as a
 freestanding program).
 
 Each program is a few functions `fK(a: i64, b: i64) -> i64` built from
@@ -985,7 +985,7 @@ def program(seed, functions):
 # `freestanding` is the same program as `#![freestanding]`: its allocator,
 # system calls and std.rt (128-bit division, `fmod`, `floor`...) in place of
 # libc's.
-BUILDS = [["-O0"], ["-O2"], ["-O2", "--release"], ["-O1", "--audit-proved"],
+BUILDS = [["-O0"], ["-O2"], ["-O2", "--release"],
           ["-O2", "freestanding"]]
 
 

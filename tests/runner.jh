@@ -18,7 +18,7 @@
 //   `// link: f.c` more inputs.
 // - test: `jihoo test` runs each file in tests/test, with the directives
 //   of tests/run: its output is the list of tests and results. The tests
-//   of each file of lib that has them must pass.
+//   of each file of lib and the compiler must pass.
 // - fail: each program in tests/fail must not compile, and the error must
 //   contain every `// error: text`, with the same diagnostics from check.
 // - check: valid programs pass without LLVM or linkers, produce no files
@@ -29,13 +29,6 @@
 // - lsp: run the language server tests from check on their own.
 // - format: source comments, syntax and emitted IR survive formatting;
 //   formatting is idempotent and fmt --check detects unformatted source.
-// - verify: the compiler's own #[test] functions (the verifier's checker
-//   and prover) pass, `jihoo verify --all` on each program in tests/verify says what
-//   its `//>` lines say of the checks in the file (failing exactly when one
-//   says a contract is unproved), and each program in tests/run does the
-//   same with `--no-verify` (which keeps every check) as with verification,
-//   which removes the checks it proves. `jihoo verify compiler/main.jh` proves at least as
-//   many checks of each kind as tests/verify/compiler.proved says.
 // - examples: each program in examples builds and runs.
 // - backend: the C ABI at every optimization level and with both backends,
 //   objects that C links, programs split into code generation units,
@@ -253,7 +246,6 @@ fn explicit_kind(path: str) -> Option(str) {
             "run" => Some("run")
             "test" => Some("test")
             "fail" => Some("fail")
-            "verify" => Some("verify")
             _ => None
         }
     } else if parts[0] == "examples" && parts.len() == 2 {
@@ -312,7 +304,7 @@ fn explicit_cases(paths: [str]) -> Result(Vec(ExplicitCase), String) {
 }
 
 fn runtime_case(kind: str) -> bool {
-    kind == "run" || kind == "unverified" || kind == "examples" || kind == "test" || kind == "std-test"
+    kind == "run" || kind == "examples" || kind == "test" || kind == "std-test"
 }
 
 // ---- the tests ----
@@ -531,20 +523,7 @@ impl Tests {
         if want.len() == 0 {
             return Err(String.from("no `// error:` line"))
         }
-        // `// verify`: the error is verification's, which `emit-llvm` runs
-        // and `check` runs with `--verify`.
-        let verified = directives(src.as_str(), "// verify").len() > 0
-        var a = Vec(str).new()
-        if verified {
-            a.push("emit-llvm")
-            a.push(path)
-            a.push("-o")
-            a.push("/dev/null")
-        } else {
-            a.push("emit-mir")
-            a.push(path)
-        }
-        let o = self.exec(self.compiler.as_str(), a.as_slice())
+        let o = self.exec(self.compiler.as_str(), ["emit-mir", path])
         if o.status.success() {
             return Err(String.from("compiles, but should not"))
         }
@@ -564,9 +543,7 @@ impl Tests {
             }
         }
         // The debug MIR switch must never bypass validation in check mode.
-        let checked = if verified {
-            self.exec("env", ["JIHOO_NO_ELAB=1", self.compiler.as_str(), "check", "--verify", path])
-        } else { self.exec("env", ["JIHOO_NO_ELAB=1", self.compiler.as_str(), "check", path]) }
+        let checked = self.exec("env", ["JIHOO_NO_ELAB=1", self.compiler.as_str(), "check", path])
         if status(checked) != 1 || checked.stderr != o.stderr.as_str() || checked.stdout.len() != 0 {
             return Err("check disagrees with emit-mir:\n" + checked.stderr.as_str())
         }
@@ -662,7 +639,7 @@ impl Tests {
         }
         self.cache.script_key("check diagnostics", sources.as_slice(), [
             "tests/diagnostics.py", "tests/floats.py", "tests/lsp.py", "tests/comptime_report.py",
-            "tests/time_passes.py", "tests/obligations.py", "examples/hello.jh"
+            "tests/time_passes.py", "examples/hello.jh"
         ])
     }
 
@@ -697,10 +674,6 @@ impl Tests {
             return Err(
                 "phase timing validation failed:\n" + times.stdout.as_str() + times.stderr.as_str()
             )
-        }
-        let model = self.exec("python3", ["tests/obligations.py", "--compiler", self.compiler.as_str()])
-        if !model.status.success() {
-            return Err("emit-obligations validation failed:\n" + model.stdout.as_str() + model.stderr.as_str())
         }
         Ok(())
     }
@@ -788,7 +761,7 @@ impl Tests {
         let source = fs.read_file(path).ok()?
         let source_text = source.as_str()
         var extra = Vec(str).new()
-        if kind == "run" || kind == "unverified" || kind == "examples" {
+        if kind == "run" || kind == "examples" {
             words(source_text, "// link:", &extra)
             for p in extra {
                 if p.starts_with("-") || p.starts_with("@") { return None }
@@ -802,7 +775,7 @@ impl Tests {
             self.cache.input(compiler, kind, path, [], extra.as_slice(), "", "")
         }?
         // Do not reuse suite outcomes with looser exit or test count checks.
-        if self.exact && (kind == "examples" || kind == "verify" || kind == "fail" ||
+        if self.exact && (kind == "examples" || kind == "fail" ||
             kind == "std-test") {
             let exact = "exact outcome:" + key.as_str()
             return Some(sha256.hex(sha256.digest(exact.as_str().as_bytes())[..]))
@@ -863,10 +836,6 @@ impl Tests {
         }
         let r = if kind == "run" {
             self.run_with(path, [], key.is_some())
-        } else if kind == "unverified" {
-            self.run_with(path, ["--no-verify"], key.is_some())
-        } else if kind == "verify" {
-            self.verify_one(path)
         } else if kind == "fail" {
             self.fail_one(path)
         } else if kind == "test" {
@@ -879,170 +848,6 @@ impl Tests {
             self.example_one(path, key.is_some())
         }
         self.record(path, r, key)
-    }
-
-    // `jihoo verify compiler/main.jh`: per kind of check (the summary's
-    // `  P of N KIND` lines), at least as many proved as
-    // tests/verify/compiler.proved says (`P KIND` lines), so that a change
-    // that loses proofs of the compiler's own checks fails. More is fine:
-    // raise the numbers there. A `clean FILE` line says that no check in
-    // FILE is kept.
-    fn self_verify(self) -> Result((), String) {
-        let want = read_file("tests/verify/compiler.proved")?
-        let o = self.exec(self.compiler.as_str(), ["verify", "compiler/main.jh"])
-        if !o.status.success() { return Err("verify failed:\n" + o.stderr.as_str()) }
-        var errors = String.new()
-        for line in want.as_str().lines() {
-            let l = line.trim()
-            if l.len == 0 || l.starts_with("#") { continue }
-            let Some(sp) = l.find(" ") else { return Err("bad line: " + l) }
-            // `clean FILE`: verification keeps no check in the file.
-            if l[..sp] == "clean" {
-                let file = l[sp + 1..].to_string() + ":"
-                for g in o.stdout.as_str().lines() {
-                    if g.starts_with(file.as_str()) && g.contains(": kept ") {
-                        errors.push_str(g)
-                        errors.push('\n')
-                    }
-                }
-                continue
-            }
-            let Some(n) = l[..sp].parse_int() else { return Err("bad line: " + l) }
-            let kind = l[sp + 1..]
-            var found = false
-            for g in o.stdout.as_str().lines() {
-                let parts = g.trim().split(" of ")
-                if parts.len() != 2 { continue }
-                let Some(at) = parts[1].find(" ") else { continue }
-                if parts[1][at + 1..] != kind { continue }
-                let Some(p) = parts[0].parse_int() else { continue }
-                found = true
-                if p < n {
-                    errors.push_str(kind)
-                    errors.push_str(": ")
-                    errors.push_str(p.to_string().as_str())
-                    errors.push_str(" proved, fewer than ")
-                    errors.push_str(n.to_string().as_str())
-                    errors.push('\n')
-                }
-            }
-            if !found {
-                errors.push_str("no count of ")
-                errors.push_str(kind)
-                errors.push('\n')
-            }
-        }
-        if errors.len() > 0 { return Err(errors) }
-        Ok(())
-    }
-
-    // Verification erases what it proves from the IR: in
-    // tests/verify/slices.jh, the functions whose checks are all proved
-    // have no panic or overflow check left, while `unchecked` keeps its
-    // check, and with `--no-verify` every one has its checks.
-    fn erased(self) -> Result((), String) {
-        let ll = self.temp("erased.ll")
-        let path = "tests/verify/slices.jh"
-        for verified in [true, false] {
-            let o = if verified {
-                self.exec(self.compiler.as_str(), ["emit-llvm", path, "-o", ll.as_str()])
-            } else {
-                self.exec(self.compiler.as_str(), ["emit-llvm", "--no-verify", path, "-o", ll.as_str()])
-            }
-            if !o.status.success() { return Err("emit-llvm failed:\n" + o.stderr.as_str()) }
-            let ir = read_file(ll.as_str())?
-            for name in ["tail", "head", "middle", "second", "spaces", "unchecked"] {
-                // The definition's lines, up to its closing brace.
-                let head = "@\"main." + name + "."
-                var inside = false
-                var found = false
-                var checked = false
-                for line in ir.as_str().lines() {
-                    if line.starts_with("define") && line.contains(head.as_str()) {
-                        inside = true
-                        found = true
-                    } else if inside && line == "}" {
-                        inside = false
-                    } else if inside && (
-                        line.contains("@jihoo.panic") || line.contains("with.overflow")
-                    ) {
-                        checked = true
-                    }
-                }
-                if !found { return Err("no function " + name) }
-                let want = !verified || name == "unchecked"
-                if checked != want {
-                    return Err(
-                        name.to_string() + (if want { " has no check" } else { " keeps a check" }) +
-                            (if verified { "" } else { " with --no-verify" })
-                    )
-                }
-            }
-        }
-        Ok(())
-    }
-
-    // `--audit-proved` keeps the checks verification proves, with the
-    // message of a verifier bug: tests/verify/audit.jh has two, an index
-    // and an overflow check, in the IR it writes, and none without it.
-    fn audited(self) -> Result((), String) {
-        let ll = self.temp("audited.ll")
-        let path = "tests/verify/audit.jh"
-        for audit in [true, false] {
-            let o = if audit {
-                self.exec(
-                    self.compiler.as_str(),
-                    ["emit-llvm", "--audit-proved", path, "-o", ll.as_str()]
-                )
-            } else {
-                self.exec(self.compiler.as_str(), ["emit-llvm", path, "-o", ll.as_str()])
-            }
-            if !o.status.success() { return Err("emit-llvm failed:\n" + o.stderr.as_str()) }
-            let ir = read_file(ll.as_str())?
-            var n = 0
-            for line in ir.as_str().lines() {
-                if line.contains("a verifier bug") { n += 1 }
-            }
-            let want = if audit { 2 } else { 0 }
-            if n != want {
-                return Err(
-                    "expected " + want.to_string() + " audited checks, found " + n.to_string() +
-                        (if audit { "" } else { " without --audit-proved" })
-                )
-            }
-        }
-        Ok(())
-    }
-
-    // `jihoo verify --all` on the file: its `//>` lines are what it says
-    // of the checks in the file itself, without the file's path.
-    fn verify_one(self, path: str) -> Result((), String) {
-        let src = read_file(path)?
-        let lines = directives(src.as_str(), "//>")
-        var want = Vec(str).new()
-        for d in lines {
-            want.push(if d.starts_with(" ") { d[1..] } else { d })
-        }
-        let o = self.exec(self.compiler.as_str(), ["verify", "--all", path])
-        // An unproved contract makes `verify` fail, and only that.
-        var unproved = false
-        for w in want {
-            if w.contains("unproved") || w.contains("`requires` of a function") { unproved = true }
-        }
-        let wanted_status = if unproved { 1 } else { 0 }
-        if o.status.success() == unproved || o.stderr.len() > 0 ||
-            (self.exact && status(o) != wanted_status) {
-            return Err("verify failed:\n" + o.stderr.as_str())
-        }
-        let prefix = path.to_string() + ":"
-        var got = Vec(str).new()
-        for l in o.stdout.as_str().lines() {
-            if l.starts_with(prefix.as_str()) { got.push(l[prefix.len()..]) }
-        }
-        if !same(got, want) {
-            return Err("expected:\n" + join(want).as_str() + "\ngot:\n" + join(got).as_str())
-        }
-        Ok(())
     }
 
     // ---- backend ----
@@ -2089,7 +1894,6 @@ fn main() -> i32 {
             "run",
             "test",
             "fail",
-            "verify",
             "examples",
             "backend",
             "selfhost",
@@ -2141,7 +1945,7 @@ fn main() -> i32 {
             t.check("check: --version and --help", r)
             let key = t.diagnostics_key()
             let r: Result((), String) = if t.cached_pass(key) { Ok(()) } else { t.json_diagnostics() }
-            t.record("check: JSON diagnostics, float digits, the language server, phase timings and obligations", r, key)
+            t.record("check: JSON diagnostics, float digits, the language server and phase timings", r, key)
             t.suite_files("tests/run", "check")
             t.suite_files("tests/uefi", "check")
             t.suite_files("examples", "check")
@@ -2153,40 +1957,13 @@ fn main() -> i32 {
         } else if s == "test" {
             t.suite_files("tests/test", "test")
             t.std_tests()
-        } else if s == "fail" {
-            t.suite_files("tests/fail", "fail")
-        } else if s == "verify" {
-            // The checker's and the prover's own tests.
             let o = t.exec(t.compiler.as_str(), ["test", "-O1", "compiler/main.jh"])
             let r: Result((), String) = if o.status.success() {
                 Ok(())
             } else { Err("tests failed:\n" + o.stdout.as_str() + o.stderr.as_str()) }
-            t.check("verify: the compiler's #[test] functions", r)
-            let root = [String.from("compiler/main.jh")]
-            t.cache.prefetch(t.compiler.as_str(), root[..], [])
-            let self_key = t.cache.input(
-                t.compiler.as_str(), "verify-self", "compiler/main.jh", [],
-                ["tests/verify/compiler.proved"], "", ""
-            )
-            let sv: Result((), String) = if t.cached_pass(self_key) {
-                Ok(())
-            } else {
-                t.self_verify()
-            }
-            t.record("verify: the compiler verifies itself", sv, self_key)
-            let e = t.erased()
-            t.check("verify: proved checks are absent from the IR", e)
-            let au = t.audited()
-            t.check("verify: --audit-proved keeps proved checks as verifier bugs", au)
-            // `+ - *` wrap in `--release` builds, and std's and the
-            // compiler's contracts must hold there too.
-            let o = t.exec(t.compiler.as_str(), ["verify", "--release", "compiler/main.jh"])
-            let rel: Result((), String) = if o.status.success() {
-                Ok(())
-            } else { Err("verify --release failed:\n" + o.stdout.as_str() + o.stderr.as_str()) }
-            t.check("verify: the compiler's contracts hold in --release builds", rel)
-            t.suite_files("tests/verify", "verify")
-            t.suite_files("tests/run", "unverified")
+            t.check("test: the compiler's #[test] functions", r)
+        } else if s == "fail" {
+            t.suite_files("tests/fail", "fail")
         } else if s == "examples" {
             t.suite_files("examples", "examples")
         } else if s == "backend" {
@@ -2199,7 +1976,7 @@ fn main() -> i32 {
         } else if s == "uefi" {
             t.uefi()
         } else {
-            eprintln("unknown suite " + s + "; the suites are format, check, run, test, fail, verify, examples, backend, lsp, selfhost and uefi")
+            eprintln("unknown suite " + s + "; the suites are format, check, run, test, fail, examples, backend, lsp, selfhost and uefi")
             return 2
         }
     }

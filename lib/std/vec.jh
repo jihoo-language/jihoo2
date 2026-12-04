@@ -2,35 +2,26 @@
 
 import std.mem
 
-// Never negative (docs/language/contracts.md#type-invariants). Bytes
-// borrowed from a literal (`String.from_static`) have `cap` 0 and `len`
-// above it.
-pub struct Vec(T: type)
-    invariant 0 <= self.len && 0 <= self.cap
-{
+// Length and capacity are nonnegative. A string that borrows its bytes
+// from a literal (`String.from_static`) has `cap` 0 and `len` above it.
+pub struct Vec(T: type) {
     ptr: *T
     len: i64
     cap: i64
 }
 
 impl(T: type) Vec(T) {
-    pub fn new() -> Vec(T)
-        ensures result.len == 0
-    {
+    pub fn new() -> Vec(T) {
         Vec(T) { ptr: null, len: 0, cap: 0 }
     }
 
-    pub fn with_capacity(n: i64) -> Vec(T)
-        ensures result.len == 0 && n <= result.cap
-    {
+    pub fn with_capacity(n: i64) -> Vec(T) {
         var v = Vec(T).new()
         v.reserve(n)
         v
     }
 
-    pub fn len(self) -> i64
-        ensures result == self.len
-    {
+    pub fn len(self) -> i64 {
         self.len
     }
 
@@ -43,9 +34,7 @@ impl(T: type) Vec(T) {
     }
 
     // Room for at least n more values.
-    pub fn reserve(inout self, n: i64)
-        ensures self.len == old(self.len) && self.len + n <= self.cap
-    {
+    pub fn reserve(inout self, n: i64) {
         // Both are not negative, so the difference cannot overflow.
         if n <= self.cap - self.len {
             return
@@ -62,8 +51,7 @@ impl(T: type) Vec(T) {
             c = need
         }
         // Borrowed bytes (a `String` from a literal, `cap` 0 under `len`)
-        // are copied; the others move. Not a test of `cap == 0 && len > 0`,
-        // whose failing branch would be a disjunction for the verifier.
+        // are copied; the others move.
         unsafe {
             if self.cap < self.len {
                 let p = mem.alloc(T, c)
@@ -76,9 +64,7 @@ impl(T: type) Vec(T) {
         self.cap = c
     }
 
-    pub fn push(inout self, sink x: T)
-        ensures self.len == old(self.len) + 1
-    {
+    pub fn push(inout self, sink x: T) {
         // Above `cap` when the bytes are borrowed (`String.from_static`).
         if self.len >= self.cap {
             self.reserve(1)
@@ -89,9 +75,7 @@ impl(T: type) Vec(T) {
         self.len += 1
     }
 
-    pub fn pop(inout self) -> Option(T)
-        ensures old(self.len) - 1 <= self.len && self.len <= old(self.len)
-    {
+    pub fn pop(inout self) -> Option(T) {
         if self.len == 0 {
             return None
         }
@@ -130,15 +114,11 @@ impl(T: type) Vec(T) {
         if self.len == 0 { None } else { Some(self.index(self.len - 1)) }
     }
 
-    pub fn as_slice(self) -> [T]
-        ensures result.len == self.len
-    {
+    pub fn as_slice(self) -> [T] {
         unsafe { make_slice(self.ptr, self.len) }
     }
 
-    pub fn insert(inout self, i: i64, sink x: T)
-        ensures self.len == old(self.len) + 1
-    {
+    pub fn insert(inout self, i: i64, sink x: T) {
         if i < 0 || i > self.len {
             panic("insert index out of bounds")
         }
@@ -153,9 +133,7 @@ impl(T: type) Vec(T) {
         self.len += 1
     }
 
-    pub fn remove(inout self, i: i64) -> T
-        ensures self.len == old(self.len) - 1
-    {
+    pub fn remove(inout self, i: i64) -> T {
         if i < 0 || i >= self.len {
             panic("remove index out of bounds")
         }
@@ -234,9 +212,7 @@ impl(T: type) Vec(T) {
 
     // Drops the values from n on (all of them when n is negative).
     pub fn truncate(inout self, n: i64) {
-        while self.len > n && self.len > 0
-            invariant 0 <= self.len
-        {
+        while self.len > n && self.len > 0 {
             self.len -= 1
             unsafe { mem.drop_at(T, self.ptr + self.len) }
         }
@@ -490,9 +466,7 @@ impl(T: Clone) Vec(T) {
     pub fn filled(n: i64, x: T) -> Vec(T) {
         var v = Vec(T).with_capacity(n)
         var i = 0
-        while i < n
-            invariant 0 <= i && i <= v.cap && n <= v.cap
-        {
+        while i < n {
             unsafe { write(v.ptr + i, x.clone()) }
             i += 1
         }
@@ -507,9 +481,7 @@ impl(T: Clone) Vec(T) {
             return
         }
         self.reserve(n - self.len)
-        while self.len < n
-            invariant 0 <= self.len && 0 <= self.cap
-        {
+        while self.len < n {
             unsafe { write(self.ptr + self.len, x.clone()) }
             self.len += 1
         }

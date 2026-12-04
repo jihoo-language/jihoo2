@@ -148,17 +148,6 @@ impl Clone for V {
 }
 
 // (Rust's `FnCx` also has a trap block, which nothing sets.)
-// The message of a proved overflow check that failed with `--audit-proved`.
-pub const AUDITED_OVERFLOW: str =
-    "integer overflow, which verification proved impossible: a verifier bug, please report it"
-
-fn audited(list: [(i64, i64)], block: i64, stmt: i64) -> bool {
-    for x in list {
-        if x.0 == block && x.1 == stmt { return true }
-    }
-    false
-}
-
 struct FnCx {
     body: String
     // The allocas of temporaries, written at the start of the entry block:
@@ -170,10 +159,6 @@ struct FnCx {
     // The label of the block being written (for phis): Rust's
     // `label_block` finds it in the text.
     label: String
-    // The proved overflow checks of the function (`Program.audited`), and
-    // whether the statement being written is one.
-    audit: Vec((i64, i64))
-    audited: bool
     // With `-g`: the function's `DISubprogram` and file, and the location
     // attached to every instruction (`, !dbg !N`), empty without one.
     scope: i64
@@ -194,8 +179,6 @@ impl FnCx {
             locals: Vec(String).new(),
             sret: None,
             label: String.from("entry"),
-            audit: Vec((i64, i64)).new(),
-            audited: false,
             scope: -1,
             scope_file: 0,
             dbg: String.new(),
@@ -1185,7 +1168,6 @@ impl Gen {
             ]
         ).as_str())
         let body = mem.replace(&self.p.fns[f as i64].body, None).unwrap()
-        if f as i64 < self.p.audited.len() { cx.audit = self.p.audited[f as i64].clone() }
         if sret { cx.sret = Some(String.from("%p0")) }
         for i, local in body.locals {
             if i == 0 && sret { cx.locals.push(String.from("%p0")) }
@@ -1227,15 +1209,13 @@ impl Gen {
         cx.line("br label %bb0")
         for bi, b in body.blocks {
             cx.block(("bb" + fmt.n(bi as i128)).as_str())
-            for si, s in b.stmts {
-                cx.audited = audited(cx.audit.as_slice(), bi, si)
+            for s in b.stmts {
                 match s {
                     Assign(_, _, span) | Drop(_, span) => self.locate(&cx, span)
                     _ => {}
                 }
                 self.stmt(&cx, body, s)
             }
-            cx.audited = false
             match b.term {
                 Call(_, _, _, _, span) | Assert(_, _, _, span) => self.locate(&cx, span)
                 _ => {}
@@ -1475,7 +1455,6 @@ impl Gen {
         // panic): keep it out of the hot path.
         let attrs = if self.p.fns[f as i64].sig.ret == types.NEVER { " cold noreturn" } else { "" }
         var cx = FnCx.new(0)
-        if f as i64 < self.p.audited.len() { cx.audit = self.p.audited[f as i64].clone() }
         let dbg = self.debug_function(&cx, f)
         // The allocas and the stores of the arguments have no location, so
         // that a debugger's breakpoint on the function stops after them,
@@ -1561,15 +1540,13 @@ impl Gen {
         cx.line("br label %bb0")
         for bi, b in body.blocks {
             cx.block(("bb" + fmt.n(bi as i128)).as_str())
-            for si, s in b.stmts {
-                cx.audited = audited(cx.audit.as_slice(), bi, si)
+            for s in b.stmts {
                 match s {
                     Assign(_, _, span) | Drop(_, span) => self.locate(&cx, span)
                     _ => {}
                 }
                 self.stmt(&cx, body, s)
             }
-            cx.audited = false
             match b.term {
                 Call(_, _, _, _, span) | Assert(_, _, _, span) => self.locate(&cx, span)
                 _ => {}
@@ -2398,8 +2375,7 @@ impl Gen {
                 "{} = extractvalue { {}, i1 } {}, 1",
                 [o.as_str(), lt, pair.as_str()]
             ).as_str())
-            let msg = if cx.audited { AUDITED_OVERFLOW } else { "integer overflow" }
-            self.check(&cx, o.as_str(), true, msg)
+            self.check(&cx, o.as_str(), true, "integer overflow")
             return r
         }
         var simple = ""

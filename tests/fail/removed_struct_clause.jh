@@ -1,0 +1,5 @@
+// error: expected `{`, found `invariant`
+struct Counter invariant self.n >= 0 {
+    n: i64
+}
+fn main() {}

@@ -18,6 +18,7 @@ import std.mem
 import std.sort
 import std.thread
 import diag
+import effects
 import elab
 import mir
 import timing
@@ -301,8 +302,8 @@ struct Elaborated {
 // in the order of the functions, elaboration errors first. Functions are
 // independent of each other in both steps (after effect inference), so
 // each step runs on several threads, the costliest functions first: a few
-// large ones take most of the time. Each of the three steps ends a phase
-// of `timer`.
+// large ones take most of the time. After ownership succeeds, check the
+// effect attributes on the elaborated program.
 pub fn program(
     inout prog: mir.Program,
     workers: i64,
@@ -335,13 +336,13 @@ pub fn program(
     }
     var errors = elab.diagnostics(prog.fns, failures)
     timer.lap("elaboration")
-    let effects = infer_effects(prog.types, prog.fns, workers)
+    let summaries = infer_effects(prog.types, prog.fns, workers)
     timer.lap("effects")
     let fns = prog.fns
     var checked = thread.map_uneven_with_workers(
         order.as_slice(),
         workers,
-        fn(i) { (i, run_with_effects(t, fns[i], effects)) }
+        fn(i) { (i, run_with_effects(t, fns[i], summaries)) }
     )
     sort.sort_by(&checked, fn(a, b) { a.0 < b.0 })
     for (_, r) in checked.into_iter() {
@@ -352,6 +353,9 @@ pub fn program(
     }
     timer.lap("borrows")
     if errors.len() > 0 { return Err(Diag.several(errors)) }
+    let attributes = effects.check(prog)
+    timer.lap("attributes")
+    if attributes.len() > 0 { return Err(Diag.several(attributes)) }
     Ok(())
 }
 

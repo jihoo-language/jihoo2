@@ -101,8 +101,9 @@ class DevTest(unittest.TestCase):
     def test_help_and_invalid_args_do_not_build(self):
         alias = self.root / "tests/run/alias.jh"
         alias.symlink_to("a.jh")
+        self.write("tests/verify/removed.jh")
         for args in (["--cache"], ["--"], ["run"], ["tests/run/missing.jh"],
-                     [CASE, "tests/run/missing.jh"], ["compiler/main.jh"], ["./" + CASE],
+                     [CASE, "tests/run/missing.jh"], ["tests/verify/removed.jh"], ["compiler/main.jh"], ["./" + CASE],
                      [str(self.root / CASE)], [str(alias.relative_to(self.root))]):
             self.dev(*args, status=2)
         self.env.pop("GRAFT_ENV")
@@ -204,12 +205,12 @@ class DevTest(unittest.TestCase):
         self.dev()
         self.write("scripts/dev.py", source + "\n# Help or implementation-only edit.\n")
         self.assertIn("reuse out/dev-jihoo", self.dev())
-        source = source.replace('"--no-verify"', '"--verify"')
+        source = source.replace('"-O0"', '"-O1"')
         self.write("scripts/dev.py", source)
         self.assertIn("build out/dev-jihoo", self.dev())
         self.write("scripts/dev.py", source.replace('BUILD_BACKEND = "clang"', 'BUILD_BACKEND = "llvm"'))
         self.assertIn("build out/dev-jihoo", self.dev())
-        self.assertEqual([call[1][2] for call in self.calls()], ["--no-verify", "--verify", "--verify"])
+        self.assertEqual([call[1][1] for call in self.calls()], ["-O0", "-O1", "-O1"])
         self.assertEqual([call[2]["JIHOO_BACKEND"] for call in self.calls()], ["clang", "clang", "llvm"])
 
     def test_build_failure_or_missing_artifact_does_not_run_stale_executable(self):

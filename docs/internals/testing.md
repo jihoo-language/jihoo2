@@ -15,13 +15,12 @@ python3 scripts/dev.py tests/run/basics.jh
 
 The task builds `out/dev-jihoo` from the seed when needed, and builds
 `out/dev-runner` only if tests are requested. Both builds use `-O0 --no-verify`
-and the seed's single-unit clang backend. This skips proving the dev tools'
-own contracts, not their runtime checks. The settings are pinned for tool
-builds only: selected cases and CI keep their normal verifier, backend, and
-ownership checks.
+and the seed's single-unit clang backend. The verification flag belongs
+to the 0.3.0 seed. Selected cases use the new compiler's ordinary runtime
+checks, ownership checks and effect attributes.
 
 Name exact paths relative to the checkout: direct
-`tests/{run,test,fail,verify}/*.jh` and `examples/*.jh` files, or `lib/` files
+`tests/{run,test,fail}/*.jh` and `examples/*.jh` files, or `lib/` files
 with `#[test]` functions. Helper modules, UEFI cases, and suite-wide checks
 aren't supported. The task runs with `--cache` in a deliberately clean,
 pinned runtime environment; use the direct runner if you need specialized
@@ -33,13 +32,6 @@ For a syntax, type, and borrow check without building a compiler:
 
 ```sh
 graft develop -c jihoo check compiler/main.jh
-```
-
-For changes to compiler contracts, explicitly prove them in an open dev
-shell (after preparing `out/dev-jihoo`), or use full validation when needed:
-
-```sh
-JIHOO_THREADS=1 out/dev-jihoo check --verify compiler/main.jh
 ```
 
 ## Explicit suite and release validation
@@ -72,7 +64,7 @@ JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo jihoo run tests/runner.jh -- run
 `.github/workflows/test.yml` runs in the same environment, in two tiers:
 
 - **core**, on every pull request: on x86_64, the bootstrap and the suites
-  format, check, run, test, fail, verify and lsp; with the seed, release, and
+  format, check, run, test, fail and lsp; with the seed, release, and
   dev script tests, a few minutes. This is what a pull request waits for.
 - **full**, on every push to main and on pull requests with the `full-ci`
   label: on x86_64 and aarch64, every suite (examples, backend, selfhost and,
@@ -124,14 +116,12 @@ the runner. Its suites:
   directives of `tests/run`: the expected output is the list of tests,
   failures and the summary, and `// args:` holds `--` and names. Modules
   they import are in `tests/test/lib`. Every file of `lib/` with
-  `#[test]` functions must then pass `jihoo test`.
+  `#[test]` functions must then pass `jihoo test`. The suite also runs the
+  compiler unit tests with `jihoo test -O1 compiler/main.jh`.
 - **fail**: every file in `tests/fail/` must not compile, and each
   `// error: text` must appear in the error message and no `// no-error: text`
-  may. `check` must return the
-  same diagnostics even with the debug `JIHOO_NO_ELAB` switch set. A file
-  with a `// verify` line fails verification instead (an unproved
-  contract): it is compiled with `emit-llvm`, and checked with
-  `check --verify`.
+  may. Checked `emit-mir` and `check` must report the same diagnostics,
+  including when `check` runs with `JIHOO_NO_ELAB` set.
 - **examples**: the programs in `examples/` build and run.
 - **backend**: the C ABI (`tests/run/ffi.jh` and `ffi_aggregates.jh`) at
   `-O0` to `-O3` with
@@ -197,7 +187,7 @@ That key depends on the fresh LLVM IR and build recipe. The runner also
 keys the prior result by the expected outputs, arguments and environment.
 
 With `--cache`, compiler calls in `check`, `fail`, `run`, `test`,
-`examples`, and `verify` use the configured `JIHOO_CACHE_DIR`, or
+and `examples` use the configured `JIHOO_CACHE_DIR`, or
 `out/.jihoo-cache` if it is unset. Set it to an empty string to disable
 compiler-cache reuse while retaining the runner cache. Fixed diagnostic
 and differential checks can reuse passing results when their compiler,
@@ -232,8 +222,7 @@ Each function's results on six inputs are computed three ways that must
 agree: by a model of jihoo's integer semantics in Python, by the
 compile-time interpreter (a `const` table) and by compiled code, given
 inputs it cannot know while compiling. Compiled code is built at `-O0`,
-at `-O2`, with `--release` and with `--audit-proved`, so a proved check
-that fails is a verifier bug. Nothing overflows a checked operation, and
+at `-O2`, at `-O2 --release`, and for the freestanding profile. Nothing overflows a checked operation, and
 calls stay within the interpreter's step limit. Programs are checked in
 parallel. When `JIHOO_THREADS` is set to an integer, the differential
 pool shares that budget across compiler processes.
@@ -260,7 +249,7 @@ compiled code wraps as [documented](../language/types.md#integers)
 
 [`scripts/fuzz_compiler.py`](../../scripts/fuzz_compiler.py) checks that
 the compiler reports errors in programs rather than crashing on them. It
-changes the files of `tests/run`, `tests/fail`, `tests/verify` and
+changes the files of `tests/run`, `tests/fail` and
 `examples` at random (a number or an operator replaced, which mostly
 keeps a program well formed, or a token deleted, doubled or swapped, or
 the file cut short) and runs `check` and `emit-llvm` on each. A trap, a

@@ -1,0 +1,13 @@
+fn prove(requires: i64, ensures: i64) -> i64 {
+    requires + ensures
+}
+
+fn old(invariant: i64, decreases: i64) -> i64 {
+    invariant - decreases
+}
+
+fn main() {
+    let result = prove(2, 3) + old(7, 1)
+    println(result)
+    //> 11
+}

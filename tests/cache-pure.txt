@@ -41,7 +41,6 @@ tests/run/comptime_eval_freestanding.jh
 tests/run/comptime_heap.jh
 tests/run/comptime_heap_freestanding.jh
 tests/run/comptime_type_calls.jh
-tests/run/contracts.jh
 tests/run/deep_nesting.jh
 tests/run/derive.jh
 tests/run/divisor_classes.jh
@@ -132,7 +131,6 @@ tests/run/tcount.jh
 tests/run/temp_parts.jh
 tests/run/tuple_traits.jh
 tests/run/type_families.jh
-tests/run/type_invariant.jh
 tests/run/vec_negative.jh
 tests/run/view_fields.jh
 tests/run/volatile.jh

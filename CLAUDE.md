@@ -72,19 +72,17 @@ python3 scripts/dev.py tests/run/basics.jh
 
 `graft task dev` prepares `out/dev-jihoo` and builds `out/dev-runner` only
 when needed. The seed builds these tools with `-O0 --no-verify` and a
-single-unit clang backend: their contracts aren't proved, but runtime checks
-remain. Selected cases keep the normal verifier, backend, and ownership
-checks. The task runs only named cases with `--cache` in a clean, pinned
-environment. Runs are serialized per checkout and default to one allowed
-CPU (`JIHOO_THREADS` overrides the limit). This is focused feedback, not CI.
+single-unit clang backend. The verification flag belongs to the 0.3.0 seed.
+Selected cases use the new compiler's runtime, ownership and effect checks.
+The task runs only named cases with `--cache` in a clean, pinned environment.
+Runs are serialized per checkout and default to one allowed CPU
+(`JIHOO_THREADS` overrides the limit).
 
-For a syntax, type, and borrow check without building a compiler, run
-`graft develop -c jihoo check compiler/main.jh`. For compiler contract
-changes, use `JIHOO_THREADS=1 out/dev-jihoo check --verify compiler/main.jh`
-in the dev shell or explicit full validation if needed.
+For a syntax, type and borrow check without building a compiler, run
+`graft develop -c jihoo check compiler/main.jh`.
 
 CI uses `out/jihoo` from `graft task bootstrap`, then runs core
-(`graft task test -- format check run test fail verify lsp`) on every pull
+(`graft task test -- format check run test fail lsp`) on every pull
 request and full (`graft task test`, every suite on both architectures) on
 main and on pull requests labeled `full-ci`. Label changes to the backend,
 targets, threads, UEFI or the seed. See [Testing](docs/internals/testing.md)
@@ -101,8 +99,7 @@ for explicit pre-push code validation.
   output is the list of tests and results. `lib/` files keep `#[test]`
   functions at their end, run by `jihoo test lib/<dir>/<file>.jh`.
 - `tests/fail/*.jh`: each `// error: text` must appear in the compile error
-  (with `// verify`, the error of verification, from `emit-llvm`),
-  and no `// no-error: text` may.
+  from checked `emit-mir` and `check`, and no `// no-error: text` may.
   Add one for every error the compiler should give, especially borrow rules.
 - `selfhost`: the tested compiler builds `compiler/main.jh`, and the result must
   write the same `emit-llvm` (both targets, errors included) for every `.jh` file.
@@ -114,7 +111,7 @@ for explicit pre-push code validation.
 ## Architecture
 
 ```
-source.jh → lex/parse → load → sema (check + lower) → MIR → elab → check → llvm (text) → LLVM C API → object → linker
+source.jh → lex/parse → load → sema (check + lower) → MIR → elab → borrow checks → effect attributes → llvm (text) → LLVM C API → object → linker
 ```
 
 The compiler, in jihoo, `compiler/`:
@@ -128,6 +125,8 @@ The compiler, in jihoo, `compiler/`:
 - `check.jh`: the borrow kernel. Loans from `Ref`/`RefMut`, followed through
   view-typed locals, live while a holder is live (liveness), checked against
   every access. It must not trust sema.
+- `effects.jh`: structural checks for `#[no_alloc]` and `#[no_panic]` after
+  successful ownership checking.
 - `llvm.jh`: allocas + byte offsets + memcpy; aggregates by pointer, `sret`;
   `noalias` on borrowed params; drop glue per type. `backend.jh`: the LLVM C API.
 - Layout lives once in `types.jh` (C-like structs; enums = tag then fields).
@@ -137,7 +136,7 @@ The compiler, in jihoo, `compiler/`:
 Data is index-based (`TyId`-like `u32`s, `Local`, `FnId`), with references
 only as parameters and enums/match/Vec/Map. Each pass has a dump command
 (`emit-tokens`, `emit-ast`, `emit-program`, `emit-mir` with and without
-`JIHOO_NO_ELAB`, `emit-obligations`, `emit-llvm`).
+`JIHOO_NO_ELAB`, `emit-llvm`).
 
 ## Self-hosting and releases
 

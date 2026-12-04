@@ -73,7 +73,7 @@ From loosest to tightest:
 |-----------|---|
 | `\|\|` | or, short-circuit |
 | `&&` | and, short-circuit |
-| `== != < <= > >=` | comparisons (they do not chain, except `< <= > >=` in contracts) |
+| `== != < <= > >=` | comparisons (join successive comparisons with `&&`) |
 | `\|` | bitwise or |
 | `^` | bitwise xor |
 | `&` | bitwise and |

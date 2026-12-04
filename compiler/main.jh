@@ -16,13 +16,11 @@ import parse
 import target
 import types
 import mir
-import obligations
 import sema
 import interp
 import body
 import builtins
 import check
-import effects
 import elab
 import fmt
 import format
@@ -33,12 +31,11 @@ import cache
 import os
 import pat
 import timing
-import verify
 
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.3.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-obligations <file.jh>              print MIR as the verification model\n  jihoo verify <file.jh> [--all]                list the checks verification cannot remove\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-cache        disable the compiler caches\n  --no-verify       keep every check and do not prove contracts\n  --audit-proved    keep the proved checks too, failing as verifier bugs\n  --verify          also prove contracts in `check`\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-cache        disable the compiler caches\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
 fn main() {
     // The parser and sema recurse once per level of nesting, and a frame
@@ -78,6 +75,11 @@ fn drive() {
         println(USAGE)
         return
     }
+    match cmd {
+        "fmt" | "deps" | "check" | "lsp" | "run" | "build" | "test" | "emit-mir" |
+            "emit-llvm" | "emit-obj" | "emit-tokens" | "emit-ast" | "emit-program" => {}
+        _ => usage_help("unknown command `" + cmd + "`")
+    }
     let workers = worker_budget()
     var file: Option(str) = None
     var out: Option(str) = None
@@ -94,20 +96,11 @@ fn drive() {
     var json_errors = false
     var comptime_report: Option(str) = None
     var time_passes = false
-    // Prove the checks MIR inserts and the contracts, remove the proved
-    // checks, and fail on an unproved contract: by default in every
-    // command that generates code, with `--verify` in `check` too.
-    // `verify` reports them (`--all` lists the proved ones too).
-    var verifying = cmd == "verify" || cmd == "build" || cmd == "run" || cmd == "test" ||
-        cmd == "emit-llvm" || cmd == "emit-obj"
-    var verify_all = false
-    var auditing = false
     var no_cache = false
     var deps_tests = false
     var deps_manifest = false
     var deps_batch = false
     var build_key: Option(str) = None
-    var verify_machine = false
     var format_check = false
     var format_write = false
     // `fmt` takes several files and directories.
@@ -170,8 +163,6 @@ fn drive() {
             json_errors = false
         } else if a == "--release" {
             checked = false
-        } else if a == "--verify" {
-            verifying = true
         } else if a == "--tests" && cmd == "deps" {
             deps_tests = true
         } else if a == "--manifest-batch" && cmd == "deps" {
@@ -186,14 +177,6 @@ fn drive() {
             build_key = Some(args[i])
         } else if a == "--no-cache" {
             no_cache = true
-        } else if a == "--no-verify" && cmd != "verify" {
-            verifying = false
-        } else if a == "--audit-proved" && cmd != "verify" {
-            auditing = true
-        } else if a == "--all" && cmd == "verify" {
-            verify_all = true
-        } else if a == "--machine" && cmd == "verify" {
-            verify_machine = true
         } else if a == "-g" {
             debug = true
         } else if a == "--keep-ll" {
@@ -301,8 +284,7 @@ fn drive() {
         return
     }
     // Source to MIR, checked and with drops elaborated (before elaboration
-    // with `JIHOO_NO_ELAB` set).
-    let storage = cache.Config.from_env(no_cache)
+    // only for `emit-mir` with `JIHOO_NO_ELAB` set).
     var timer = timing.Timer.start()
     let loaded = if cmd == "test" {
         load.load_tests(file, load.default_search(search), tgt.name(), &sources)
@@ -376,9 +358,7 @@ fn drive() {
             "--sanitize needs a native program: the sanitizers' runtime is built on libc"
         )
     }
-    // A check always validates moves, reversible erasure and borrows, even
-    // when the environment requests unelaborated MIR for debugging.
-    if cmd == "check" || env.get("JIHOO_NO_ELAB").is_none() {
+    if cmd != "emit-mir" || env.get("JIHOO_NO_ELAB").is_none() {
         match check.program(&prog, workers, &timer) {
             Ok(_) => {}
             Err(d) => {
@@ -387,48 +367,9 @@ fn drive() {
             }
         }
     }
-    if cmd == "check" && !verifying {
+    if cmd == "check" {
         report_times(timer, time_passes)
         return
-    }
-    if verifying && cmd != "emit-mir" && cmd != "emit-obligations" {
-        let report = verify.verify(prog, workers, storage, checked)
-        timer.lap("verification")
-        let errors = verify.errors(prog, report)
-        if cmd == "verify" {
-            report_times(timer, time_passes)
-            if verify_machine {
-                print(verify.machine(prog, report))
-            } else { print(verify.text(prog, sources, report, verify_all)) }
-            // An unproved contract is an error, here as in a build.
-            if errors.len() > 0 { sys.exit(1) }
-            return
-        }
-        if errors.len() > 0 {
-            report_times(timer, time_passes)
-            source_error(sources, diag.Diag.several(errors), json_errors)
-        }
-        if auditing { verify.audit(&prog, report) } else { verify.erase(&prog, report) }
-        // `#[no_alloc]` and `#[no_panic]`, on what code generation will see:
-        // without the checks verification proved.
-        let effect_errors = effects.check(prog, true)
-        if effect_errors.len() > 0 {
-            report_times(timer, time_passes)
-            source_error(sources, diag.Diag.several(effect_errors), json_errors)
-        }
-        if cmd == "check" {
-            report_times(timer, time_passes)
-            return
-        }
-    } else if cmd == "build" || cmd == "run" || cmd == "test" || cmd == "emit-llvm" ||
-        cmd == "emit-obj" {
-        // With `--no-verify` every check stays on purpose, so only
-        // `#[no_alloc]` can hold.
-        let effect_errors = effects.check(prog, false)
-        if effect_errors.len() > 0 {
-            report_times(timer, time_passes)
-            source_error(sources, diag.Diag.several(effect_errors), json_errors)
-        }
     }
     if cmd == "emit-mir" {
         var text = String.new()
@@ -436,14 +377,6 @@ fn drive() {
             text.push_str(mir.show_function(prog, f).as_str())
         }
         timer.lap("MIR text")
-        report_times(timer, time_passes)
-        print(text)
-    } else if cmd == "emit-obligations" {
-        var text = String.new()
-        let ifaces = obligations.interfaces(prog)
-        for f in prog.fns {
-            text.push_str(obligations.show_function(prog, f, ifaces.as_slice()).as_str())
-        }
         report_times(timer, time_passes)
         print(text)
     } else if cmd == "emit-llvm" {
@@ -476,7 +409,7 @@ fn drive() {
             profile,
             codegen.sanitize,
             workers,
-            storage,
+            cache.Config.from_env(no_cache),
             &timer
         ) {
             Ok(_) => {}
@@ -537,7 +470,7 @@ fn drive() {
             link,
             keep_ll,
             workers,
-            storage,
+            cache.Config.from_env(no_cache),
             &timer
         )
         // The phases end before the program runs.
@@ -573,8 +506,6 @@ fn drive() {
                 )
             }
         }
-    } else {
-        usage_help("unknown command `" + cmd + "`")
     }
 }
 

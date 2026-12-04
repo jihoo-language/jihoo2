@@ -23,7 +23,6 @@ def main(runner):
         write("tests/incremental.jh", "")
         write("tests/run/a.jh", "//> ran\n// args: arg\n// exit: 7\n// run-release\n")
         write("tests/fail/b.jh", "// error: oops\n// no-error: unexpected\n")
-        write("tests/verify/c.jh", "//> unproved\n")
         write("tests/test/d.jh", "//> tested\n")
         write("lib/std/e.jh", "#[test]\n")
         write("lib/std/no_test.jh", "// #[test]\n")
@@ -44,9 +43,6 @@ elif cmd == "deps":
 elif cmd in ("emit-mir", "check") and args == ["tests/fail/b.jh"]:
     assert cmd != "check" or os.environ["JIHOO_NO_ELAB"] == "1"
     sys.exit("oops")
-elif cmd == "verify" and args == ["--all", "tests/verify/c.jh"]:
-    print("tests/verify/c.jh:unproved")
-    sys.exit(1)
 elif cmd == "test" and args == ["-O1", "tests/test/d.jh"]:
     print("tested")
 elif cmd == "test" and args == ["-O1", "lib/std/e.jh"]:
@@ -82,12 +78,12 @@ else:
         assert not log.exists()
 
         run("--cache", "--case", "tests/run/a.jh", "tests/run/a.jh", "tests/fail/b.jh",
-            "tests/verify/c.jh", "tests/test/d.jh", "lib/std/e.jh", message="5 tests passed")
+            "tests/test/d.jh", "lib/std/e.jh", message="4 tests passed")
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         builds = [args for cmd, *args in calls if cmd == "build"]
         assert len(builds) == 2 and "--release" in builds[1], calls
         ordinary = [args for cmd, *args in calls if cmd == "deps" and "--tests" not in args]
-        assert len(ordinary) == 1 and ordinary[0][-2:] == ["tests/fail/b.jh", "tests/verify/c.jh"]
+        assert len(ordinary) == 1 and ordinary[0][ordinary[0].index("--") + 1:] == ["tests/fail/b.jh"]
         run("--case", "examples/f.jh", status=1, message="exited with 42")
 
 

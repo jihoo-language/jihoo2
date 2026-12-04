@@ -37,9 +37,7 @@ sep        a `,`, a `;`, or a newline before the next element
   `self`, `Self`, `null`, `fnptr`, `int`, `never`, `inline` (before `for`
   or `if`), `dyn` (before a name or `fn`) and the primitive types are
   ordinary names that the compiler gives a meaning to; `_` is a name too,
-  except in patterns. So are `requires`, `ensures`, `invariant`, `decreases` and `prove`, which
-  start [contract](../language/contracts.md) clauses only where a clause
-  can stand, and `result` and `old`, which are special only inside them.
+  except in patterns.
 - `..=` is two tokens: `..` then `=`.
 
 ## Files
@@ -52,12 +50,11 @@ attr     = "#[" name [ "(" name { "," name } ")" ] "]"
 
 import   = "import" name { "." name } [ "as" name ]
 fn       = [ "unsafe" ] [ "extern" | "export" ] "fn" name params
-           [ "->" [ "ref" | "inout" ] type ] { clause } [ block ]
-clause   = ( "requires" | "ensures" | "decreases" ) cond
+           [ "->" [ "ref" | "inout" ] type ] [ block ]
 params   = "(" [ param { "," param } [ "," ] ] ")"
 param    = "..."                                   (last; `extern fn` only)
          | [ "inout" | "sink" | "comptime" ] name [ ":" type { "+" type } ]
-struct   = "struct" name [ params ] { invariant }
+struct   = "struct" name [ params ]
            "{" { [ "pub" ] name ":" type sep } "}"
 enum     = "enum" name [ params ] "{" { name [ "(" type { "," type } ")" ] sep } "}"
 impl     = "impl" [ params ] type [ "for" type ] "{" { item | ";" } "}"
@@ -80,7 +77,8 @@ type_pat = "_" | "let" name | path [ "(" [ type_pat { "," type_pat } [ "," ] ] "
   and, on functions, `#[literal_check(param, check)]`
   ([compile-time evaluation](../language/comptime.md#checking-literal-arguments))
   `#[test]` ([tests](command-line.md#tests)), `#[panic_handler]`
-  ([panic handlers](../language/errors.md#panic-handlers)) and
+  ([panic handlers](../language/errors.md#panic-handlers)),
+  `#[no_alloc]` and `#[no_panic]` ([effect attributes](../language/effects.md)), and
   `#[reversible(inverse_name)]` ([reversible functions](../language/reversible.md)).
   The reversible attribute takes one identifier and declares an inverse of
   that name in the containing module, with the same parameter modes and
@@ -142,7 +140,6 @@ end      = ";" | newline | before "}"
 stmt     = ( "let" | "var" | "inout" ) pattern [ ":" type ] "=" expr [ "else" block ]
          | expr "=" expr
          | expr opassign expr
-         | "prove" cond                 `prove` then, on its line, a name, a number or `-`
          | expr
 opassign = "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
          | "+%=" | "-%=" | "*%="
@@ -177,9 +174,9 @@ primary  = literal | name | "(" ")" | "(" expr ")"
          | block | "unsafe" block | "comptime" unary
          | "if" cond block [ "else" ( if | block ) ]
          | "match" cond "{" { pattern [ "if" expr ] "=>" stmt sep } "}"
-         | "while" cond { invariant } [ "decreases" expr ] block
-         | "loop" { invariant } block
-         | "for" [ name "," ] pattern "in" cond { invariant } block
+         | "while" cond block
+         | "loop" block
+         | "for" [ name "," ] pattern "in" cond block
          | "inline" "for" name "in" cond block         unrolled at compile time
          | "inline" "if" cond block [ "else" ( "if" cond block ... | block ) ]
          | "fn" "(" [ cparam { "," cparam } ] ")" [ "->" type ] block   closure
@@ -187,16 +184,11 @@ primary  = literal | name | "(" ")" | "(" expr ")"
          | "return" [ expr ] | "break" | "continue"
 cparam   = name [ ":" type ]
 cond     = expr, where a struct literal cannot start (write `(P { x: 1 })`)
-invariant = "invariant" cond
 ```
 
 In an integer `for` or `inline for`, `lo..hi` excludes `hi` and `lo..=hi`
 includes it. Both loop forms require both bounds. A slice uses only `..`,
 with either bound optional.
-
-A clause's expression is a `cond`, so the `{` of the body ends it; the
-[contracts](../language/contracts.md#what-a-clause-says) page says which
-expressions a clause may be.
 
 ### Precedence
 
@@ -207,7 +199,7 @@ From loosest to tightest. Binary operators are left-associative.
 | 0 | `a..b`, `a..=b` (a whole expression only) |
 | 1 | `\|\|` |
 | 2 | `&&` |
-| 3 | `== != < <= > >=` (they do not chain: `a < b < c` is an error, except in a [contract clause](../language/contracts.md#what-a-clause-says), where `< <= > >=` chain) |
+| 3 | `== != < <= > >=` (comparisons do not chain; use `&&`) |
 | 4 | `\|` |
 | 5 | `^` |
 | 6 | `&` |

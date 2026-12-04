@@ -1,9 +1,0 @@
-// error: a reversible function cannot have contracts
-
-#[reversible(back)]
-fn forward(inout x: u8)
-    ensures x < 100
-{
-    x ^= 1
-}
-fn main() {}

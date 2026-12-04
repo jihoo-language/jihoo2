@@ -1,7 +1,7 @@
 # Architecture
 
 ```text
-source.jh ─► lex ─► parse ─► load ─► sema ─► MIR ─► elab ─► check ─► llvm ─► LLVM C API ─► .o ─► linker ─► program
+source.jh ─► lex ─► parse ─► load ─► sema ─► MIR ─► elab ─► borrow checks ─► effect attributes ─► llvm ─► LLVM C API ─► .o ─► linker ─► program
 ```
 
 The compiler writes LLVM IR as text in memory. `backend` loads LLVM 23's
@@ -26,6 +26,8 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `mir.jh` | the intermediate representation |
 | `elab.jh` | initialization: use after move, drop elaboration and drop flags |
 | `check.jh` | the borrow kernel: exclusivity and the lifetimes of views |
+| `effects.jh` | structural checks for `#[no_alloc]` and `#[no_panic]` |
+| `extent.jh` | exact shape and coordinate checks for certified slice access |
 | `llvm.jh` | MIR to LLVM IR text |
 | `backend.jh` | LLVM 23 C API: verification, optimization and object emission |
 | `format.jh` | `jihoo fmt`: layout from tokens and parser list boundaries |
@@ -141,6 +143,20 @@ from the reachable, prepared bodies before execution.
 The idea comes from proof checkers such as Horn: a large untrusted part
 (sema) produces something a small part checks in full, so a bug in the
 large part becomes a compile error and not a dangling pointer.
+
+## Effect attributes
+
+After elaboration and borrow checking succeed, `check.program` runs
+`effects.check` once. For each effect with a marked function instance, the
+checker finds direct causes such as allocations, assertions and unknown
+calls. It propagates them through direct calls and drops until no more
+functions gain the effect. This covers `check`, code generation and LSP.
+`JIHOO_NO_ELAB` bypasses these checks only for raw `emit-mir` dumps.
+
+Certified slice accesses are checked separately during lowering. The
+[extent checker](../language/extents.md) validates the bounds of these
+accesses before MIR is emitted, so they introduce no bounds assertion for
+[`#[no_panic]`](../language/effects.md) to reject.
 
 ## Code generation
 

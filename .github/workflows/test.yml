@@ -3,8 +3,7 @@
 #
 # - core, on every pull request: x86_64 bootstraps the compiler (seed,
 #   stage 1, stage 2, which must write the same IR) and runs the suites that
-#   catch most mistakes in minutes: format, check, run, test, fail, verify
-#   and lsp.
+#   catch most mistakes in minutes: format, check, run, test, fail and lsp.
 # - full, on main and on pull requests labeled `full-ci`: both machines run
 #   every suite (examples, backend, selfhost and, on x86_64, uefi in QEMU), the
 #   fusion benchmark's deterministic checks and the compilation workloads'
@@ -58,8 +57,8 @@ jobs:
         run: graft lock --check
       - name: Bootstrap (seed, stage 1, stage 2)
         run: graft task bootstrap --locked
-      - name: Suites format, check, run, test, fail, verify and lsp
-        run: graft task test --locked -- format check run test fail verify lsp
+      - name: Suites format, check, run, test, fail and lsp
+        run: graft task test --locked -- format check run test fail lsp
 
   full:
     name: full (${{ matrix.arch }})

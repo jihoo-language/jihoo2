@@ -88,10 +88,8 @@ def main():
     negative_cases = 0
     for source in sorted((ROOT / "tests/fail").glob("*.jh")):
         path = source.relative_to(ROOT)
-        # Verification's errors (`// verify`) come from `check --verify`.
-        verify = ["--verify"] if re.search(r"^// verify$", source.read_text(), re.MULTILINE) else []
-        text = run(compiler, "check", path, *verify)
-        structured = run(compiler, "check", path, *verify, "--error-format=json")
+        text = run(compiler, "check", path)
+        structured = run(compiler, "check", path, "--error-format=json")
         assert text.returncode == structured.returncode == 1, path
         assert not text.stdout and not structured.stdout, path
         compare(text.stderr.decode("utf-8", errors="replace"), document(structured.stderr))
@@ -151,6 +149,10 @@ def main():
             (["emit-llvm", "examples/hello.jh", "-o", Path(directory) / "none" / "x.ll"],
              1, "io", "cannot write"),
         ]
+        for command in ["verify", "emit-obligations"]:
+            failures.append(([command, missing], 2, "usage", f"unknown command `{command}`"))
+        for flag in ["--verify", "--no-verify", "--audit-proved"]:
+            failures.append((["check", missing, flag], 2, "usage", f"unknown option `{flag}`"))
         for arguments, code, kind, message in failures:
             text = run(compiler, *arguments)
             # The format option may come after the failing option.

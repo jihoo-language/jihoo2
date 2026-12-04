@@ -35,8 +35,8 @@ one `inout` parameter. An `inout` slot can hold any concrete non-view type,
 including `String`, `Vec`, `Box` and aggregates that contain them.
 Read-only parameters can be integers or non-view Copy aggregates
 (types that satisfy `Plain`). A function returns unit unless it has a `sink` slot.
-Methods, trait items, generic functions, `extern fn`, `export fn` and
-contracts are excluded. The inverse name must be unused in the module.
+Methods, trait items, generic functions, `extern fn` and `export fn` are
+excluded. The inverse name must be unused in the module.
 Both functions are available at compile time and at run time.
 
 ### Function identity and `inverse`

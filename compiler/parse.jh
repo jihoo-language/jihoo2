@@ -46,9 +46,6 @@ pub struct Parser {
     collect_layout: bool
     lists: Vec(u32)
     separators: Vec(u32)
-    clauses: Vec(u32)
-    // Parsing a contract clause, where `a <= b < c` chains.
-    clause: bool
 }
 
 pub fn parse_module(file: u32, sink toks: Vec(Token)) -> Result(Module, Diag) {
@@ -63,8 +60,6 @@ pub struct FormatModule {
     // for indices.
     pub lists: Vec(u32)
     pub separators: Vec(u32)
-    // The words that start contract clauses (`requires`, `invariant`).
-    pub clauses: Vec(u32)
 }
 
 pub fn format_module(file: u32, sink toks: Vec(Token)) -> Result(FormatModule, Diag) {
@@ -77,8 +72,7 @@ fn parse_with_layout(
     collect: bool
 ) -> Result(FormatModule, Diag) {
     var p = Parser { toks: toks, i: 0, depth: 0, collect_layout: collect,
-        lists: Vec(u32).new(), separators: Vec(u32).new(), clauses: Vec(u32).new(),
-        clause: false }
+        lists: Vec(u32).new(), separators: Vec(u32).new() }
     var attrs = Vec(String).new()
     while p.at(Tok.HashBang) {
         let start = p.bump()
@@ -102,9 +96,7 @@ fn parse_with_layout(
     }
     let module = Module { file: file, attrs: attrs, items: items }
     match p {
-        Parser { lists, separators, clauses, .. } => Ok(FormatModule {
-            module, lists, separators, clauses
-        })
+        Parser { lists, separators, .. } => Ok(FormatModule { module, lists, separators })
     }
 }
 
@@ -417,7 +409,6 @@ impl Parser {
                 self.bump()
                 let name = self.ident()?
                 let params = self.generic_params()?
-                let invariants = self.invariants()?
                 self.list_open(Tok.LBrace)?
                 var fields = Vec(ast.Field).new()
                 while !self.at(Tok.RBrace) {
@@ -440,8 +431,7 @@ impl Parser {
                 ItemKind.Struct(ast.StructDecl {
                     name: name,
                     params: params,
-                    fields: fields,
-                    invariants: invariants
+                    fields: fields
                 })
             }
             Enum => {
@@ -594,25 +584,10 @@ impl Parser {
             }
             ret = Some(self.ty()?)
         }
-        var requires = Vec(Expr).new()
-        var ensures = Vec(Expr).new()
-        var decreases = Vec(Expr).new()
-        loop {
-            if self.word("requires") {
-                requires.push(self.clause_expr()?)
-            } else if self.word("ensures") {
-                ensures.push(self.clause_expr()?)
-            } else if decreases.len() == 0 && self.word("decreases") {
-                decreases.push(self.clause_expr()?)
-            } else { break }
-        }
         let body = if self.at(Tok.LBrace) { Some(self.block()?) } else { None }
         let is_extern = match kind { Extern => true, _ => false }
         if variadic && !is_extern {
             return Err(Diag.new(name_span, "only extern functions can have `...` parameters"))
-        }
-        if body.is_none() && (requires.len() > 0 || ensures.len() > 0 || decreases.len() > 0) {
-            return Err(Diag.new(name_span, "a function without a body cannot have a contract"))
         }
         if is_extern && body.is_some() {
             return Err(Diag.new(
@@ -630,38 +605,7 @@ impl Parser {
             kind: kind
             variadic: variadic
             is_unsafe: is_unsafe
-            requires: requires
-            ensures: ensures
-            decreases: decreases
         })
-    }
-
-    // Moves past a word that is special only where it stands
-    // (`requires`, `ensures`, `invariant`), if it is the current token.
-    fn word(inout self, w: str) -> bool {
-        if self.at(Tok.Ident) && self.text() == w {
-            if self.collect_layout { self.clauses.push(self.span().lo) }
-            self.bump()
-            return true
-        }
-        false
-    }
-
-    // A loop's `invariant` clauses, before its body, or a struct's, before
-    // its fields.
-    fn invariants(inout self) -> Result(Vec(Expr), Diag) {
-        var out = Vec(Expr).new()
-        while self.word("invariant") { out.push(self.clause_expr()?) }
-        Ok(out)
-    }
-
-    // A contract clause: an expression in which order comparisons chain,
-    // `0 <= i < n` being `0 <= i && i < n`, as in mathematics.
-    fn clause_expr(inout self) -> Result(Expr, Diag) {
-        self.clause = true
-        let e = self.expr_ns()
-        self.clause = false
-        e
     }
 
     fn param_list(inout self) -> Result((Vec(Param), bool), Diag) {
@@ -979,24 +923,9 @@ impl Parser {
                 }
                 StmtKind.Let(ast.LetStmt { kind: kind, pat: pat, ty: ty, value: value, els: els })
             }
-            Ident => if self.text() == "prove" && self.starts_clause() {
-                self.bump()
-                StmtKind.Prove(self.clause_expr()?)
-            } else { self.expr_stmt()? }
             _ => self.expr_stmt()?
         }
         Ok(Stmt { kind: kind, span: start.to(self.prev_span()) })
-    }
-
-    // `prove` followed on its line by what starts a clause: a name, a
-    // number or `-`. `prove(x)` and `prove = 1` use a name `prove`.
-    fn starts_clause(self) -> bool {
-        let next = self.toks[min(self.i + 1, self.toks.len() - 1)]
-        if next.nl_before { return false }
-        match next.tok {
-            Ident | Int | Minus => true
-            _ => false
-        }
     }
 
     // An expression statement, or an assignment.
@@ -1099,13 +1028,7 @@ impl Parser {
                 match self.binop() {
                     Some((op2, p2)) => {
                         if p2 == prec && op2.is_compare() {
-                            if !self.clause || !is_order(op) || !is_order(op2) {
-                                return Err(self.error(if self.clause {
-                                    "only `< <= > >=` chain in a contract; use `&&`"
-                                } else { "comparisons do not chain outside contracts; use `&&`" }))
-                            }
-                            lhs = self.chain(op, lhs, rhs, prec, ns)?
-                            continue
+                            return Err(self.error("comparisons do not chain; use `&&`"))
                         }
                     }
                     None => {}
@@ -1116,38 +1039,6 @@ impl Parser {
         }
         self.depth -= 1
         Ok(lhs)
-    }
-
-    // `a < b <= c ...` in a clause, `b` and `c` read once each, as
-    // `a < b && b <= c && ...`, where `a op b` has just been read.
-    fn chain(
-        inout self,
-        op: Op,
-        sink a: Expr,
-        sink b: Expr,
-        prec: i64,
-        ns: bool
-    ) -> Result(Expr, Diag) {
-        var mid = b.clone()
-        let sp = a.span.to(b.span)
-        var all = Expr { kind: ExprKind.Binary(op, Box.new(a), Box.new(b)), span: sp }
-        loop {
-            let Some((o, p)) = self.binop() else { break }
-            if p != prec || !o.is_compare() { break }
-            if !is_order(o) { return Err(self.error(
-                "only `< <= > >=` chain in a contract; use `&&`"
-            )) }
-            self.bump()
-            let next = self.expr_bp(prec, ns)?
-            let csp = mid.span.to(next.span)
-            let cmp = Expr {
-                kind: ExprKind.Binary(o, Box.new(mid), Box.new(next.clone())), span: csp
-            }
-            let asp = all.span.to(csp)
-            all = Expr { kind: ExprKind.Binary(Op.LogAnd, Box.new(all), Box.new(cmp)), span: asp }
-            mid = next
-        }
-        Ok(all)
     }
 
     fn range_expr(
@@ -1414,16 +1305,12 @@ impl Parser {
             While => {
                 self.bump()
                 let c = self.expr_ns()?
-                let inv = self.invariants()?
-                var dec = Vec(Expr).new()
-                if self.word("decreases") { dec.push(self.clause_expr()?) }
                 let b = self.block()?
-                ExprKind.While(Box.new(c), inv, dec, b)
+                ExprKind.While(Box.new(c), b)
             }
             Loop => {
                 self.bump()
-                let inv = self.invariants()?
-                ExprKind.Loop(inv, self.block()?)
+                ExprKind.Loop(self.block()?)
             }
             For => {
                 self.bump()
@@ -1441,9 +1328,8 @@ impl Parser {
                 }
                 self.expect(Tok.In)?
                 let it = self.expr_ns()?
-                let inv = self.invariants()?
                 let b = self.block()?
-                ExprKind.For(index, pat, Box.new(it), inv, b)
+                ExprKind.For(index, pat, Box.new(it), b)
             }
             Fn => return self.lambda_or_type()
             Return => {
@@ -1796,8 +1682,6 @@ fn one(s: str) -> Vec(String) {
     v.push(s.to_string())
     v
 }
-
-fn is_order(op: Op) -> bool { op == Op.Lt || op == Op.Le || op == Op.Gt || op == Op.Ge }
 
 // Whether a literal's magnitude is an `i128`, or minus one (down to -2^127).
 fn fits_i128(v: u128, negative: bool) -> bool {

@@ -2639,7 +2639,7 @@ fn block_locals(b: ast.Block, off: u32, inout out: Vec(Binding)) {
                 expr_locals(x, off, &out)
                 expr_locals(y, off, &out)
             }
-            Expr(e) | Prove(e) => expr_locals(e, off, &out)
+            Expr(e) => expr_locals(e, off, &out)
         }
     }
     match b.tail {
@@ -2660,7 +2660,7 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
     match e.kind {
         Block(b) => block_locals(b, off, &out)
         Unsafe(b) => block_locals(b, off, &out)
-        Loop(_, b) => block_locals(b, off, &out)
+        Loop(b) => block_locals(b, off, &out)
         If(c, t, f) => {
             expr_locals(c, off, &out)
             block_locals(t, off, &out)
@@ -2671,7 +2671,7 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
             block_locals(t, off, &out)
             opt_locals(f, off, &out)
         }
-        While(c, _, _, b) => {
+        While(c, b) => {
             expr_locals(c, off, &out)
             block_locals(b, off, &out)
         }
@@ -2688,7 +2688,7 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
                 }
             }
         }
-        For(index, pat, iter, _, body) => {
+        For(index, pat, iter, body) => {
             expr_locals(iter, off, &out)
             if !contains(iter.span, off) {
                 match index {

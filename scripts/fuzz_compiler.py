@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Feed the compiler broken programs: it must report errors, never crash.
 
-Each case is a file of tests/run, tests/fail, tests/verify or examples with
+Each case is a file of tests/run, tests/fail or examples with
 a few random edits: a number or an operator replaced, which mostly keeps
 the program well formed, or a token deleted, doubled or swapped with
 another, or the file cut short. The compiler checks it (`check`) or also writes its
@@ -42,7 +42,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ["tests/run", "tests/fail", "tests/verify", "examples"]
+SOURCES = ["tests/run", "tests/fail", "examples"]
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*|\d+|\s+|.', re.S)
 
 

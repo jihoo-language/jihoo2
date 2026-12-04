@@ -1,0 +1,4 @@
+// error: expected `{`, found `invariant`
+fn main() {
+    while false invariant 0 < 1 {}
+}

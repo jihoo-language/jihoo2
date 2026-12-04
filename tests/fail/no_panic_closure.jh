@@ -1,5 +1,4 @@
 // A call through a closure value may do anything.
-// verify
 // error: `apply` is `#[no_panic]`, but it may stop the program
 // error: calls a function value, which may do anything
 #[no_panic]

@@ -245,6 +245,40 @@ def reversible_symbols(compiler, directory):
     client.close()
 
 
+def effect_diagnostics(compiler, directory):
+    source = (
+        "#[no_panic]\n"
+        "fn first(comptime T: type, xs: [T]) -> T { xs[0] }\n\n"
+        "#[no_alloc]\n"
+        "fn count(comptime T: type, x: T) -> i64 {\n"
+        "    var v = Vec(T).new()\n"
+        "    v.push(x)\n"
+        "    v.len()\n"
+        "}\n\n"
+        "fn main() { println(first(i64, [1]) + count(i64, 1)) }\n"
+    )
+    fixed = source.replace("-> T { xs[0] }", "-> i64 { xs.len }").replace(
+        "    var v = Vec(T).new()\n    v.push(x)\n    v.len()\n", "    1\n")
+    path = directory / "effects.jh"
+    client = Client(compiler, [])
+    client.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri(path), "languageId": "jihoo", "version": 1, "text": source,
+    }})
+    diagnostics = client.diagnostics(uri(path))
+    assert len(diagnostics) == 2, diagnostics
+    for attr, reason in [("#[no_panic]", "index out of bounds"),
+                         ("#[no_alloc]", "allocates")]:
+        diagnostic, = [d for d in diagnostics if attr in d["message"]]
+        assert diagnostic["severity"] == 1, diagnostic
+        assert any(reason in n["message"] for n in diagnostic["relatedInformation"]), diagnostic
+    client.notify("textDocument/didChange", {
+        "textDocument": {"uri": uri(path), "version": 2},
+        "contentChanges": [{"text": fixed}],
+    })
+    assert client.diagnostics(uri(path)) == []
+    client.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
@@ -682,6 +716,7 @@ def main():
 
         reversible_symbols(compiler, directory)
         erasure_symbols(compiler, directory)
+        effect_diagnostics(compiler, directory)
 
         # Requests before initialization fail; exit without shutdown is status 1.
         process = subprocess.Popen([str(compiler), "lsp"], stdin=subprocess.PIPE,

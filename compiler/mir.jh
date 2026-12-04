@@ -349,149 +349,6 @@ pub struct Body {
     pub locals: Vec(LocalDecl)
     pub blocks: Vec(Block)
     pub arg_count: i64
-    pub contract: Contract
-}
-
-// What a contract's term names: a local's value, `*local` (an `inout`
-// parameter), the length of a `str` or slice local, or an integer field of
-// a local, through it if it is a borrow (`self.len`, `(*_1).1`); each as
-// it is now, or on entry to the function.
-pub enum SpecVar {
-    Local(u32)
-    Deref(u32)
-    Len(u32)
-    Field(u32, Vec(u32))
-    // `Contract.quots[i]`: a quotient, `a / k` rounded toward zero.
-    Quot(u32)
-}
-
-impl Clone for SpecVar {
-    fn clone(self) -> SpecVar {
-        match self {
-            Local(l) => SpecVar.Local(l)
-            Deref(l) => SpecVar.Deref(l)
-            Len(l) => SpecVar.Len(l)
-            Field(l, path) => SpecVar.Field(l, path.clone())
-            Quot(i) => SpecVar.Quot(i)
-        }
-    }
-}
-
-pub struct SpecTerm {
-    pub coef: i128
-    pub name: SpecVar
-    pub old: bool
-}
-
-impl Clone for SpecTerm {
-    fn clone(self) -> SpecTerm {
-        SpecTerm { coef: self.coef, name: self.name.clone(), old: self.old }
-    }
-}
-
-// A term of a contract (docs/language/contracts.md): a constant plus
-// multiples of what it names, an integer computed exactly, without
-// overflow. Nothing runs it; `emit-obligations` prints it for the verifier.
-pub struct Spec {
-    pub constant: i128
-    pub terms: Vec(SpecTerm)
-}
-
-impl Clone for Spec {
-    fn clone(self) -> Spec {
-        Spec { constant: self.constant, terms: self.terms.clone() }
-    }
-}
-
-// `a op b`, a comparison in a contract.
-pub struct Compare {
-    pub op: Op
-    pub a: Spec
-    pub b: Spec
-    pub span: Span
-}
-
-impl Clone for Compare {
-    fn clone(self) -> Compare {
-        Compare { op: self.op, a: self.a.clone(), b: self.b.clone(), span: self.span }
-    }
-}
-
-// A clause: one of the conjunctions in `ors` holds. Most are a single
-// comparison; a clause written with `&&` is several clauses, and one
-// written with `||` or `!` has several conjunctions.
-pub struct Clause {
-    pub ors: Vec(Vec(Compare))
-    pub span: Span
-}
-
-impl Clone for Clause {
-    fn clone(self) -> Clause { Clause { ors: self.ors.clone(), span: self.span } }
-}
-
-impl Clause {
-    // The comparisons of every conjunction.
-    pub fn atoms(self) -> Vec(Compare) {
-        var out = Vec(Compare).new()
-        for alt in self.ors {
-            for c in alt { out.push(c.clone()) }
-        }
-        out
-    }
-}
-
-pub struct Contract {
-    pub requires: Vec(Clause)
-    pub ensures: Vec(Clause)
-    // A loop's head block and what holds each time control reaches it.
-    pub invariants: Vec((u32, Clause))
-    // `prove` statements: a block and what holds at its start.
-    pub proofs: Vec((u32, Clause))
-    // A `while` loop's head and its `decreases` measure, which every
-    // iteration makes smaller and which is never negative there.
-    pub decreases: Vec((u32, Spec, Span))
-    // The quotients clauses divide by: `a / k` for a constant `k > 0`.
-    pub quots: Vec((Spec, i128))
-    // The function's `decreases` measure, over its parameters on entry.
-    pub measure: Vec((Spec, Span))
-}
-
-impl Contract {
-    pub fn new() -> Contract {
-        Contract {
-            requires: Vec(Clause).new(),
-            ensures: Vec(Clause).new(),
-            invariants: Vec((u32, Clause)).new(),
-            proofs: Vec((u32, Clause)).new(),
-            decreases: Vec((u32, Spec, Span)).new(),
-            quots: Vec((Spec, i128)).new(),
-            measure: Vec((Spec, Span)).new()
-        }
-    }
-}
-
-impl Clone for Contract {
-    fn clone(self) -> Contract {
-        var invariants = Vec((u32, Clause)).new()
-        for x in self.invariants { invariants.push((x.0, x.1.clone())) }
-        var proofs = Vec((u32, Clause)).new()
-        for x in self.proofs { proofs.push((x.0, x.1.clone())) }
-        var measure = Vec((Spec, Span)).new()
-        for x in self.measure { measure.push((x.0.clone(), x.1)) }
-        var quots = Vec((Spec, i128)).new()
-        for x in self.quots { quots.push((x.0.clone(), x.1)) }
-        var decreases = Vec((u32, Spec, Span)).new()
-        for x in self.decreases { decreases.push((x.0, x.1.clone(), x.2)) }
-        Contract {
-            requires: self.requires.clone(),
-            ensures: self.ensures.clone(),
-            invariants: invariants,
-            proofs: proofs,
-            decreases: decreases,
-            quots: quots,
-            measure: measure
-        }
-    }
 }
 
 pub enum Linkage {
@@ -552,16 +409,9 @@ pub struct Program {
     pub statics: Vec(StaticDef)
     // The `drop` function of each type with a `Drop` impl.
     pub drop_impls: Map(u32, u32)
-    // The `invariant` of each struct type that has one, over `self` as
-    // local 0 (`SpecVar.Field(0, path)`).
-    pub invariants: Map(u32, Vec(Clause))
     pub target: target.Target
     // Kernel settings: no red zone, general registers only.
     pub codegen: target.Codegen
-    // With `--audit-proved`, per function, the overflow checks verification
-    // proved (block, statement), kept and reported as a verifier bug if
-    // they fail. Empty otherwise.
-    pub audited: Vec(Vec((i64, i64)))
     // The instances of functions marked `#[no_alloc]` (0) or
     // `#[no_panic]` (1), which `effects.check` checks.
     pub effects: Vec((u32, i64))
@@ -1175,7 +1025,6 @@ impl Clone for Body {
             locals: self.locals.clone()
             blocks: self.blocks.clone()
             arg_count: self.arg_count
-            contract: self.contract.clone()
         }
     }
 }
