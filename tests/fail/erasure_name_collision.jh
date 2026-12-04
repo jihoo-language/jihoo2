@@ -1,0 +1,8 @@
+// error: erasure companion name `undo` is already defined
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 { x }
+
+fn undo() {}
+fn main() {}

@@ -371,10 +371,20 @@ impl Parser {
             let name = self.ident()?
             var args = Vec(String).new()
             var arg_spans = Vec(Span).new()
-            let parenthesized = self.eat(Tok.LParen)
+            var integer_arg: Option(u128) = None
+            let parenthesized = self.at(Tok.LParen)
+            if parenthesized {
+                if name == "erasure" { self.list_open(Tok.LParen)? } else { self.bump() }
+            }
             if parenthesized {
                 while !self.at(Tok.RParen) {
-                    args.push(self.ident()?)
+                    if name == "erasure" && args.len() == 0 && self.at(Tok.Int) {
+                        integer_arg = Some(self.toks[self.i].int)
+                        args.push(self.text().to_string())
+                        let _ = self.bump()
+                    } else {
+                        args.push(self.ident()?)
+                    }
                     arg_spans.push(self.prev_span())
                     if !self.comma() {
                         break
@@ -384,7 +394,7 @@ impl Parser {
             }
             let end = self.expect(Tok.RBracket)?
             out.push(Attr {
-                name, parenthesized, args, arg_spans, span: start.to(end)
+                name, parenthesized, args, arg_spans, integer_arg, span: start.to(end)
             })
         }
         Ok(out)

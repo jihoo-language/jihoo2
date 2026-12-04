@@ -303,7 +303,11 @@ struct Elaborated {
 // each step runs on several threads, the costliest functions first: a few
 // large ones take most of the time. Each of the three steps ends a phase
 // of `timer`.
-pub fn program(inout prog: mir.Program, inout timer: timing.Timer) -> Result((), Diag) {
+pub fn program(
+    inout prog: mir.Program,
+    workers: i64,
+    inout timer: timing.Timer
+) -> Result((), Diag) {
     var jobs = Vec(Elaborated).new()
     for f in mem.replace(&prog.fns, Vec(mir.Function).new()).into_iter() {
         let index = jobs.len()
@@ -312,7 +316,7 @@ pub fn program(inout prog: mir.Program, inout timer: timing.Timer) -> Result((),
     }
     sort.sort_by(&jobs, fn(a, b) { a.cost > b.cost })
     let t = prog.types
-    thread.each_mut_uneven(&jobs, fn(j) { j.result = elab.run(&j.f, t) })
+    thread.each_mut_uneven_with_workers(&jobs, workers, fn(j) { j.result = elab.run(&j.f, t) })
     // The functions that elaborated, costliest first.
     var order = Vec(i64).new()
     for j in jobs {
@@ -331,11 +335,12 @@ pub fn program(inout prog: mir.Program, inout timer: timing.Timer) -> Result((),
     }
     var errors = elab.diagnostics(prog.fns, failures)
     timer.lap("elaboration")
-    let effects = infer_effects(prog.types, prog.fns)
+    let effects = infer_effects(prog.types, prog.fns, workers)
     timer.lap("effects")
     let fns = prog.fns
-    var checked = thread.map_uneven(
+    var checked = thread.map_uneven_with_workers(
         order.as_slice(),
+        workers,
         fn(i) { (i, run_with_effects(t, fns[i], effects)) }
     )
     sort.sort_by(&checked, fn(a, b) { a.0 < b.0 })
@@ -1603,7 +1608,7 @@ fn infer_effect(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> 
     result
 }
 
-pub fn infer_effects(t: Types, functions: Vec(mir.Function)) -> Vec(Effect) {
+pub fn infer_effects(t: Types, functions: Vec(mir.Function), workers: i64) -> Vec(Effect) {
     var effects = Vec(Effect).new()
     for f in functions {
         let count = f.sig.params.len()
@@ -1640,7 +1645,7 @@ pub fn infer_effects(t: Types, functions: Vec(mir.Function)) -> Vec(Effect) {
     while round.len() > 0 {
         sort.sort_by(&round, fn(a, b) { size[a] > size[b] })
         let known = effects
-        let inferred = thread.map_uneven(round.as_slice(), fn(i) {
+        let inferred = thread.map_uneven_with_workers(round.as_slice(), workers, fn(i) {
             match fns[i].body {
                 Some(body) => infer_effect(t, fns[i], body, known)
                 None => Effect {

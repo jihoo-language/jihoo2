@@ -1,0 +1,7 @@
+// error: erasure budget of 0 bits exceeded: output 0x0 has 2 preimages and requires 1 bit
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 { x >> 1 }
+
+fn main() {}

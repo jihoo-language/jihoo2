@@ -176,6 +176,43 @@ both targets; every rejection has a `tests/fail` case; inverses and circuits
 are checked by differential runs or simulation rather than proof obligations;
 and the existing test suites, compile baselines and self-hosting stay green.
 
+### Exact erasure budgets
+
+Implemented. `#[erasure(budget, record, undo)]` analyzes total scalar MIR
+over a `u8` or `u16` domain, counts inputs per output, and synthesizes a
+recorder and decoder with the smallest side record for each output. A reusable
+scalar evaluator bounds compile-time work. The telemetry example rewinds a
+packed stream and the zero-bit example inverts an eight-bit permutation.
+The tests compare all 65,536 telemetry inputs in checked and release builds
+and pin the 12-bit budget diagnostic.
+[Example](../../examples/erasure.jh) · [Documentation](../language/erasure.md)
+
+### Future directions
+
+Ideas under consideration after `#[erasure]`, each guided by the same rule as
+above — concrete executable artifacts checked by differential runs or exact
+compile-time computation, without bringing back dependent types:
+
+- **Cellular sheaf cohomology (`std.sheaf`).** Generalize `std.divisor`'s
+  constant-sheaf graph Laplacian to finite cellular sheaves with stalk
+  dimensions and linear restriction maps (e.g. over `F2`, `Z` or `Q`). Compute
+  global sections (`H^0`), gluing obstructions (`H^1`) with concrete witnesses
+  (`w^T d = 0`, `w^T b = 1` over `F2`), and minimal synchronization cuts —
+  bridging distributed local-view consistency with empirical-model quantum
+  contextuality (such as Mermin–Peres and GHZ on `std.stabilizer`).
+- **Directed cubical concurrency (Higher-Dimensional Automata).** Generalize
+  `std.history` from 1D traces to finite precubical complexes modeling
+  concurrent resource schedules with forbidden mutual-exclusion holes (such as
+  Dijkstra's Swiss Flag). Compute deadlock corners, unavoidable doom regions,
+  and directed homotopy classes of schedules to drive replayable minimal
+  schedule testing.
+- **Zero-tape and Revolve reverse-mode automatic differentiation
+  (`#[adjoint]`).** Combine `#[reversible]`, `std.pebble`'s Revolve binomial
+  checkpointing, linear cotangents and the Vulkan/SPIR-V backend to synthesize
+  reverse-mode gradients in MIR, reconstructing reversible segments without
+  tape storage and checkpointing non-reversible loops within a chosen memory
+  budget.
+
 ### 1. Checking and editor tools
 
 Implemented: [`jihoo check`](../reference/command-line.md#checking-without-code-generation)
@@ -395,6 +432,17 @@ emission about 6.7 s on the same IR). Every phase ran on one CPU.
   are formed by halving so that only two copies of the module are read at
   once, freed memory is returned before the threads start, and the syntax
   trees are dropped before the backend.
+
+Repeated local builds now support a compiler worker limit and two
+content-addressed cutoffs. `JIHOO_THREADS` caps workers while preserving
+codegen unit boundaries. `JIHOO_CACHE_DIR` enables LLVM object reuse and
+checked per-function proof replay, including reuse of selected invariant
+candidates. `jihoo deps --manifest` supplies actual source inputs for
+incremental tests. The runner can also cut off pure test executions when
+a rebuilt compiler produces the same IR and build recipe. Cold runs and
+the default selfhost comparison remain the baseline.
+[Compiler caches](../reference/command-line.md#compiler-caches) ·
+[Incremental tests](testing.md#incremental-local-runs)
 
 Remaining for 0.3.0, in this order. Each step keeps the full test suite,
 the self-hosting comparison and the recorded baseline

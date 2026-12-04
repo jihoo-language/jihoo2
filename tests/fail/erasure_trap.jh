@@ -1,0 +1,8 @@
+// error: division by zero
+// error: while evaluating erasure input 9
+import std.erasure
+
+#[erasure(8, record, undo)]
+fn f(x: u8) -> u8 { 42 / (x ^ 9) }
+
+fn main() {}

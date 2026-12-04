@@ -7,6 +7,7 @@ import std.env
 import std.fs
 import std.process
 import std.sys
+import std.thread
 import astdump
 import diag
 import lex
@@ -28,6 +29,7 @@ import format
 import llvm
 import lsp
 import backend
+import cache
 import os
 import pat
 import timing
@@ -36,7 +38,7 @@ import verify
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.3.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-obligations <file.jh>              print MIR as the verification model\n  jihoo verify <file.jh> [--all]                list the checks verification cannot remove\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-verify       keep every check and do not prove contracts\n  --audit-proved    keep the proved checks too, failing as verifier bugs\n  --verify          also prove contracts in `check`\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-obligations <file.jh>              print MIR as the verification model\n  jihoo verify <file.jh> [--all]                list the checks verification cannot remove\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-cache        disable the compiler caches\n  --no-verify       keep every check and do not prove contracts\n  --audit-proved    keep the proved checks too, failing as verifier bugs\n  --verify          also prove contracts in `check`\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
 fn main() {
     // The parser and sema recurse once per level of nesting, and a frame
@@ -50,6 +52,13 @@ fn run(_arg: *u8) -> *u8 {
     null
 }
 
+fn worker_budget() -> i64 {
+    let online = thread.cpu_count()
+    let Some(value) = env.get("JIHOO_THREADS") else { return online }
+    let Some(count) = value.parse_int() else { return online }
+    min(max(count, 1), online)
+}
+
 fn drive() {
     let args = env.args()
     if args.len() < 2 {
@@ -57,6 +66,10 @@ fn drive() {
         fail(USAGE, 2)
     }
     let cmd = args[1]
+    if cmd == "--compiler-executable" {
+        match os.current_exe() { Some(path) => println(path), None => {} }
+        return
+    }
     if cmd == "--version" || cmd == "-V" {
         println("jihoo " + VERSION)
         return
@@ -65,6 +78,7 @@ fn drive() {
         println(USAGE)
         return
     }
+    let workers = worker_budget()
     var file: Option(str) = None
     var out: Option(str) = None
     var opt = "-O2"
@@ -88,6 +102,11 @@ fn drive() {
         cmd == "emit-llvm" || cmd == "emit-obj"
     var verify_all = false
     var auditing = false
+    var no_cache = false
+    var deps_tests = false
+    var deps_manifest = false
+    var deps_batch = false
+    var build_key: Option(str) = None
     var verify_machine = false
     var format_check = false
     var format_write = false
@@ -106,7 +125,7 @@ fn drive() {
             }
             break
         } else if a == "-o" {
-            if cmd == "check" || cmd == "fmt" {
+            if cmd == "check" || cmd == "fmt" || cmd == "deps" {
                 usage(cmd + " does not accept output options")
             }
             i += 1
@@ -153,6 +172,20 @@ fn drive() {
             checked = false
         } else if a == "--verify" {
             verifying = true
+        } else if a == "--tests" && cmd == "deps" {
+            deps_tests = true
+        } else if a == "--manifest-batch" && cmd == "deps" {
+            deps_batch = true
+        } else if a == "--manifest" && cmd == "deps" {
+            deps_manifest = true
+        } else if a == "--build-key" && cmd == "build" {
+            i += 1
+            if i >= args.len() {
+                usage("--build-key requires the previous key (or an empty argument)")
+            }
+            build_key = Some(args[i])
+        } else if a == "--no-cache" {
+            no_cache = true
         } else if a == "--no-verify" && cmd != "verify" {
             verifying = false
         } else if a == "--audit-proved" && cmd != "verify" {
@@ -182,7 +215,7 @@ fn drive() {
         } else if a == "-h" || a == "--help" {
             println(USAGE)
             return
-        } else if cmd == "fmt" && !a.starts_with("-") {
+        } else if (cmd == "fmt" || cmd == "deps") && !a.starts_with("-") {
             paths.push(a)
         } else if a.ends_with(".jh") && file.is_none() {
             file = Some(a)
@@ -197,14 +230,14 @@ fn drive() {
         if file.is_some() || paths.len() > 0 || link.len() > 0 || out.is_some() {
             usage("lsp takes no files; it reads the protocol on standard input")
         }
-        sys.exit(lsp.serve(search, tgt, VERSION))
+        sys.exit(lsp.serve(search, tgt, VERSION, workers))
     }
     if comptime_report.is_some() &&
-        (cmd == "fmt" || cmd == "emit-tokens" || cmd == "emit-ast" || cmd == "emit-program") {
+        (cmd == "fmt" || cmd == "emit-tokens" || cmd == "emit-ast" || cmd == "emit-program" || cmd == "deps") {
         usage("--comptime-report requires checking or code generation")
     }
     if time_passes &&
-        (cmd == "fmt" || cmd == "emit-tokens" || cmd == "emit-ast" || cmd == "emit-program") {
+        (cmd == "fmt" || cmd == "emit-tokens" || cmd == "emit-ast" || cmd == "emit-program" || cmd == "deps") {
         usage("--time-passes requires checking or code generation")
     }
     if cmd == "fmt" {
@@ -216,12 +249,33 @@ fn drive() {
         format_paths(paths, format_check, format_write, json_errors, format_width)
         return
     }
+    if cmd == "deps" {
+        if keep_ll || link.len() > 0 || (!deps_batch && prog_args.len() > 0) {
+            usage("deps does not accept output options, link inputs or program arguments")
+        }
+        if deps_batch {
+            paths.extend_from_slice(prog_args.as_slice())
+            if paths.is_empty() { usage_help("no source file") }
+            load.manifest_batch(
+                paths.as_slice(),
+                load.default_search(search),
+                tgt,
+                deps_tests,
+                no_prelude
+            )
+            return
+        }
+        if paths.len() != 1 || !paths[0].ends_with(".jh") {
+            usage_help("deps takes one source file")
+        }
+        file = Some(paths[0])
+    }
     let file = match file {
         Some(f) => f
         None => usage_help("no source file")
     }
     if cmd == "check" && (keep_ll || link.len() > 0 || prog_args.len() > 0) {
-        usage("check does not accept output options, link inputs or program arguments")
+        usage(cmd + " does not accept output options, link inputs or program arguments")
     }
     if cmd == "emit-tokens" || cmd == "emit-ast" {
         emit_syntax(file, cmd == "emit-ast", json_errors)
@@ -235,8 +289,20 @@ fn drive() {
         }
         return
     }
+    if cmd == "deps" {
+        let dirs = load.default_search(search)
+        let loaded = if deps_tests {
+            load.load_tests(file, dirs, tgt.name(), &sources)
+        } else { load.load(file, dirs, tgt.name(), &sources, no_prelude) }
+        match loaded {
+            Ok(a) => print(load.dependencies(a, sources, tgt, deps_manifest))
+            Err(d) => source_error(sources, d, json_errors)
+        }
+        return
+    }
     // Source to MIR, checked and with drops elaborated (before elaboration
     // with `JIHOO_NO_ELAB` set).
+    let storage = cache.Config.from_env(no_cache)
     var timer = timing.Timer.start()
     let loaded = if cmd == "test" {
         load.load_tests(file, load.default_search(search), tgt.name(), &sources)
@@ -279,6 +345,7 @@ fn drive() {
         library,
         codegen,
         comptime_report.is_some(),
+        workers,
         &evaluations
     )
     timer.lap("sema")
@@ -312,7 +379,7 @@ fn drive() {
     // A check always validates moves, reversible erasure and borrows, even
     // when the environment requests unelaborated MIR for debugging.
     if cmd == "check" || env.get("JIHOO_NO_ELAB").is_none() {
-        match check.program(&prog, &timer) {
+        match check.program(&prog, workers, &timer) {
             Ok(_) => {}
             Err(d) => {
                 report_times(timer, time_passes)
@@ -325,7 +392,7 @@ fn drive() {
         return
     }
     if verifying && cmd != "emit-mir" && cmd != "emit-obligations" {
-        let report = verify.verify(prog)
+        let report = verify.verify(prog, workers, storage, checked)
         timer.lap("verification")
         let errors = verify.errors(prog, report)
         if cmd == "verify" {
@@ -408,6 +475,8 @@ fn drive() {
             tgt,
             profile,
             codegen.sanitize,
+            workers,
+            storage,
             &timer
         ) {
             Ok(_) => {}
@@ -445,6 +514,19 @@ fn drive() {
                 }
             }
         }
+        // The test runner supplies the key of a passing run. Status 3
+        // returns that key and skips the object emitter and linker.
+        let fingerprint = if build_key.is_some() && out.is_some() && !keep_ll && link.len() == 0 {
+            backend.build_key(ll.as_str(), opt, tgt, profile, codegen.sanitize)
+        } else { None }
+        match &fingerprint {
+            Some(key) => if build_key == Some(key.as_str()) {
+                report_times(timer, time_passes)
+                println(key)
+                sys.exit(3)
+            }
+            None => {}
+        }
         let linked = link_exe(
             ll.as_str(),
             exe.as_str(),
@@ -454,6 +536,8 @@ fn drive() {
             codegen.sanitize,
             link,
             keep_ll,
+            workers,
+            storage,
             &timer
         )
         // The phases end before the program runs.
@@ -461,6 +545,10 @@ fn drive() {
         match linked {
             Ok(_) => {}
             Err(e) => failure(diag.Kind.Backend, e.as_str())
+        }
+        match &fingerprint {
+            Some(key) => println(key)
+            None => {}
         }
         if cmd == "test" {
             let passed = run_tests(exe.as_str(), tests, prog_args)
@@ -582,6 +670,8 @@ fn link_exe(
     sanitize: target.Sanitizer,
     link: Vec(str),
     keep: bool,
+    workers: i64,
+    storage: cache.Config,
     inout timer: timing.Timer
 ) -> Result((), String) {
     let selected = match env.get("JIHOO_BACKEND") {
@@ -589,7 +679,19 @@ fn link_exe(
         None => "llvm"
     }
     if selected == "llvm" {
-        return link_object(ll, exe, opt, tgt, profile, sanitize, link, keep, &timer)
+        return link_object(
+            ll,
+            exe,
+            opt,
+            tgt,
+            profile,
+            sanitize,
+            link,
+            keep,
+            workers,
+            storage,
+            &timer
+        )
     }
     if selected != "clang" {
         return Err(String.from("unknown JIHOO_BACKEND; use llvm or clang"))
@@ -682,6 +784,8 @@ fn link_object(
     sanitize: target.Sanitizer,
     link: Vec(str),
     keep: bool,
+    workers: i64,
+    storage: cache.Config,
     inout timer: timing.Timer
 ) -> Result((), String) {
     if keep {
@@ -694,7 +798,17 @@ fn link_object(
     let name = "jihoo-" + fmt.n(os.pid() as i128).as_str() + "-" +
         exe[name_start(exe)..exe.len] + "."
     let stem = os.join(os.temp_dir().as_str(), name.as_str())
-    let objs = backend.objects(ll, stem.as_str(), opt, tgt, profile, sanitize, &timer)?
+    let objs = backend.objects(
+        ll,
+        stem.as_str(),
+        opt,
+        tgt,
+        profile,
+        sanitize,
+        workers,
+        storage,
+        &timer
+    )?
     let r = link_objects(objs, exe, opt, tgt, profile, sanitize, link)
     for o in objs {
         os.remove(o.as_str())

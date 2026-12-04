@@ -1,0 +1,8 @@
+// error: the result overflows its type
+// error: while evaluating erasure input 255
+import std.erasure
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 { x + 1 }
+
+fn main() {}

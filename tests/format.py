@@ -144,6 +144,8 @@ def main():
                      b"fn f(){let pair=(1,(2,3));println(pair.1.0)}\n",
                      b"#[derive(Eq)]\nstruct S{x:i64}\n",
                      b"#[ reversible( /* inverse */ undo, ) ]\nfn f(inout x:u8){x +%= x<<2}\n",
+                     b"#[ erasure( 0x0, /* record */ apply,restore, ) ]\nfn f(x:u8)->u8{x}\n",
+                     b"#[ erasure( BUDGET, apply,restore, ) ]\nfn f(x:u8)->u8{x}\n",
                      b"// heading\r\nfn f(){/*x\r\ny*/}\r\n"]:
             source.write_bytes(text)
             first = run(compiler, "fmt", source)

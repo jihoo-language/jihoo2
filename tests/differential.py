@@ -989,7 +989,7 @@ BUILDS = [["-O0"], ["-O2"], ["-O2", "--release"], ["-O1", "--audit-proved"],
           ["-O2", "freestanding"]]
 
 
-def check(compiler, seed, functions, directory, keep):
+def check(compiler, seed, functions, directory, keep, environment):
     source, expected = program(seed, functions)
     path = Path(directory) / f"diff{seed}.jh"
     path.write_text(source)
@@ -1000,7 +1000,7 @@ def check(compiler, seed, functions, directory, keep):
         options = [f for f in flags if f != "freestanding"]
         file = bare if "freestanding" in flags else path
         r = subprocess.run([str(compiler), "run", *options, str(file)], capture_output=True,
-                           text=True, timeout=600)
+                           text=True, timeout=600, env=environment)
         what = f"seed {seed} {' '.join(flags)}"
         if r.returncode != 0:
             problems.append(f"{what}: exit {r.returncode}\n{r.stderr[-2000:]}")
@@ -1022,6 +1022,20 @@ def check(compiler, seed, functions, directory, keep):
     return problems
 
 
+def worker_budget():
+    online = os.cpu_count() or 1
+    setting = os.environ.get("JIHOO_THREADS", "")
+    try:
+        cap = int(setting)
+        if not -(1 << 63) <= cap < (1 << 63):
+            raise ValueError
+    except ValueError:
+        return online, None
+    # Each worker waits for one compiler at a time. Give each of those
+    # compilers one worker when the caller requests an overall cap.
+    return min(max(cap, 1), online), dict(os.environ, JIHOO_THREADS="1")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1037,11 +1051,12 @@ def main():
         return
     compiler = args.compiler.resolve()
     failed = 0
+    workers, child_env = worker_budget()
     # Programs are checked in parallel, and reported in order of seed.
     with tempfile.TemporaryDirectory(prefix="jihoo-differential-") as directory, \
-            ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
+            ThreadPoolExecutor(max_workers=workers) as pool:
         results = pool.map(lambda seed: check(compiler, seed, args.functions, directory,
-                                              args.keep),
+                                              args.keep, child_env),
                            range(args.seed, args.seed + args.count))
         for problems in results:
             for p in problems:

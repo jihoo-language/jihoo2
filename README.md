@@ -126,11 +126,23 @@ freestanding (no libc, static) programs for x86_64 and aarch64 Linux, and
 [UEFI applications](docs/language/profiles.md#uefi) (PE32+ images) for
 both machines.
 
+Local builds can reuse LLVM objects and checked verification certificates
+with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
+`tests/runner.jh --cache` to reuse eligible passing tests.
+[Compiler options](docs/reference/command-line.md#compiler-caches) ·
+[Incremental tests](docs/internals/testing.md#incremental-local-runs)
+
 Functions marked `#[reversible(inv)]` synthesize an ordinary callable
 inverse. The reversible subset supports integer updates, whole-value
 swaps of owned state, and a `sink` slot threaded through paired calls
 and the result. The compiler checks for surviving drops in both
 directions. [Reversible functions](docs/language/reversible.md)
+
+`#[erasure(budget, record, undo)]` enumerates small scalar function domains
+and generates undo with the exact minimum number of extra bits for each
+output. An eight-channel telemetry frame needs zero bits when all channels
+are clear and 13 when all report alarms. A zero-bit budget certifies
+injectivity. [Exact erasure budgets](docs/language/erasure.md)
 
 `std.quantum` records unitary circuits for the threaded CPU simulator and
 the optional hardware Vulkan backend in `lib/gpu/`. The Vulkan backend

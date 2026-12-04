@@ -5,6 +5,7 @@ import std.mem
 import fmt
 import check
 import elab
+import erasure
 import interp
 import ast
 import diag
@@ -762,6 +763,18 @@ impl sema.Sema {
     pub fn lower_fn(inout self, id: u32, decl: u32, sink env: Env) -> Result((), Diag) {
         let d = sema.at(self.fns[decl as i64].decl)
         var fb = self.fn_builder(id, decl, env)
+        let companion = match self.erasure_companions.get(decl) {
+            Some(pair) => Some((pair.0, pair.1))
+            None => None
+        }
+        match companion {
+            Some((forward, undo)) => {
+                self.lower_erasure(&fb, forward, undo, d.name_span)?
+                match fb { Fb { body, .. } => self.out[id as i64].body = Some(body) }
+                return Ok(())
+            }
+            None => {}
+        }
         match self.fns[decl as i64].reversible {
             Some((partner, inverse)) => {
                 let forward = if inverse { partner } else { decl }
@@ -803,6 +816,164 @@ impl sema.Sema {
         match fb {
             Fb { body, .. } => self.out[id as i64].body = Some(body)
         }
+        Ok(())
+    }
+
+    fn erasure_plan(inout self, forward: u32, id: u32, span: Span) -> Result(*erasure.Plan, Diag) {
+        match self.erasure_plans.get(forward) {
+            Some(plan) => return Ok(&plan.deref())
+            None => {}
+        }
+        if self.erasure_stack.contains(forward) {
+            return Err(err(span, "erasure synthesis depends on itself"))
+        }
+        self.erasure_stack.push(forward)
+        let plan = self.build_erasure_plan(forward, id)
+        self.erasure_stack.pop()
+        let boxed = Box.new(plan?)
+        let ptr = &boxed.deref()
+        self.erasure_plans.insert(forward, boxed)
+        Ok(ptr)
+    }
+
+    fn build_erasure_plan(inout self, forward: u32, id: u32) -> Result(erasure.Plan, Diag) {
+        let a = self.erasure_annotations.get(forward).unwrap().clone()
+        let budget = self.erasure_budget(forward, a)?
+        let sig = self.out[id as i64].sig.clone()
+        var batch = erasure.Batch.new(self.checked)
+        var visiting = Vec(u32).new()
+        let assert_decl = match sema.at(self.ast).prelude {
+            Some(m) => match self.lookup(m, "assert") {
+                Some(sema.Sym.Fn(f)) => Some(f)
+                _ => None
+            }
+            None => None
+        }
+        self.prepare_erasure_fn(&batch, id, assert_decl, &visiting, a.span)?
+        batch.plan(self.types, id, sig.params[0], sig.ret, budget, a.budget_span)
+    }
+
+    fn prepare_erasure_fn(inout self, inout batch: erasure.Batch, id: u32,
+        assert_decl: Option(u32), inout visiting: Vec(u32), span: Span) -> Result((), Diag) {
+            if visiting.contains(id) {
+                return Err(err(
+                    self.out[id as i64].span,
+                    "recursive calls are unsupported in erasure functions"
+                ))
+            }
+            if batch.contains(id) { return Ok(()) }
+            if visiting.len() >= 128 {
+                return Err(err(span, "erasure analysis exceeded its call depth limit"))
+            }
+            match self.inst_info[id as i64] {
+                Some(info) if self.erasure_companions.contains(info.decl) => {
+                    return Err(err(
+                        self.out[id as i64].span,
+                        "erasure functions cannot call generated erasure companions"
+                    ))
+                }
+                _ => {}
+            }
+            self.prepare_const_fn(id, span)?
+            var f = self.out[id as i64].clone()
+            match elab.run(&f, self.types) {
+                Err(elab.Failure { diagnostic, .. }) => return Err(diagnostic)
+                Ok(_) => {}
+            }
+            var assertion: Option(u32) = None
+            var panic_fn: Option(u32) = None
+            match f.body {
+                Some(b) => for block in b.blocks {
+                    match block.term {
+                        Call(mir.Callee.Fn(callee), _, _, _, _) => match self.inst_info[callee as i64] {
+                            Some(info) => {
+                                if Some(info.decl) == assert_decl { assertion = Some(callee) }
+                                if Some(info.decl) == self.lang.panic { panic_fn = Some(callee) }
+                            }
+                            None => {}
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            let calls = batch.prepare(self.types, f, id, assertion, panic_fn)?
+            check.run(self.types, f)?
+            visiting.push(id)
+            for callee in calls {
+                self.prepare_erasure_fn(&batch, callee, assert_decl, &visiting, span)?
+            }
+            visiting.pop()
+            Ok(())
+        }
+
+    fn erasure_slice(inout self, bytes: Vec(u8), elem: u32, len: i64) -> Operand {
+        let ty = self.types.intern(TyKind.Slice(elem))
+        Operand.Const(Const.Slice(bytes.clone(), len, ty))
+    }
+
+    fn lower_erasure(
+        inout self,
+        inout fb: Fb,
+        forward: u32,
+        undo: bool,
+        span: Span
+    ) -> Result((), Diag) {
+        let f = self.instance(forward, Vec(CVal).new(), span)?
+        let sig = self.out[f as i64].sig.clone()
+        let ptr = self.erasure_plan(forward, f, span)?
+        let plan = sema.at(ptr)
+        let ret = fb.ty_of(mir.RET)
+        let result = if undo {
+            let helper = self.erasure_helper("restore_rank", sig.params[0], span)?
+            var args = Vec(Operand).new()
+            let tape_ty = fb.ty_of(2)
+            args.push(self.borrow_op(&fb, Place.deref(2), true, tape_ty, span))
+            let y = self.rvalue(
+                &fb,
+                Rvalue.Cast(copy_of(1), types.I64, mir.CastKind.Numeric),
+                types.I64,
+                span
+            )
+            args.push(copy_of(self.place_of_val(y).local))
+            args.push(self.erasure_slice(plan.offsets, types.U32, erasure.domain(sig.ret) + 1))
+            args.push(self.erasure_slice(
+                plan.preimages,
+                sig.params[0],
+                erasure.domain(sig.params[0])
+            ))
+            self.emit_call(&fb, mir.Callee.Fn(helper), args, ret, span)?
+        } else {
+            var args = Vec(Operand).new()
+            args.push(copy_of(1))
+            let y = self.emit_call(&fb, mir.Callee.Fn(f), args, ret, span)?
+            if !plan.ranks.is_empty() {
+                let helper = self.erasure_helper("record_rank", plan.rank_type, span)?
+                var args = Vec(Operand).new()
+                let tape_ty = fb.ty_of(2)
+                args.push(self.borrow_op(&fb, Place.deref(2), true, tape_ty, span))
+                for local in [self.place_of_val(y).local, 1] {
+                    let n = self.rvalue(
+                        &fb,
+                        Rvalue.Cast(copy_of(local), types.I64, mir.CastKind.Numeric),
+                        types.I64,
+                        span
+                    )
+                    args.push(copy_of(self.place_of_val(n).local))
+                }
+                args.push(self.erasure_slice(plan.offsets, types.U32, erasure.domain(sig.ret) + 1))
+                args.push(self.erasure_slice(
+                    plan.ranks,
+                    plan.rank_type,
+                    erasure.domain(sig.params[0])
+                ))
+                self.emit_call(&fb, mir.Callee.Fn(helper), args, types.UNIT, span)?
+            }
+            y
+        }
+        self.write_return(&fb, result, ret, span)?
+        self.exit_to(&fb, 0)
+        fb.term(Term.Return)
         Ok(())
     }
 
@@ -8215,7 +8386,7 @@ impl sema.Sema {
         }
         let errors = elab.diagnostics(functions, failures)
         if errors.len() > 0 { return Err(Diag.several(errors)) }
-        let effects = check.infer_effects(self.types, functions)
+        let effects = check.infer_effects(self.types, functions, self.workers)
         for f in functions {
             check.run_with_effects(self.types, f, effects)?
         }

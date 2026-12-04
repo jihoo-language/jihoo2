@@ -285,26 +285,6 @@ fn dense(ws: [(i64, i128)], len: i64, m: i64, index: [i64]) -> Vec(i128) {
     out
 }
 
-// Which facts (and the negated claim) a certificate rests on, through its
-// cuts too.
-pub fn uses(c: linear.Certificate, m: i64) -> Vec(bool) {
-    var need = Vec(bool).filled(c.weights.len(), false)
-    for k, w in c.weights {
-        if w > 0 { need[k] = true }
-    }
-    var j = c.cuts.len()
-    while j > 0 {
-        j -= 1
-        if need[m + j] {
-            for k, w in c.cuts[j].weights {
-                if w > 0 { need[k] = true }
-            }
-        }
-    }
-    need.truncate(m)
-    need
-}
-
 // Most claims follow from a few facts near them, and elimination over all
 // the facts a path has can grow past its limit: the facts nearest the
 // claim first, then more.

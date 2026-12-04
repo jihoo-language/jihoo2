@@ -13,6 +13,7 @@ import interp
 import ast
 import body
 import diag
+import erasure
 import divisor
 import history
 import lex
@@ -407,6 +408,7 @@ pub struct ComptimeClosure {
 }
 
 pub struct Sema {
+    pub workers: i64
     pub ast: *load.Ast
     pub types: Types
     pub history: history.History
@@ -414,7 +416,11 @@ pub struct Sema {
     pub mods: Vec(ModScope)
     pub adts: Vec(AdtDecl)
     pub fns: Vec(FnDeclInfo)
-    inverse_decls: Vec(Box(ast.FnDecl))
+    generated_decls: Vec(Box(ast.FnDecl))
+    pub erasure_annotations: Map(u32, erasure.Attribute)
+    pub erasure_companions: Map(u32, (u32, bool))
+    pub erasure_plans: Map(u32, Box(erasure.Plan))
+    pub erasure_stack: Vec(u32)
     pub reversible_bodies: Map(u32, Box(body.RevBlock))
     pub reversible_stack: Vec(u32)
     pub quantum_reversible: Set(u32)
@@ -500,7 +506,7 @@ fn no_span() -> Span {
 }
 
 impl Sema {
-    pub fn new(a: load.Ast, tgt: target.Target, checked: bool) -> Sema {
+    pub fn new(a: load.Ast, tgt: target.Target, checked: bool, workers: i64) -> Sema {
         var profile = target.Profile.Native
         for at in a.modules[a.root as i64].ast.attrs {
             match target.Profile.parse(at.as_str()) {
@@ -512,6 +518,7 @@ impl Sema {
             }
         }
         Sema {
+            workers,
             ast: &a
             types: Types.new()
             history: history.History.new()
@@ -519,7 +526,11 @@ impl Sema {
             mods: Vec(ModScope).new()
             adts: Vec(AdtDecl).new()
             fns: Vec(FnDeclInfo).new()
-            inverse_decls: Vec(Box(ast.FnDecl)).new()
+            generated_decls: Vec(Box(ast.FnDecl)).new()
+            erasure_annotations: Map(u32, erasure.Attribute).new()
+            erasure_companions: Map(u32, (u32, bool)).new()
+            erasure_plans: Map(u32, Box(erasure.Plan)).new()
+            erasure_stack: Vec(u32).new()
             reversible_bodies: Map(u32, Box(body.RevBlock)).new()
             reversible_stack: Vec(u32).new()
             quantum_reversible: Set(u32).new()
@@ -640,8 +651,17 @@ impl Sema {
         // collision always points at the attribute argument.
         for mi, m in a.modules {
             for item in m.ast.items {
-                let Some((name, span)) = reversible_attr(item, true)? else { continue }
-                self.reserve_inverse(mi as u32, item, name.as_str(), span)?
+                match reversible_attr(item, true)? {
+                    Some((name, span)) => self.reserve_inverse(
+                        mi as u32,
+                        item,
+                        name.as_str(),
+                        span
+                    )?
+                    None => {}
+                }
+                let Some(a) = erasure.attribute(item, true)? else { continue }
+                self.reserve_erasure(mi as u32, item, a)?
             }
         }
         // The prelude's `pub import`s put those modules' names in every scope.
@@ -949,7 +969,7 @@ impl Sema {
         let inverse = self.fns.len() as u32
         let boxed = Box.new(d)
         let ptr = &boxed.deref()
-        self.inverse_decls.push(boxed)
+        self.generated_decls.push(boxed)
         self.fns.push(FnDeclInfo {
             module: module,
             decl: ptr,
@@ -961,6 +981,113 @@ impl Sema {
         })
         self.fns[forward as i64].reversible = Some((inverse, false))
         self.define(module, name, Sym.Fn(inverse), item.public, span)
+    }
+
+    fn reserve_erasure(
+        inout self,
+        module: u32,
+        item: ast.Item,
+        a: erasure.Attribute
+    ) -> Result((), Diag) {
+        let tree = at(self.ast)
+        var imported = false
+        for im in tree.modules[module as i64].imports {
+            if Some(im.module) == tree.erasure { imported = true }
+        }
+        if !imported { return Err(ty_err(a.span, "`#[erasure]` requires `import std.erasure`")) }
+        let ast.ItemKind.Fn(f) = item.kind else { panic("expected an erasure function") }
+        let Sym.Fn(forward) = self.lookup(module, f.name.as_str()).unwrap() else {
+            panic("expected an erasure function")
+        }
+        if self.fns[forward as i64].reversible.is_some() {
+            return Err(ty_err(a.span, "`#[erasure]` cannot be combined with `#[reversible]`"))
+        }
+        for undo in [false, true] {
+            let d = erasure.companion(f, a, undo)
+            let name = d.name.clone()
+            let span = d.name_span
+            match self.mods[module as i64].names.get(name) {
+                Some(e) => return Err(ty_err(span,
+                    ("erasure companion name `" + name.as_str() + "` is already defined").as_str()
+                ).note(Some(e.span), "conflicting declaration is here"))
+                None => {}
+            }
+            let id = self.fns.len() as u32
+            let boxed = Box.new(d)
+            let ptr = &boxed.deref()
+            self.generated_decls.push(boxed)
+            self.fns.push(FnDeclInfo {
+                module, decl: ptr, span, public: item.public, owner: Owner.Free,
+                literal_check: None, reversible: None
+            })
+            self.erasure_companions.insert(id, (forward, undo))
+            self.define(module, name.as_str(), Sym.Fn(id), item.public, span)?
+        }
+        self.erasure_annotations.insert(forward, a.clone())
+        Ok(())
+    }
+
+    fn erasure_signature(
+        inout self,
+        forward: u32,
+        undo: bool,
+        inout env: Env,
+        span: Span
+    ) -> Result((), Diag) {
+        let module = at(self.ast).erasure.unwrap()
+        let Some(decl) = self.lang_adt(module, "Tape") else {
+            return Err(ty_err(span, "std.erasure must define Tape"))
+        }
+        let tape = self.adt_instance(decl, Vec(CVal).new(), span)?
+        env.push(erasure.TAPE_TYPE, CVal.Type(tape))
+        if undo {
+            let Some(error) = self.lang_adt(module, "UndoError") else {
+                return Err(ty_err(span, "std.erasure must define UndoError"))
+            }
+            let error = self.adt_instance(error, Vec(CVal).new(), span)?
+            let f = at(self.fns[forward as i64].decl)
+            let input = self.resolve_ty(f.params[0].ty.clone().unwrap(), env)?
+            let Some(result) = self.lang.result else {
+                return Err(ty_err(span, "erasure requires Result"))
+            }
+            var args = Vec(CVal).new()
+            args.push(CVal.Type(input))
+            args.push(CVal.Type(error))
+            let result = self.adt_instance(result, args, span)?
+            env.push(erasure.RESULT_TYPE, CVal.Type(result))
+        }
+        Ok(())
+    }
+
+    pub fn erasure_helper(inout self, name: str, t: u32, span: Span) -> Result(u32, Diag) {
+        let module = at(self.ast).erasure.unwrap()
+        let Some(Sym.Fn(f)) = self.lookup(module, name) else {
+            return Err(ty_err(span, ("std.erasure must define " + name).as_str()))
+        }
+        var args = Vec(CVal).new()
+        args.push(CVal.Type(t))
+        self.instance(f, args, span)
+    }
+
+    pub fn erasure_budget(inout self, f: u32, a: erasure.Attribute) -> Result(i64, Diag) {
+        let invalid = "erasure budget must be an integer from 0 to 16"
+        match a.literal {
+            Some(n) => {
+                if n > 16 { return Err(ty_err(a.budget_span, invalid)) }
+                Ok(n as i64)
+            }
+            None => {
+                let module = self.fns[f as i64].module
+                let Some(Sym.Const(id)) = self.lookup(module, a.budget.as_str()) else {
+                    return Err(ty_err(a.budget_span, "erasure budget must name an integer const"))
+                }
+                let val = self.const_value(id)?
+                match val.c {
+                    Int(n, _) if n >= 0 && n <= 16 => Ok(n as i64)
+                    _ => Err(ty_err(a.budget_span, invalid))
+                }
+            }
+        }
     }
 
     fn collect_item(inout self, module: u32, item: ref ast.Item) -> Result((), Diag) {
@@ -1068,6 +1195,7 @@ impl Sema {
                 var fns = Map(String, u32).new()
                 for sub in t.items {
                     reversible_attr(sub, false)?
+                    erasure.attribute(sub, false)?
                     linear_attr(sub)?
                     match sub.kind {
                         Fn(f) => {
@@ -1108,6 +1236,7 @@ impl Sema {
                 var assoc = Map(String, *ast.Ty).new()
                 for sub in im.items {
                     reversible_attr(sub, false)?
+                    erasure.attribute(sub, false)?
                     linear_attr(sub)?
                     match sub.kind {
                         Fn(f) => {
@@ -2866,6 +2995,17 @@ impl Sema {
     }
 
     pub fn fn_self_ty(inout self, fid: u32, inout env: Env) -> Result((), Diag) {
+        let companion = match self.erasure_companions.get(fid) {
+            Some(pair) => Some((pair.0, pair.1))
+            None => None
+        }
+        match companion {
+            Some((f, undo)) => {
+                let span = self.fns[fid as i64].span
+                self.erasure_signature(f, undo, &env, span)?
+            }
+            None => {}
+        }
         match self.fns[fid as i64].owner {
             Impl(imp) => {
                 let t = at(self.impls[imp as i64].decl).self_ty
@@ -3166,6 +3306,16 @@ impl Sema {
         }
         if !normal && args.len() > 0 {
             return Err(ty_err(decl.name_span, "extern and export functions cannot be generic"))
+        }
+        match self.erasure_annotations.get(fid) {
+            Some(a) => if (params[0] != types.U8 && params[0] != types.U16) ||
+                erasure.domain(ret) == 0 {
+                return Err(ty_err(
+                    a.span,
+                    "erasure signature must take u8 or u16 and return bool, u8 or u16"
+                ))
+            }
+            None => {}
         }
         let returns_ref = match decl.ret_mode {
             Value => false
@@ -4322,9 +4472,10 @@ pub fn compile(
     library: bool,
     codegen: target.Codegen,
     profile: bool,
+    workers: i64,
     inout reports: Vec(interp.Report)
 ) -> Result(mir.Program, Diag) {
-    var s = Sema.new(a, tgt, checked)
+    var s = Sema.new(a, tgt, checked, workers)
     s.profile_comptime = profile
     let result = compile_inner(&s, a, tgt, checked, library, codegen)
     reports = mem.replace(&s.evaluations, Vec(interp.Report).new())
@@ -4334,8 +4485,8 @@ pub fn compile(
 // The members of `x.name` and `x.name(...)` the program uses, each with
 // the declaration it resolved to (in every generic instance), as far as
 // the program could be lowered: for editors.
-pub fn member_uses(a: load.Ast, tgt: target.Target) -> Vec((Span, Span)) {
-    var s = Sema.new(a, tgt, true)
+pub fn member_uses(a: load.Ast, tgt: target.Target, workers: i64) -> Vec((Span, Span)) {
+    var s = Sema.new(a, tgt, true, workers)
     s.record_uses = true
     let _ = compile_inner(&s, a, tgt, true, true, target.Codegen.default())
     mem.replace(&s.uses, Vec((Span, Span)).new())
@@ -4343,8 +4494,8 @@ pub fn member_uses(a: load.Ast, tgt: target.Target) -> Vec((Span, Span)) {
 
 // The functions lowered from the program, and their types, as far as it
 // could be lowered (a function with an error has no body): for editors.
-pub fn lowered(a: load.Ast, tgt: target.Target) -> (Vec(mir.Function), Types) {
-    var s = Sema.new(a, tgt, true)
+pub fn lowered(a: load.Ast, tgt: target.Target, workers: i64) -> (Vec(mir.Function), Types) {
+    var s = Sema.new(a, tgt, true, workers)
     match compile_inner(&s, a, tgt, true, true, target.Codegen.default()) {
         // The program took them.
         Ok(p) => match p {

@@ -1,0 +1,37 @@
+//> predicates and compile-time undo agree
+import std.erasure
+
+const LIMIT = 8
+
+fn divides(n: u8, d: u8) -> bool { n % d == 0 }
+
+#[erasure(LIMIT, record_prime, undo_prime)]
+fn prime(n: u8) -> bool {
+    if n < 2 { return false }
+    var d: u8 = 2
+    while (d as u16) * (d as u16) <= n as u16 {
+        if divides(n, d) { return false }
+        d += 1
+    }
+    true
+}
+
+const RESTORED = comptime {
+    var tape = erasure.Tape.new()
+    let p = record_prime(53, &tape)
+    let c = record_prime(54, &tape)
+    let even = undo_prime(c, &tape).unwrap()
+    let odd = undo_prime(p, &tape).unwrap()
+    (even, odd, tape.is_empty())
+}
+
+fn main() {
+    assert(RESTORED == (54, 53, true), "compile-time round trip")
+    var tape = erasure.Tape.new()
+    for n in 0..256 {
+        let p = record_prime(n as u8, &tape)
+        assert(p == prime(n as u8), "boolean result")
+        assert(undo_prime(p, &tape).unwrap() == n as u8 && tape.is_empty(), "boolean rank")
+    }
+    println("predicates and compile-time undo agree")
+}

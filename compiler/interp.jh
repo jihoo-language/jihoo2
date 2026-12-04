@@ -124,7 +124,7 @@ fn view_field(t: Types, ty: u32, i: u32) -> u32 {
     panic("view element pointer type is interned")
 }
 
-fn signed(t: Types, v: u128, ty: u32) -> i128 {
+pub fn signed(t: Types, v: u128, ty: u32) -> i128 {
     match t.int(ty) {
         Some(i) => {
             if i.signed && i.bits < 128 && (v >> (i.bits - 1)) & 1 == 1 {
@@ -135,6 +135,71 @@ fn signed(t: Types, v: u128, ty: u32) -> i128 {
     }
     v as i128
 }
+
+// Scalar MIR arithmetic shared with exhaustive erasure evaluation.
+pub fn scalar_binary(t: Types, op: lex.Op, x: u128, y: u128, ty: u32, checked: bool,
+    span: Span) -> Result(u128, Diag) {
+        let sx = signed(t, x, ty)
+        let sy = signed(t, y, ty)
+        let int = t.int(ty)
+        var width: u32 = 64
+        var is_signed = false
+        match int { Some(i) => { width = i.bits; is_signed = i.signed }, None => {} }
+        let n = (y as u32) % width
+        var operation = op
+        if !checked {
+            operation = match op {
+                Add => lex.Op.AddWrap
+                Sub => lex.Op.SubWrap
+                Mul => lex.Op.MulWrap
+                _ => op
+            }
+        }
+        // Use the constant folder's checked 128-bit arithmetic and signed
+        // comparisons, then verify the narrower target width below.
+        var result: u128 = 0
+        if ty == types.BOOL {
+            result = match op {
+                And | LogAnd => if x != 0 && y != 0 { 1 } else { 0 }
+                Or | LogOr => if x != 0 || y != 0 { 1 } else { 0 }
+                Eq => if x == y { 1 } else { 0 }
+                Ne | Xor => if x != y { 1 } else { 0 }
+                _ => return Err(error(
+                    span,
+                    "unsupported bool operation during compile-time evaluation"
+                ))
+            }
+        } else {
+            let folded = sema.fold_128(operation, if is_signed {
+                sx
+            } else { x as i128 }, if is_signed { sy } else { y as i128 }, is_signed, ty, span)?
+            result = match folded.c {
+                Int(v, _) => v as u128
+                Bool(v) => if v { 1 } else { 0 }
+                _ => 0
+            }
+            if checked && width < 128 &&
+                (op == lex.Op.Add || op == lex.Op.Sub || op == lex.Op.Mul) {
+                if is_signed {
+                    let limit: i128 = 1 << (width - 1)
+                    if (result as i128) < 0 - limit ||
+                        result as i128 >= limit { return Err(error(
+                        span,
+                        "the result overflows its type"
+                    )) }
+                } else if result >= (1 as u128 << width) { return Err(error(
+                    span,
+                    "the result overflows its type"
+                )) }
+            }
+            // The shift count is reduced by the operand width, not 128.
+            if op == lex.Op.Shl { result = x << n }
+            if op == lex.Op.Shr { result = if is_signed { (sx >> n) as u128 } else { x >> n } }
+            // A narrower MIN / -1 is computed exactly in 128 bits, and the
+            // result's width wraps it to MIN, as at run time.
+        }
+        Ok(result)
+    }
 
 // Reinterpret the host float's bits, rather than converting its value.
 // Both supported targets use IEEE floats and little-endian memory.
@@ -601,65 +666,7 @@ impl Interpreter {
         }
         let x = bits(a, span)?
         let y = bits(b, span)?
-        let sx = signed(t, x, ty)
-        let sy = signed(t, y, ty)
-        let int = t.int(ty)
-        var width: u32 = 64
-        var is_signed = false
-        match int { Some(i) => { width = i.bits; is_signed = i.signed }, None => {} }
-        let n = (y as u32) % width
-        var operation = op
-        if !checked {
-            operation = match op {
-                Add => lex.Op.AddWrap
-                Sub => lex.Op.SubWrap
-                Mul => lex.Op.MulWrap
-                _ => op
-            }
-        }
-        // Use the constant folder's checked 128-bit arithmetic and signed
-        // comparisons, then verify the narrower target width below.
-        var result: u128 = 0
-        if ty == types.BOOL {
-            result = match op {
-                And | LogAnd => if x != 0 && y != 0 { 1 } else { 0 }
-                Or | LogOr => if x != 0 || y != 0 { 1 } else { 0 }
-                Eq => if x == y { 1 } else { 0 }
-                Ne | Xor => if x != y { 1 } else { 0 }
-                _ => return Err(error(
-                    span,
-                    "unsupported bool operation during compile-time evaluation"
-                ))
-            }
-        } else {
-            let folded = sema.fold_128(operation, if is_signed {
-                sx
-            } else { x as i128 }, if is_signed { sy } else { y as i128 }, is_signed, ty, span)?
-            result = match folded.c {
-                Int(v, _) => v as u128
-                Bool(v) => if v { 1 } else { 0 }
-                _ => 0
-            }
-            if checked && width < 128 &&
-                (op == lex.Op.Add || op == lex.Op.Sub || op == lex.Op.Mul) {
-                if is_signed {
-                    let limit: i128 = 1 << (width - 1)
-                    if (result as i128) < 0 - limit ||
-                        result as i128 >= limit { return Err(error(
-                        span,
-                        "the result overflows its type"
-                    )) }
-                } else if result >= (1 as u128 << width) { return Err(error(
-                    span,
-                    "the result overflows its type"
-                )) }
-            }
-            // The shift count is reduced by the operand width, not 128.
-            if op == lex.Op.Shl { result = x << n }
-            if op == lex.Op.Shr { result = if is_signed { (sx >> n) as u128 } else { x >> n } }
-            // A narrower MIN / -1 is computed exactly in 128 bits, and the
-            // result's width wraps it to MIN, as at run time.
-        }
+        let result = scalar_binary(t, op, x, y, ty, checked, span)?
         Ok(integer(result, t.layout(out_ty).size))
     }
 

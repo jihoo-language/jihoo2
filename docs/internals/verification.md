@@ -468,6 +468,30 @@ generation that records a small function's paths to its panics builds
 none (`vc.LIFT`). The verdicts are the same, check for check, on the same
 source; verification takes 3.5 seconds and 530 MB.
 
+### Proof certificate cache
+
+With `JIHOO_CACHE_DIR` set, each function is keyed by a versioned SHA-256
+encoding of its verification model and the applicable contracts and panic
+paths of its direct callees. The key includes recursion information, type
+invariant facts and writers, and the overflow mode. It preserves declaration,
+block and fact order. Change the model/prover revision when a change to the
+verification rules or search would change which witnesses are recorded.
+
+An entry records the invariant candidates selected by inference and the
+accepted Farkas and Chvátal–Gomory certificates from the final pass.
+Replay rebuilds the candidate list and regenerates every final obligation.
+The kernel checks each cached certificate against the regenerated goal,
+and assumption dependencies are derived from its checked weights. Search
+runs again for goals for which the old search found no acceptable
+certificate. Invalid data or an invalid witness triggers cold proving for
+the function, including inference.
+
+Replayed proofs are local evidence. The verifier still computes which
+assumptions hold across the whole program, including caller requirements,
+callee postconditions and every writer of a type invariant. The same proof
+inputs can serve audit and erasure because those transformations happen
+after verification. Use `--no-cache` to compare with cold proving.
+
 ### Unproved contracts are errors
 
 With verification cheap enough, every command that generates code runs

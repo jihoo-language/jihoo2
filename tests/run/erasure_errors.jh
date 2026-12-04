@@ -1,0 +1,27 @@
+//> undo errors preserve tape
+import std.erasure
+
+#[erasure(2, record, undo)]
+fn group(x: u8) -> u8 { x / 3 }
+
+#[erasure(16, record_constant, undo_constant)]
+fn constant(x: u16) -> bool { false }
+
+fn main() {
+    var tape = erasure.Tape.new()
+    tape.push_bits(1, 1)
+    assert(undo(255, &tape).unwrap_err() == erasure.UndoError.UnreachableOutput, "missing group")
+    assert(undo(0, &tape).unwrap_err() == erasure.UndoError.TruncatedTape, "missing bit")
+    assert(
+        tape.bit_len() == 1 && tape.peek_bits(1).unwrap() == 1,
+        "errors leave the prefix unchanged"
+    )
+    tape.push_bits(1, 1)
+    assert(undo(0, &tape).unwrap_err() == erasure.UndoError.InvalidRank, "rank three is unused")
+    assert(tape.bit_len() == 2 && tape.pop_bits(2).unwrap() == 3, "invalid rank stays on tape")
+    let y = record(2, &tape)
+    assert(undo(y, &tape).unwrap() == 2 && tape.is_empty(), "valid rank")
+    let z = record_constant(65535, &tape)
+    assert(tape.bit_len() == 16 && undo_constant(z, &tape).unwrap() == 65535, "sentinel 65536")
+    println("undo errors preserve tape")
+}

@@ -1,0 +1,125 @@
+// Extra bits needed to reconstruct an input from the output of an erasing function.
+
+#[derive(Eq, Show, Clone)]
+pub enum UndoError {
+    UnreachableOutput
+    TruncatedTape
+    InvalidRank
+}
+
+pub struct Tape {
+    bytes: Vec(u8)
+    bits: i64
+}
+
+impl Tape {
+    pub fn new() -> Tape { Tape { bytes: Vec(u8).new(), bits: 0 } }
+
+    pub fn bit_len(self) -> i64 { self.bits }
+
+    pub fn is_empty(self) -> bool { self.bits == 0 }
+
+    // Write the low bit first. Each pushed value is popped as a unit.
+    pub fn push_bits(inout self, value: u16, width: u8) {
+        assert(width <= 16 && (value as u32) < (1 as u32 << width), "invalid bit value or width")
+        assert(self.bits <= 9223372036854775807 - width as i64, "tape length overflow")
+        for i in 0..width as i64 {
+            let at = self.bits % 8
+            if at == 0 { self.bytes.push(0) }
+            let last = self.bytes.len() - 1
+            let bit = ((value >> i) & 1) as u8
+            self.bytes[last] = (self.bytes[last] & !(1 as u8 << at)) | (bit << at)
+            self.bits += 1
+        }
+    }
+
+    pub fn peek_bits(self, width: u8) -> Option(u16) {
+        if width > 16 || width as i64 > self.bits { return None }
+        let start = self.bits - width as i64
+        var value: u16 = 0
+        for i in 0..width as i64 {
+            let at = start + i
+            let bit = (self.bytes[at / 8] >> (at % 8)) & 1
+            value |= (bit as u16) << i
+        }
+        Some(value)
+    }
+
+    pub fn pop_bits(inout self, width: u8) -> Option(u16) {
+        let Some(value) = self.peek_bits(width) else { return None }
+        self.discard_bits(width)
+        Some(value)
+    }
+
+    pub fn clear(inout self) {
+        self.bytes.clear()
+        self.bits = 0
+    }
+
+    fn discard_bits(inout self, width: u8) {
+        self.bits -= width as i64
+        self.bytes.truncate(self.bits / 8 + (if self.bits % 8 == 0 { 0 } else { 1 }))
+    }
+}
+
+fn rank_width(count: u32) -> u8 {
+    if count <= 1 { return 0 }
+    var n = count - 1
+    var width: u8 = 0
+    while n != 0 {
+        n >>= 1
+        width += 1
+    }
+    width
+}
+
+// Called by the generated companions. The output's group determines its width.
+fn record_rank(comptime R: Int, inout tape: Tape, output: i64, input: i64,
+    offsets: [u32], ranks: [R]) {
+        let (_, count) = group(offsets, output)
+        tape.push_bits(ranks[input] as u16, rank_width(count))
+    }
+
+fn group(offsets: [u32], output: i64) -> (u32, u32) {
+    let start = offsets[output]
+    (start, offsets[output + 1] - start)
+}
+
+fn restore_rank(comptime T: Copy, inout tape: Tape, output: i64, offsets: [u32],
+    preimages: [T]) -> Result(T, UndoError) {
+        let (start, count) = group(offsets, output)
+        if count == 0 { return Err(UndoError.UnreachableOutput) }
+        let width = rank_width(count)
+        let Some(rank) = tape.peek_bits(width) else { return Err(UndoError.TruncatedTape) }
+        if rank as u32 >= count { return Err(UndoError.InvalidRank) }
+        let input = preimages[start as i64 + rank as i64]
+        tape.discard_bits(width)
+        Ok(input)
+    }
+
+#[test]
+fn tape_crosses_byte_boundaries() {
+    var tape = Tape.new()
+    tape.push_bits(5, 3)
+    tape.push_bits(65535, 16)
+    assert(tape.bit_len() == 19, "packed bit length")
+    assert(tape.peek_bits(16).unwrap() == 65535, "peek across bytes")
+    assert(tape.pop_bits(16).unwrap() == 65535, "pop across bytes")
+    tape.push_bits(0, 6)
+    assert(tape.pop_bits(6).unwrap() == 0, "append over discarded bits")
+    assert(tape.pop_bits(3).unwrap() == 5 && tape.is_empty(), "LIFO order")
+}
+
+#[test]
+fn tape_zero_width_and_clear() {
+    var tape = Tape.new()
+    tape.push_bits(0, 0)
+    assert(
+        tape.peek_bits(0).unwrap() == 0 && tape.pop_bits(0).unwrap() == 0,
+        "empty zero-width access"
+    )
+    assert(tape.pop_bits(1).is_none() && tape.is_empty(), "failed pop")
+    tape.push_bits(3, 2)
+    tape.clear()
+    assert(tape.is_empty() && tape.pop_bits(1).is_none(), "clear")
+}

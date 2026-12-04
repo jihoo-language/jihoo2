@@ -39,6 +39,7 @@ pub struct Gen {
     out: String
     globals: String
     strs: Map(String, i64)
+    slices: Map((String, i64), i64)
     drop_glue: Map(u32, String)
     // Each table of `dyn` functions, by its functions.
     vtables: Map(String, String)
@@ -334,6 +335,7 @@ fn generate(sink p: mir.Program, sink d: DebugInfo, debugging: bool) -> String {
         out: String.new()
         globals: String.new()
         strs: Map(String, i64).new()
+        slices: Map((String, i64), i64).new()
         drop_glue: Map(u32, String).new()
         vtables: Map(String, String).new()
         glue_todo: Vec(u32).new()
@@ -1756,6 +1758,25 @@ impl Gen {
         t
     }
 
+    // The two erasure companions refer to the same slice of bucket offsets.
+    fn slice_global(inout self, b: Vec(u8), len: i64) -> (i64, bool) {
+        let bs = b.as_slice()
+        let bytes = unsafe { make_str(bs.ptr, bs.len) }
+        let key = (bytes.to_string(), len)
+        match self.slices.get(key) {
+            Some(id) => return (id, false)
+            None => {}
+        }
+        let id = self.nstr
+        self.nstr += 1
+        self.slices.insert(key, id)
+        self.globals.push_str(fmt.f(
+            "@.bytes.{} = private unnamed_addr constant [{} x i8] c\"{}\", align 16\n",
+            [fmt.n(id as i128).as_str(), fmt.n(b.len() as i128).as_str(), esc(bytes).as_str()]
+        ).as_str())
+        (id, true)
+    }
+
     fn str_global(inout self, s: str) -> (String, i64) {
         match self.strs.get(String.from(s)) {
             Some(n) => return ("@.str." + fmt.n(n as i128), s.len)
@@ -1844,19 +1865,15 @@ impl Gen {
                 V.Mem("@.bytes." + n.as_str())
             }
             Slice(b, len, _) => {
-                let n = fmt.n(self.nstr as i128)
-                self.nstr += 1
-                let bs = b.as_slice()
-                let s = unsafe { make_str(bs.ptr, bs.len) }
-                self.globals.push_str(fmt.f(
-                    "@.bytes.{} = private unnamed_addr constant [{} x i8] c\"{}\", align 16\n",
-                    [n.as_str(), fmt.n(b.len() as i128).as_str(), esc(s).as_str()]
-                ).as_str())
-                self.globals.push_str(fmt.f(
-                    "@.slice.{} = private unnamed_addr constant { ptr, i64 } { ptr @.bytes.{}, i64 {} }, align 8\n",
-                    [n.as_str(), n.as_str(), fmt.n(len as i128).as_str()]
-                ).as_str())
-                V.Mem("@.slice." + n.as_str())
+                let (id, fresh) = self.slice_global(b, len)
+                if fresh {
+                    let n = fmt.n(id as i128)
+                    self.globals.push_str(fmt.f(
+                        "@.slice.{} = private unnamed_addr constant { ptr, i64 } { ptr @.bytes.{}, i64 {} }, align 8\n",
+                        [n.as_str(), n.as_str(), fmt.n(len as i128).as_str()]
+                    ).as_str())
+                }
+                V.Mem("@.slice." + fmt.n(id as i128))
             }
             Vtable(fs) => {
                 var key = String.new()

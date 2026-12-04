@@ -21,6 +21,8 @@ pub struct Attr {
     pub parenthesized: bool
     pub args: Vec(String)
     pub arg_spans: Vec(Span)
+    // Only the first argument of `erasure` may be an integer token.
+    pub integer_arg: Option(u128)
     pub span: Span
 }
 
@@ -387,6 +389,7 @@ impl Clone for Attr {
             parenthesized: self.parenthesized,
             args: self.args.clone(),
             arg_spans: self.arg_spans.clone(),
+            integer_arg: self.integer_arg,
             span: self.span
         }
     }

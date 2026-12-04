@@ -88,6 +88,12 @@ type_pat = "_" | "let" name | path [ "(" [ type_pat { "," type_pat } [ "," ] ] "
   result type as the forward function. A reversible function takes at
   least one `inout` parameter and can pair one `sink T` with a by-value
   result `-> T` and a final `move` of that slot.
+- `#[erasure(budget, record_name, undo_name)]` takes an integer literal or an
+  integer constant's identifier as its first argument and two function names.
+  It marks a safe nongeneric free function with one by-value `u8` or `u16`
+  parameter and a `bool`, `u8`, or `u16` value result. Its module imports
+  `std.erasure`. Both companions inherit the function's visibility.
+  [Exact erasure budgets](../language/erasure.md)
 - A parameter's type may be left out only for `self`. A function without a
   block is a declaration: an `extern fn`, or a trait function without a
   default body. Items do not nest inside function bodies.

@@ -1,0 +1,27 @@
+//> telemetry round trips 65536
+// run-release
+import std.erasure
+
+#[erasure(13, record, undo)]
+fn status(x: u16) -> u8 {
+    var mask: u8 = 0
+    for i in 0..8 {
+        if ((x >> (2 * i)) & 3) != 0 { mask |= (1 as u8) << i }
+    }
+    mask
+}
+
+fn main() {
+    var tape = erasure.Tape.new()
+    for n in 0..65536 {
+        let x = n as u16
+        let y = record(x, &tape)
+        assert(y == status(x), "recorder has the original forward result")
+        let bits = tape.bit_len()
+        if x == 0 { assert(bits == 0, "all-clear needs zero bits") }
+        if y == 255 { assert(bits == 13, "all-alarm needs thirteen bits") }
+        assert(undo(y, &tape).unwrap() == x, "restore the original frame")
+        assert(tape.is_empty(), "undo consumed exactly the record")
+    }
+    println("telemetry round trips 65536")
+}

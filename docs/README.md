@@ -31,6 +31,7 @@ same on GitHub.
 - [Compile-time evaluation](language/comptime.md)
 - [Contracts](language/contracts.md)
 - [Reversible functions](language/reversible.md)
+- [Exact erasure budgets](language/erasure.md)
 - [Quantum circuits](language/quantum.md)
 - [Clifford circuits and stabilizers](language/stabilizer.md)
 - [Phase polynomials and T-count optimization](language/tcount.md)

@@ -2,6 +2,9 @@
 import std.env
 import std.ffi
 import std.fs
+import std.sha256
+import cache
+import os
 import std.thread
 import target
 import timing
@@ -178,9 +181,11 @@ pub fn object(
     tgt: target.Target,
     profile: target.Profile,
     sanitize: target.Sanitizer,
+    workers: i64,
+    storage: cache.Config,
     inout timer: timing.Timer
 ) -> Result((), String) {
-    unsafe { emit_objects(ir, path, false, opt, tgt, profile, sanitize, &timer)? }
+    cached_objects(ir, path, false, opt, tgt, profile, sanitize, workers, storage, &timer)?
     Ok(())
 }
 
@@ -194,9 +199,129 @@ pub fn objects(
     tgt: target.Target,
     profile: target.Profile,
     sanitize: target.Sanitizer,
+    workers: i64,
+    storage: cache.Config,
     inout timer: timing.Timer
 ) -> Result(Vec(String), String) {
-    unsafe { emit_objects(ir, stem, true, opt, tgt, profile, sanitize, &timer) }
+    cached_objects(ir, stem, true, opt, tgt, profile, sanitize, workers, storage, &timer)
+}
+
+const OBJECT_LIMIT: i64 = 512 << 20
+const OBJECT_SCHEMA = "jihoo llvm objects v1"
+
+fn units_override() -> i64 {
+    let Some(value) = env.get("JIHOO_CODEGEN_UNITS") else { return 0 }
+    let Some(n) = value.parse_int() else { return 0 }
+    max(n, 1)
+}
+
+fn cached_objects(
+    ir: str, out: str, split: bool, opt: str, tgt: target.Target,
+    profile: target.Profile, sanitize: target.Sanitizer, workers: i64,
+    storage: cache.Config, inout timer: timing.Timer
+) -> Result(Vec(String), String) {
+    let units = if split { units_override() } else { 0 }
+    let identity = if storage.enabled() && env.get("JIHOO_BACKEND") != Some("clang") &&
+        (split || cache.ordinary_output(out)) {
+        cache.llvm_identity()
+    } else { None }
+    let Some(llvm) = identity else {
+        return unsafe {
+            emit_objects(ir, out, split, opt, tgt, profile, sanitize, workers, units, &timer)
+        }
+    }
+    let key = object_key(ir, split, opt, tgt, profile, sanitize, units, llvm.as_str())
+    match storage.read("objects", key.as_str(), OBJECT_LIMIT) {
+        Some(data) => match restore_objects(data.as_slice(), out, split) {
+            Some(paths) => {
+                timer.lap("LLVM cache")
+                return Ok(paths)
+            }
+            None => {}
+        }
+        None => {}
+    }
+    let paths = unsafe {
+        emit_objects(ir, out, split, opt, tgt, profile, sanitize, workers, units, &timer)?
+    }
+    if cache.llvm_identity().unwrap_or(String.new()) == llvm.as_str() {
+        save_objects(storage, key.as_str(), paths)
+    }
+    timer.lap("object store")
+    Ok(paths)
+}
+
+fn object_key(
+    ir: str, split: bool, opt: str, tgt: target.Target, profile: target.Profile,
+    sanitize: target.Sanitizer, units: i64, llvm: str
+) -> String {
+    var h = sha256.Sha256.new()
+    for part in [OBJECT_SCHEMA, opt, tgt.triple_in(profile), profile.name(), sanitize.name(),
+        if split { "split" } else { "one" }, units.to_string().as_str(), llvm, ir] {
+            h.field(part.as_bytes())
+        }
+    sha256.hex(h.finish()[..])
+}
+
+// Used by the test runner for pure cases with a separately identified
+// runtime and linker. A recipe change must advance the corresponding key.
+pub fn build_key(ir: str, opt: str, tgt: target.Target, profile: target.Profile,
+    sanitize: target.Sanitizer) -> Option(String) {
+        if env.get("JIHOO_BACKEND").unwrap_or("llvm") != "llvm" { return None }
+        let llvm = cache.llvm_identity()?
+        let objects = object_key(
+            ir,
+            true,
+            opt,
+            tgt,
+            profile,
+            sanitize,
+            units_override(),
+            llvm.as_str()
+        )
+        var h = sha256.Sha256.new()
+        h.field("jihoo link recipe v1".as_bytes())
+        h.field(objects.as_bytes())
+        Some(sha256.hex(h.finish()[..]))
+    }
+
+// The index is the link order, and determines the ordinary output name.
+fn restore_objects(data: [u8], out: str, split: bool) -> Option(Vec(String)) {
+    var r = cache.Reader.new(data)
+    let n = r.number()?
+    if n < 1 || n > data.len / 40 || (!split && n != 1) { return None }
+    var ranges = Vec((i64, i64)).new()
+    for _ in 0..n {
+        let d = r.take(32)?
+        let size = r.number()?
+        let at = r.take(size)?
+        if !cache.equal(data[d..d + 32], sha256.digest(data[at..at + size])[..]) { return None }
+        ranges.push((at, size))
+    }
+    if !r.done() { return None }
+    var paths = Vec(String).new()
+    for i, range in ranges {
+        let path = if split { out + i.to_string().as_str() + ".o" } else { out.to_string() }
+        if !cache.materialize(path.as_str(), data[range.0..range.0 + range.1]) {
+            for p in paths { os.remove(p.as_str()) }
+            return None
+        }
+        paths.push(path)
+    }
+    Some(paths)
+}
+
+fn save_objects(storage: cache.Config, key: str, paths: Vec(String)) {
+    var w = cache.Writer.new()
+    w.number(paths.len())
+    for path in paths {
+        let Some(bytes) = cache.read_bounded(path.as_str(), OBJECT_LIMIT - w.bytes.len() - 40) else {
+            return
+        }
+        w.bytes.extend_from_slice(sha256.digest(bytes.as_slice())[..])
+        w.blob(bytes.as_slice())
+    }
+    storage.write("objects", key, w.bytes.as_slice())
 }
 
 // Instructions per code generation unit, and at most this many units. The
@@ -219,6 +344,8 @@ unsafe fn emit_objects(
     tgt: target.Target,
     profile: target.Profile,
     sanitize: target.Sanitizer,
+    workers: i64,
+    units: i64,
     inout timer: timing.Timer
 ) -> Result(Vec(String), String) {
     let lib = open_llvm()?
@@ -288,7 +415,7 @@ unsafe fn emit_objects(
         }
     }
     var paths = Vec(String).new()
-    let starts = if split { unit_starts(api, r.module) } else { Vec(i64).filled(1, 0) }
+    let starts = if split { unit_starts(api, r.module, units) } else { Vec(i64).filled(1, 0) }
     if starts.len() == 1 {
         let path = if split { out + "0.o" } else { String.from(out) }
         emit(api, r.machine, r.module, path.as_str())?
@@ -311,7 +438,8 @@ unsafe fn emit_objects(
         api.LLVMGetBufferSize(bitcode),
         0,
         0,
-        count
+        count,
+        workers
     )
     api.LLVMDisposeMemoryBuffer(bitcode)
     timer.lap("LLVM emit")
@@ -398,7 +526,7 @@ unsafe fn emit(api: Api, machine: *u8, module: *u8, path: str) -> Result((), Str
 // function of each unit. Units are runs of consecutive functions of about
 // the same number of instructions, so that the linked program keeps the
 // order of a single object.
-unsafe fn unit_starts(api: Api, module: *u8) -> Vec(i64) {
+unsafe fn unit_starts(api: Api, module: *u8, override_count: i64) -> Vec(i64) {
     var sizes = Vec(i64).new()
     var total = 0
     var f = api.LLVMGetFirstFunction(module)
@@ -419,18 +547,14 @@ unsafe fn unit_starts(api: Api, module: *u8) -> Vec(i64) {
         }
         f = api.LLVMGetNextFunction(f)
     }
-    var count = min(max(total / UNIT_SIZE, 1), MAX_UNITS)
-    match env.get("JIHOO_CODEGEN_UNITS") {
-        Some(s) => match s.parse_int() {
-            Some(n) => count = max(n, 1)
-            None => {}
-        }
-        None => {}
+    let count = if override_count > 0 { override_count } else {
+        min(max(total / UNIT_SIZE, 1), MAX_UNITS)
     }
     var starts = Vec(i64).filled(1, 0)
     var before = 0
     for i, n in sizes {
-        if i > 0 && starts.len() < count && before * count >= total * starts.len() {
+        if i > 0 && starts.len() < count &&
+            before as i128 * count as i128 >= total as i128 * starts.len() as i128 {
             starts.push(i)
         }
         before += n
@@ -476,18 +600,33 @@ impl Split {
         bc_len: u64,
         from: i64,
         lo: i64,
-        hi: i64
+        hi: i64,
+        budget: i64
     ) -> Result((), String) {
         let mid = lo + (hi - lo) / 2
+        if budget <= 1 {
+            self.units(bc, bc_len, from, lo, mid, 1)?
+            return self.units(bc, bc_len, from, mid, hi, 1)
+        }
+        let left = min(budget / 2, mid - lo)
+        let right = min(budget - left, hi - mid)
         let (a, b) = thread.join(
-            fn() { unsafe { self.units(bc, bc_len, from, lo, mid) } },
-            fn() { unsafe { self.units(bc, bc_len, from, mid, hi) } }
+            fn() { unsafe { self.units(bc, bc_len, from, lo, mid, left) } },
+            fn() { unsafe { self.units(bc, bc_len, from, mid, hi, right) } }
         )
         a?
         b
     }
 
-    unsafe fn units(self, bc: *u8, bc_len: u64, from: i64, lo: i64, hi: i64) -> Result((), String) {
+    unsafe fn units(
+        self,
+        bc: *u8,
+        bc_len: u64,
+        from: i64,
+        lo: i64,
+        hi: i64,
+        budget: i64
+    ) -> Result((), String) {
         let api = self.api
         var r = Resources { api: api, ctx: api.LLVMContextCreate(), module: null, machine: null }
         // Names of instructions and arguments do not reach the object.
@@ -531,7 +670,8 @@ impl Split {
             api.LLVMGetBufferSize(part),
             lo,
             lo,
-            hi
+            hi,
+            budget
         )
         api.LLVMDisposeMemoryBuffer(part)
         result

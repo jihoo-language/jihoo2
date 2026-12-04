@@ -1,0 +1,6 @@
+// error: `#[erasure]` requires `import std.erasure`
+
+#[erasure(0, record, undo)]
+fn f(x: u8) -> u8 { x }
+
+fn main() {}

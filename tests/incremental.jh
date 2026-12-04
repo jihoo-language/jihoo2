@@ -1,0 +1,384 @@
+// Local passing test results. Compile actions use the actual loader
+// manifest, and execution shortcuts are limited to declared pure cases.
+import std.env
+import std.ffi
+import std.fs
+import std.libc
+import std.process
+import std.sha256
+import std.sort
+
+extern fn realpath(path: *u8, resolved: *u8) -> *u8
+extern fn rename(from: *u8, to: *u8) -> i32
+
+const ROOT = "out/.test-cache"
+
+pub fn exec(program: str, args: [str], compiler_cache: str) -> process.Output {
+    let result = if compiler_cache.len > 0 && env.get("JIHOO_CACHE_DIR") != Some(compiler_cache) {
+        let setting = "JIHOO_CACHE_DIR=" + compiler_cache
+        var configured = Vec(str).new()
+        configured.push(setting.as_str())
+        configured.push(program)
+        configured.extend_from_slice(args)
+        process.output("env", configured.as_slice())
+    } else if compiler_cache.len == 0 && env.get("JIHOO_CACHE_DIR").is_some() {
+        var clean = Vec(str).new()
+        for s in ["-u", "JIHOO_CACHE_DIR", program] { clean.push(s) }
+        clean.extend_from_slice(args)
+        process.output("env", clean.as_slice())
+    } else { process.output(program, args) }
+    result.unwrap_or_else(fn(e) {
+        process.Output {
+            status: process.Exit.Code(127),
+            stdout: String.new(),
+            stderr: e.to_string()
+        }
+    })
+}
+
+struct Manifest {
+    digest: [u8; 32]
+    pure: bool
+}
+
+fn cold_exec(program: str, args: [str]) -> process.Output {
+    exec(program, args, "")
+}
+
+pub struct Cache {
+    context: String
+    manifests: Map((String, String), Option(Manifest))
+    compiler: String
+    pub compiler_cache: String
+    staging: String
+    pure: Vec(String)
+    pub runtime: bool
+    pub local_scripts: bool
+    pub input_hits: i64
+    pub ir_hits: i64
+}
+
+fn field(inout h: sha256.Sha256, s: str) { h.field(s.as_bytes()) }
+
+fn file(inout h: sha256.Sha256, path: str) -> Option(()) {
+    let bytes = fs.read_bytes(path).ok()?
+    field(&h, path)
+    h.field(sha256.digest(bytes.as_slice())[..])
+    Some(())
+}
+
+fn environment(inout h: sha256.Sha256) {
+    var entries = Vec(str).new()
+    unsafe {
+        let p = env.environ()
+        var i = 0
+        while p[i] != null {
+            let s = make_str(p[i], libc.strlen(p[i]))
+            if !s.starts_with("_=") && !s.starts_with("JIHOO_COMPILER=") &&
+                !s.starts_with("JIHOO_CACHE_DIR=") && !s.starts_with("JIHOO_TEST_CACHE=") {
+                entries.push(s)
+            }
+            i += 1
+        }
+    }
+    sort.sort_by(&entries, fn(a, b) { a < b })
+    for s in entries { field(&h, s) }
+}
+
+fn toolchain(inout h: sha256.Sha256) -> bool {
+    if env.get("JIHOO_BACKEND").unwrap_or("llvm") != "llvm" { return false }
+    let Some(llvm) = env.get("JIHOO_LLVM") else { return false }
+    if !llvm.contains("/") { return false }
+    let cc_setting = env.get("JIHOO_CC").unwrap_or("cc")
+    let ld_setting = env.get("JIHOO_LD").unwrap_or("ld.lld")
+    let Some(cc) = process.find(cc_setting) else { return false }
+    let Some(ld) = process.find(ld_setting) else { return false }
+    let shell = process.find("ld").unwrap_or(ld.clone())
+    let o = cold_exec(
+        "stat",
+        ["-L", "-c", "%n %d %i %s %y %z", "--", llvm, cc.as_str(), ld.as_str(), shell.as_str()]
+    )
+    if !o.status.success() { return false }
+    field(&h, o.stdout.as_str())
+    // The default link/runtime also uses host startup objects and libraries.
+    // A package-managed toolchain should change these identities on update.
+    let host_result = cold_exec("stat", ["-L", "-c", "%n %d %i %s %y %z", "--", "/etc/ld.so.cache"])
+    if host_result.status.success() { field(&h, host_result.stdout.as_str()) }
+    let cwd = cold_exec("pwd", ["-P"])
+    if !cwd.status.success() { return false }
+    field(&h, cwd.stdout.as_str())
+    true
+}
+
+// A wrapper script and the executable it actually starts can change
+// independently. The temporary selfhost executable's path is immaterial.
+pub fn compiler_digest(invocation: str) -> Option(String) {
+    let path = process.find(invocation)?
+    let o = cold_exec(invocation, ["--compiler-executable"])
+    if !o.status.success() || o.stdout.as_str().trim().len == 0 || !o.stderr.is_empty() {
+        return None
+    }
+    let invoked = fs.read_bytes(path.as_str()).ok()?
+    let program = o.stdout.as_str().trim()
+    var h = sha256.Sha256.new()
+    h.field(sha256.digest(invoked.as_slice())[..])
+    if path.as_str() != program {
+        let actual = fs.read_bytes(program).ok()?
+        h.field(sha256.digest(actual.as_slice())[..])
+    }
+    Some(sha256.hex(h.finish()[..]))
+}
+
+fn real(path: str) -> Option(String) {
+    let name = ffi.c_string(path).ok()?
+    var buf = [0 as u8; 4097]
+    let result = unsafe { realpath(name.as_str().ptr, &buf[0]) }
+    if result == null { return None }
+    Some(unsafe { ffi.copy_c_string(result) })
+}
+
+// The Python fixtures generate temporary sources and resolve std imports
+// from the checkout. Only reuse their passes with a direct local compiler
+// and this single library root, so wrappers and extra search roots stay live.
+fn script_context(inout h: sha256.Sha256, compiler: str) -> Option(()) {
+    let cwd = real(".")?
+    let library = env.get("JIHOO_PATH")?
+    let root = real(library)?
+    if root != (cwd.as_str() + "/lib").as_str() { return None }
+    let program = process.find(compiler)?
+    let path = real(program.as_str())?
+    let result = cold_exec(compiler, ["--compiler-executable"])
+    if !result.status.success() || result.stdout.as_str().trim() != path.as_str() { return None }
+    let file_path = path.as_str()
+    let prefix = cwd.as_str() + "/"
+    if !file_path.starts_with(prefix.as_str()) { return None }
+    let relative = file_path[prefix.len()..]
+    if relative.starts_with("out/") {
+        if relative[4..].contains("/") || fs.read_file("out/lib/std/prelude.jh").is_ok() ||
+            fs.read_file("out/share/jihoo/lib/std/prelude.jh").is_ok() { return None }
+    } else if relative.contains("/") { return None }
+    let python = process.find("python3")?
+    file(&h, python.as_str())
+}
+
+impl Cache {
+    pub fn new() -> Cache {
+        Cache {
+            context: String.new(), compiler: String.new(), staging: String.new(),
+            manifests: Map((String, String), Option(Manifest)).new(), compiler_cache: String.new(),
+            pure: Vec(String).new(), runtime: false, local_scripts: false, input_hits: 0, ir_hits: 0
+        }
+    }
+
+    pub fn start(inout self, compiler: str) {
+        self.compiler_cache = env.get("JIHOO_CACHE_DIR").unwrap_or("out/.jihoo-cache").to_string()
+        let Some(digest) = compiler_digest(compiler) else { return }
+        if !cold_exec("mkdir", ["-p", "-m", "700", ROOT]).status.success() { return }
+        let staging = cold_exec("mktemp", ["-d", "-p", ROOT, ".stage-XXXXXX"])
+        if !staging.status.success() { return }
+        self.staging = staging.stdout.as_str().trim().to_string()
+        self.compiler = digest
+        var h = sha256.Sha256.new()
+        field(&h, "jihoo test actions v2")
+        field(&h, compiler)
+        environment(&h)
+        self.runtime = toolchain(&h)
+        self.local_scripts = self.runtime && script_context(&h, compiler).is_some()
+        let a = file(&h, "tests/runner.jh")
+        let b = file(&h, "tests/incremental.jh")
+        if a.is_none() || b.is_none() { return }
+        match fs.read_file("tests/cache-pure.txt") {
+            Ok(list) => {
+                field(&h, list.as_str())
+                for line in list.as_str().lines() {
+                    if line.len > 0 && !line.starts_with("#") { self.pure.push(line.to_string()) }
+                }
+            }
+            Err(_) => {}
+        }
+        self.context = sha256.hex(h.finish()[..])
+    }
+
+    pub fn enabled(self) -> bool { !self.context.is_empty() }
+
+    pub fn finish(self) {
+        if !self.staging.is_empty() { cold_exec("rm", ["-rf", self.staging.as_str()]) }
+    }
+
+    pub fn executable_case(self, path: str) -> bool {
+        if !self.runtime { return false }
+        for p in self.pure { if p == path { return true } }
+        false
+    }
+
+    // A result for every requested path, including load errors. Keep
+    // digests and purity metadata, since case keys do not need the wire JSON.
+    pub fn prefetch(inout self, compiler: str, paths: [String], load: [str]) {
+        if !self.enabled() || paths.len == 0 { return }
+        let group = manifest_group(compiler, load)
+        var pending = Vec(str).new()
+        for path in paths {
+            if !self.manifests.contains((group.clone(), path.clone())) {
+                pending.push(path.as_str())
+            }
+        }
+        if pending.is_empty() { return }
+        var a = Vec(str).new()
+        a.push("deps")
+        a.push("--manifest-batch")
+        a.extend_from_slice(load)
+        a.push("--")
+        a.extend_from_slice(pending.as_slice())
+        let result = cold_exec(compiler, a.as_slice())
+        if !result.status.success() || !result.stderr.is_empty() { return }
+        let lines = result.stdout.as_str().lines()
+        if lines.len() != pending.len() { return }
+        for i, line in lines {
+            let key = (group.clone(), pending[i].to_string())
+            self.manifests.insert(key, parse_manifest(line))
+        }
+    }
+
+    fn manifest(self, compiler: str, path: str, load: [str]) -> Option(Manifest) {
+        let group = manifest_group(compiler, load)
+        let key = (group, path.to_string())
+        let Some(value) = self.manifests.get(key) else { return None }
+        match value {
+            Some(m) => Some(m)
+            None => None
+        }
+    }
+
+    pub fn input(
+        self,
+        compiler: str,
+        kind: str,
+        path: str,
+        load: [str],
+        extra: [str],
+        stage: str,
+        stage_digest: str
+    ) -> Option(String) {
+        if !self.enabled() { return None }
+        if (kind == "run" || kind == "unverified" || kind == "test" || kind == "std-test" ||
+            kind == "examples") && !self.executable_case(path) { return None }
+        let manifest = self.manifest(compiler, path, load)?
+        if (kind == "run" || kind == "unverified" || kind == "examples") && !manifest.pure {
+            return None
+        }
+        var h = sha256.Sha256.new()
+        field(&h, "input")
+        field(&h, self.context.as_str())
+        field(&h, self.compiler.as_str())
+        field(&h, kind)
+        field(&h, path)
+        h.field(manifest.digest[..])
+        for a in load { field(&h, a) }
+        for dependency in extra { file(&h, dependency)? }
+        if kind == "selfhost" {
+            field(&h, stage_digest)
+            let other = self.manifest(stage, path, load)?
+            h.field(other.digest[..])
+        }
+        Some(sha256.hex(h.finish()[..]))
+    }
+
+    pub fn script_key(self, action: str, sources: [String], inputs: [str]) -> Option(String) {
+        if !self.enabled() || !self.local_scripts { return None }
+        var h = sha256.Sha256.new()
+        for s in ["script", self.context.as_str(), self.compiler.as_str(), action] { field(&h, s) }
+        for source in sources {
+            let path = source.as_str()
+            let canonical = real(path)?
+            field(&h, canonical.as_str())
+            if file(&h, path).is_none() {
+                // Some negative loader fixtures deliberately put directories
+                // at source filenames. Record their presence as directories.
+                if fs.read_dir(path).is_err() { return None }
+                field(&h, "directory")
+                field(&h, path)
+            }
+        }
+        for path in inputs { file(&h, path)? }
+        Some(sha256.hex(h.finish()[..]))
+    }
+
+    pub fn has(self, key: str) -> bool {
+        match fs.read_file((ROOT + "/" + key).as_str()) {
+            Ok(s) => s == key
+            Err(_) => false
+        }
+    }
+
+    pub fn store(inout self, key: str) { self.write(key, key) }
+
+    pub fn ir_slot(
+        self,
+        kind: str,
+        path: str,
+        opt: str,
+        flags: [str],
+        expectations: [str]
+    ) -> String {
+        var h = sha256.Sha256.new()
+        for s in ["ir", self.context.as_str(), kind, path, opt] { field(&h, s) }
+        for s in flags { field(&h, s) }
+        field(&h, "expectations")
+        for s in expectations { field(&h, s) }
+        sha256.hex(h.finish()[..])
+    }
+
+    pub fn previous(self, slot: str) -> Option(String) {
+        let key = fs.read_file((ROOT + "/ir-" + slot).as_str()).ok()?
+        if !digest_name(key.as_str()) { return None }
+        let pass = ir_pass(slot, key.as_str())
+        if self.has(pass.as_str()) { Some(key) } else { None }
+    }
+
+    pub fn store_ir(inout self, slot: str, key: str) {
+        if !digest_name(key) { return }
+        let pass = ir_pass(slot, key)
+        self.store(pass.as_str())
+        self.write(("ir-" + slot).as_str(), key)
+    }
+
+    fn write(self, key: str, value: str) {
+        let stage = self.staging.as_str() + "/entry"
+        if fs.write_file(stage.as_str(), value).is_err() { return }
+        let Ok(from) = ffi.c_string(stage.as_str()) else { return }
+        let Ok(to) = ffi.c_string((ROOT + "/" + key).as_str()) else { return }
+        unsafe { rename(from.as_str().ptr, to.as_str().ptr) }
+    }
+}
+
+pub fn manifest_group(compiler: str, args: [str]) -> String {
+    var group = compiler + "\0"
+    for arg in args {
+        group.push_str(arg)
+        group.push('\0')
+    }
+    group
+}
+
+fn parse_manifest(line: str) -> Option(Manifest) {
+    if !line.starts_with("{\"schema\":1,") { return None }
+    let pure = !line.contains("\"name\":\"std.env\"") &&
+        !line.contains("\"name\":\"std.fs\"") && !line.contains("\"name\":\"std.process\"")
+    Some(Manifest { digest: sha256.digest(line.as_bytes()), pure })
+}
+
+fn digest_name(key: str) -> bool {
+    if key.len != 64 { return false }
+    for b in key {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+fn ir_pass(slot: str, key: str) -> String {
+    var h = sha256.Sha256.new()
+    field(&h, "passing IR")
+    field(&h, slot)
+    field(&h, key)
+    sha256.hex(h.finish()[..])
+}
