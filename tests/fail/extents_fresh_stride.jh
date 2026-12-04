@@ -1,0 +1,7 @@
+// error: extent proof has no sufficient bound
+fn bad(xs: [i64], a: u64, b: u64, i: u64, j: u64, c: u64, k: u64) -> i64 {
+    let stride = b *% c
+    if xs.len as u128 == (a as u128) *% (stride as u128) && i < a && j < b && k < c {
+        extent_at(xs, i *% stride +% j *% c +% k)
+    } else { 0 }
+}

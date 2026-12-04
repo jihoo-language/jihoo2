@@ -1,0 +1,12 @@
+// error: `a` goes away here while it is still borrowed
+fn row(xs: [i64]) -> [i64] {
+    extent_slice(xs, 0, xs.len as u64)
+}
+
+fn main() {
+    let sl = {
+        let a = [1, 2]
+        row(a)
+    }
+    println(sl[0])
+}

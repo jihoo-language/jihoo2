@@ -1,0 +1,8 @@
+// error: extent proof has no sufficient bound
+fn bad(xs: [i64], start: u64, count: u64) -> [i64] {
+    if start +% count <= xs.len as u64 {
+        extent_slice(xs, start, count)
+    } else {
+        xs
+    }
+}

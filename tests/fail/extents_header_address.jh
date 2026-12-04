@@ -1,0 +1,5 @@
+// error: unstable extent operand `xs`
+fn bad(xs: [i64]) -> [i64] {
+    let p = &xs
+    extent_slice(xs, 0, xs.len as u64)
+}

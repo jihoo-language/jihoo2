@@ -1,0 +1,4 @@
+// error: proof exceeds limit
+fn bad(xs: [i64]) -> i64 {
+    extent_at(xs, 18446744073709551615 *% 18446744073709551615)
+}

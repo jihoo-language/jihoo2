@@ -1,0 +1,5 @@
+// error: extent proof has no sufficient bound
+fn bad(xs: [i64], i: u64) -> i64 {
+    let valid = i < xs.len as u64
+    if valid { extent_at(xs, i) } else { 0 }
+}

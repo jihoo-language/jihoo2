@@ -1,0 +1,6 @@
+// error: cyclic exact shape definitions
+fn bad(xs: [i64], a: u64) -> [i64] {
+    if a as u128 == xs.len as u128 && xs.len as u128 == a as u128 {
+        extent_slice(xs, 0, a)
+    } else { xs }
+}

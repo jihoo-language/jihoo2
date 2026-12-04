@@ -1,0 +1,61 @@
+// Certify row-major, transposed and tensor indexing with ordinary shape guards.
+// The guards run once per access group, and each certified read or slice uses
+// an unchecked offset whose safety the compiler has already established.
+// Run with jihoo run examples/extents.jh.
+
+import std.extent
+
+#[no_panic]
+fn square(xs: [i64], n: u64, i: u64, j: u64) -> (i64, i64) {
+    if xs.len as u128 == (n as u128) *% (n as u128) && i < n && j < n {
+        (extent_at(xs, i *% n +% j), extent_at(xs, j *% n +% i))
+    } else {
+        (0, 0)
+    }
+}
+
+#[no_panic]
+fn rectangular_sum(xs: [i64], rows: u64, cols: u64) -> i64 {
+    var sum = 0
+    if xs.len as u128 == (rows as u128) *% (cols as u128) {
+        for i in 0..rows {
+            let row = extent_slice(xs, i *% cols, cols)
+            for j in 0..cols {
+                sum +%= extent_at(row, j)
+            }
+        }
+    }
+    sum
+}
+
+#[no_panic]
+fn tensor(xs: [i64], d0: u64, d1: u64, d2: u64, stride: u64, i: u64, j: u64, k: u64) -> i64 {
+    if stride as u128 == (d1 as u128) *% (d2 as u128) &&
+        xs.len as u128 == (d0 as u128) *% (stride as u128) &&
+        i < d0 && j < d1 && k < d2 {
+        extent_at(xs, i *% stride +% j *% d2 +% k)
+    } else {
+        0
+    }
+}
+
+fn main() {
+    let sq = [1, 2, 3, 4]
+    let (forward, transposed) = square(sq, 2, 0, 1)
+    println(forward)
+    //> 2
+    println(transposed)
+    //> 3
+
+    let flat = [1, 2, 3, 4, 5, 6]
+    println(rectangular_sum(flat, 2, 3))
+    //> 21
+    println(tensor(flat, 1, 2, 3, 6, 0, 1, 2))
+    //> 6
+
+    let (first, second) = extent.split2(flat, 2, 4).unwrap()
+    println(first)
+    //> [1, 2]
+    println(second)
+    //> [3, 4, 5, 6]
+}

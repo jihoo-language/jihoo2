@@ -102,6 +102,11 @@ impl sema.Sema {
         exp: Option(u32),
         span: Span
     ) -> Result(Option(Val), Diag) {
+        if n == "extent_at" || n == "extent_slice" {
+            let slice = n == "extent_slice"
+            arity(args, if slice { 3 } else { 2 }, n, span)?
+            return Ok(Some(self.extent_access(&fb, args, slice, span)?))
+        }
         if n == "inverse" {
             let f = self.inverse_decl(fb, args, span)?
             return Ok(Some(self.fn_value(f, Vec(CVal).new(), span)?))
@@ -945,7 +950,8 @@ impl sema.Sema {
                     return Ok(Some(Val {
                         vk: VK.Place(p.with(Proj.Field(i as u32))),
                         ty: fs[i].ty,
-                        temp: temp
+                        temp: temp,
+                        extent: body.ExtentValue.None
                     }))
                 }
                 None => {}
@@ -963,7 +969,8 @@ impl sema.Sema {
             return Ok(Some(Val {
                 vk: VK.Place(p.with(Proj.Field(i as u32))),
                 ty: tys[i],
-                temp: temp
+                temp: temp,
+                extent: body.ExtentValue.None
             }))
         }
         if n == "variant_of" || n == "variant_field" {
@@ -1013,7 +1020,12 @@ impl sema.Sema {
             ))
             fb.switch_to(next)
             let fp = p.with(Proj.Variant(v as u32)).with(Proj.Field(j as u32))
-            return Ok(Some(Val { vk: VK.Place(fp), ty: vs[v].fields[j], temp: temp }))
+            return Ok(Some(Val {
+                vk: VK.Place(fp),
+                ty: vs[v].fields[j],
+                temp: temp,
+                extent: body.ExtentValue.None
+            }))
         }
         if n == "make" || n == "make_variant" {
             // A value from its parts: the closure's body, inlined once per

@@ -362,10 +362,20 @@ impl sema.Sema {
                 }
                 if view == Some(true) {
                     fb.match_views.push(result)
-                    return Ok(Val { vk: VK.Place(Place.deref(result)), ty: t, temp: false })
+                    return Ok(Val {
+                        vk: VK.Place(Place.deref(result)),
+                        ty: t,
+                        temp: false,
+                        extent: body.ExtentValue.None
+                    })
                 }
                 fb.body.locals[result as i64].ty = t
-                Ok(Val { vk: VK.Place(Place.local(result)), ty: t, temp: true })
+                Ok(Val {
+                    vk: VK.Place(Place.local(result)),
+                    ty: t,
+                    temp: true,
+                    extent: body.ExtentValue.None
+                })
             }
         }
     }
@@ -1158,7 +1168,12 @@ impl sema.Sema {
                 }
                 match mode {
                     Owned | Auto => {
-                        let v = Val { vk: VK.Place(place), ty: ty, temp: true }
+                        let v = Val {
+                            vk: VK.Place(place),
+                            ty: ty,
+                            temp: true,
+                            extent: body.ExtentValue.None
+                        }
                         let o = self.operand_part(&fb, v, span)?
                         let l = fb.declare(n.as_str(), ty, var_, VarKind.Owned, span)
                         fb.assign(Place.local(l), Rvalue.Use(o), span)

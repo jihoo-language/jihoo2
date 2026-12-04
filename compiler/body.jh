@@ -6,6 +6,7 @@ import fmt
 import check
 import elab
 import erasure
+import extent
 import interp
 import ast
 import diag
@@ -113,6 +114,8 @@ pub struct Fb {
     // Constants found during type checking of a reversible expression.
     replay_constants: Map(u32, Const)
     replay_masks: Map(u32, u128)
+    extents: extent.Evidence
+    extent_sources: Map(u32, bool)
 }
 
 // The result of lowering an expression: a place to read or borrow, or an
@@ -131,25 +134,63 @@ impl Clone for VK {
     }
 }
 
+// Provenance is produced only at the typed lowering sites that need it.
+enum ExtentMode { Normal, Leaf, Shape, Condition }
+
+impl Eq for ExtentMode {
+    fn eq(self, other: ExtentMode) -> bool { self as i64 == other as i64 }
+}
+
+fn extent_operand_mode(mode: ExtentMode, op: Op) -> ExtentMode {
+    if mode == ExtentMode.Condition {
+        if op == Op.Eq { return ExtentMode.Shape }
+        if op.is_compare() { return ExtentMode.Leaf }
+    }
+    if mode == ExtentMode.Shape &&
+        (op == Op.Add || op == Op.AddWrap || op == Op.Mul || op == Op.MulWrap) {
+        return ExtentMode.Shape
+    }
+    ExtentMode.Normal
+}
+
+struct ExtentShape {
+    node: u32
+    max: u128
+    depth: i64
+    steps: i64
+}
+
+pub enum ExtentValue {
+    None
+    Literal
+    Scalar(u64)
+    Length(u64)
+    Widened(u64)
+    Shape(ExtentShape)
+    TooLarge
+    Row(u32)
+}
+
 pub struct Val {
     pub vk: VK
     pub ty: u32
     // A temporary holding a new value: it may be moved out of freely.
     pub temp: bool
+    pub extent: ExtentValue
 }
 
 impl Clone for Val {
     fn clone(self) -> Val {
-        Val { vk: self.vk.clone(), ty: self.ty, temp: self.temp }
+        Val { vk: self.vk.clone(), ty: self.ty, temp: self.temp, extent: self.extent }
     }
 }
 
 pub fn val_op(sink o: Operand, ty: u32) -> Val {
-    Val { vk: VK.Op(o), ty: ty, temp: false }
+    Val { vk: VK.Op(o), ty: ty, temp: false, extent: ExtentValue.None }
 }
 
 pub fn val_place(sink p: Place, ty: u32) -> Val {
-    Val { vk: VK.Place(p), ty: ty, temp: false }
+    Val { vk: VK.Place(p), ty: ty, temp: false, extent: ExtentValue.None }
 }
 
 pub fn val_unit() -> Val {
@@ -386,6 +427,8 @@ impl Fb {
             replay_sink: None,
             replay_constants: Map(u32, Const).new(),
             replay_masks: Map(u32, u128).new()
+            extents: extent.Evidence.new()
+            extent_sources: Map(u32, bool).new()
         }
         fb.new_local(ret, None, true, LocalKind.Ret, span)
         fb.cur = fb.new_block()
@@ -610,6 +653,315 @@ impl Fb {
             i -= 1
         }
         self.scopes[i].locals.push(l)
+    }
+}
+
+// An operand tagged by its actual lowering, never by a coincidental MIR
+// constant or by a temporary that happens to hold a similar value.
+fn extent_leaf(v: Val) -> Option(extent.Leaf) {
+    if v.ty != types.U64 { return None }
+    match v.extent {
+        Scalar(a) => Some(extent.Leaf.Atom(a))
+        Literal => match v.vk {
+            Op(Operand.Const(Const.Int(n, _))) => Some(extent.Leaf.Literal(n as u128))
+            _ => None
+        }
+        _ => None
+    }
+}
+
+fn extent_header_access(p: Place) -> bool {
+    for projection in p.proj {
+        match projection {
+            Deref => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+impl Fb {
+    fn unstable_extent(self, l: u32, span: Span) -> Diag {
+        let decl = self.body.locals[l as i64]
+        let name = match decl.name.as_ref() {
+            Some(name) => name.as_str()
+            None => "range bound"
+        }
+        err(span, ("unstable extent operand `" + name +
+            "`: proof sources cannot be changed or address-exposed").as_str())
+    }
+
+    fn check_extent_sources(self) -> Result((), Diag) {
+        if self.extent_sources.len() == 0 { return Ok(()) }
+        // A range binding has one initialization site, reached after its
+        // StorageLive on each iteration. Arguments start initialized.
+        var initialized = Map(u32, bool).new()
+        for block in self.body.blocks {
+            for stmt in block.stmts {
+                match stmt {
+                    Assign(p, value, span) => {
+                        if self.extent_sources.contains(p.local) && extent_header_access(p) {
+                            let arg = self.body.locals[p.local as i64].kind == LocalKind.Arg
+                            if arg || p.proj.len() != 0 || initialized.contains(p.local) {
+                                return Err(self.unstable_extent(p.local, span))
+                            }
+                            initialized.insert(p.local, true)
+                        }
+                        match value {
+                            Addr(source) | RefMut(source) => {
+                                if self.extent_sources.contains(source.local) &&
+                                    extent_header_access(source) {
+                                    return Err(self.unstable_extent(source.local, span))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match block.term {
+                Call(_, _, p, _, span) => {
+                    if self.extent_sources.contains(p.local) && extent_header_access(p) {
+                        return Err(self.unstable_extent(p.local, span))
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl sema.Sema {
+    fn extent_expr(
+        inout self, inout fb: Fb, e: ast.Expr, exp: Option(u32), mode: ExtentMode
+    ) -> Result(Val, Diag) {
+        if mode == ExtentMode.Normal { return self.expr(&fb, e, exp) }
+        self.expr_plain(&fb, e, exp, e.span, mode)
+    }
+
+    fn extent_atom(self, fb: Fb, v: Val, slice: bool) -> Option(u64) {
+        let VK.Place(p) = v.vk else { return None }
+        if p.proj.len() != 0 || v.temp { return None }
+        let l = fb.body.locals[p.local as i64]
+        if l.mutable { return None }
+        if slice {
+            let a = extent.length(p.local)
+            if l.kind == LocalKind.Arg || fb.extents.bindings.contains(a) { return Some(a) }
+        } else if l.kind == LocalKind.Arg || l.kind == LocalKind.Var {
+            return Some(extent.scalar(p.local))
+        }
+        None
+    }
+
+    fn extent_length(self, fb: Fb, v: Val) -> Option(u64) {
+        let VK.Op(Operand.Copy(p)) = v.vk else { return None }
+        if v.ty != types.I64 || p.proj.len() != 1 || p.proj[0] != Proj.Field(1) { return None }
+        let t = fb.ty_of(p.local)
+        match self.types.kind(t) {
+            Slice(_) => self.extent_atom(fb, val_place(Place.local(p.local), t), true)
+            _ => None
+        }
+    }
+
+    fn extent_shape(self, inout fb: Fb, v: Val) -> Option(ExtentShape) {
+        match v.extent {
+            Shape(s) => Some(s)
+            Widened(a) => {
+                let max: u128 = if a % 2 == 0 { 18446744073709551615 } else { 9223372036854775807 }
+                let id = fb.extents.node(extent.Expr.Value(extent.Leaf.Atom(a)))
+                Some(ExtentShape { node: id, max: max, depth: 1, steps: 1 })
+            }
+            Literal if v.ty == types.U128 => match v.vk {
+                Op(Operand.Const(Const.Int(n, _))) => {
+                    let id = fb.extents.node(extent.Expr.Value(extent.Leaf.Literal(n as u128)))
+                    Some(ExtentShape { node: id, max: n as u128, depth: 1, steps: 1 })
+                }
+                _ => None
+            }
+            _ => None
+        }
+    }
+
+    fn extent_shape_bin(self, inout fb: Fb, op: Op, av: Val, bv: Val) -> ExtentValue {
+        let multiply = op == Op.Mul || op == Op.MulWrap
+        if !multiply && op != Op.Add && op != Op.AddWrap { return ExtentValue.None }
+        match (av.extent, bv.extent) {
+            (TooLarge, _) | (_, TooLarge) => return ExtentValue.TooLarge
+            _ => {}
+        }
+        let Some(a) = self.extent_shape(&fb, av) else { return ExtentValue.None }
+        let Some(b) = self.extent_shape(&fb, bv) else { return ExtentValue.None }
+        let (max, overflow) = if multiply {
+            overflowing_mul(a.max, b.max)
+        } else {
+            overflowing_add(a.max, b.max)
+        }
+        if overflow { return ExtentValue.None }
+        let depth = (if a.depth > b.depth { a.depth } else { b.depth }) + 1
+        let steps = a.steps + b.steps + 1
+        if depth > extent.MAX_DEPTH || steps > extent.MAX_STEPS { return ExtentValue.TooLarge }
+        let node = if multiply {
+            extent.Expr.Mul(a.node, b.node)
+        } else {
+            extent.Expr.Add(a.node, b.node)
+        }
+        let id = fb.extents.node(node)
+        ExtentValue.Shape(ExtentShape { node: id, max: max, depth: depth, steps: steps })
+    }
+
+    fn extent_comparison(self, inout fb: Fb, op: Op, av: Val, bv: Val) {
+        if op == Op.Eq && av.ty == types.U128 {
+            let Widened(a) = av.extent else { return }
+            let fact = match bv.extent {
+                TooLarge => extent.Fact.Exact(a, fb.extents.node(extent.Expr.Limit))
+                _ => match self.extent_shape(&fb, bv) {
+                    Some(shape) => extent.Fact.Exact(a, shape.node)
+                    None => extent.Fact.Inexact(a)
+                }
+            }
+            fb.extents.facts.push(fact)
+            return
+        }
+        let Some(a) = extent_leaf(av) else { return }
+        let Some(b) = extent_leaf(bv) else { return }
+        let (a, b, strict) = match op {
+            Lt => (a, b, true)
+            Le => (a, b, false)
+            Gt => (b, a, true)
+            Ge => (b, a, false)
+            _ => return
+        }
+        match b {
+            Atom(_) => fb.extents.facts.push(extent.Fact.Cut(a, b, strict))
+            _ => {}
+        }
+    }
+
+    fn extent_recipe(
+        inout self, inout fb: Fb, e: ast.Expr, depth: i64, inout steps: i64
+    ) -> Result((u32, Operand), Diag) {
+        if depth > extent.MAX_DEPTH || steps == 0 {
+            return Err(err(e.span, "extent proof exceeds limit"))
+        }
+        steps -= 1
+        match e.kind {
+            Binary(op, a, b) if op == Op.AddWrap || op == Op.MulWrap => {
+                let (a, ao) = self.extent_recipe(&fb, a.deref(), depth + 1, &steps)?
+                let (b, bo) = self.extent_recipe(&fb, b.deref(), depth + 1, &steps)?
+                let node = if op == Op.AddWrap {
+                    extent.Expr.Add(a, b)
+                } else {
+                    extent.Expr.Mul(a, b)
+                }
+                let id = fb.extents.node(node)
+                let v = self.rvalue(&fb, Rvalue.Bin(op, ao, bo), types.U64, e.span)
+                Ok((id, self.operand(&fb, v, e.span)?))
+            }
+            _ => {
+                let admitted = match e.kind {
+                    Int(_) | Name(_) => true
+                    Cast(inner, _) => match inner.kind {
+                        Field(base, name) if name == "len" => match base.kind {
+                            Name(_) => true
+                            _ => false
+                        }
+                        _ => false
+                    }
+                    _ => false
+                }
+                if !admitted {
+                    return Err(err(
+                        e.span,
+                        "unsupported extent recipe; use u64 literals, immutable u64 atoms, slice lengths as u64, and +% or *%"
+                    ))
+                }
+                let v = self.extent_expr(&fb, e, Some(types.U64), ExtentMode.Leaf)?
+                let Some(leaf) = extent_leaf(v) else {
+                    return Err(err(
+                        e.span,
+                        "unsupported or unstable extent recipe operand; expected an immutable u64 binding or a slice length as u64"
+                    ))
+                }
+                let id = fb.extents.node(extent.Expr.Value(leaf))
+                Ok((id, self.operand(&fb, v, e.span)?))
+            }
+        }
+    }
+
+    fn extent_i64(inout self, inout fb: Fb, sink value: Operand, span: Span) -> Operand {
+        let v = self.rvalue(
+            &fb,
+            Rvalue.Cast(value, types.I64, mir.CastKind.Numeric),
+            types.I64,
+            span
+        )
+        Operand.Copy(self.place_of_val(v))
+    }
+
+    pub fn extent_access(
+        inout self, inout fb: Fb, args: Vec(ast.Expr), slice: bool, span: Span
+    ) -> Result(Val, Diag) {
+        let xs = self.expr(&fb, args[0], None)?
+        let Slice(elem) = self.types.kind(xs.ty).clone() else {
+            return Err(err(args[0].span, "extent access requires a slice [T]"))
+        }
+        let Name(_) = args[0].kind else {
+            return Err(err(args[0].span, "extent access needs an eligible immutable slice binding"))
+        }
+        let Some(supply) = self.extent_atom(fb, xs, true) else {
+            return Err(err(
+                args[0].span,
+                "unstable extent operand; expected an immutable slice parameter or an extent_slice binding"
+            ))
+        }
+        if !slice && !self.types.is_plain(elem) {
+            return Err(err(span, "extent_at requires a Plain slice element"))
+        }
+
+        var steps = extent.MAX_STEPS
+        let (start, start_op) = self.extent_recipe(&fb, args[1], 2, &steps)?
+        let (count, count_op) = if slice {
+            self.extent_recipe(&fb, args[2], 2, &steps)?
+        } else {
+            (fb.extents.node(extent.Expr.Value(extent.Leaf.Literal(1))), int_const(1, types.U64))
+        }
+        let demand = fb.extents.node(extent.Expr.Add(start, count))
+        let sources = match extent.certify(fb.extents, demand, supply) {
+            Ok(sources) => sources
+            Err(failure) => return Err(err(span, failure.message()))
+        }
+        for item in sources.iter() { fb.extent_sources.insert(item.0, true) }
+
+        let bp = self.place_of_val(xs)
+        let start_op = self.extent_i64(&fb, start_op, span)
+        let ptr = self.slice_offset(&fb, bp, start_op, elem, span)
+        if !slice {
+            return Ok(self.rvalue(&fb, Rvalue.Use(Operand.Copy(ptr.with(Proj.Deref))), elem, span))
+        }
+        let count_op = self.extent_i64(&fb, count_op, span)
+        var row = self.slice_view(&fb, ptr, count_op, xs.ty, span)
+        row.extent = ExtentValue.Row(count)
+        Ok(row)
+    }
+
+    fn slice_offset(
+        inout self, inout fb: Fb, base: Place, sink start: Operand, elem: u32, span: Span
+    ) -> Place {
+        let pt = self.types.ptr(elem)
+        let data = Operand.Copy(base.with(Proj.Field(0)))
+        let offset = self.rvalue(&fb, Rvalue.Offset(data, start), pt, span)
+        self.place_of_val(offset)
+    }
+
+    fn slice_view(
+        inout self, inout fb: Fb, sink ptr: Place, sink len: Operand, view: u32, span: Span
+    ) -> Val {
+        var ops = Vec(Operand).new()
+        ops.push(Operand.Copy(ptr))
+        ops.push(len)
+        self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.View(view), ops), view, span)
     }
 }
 
@@ -1647,7 +1999,7 @@ impl sema.Sema {
         }
         self.exit_to(&fb, 0)
         fb.term(Term.Return)
-        Ok(())
+        fb.check_extent_sources()
     }
 
     fn write_return(
@@ -1799,7 +2151,8 @@ impl sema.Sema {
                         result = Val {
                             vk: VK.Place(Place { local: tmp, proj: p.proj.clone() }),
                             ty: v.ty,
-                            temp: false
+                            temp: false,
+                            extent: ExtentValue.None
                         }
                     } else {
                         result = v
@@ -1818,7 +2171,12 @@ impl sema.Sema {
                     fb.push(Stmt.StorageLive(tmp))
                     fb.scopes[n - 3].locals.push(tmp)
                     fb.assign(Place.local(tmp), Rvalue.Use(o), t.span)
-                    result = Val { vk: VK.Place(Place.local(tmp)), ty: vt, temp: true }
+                    result = Val {
+                        vk: VK.Place(Place.local(tmp)),
+                        ty: vt,
+                        temp: true,
+                        extent: ExtentValue.None
+                    }
                 } else {
                     self.discard(&fb, v, t.span)?
                     result = val_unit()
@@ -1949,7 +2307,14 @@ impl sema.Sema {
                     return Err(err(place.span, self.not_mutable_msg(fb, p).as_str()))
                 }
                 let lhs = Operand.Copy(p.clone())
-                let r = self.binary_on(&fb, op, val_op(lhs, pv.ty), value, s.span)?
+                let r = self.binary_on(
+                    &fb,
+                    op,
+                    val_op(lhs, pv.ty),
+                    value,
+                    s.span,
+                    ExtentMode.Normal
+                )?
                 let o = self.operand(&fb, r, s.span)?
                 fb.assign(p, Rvalue.Use(o), s.span)
                 Ok(false)
@@ -2035,7 +2400,7 @@ impl sema.Sema {
             fb.assign(Place.local(l), Rvalue.RefMut(p), span)
             return Ok(())
         }
-        let v = self.expr(&fb, value, exp)?
+        let v = self.extent_expr(&fb, value, exp, ExtentMode.Leaf)?
         let v = match exp {
             Some(e) => self.coerce(&fb, v, e, value.span)?
             None => v
@@ -2058,7 +2423,20 @@ impl sema.Sema {
             Name(name, var_) => {
                 if !self.names_variant(fb, name.as_str(), v.ty) {
                     let mutable = is_var || var_
-                    self.bind_name(&fb, name.as_str(), v, mutable, pat.span)?
+                    let provenance = v.extent
+                    let l = self.bind_name(&fb, name.as_str(), v, mutable, pat.span)?
+                    if !mutable {
+                        match provenance {
+                            Scalar(a) if fb.ty_of(l) == types.U64 => {
+                                fb.extents.alias(extent.scalar(l), a)
+                            }
+                            Row(id) => match value.kind {
+                                Call(_, _) => { fb.extents.bindings.insert(extent.length(l), id); }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    }
                     return Ok(())
                 }
             }
@@ -2319,7 +2697,7 @@ impl sema.Sema {
             }
         }
         fb.assign(Place.local(t), r, span)
-        Val { vk: VK.Place(Place.local(t)), ty: ty, temp: true }
+        Val { vk: VK.Place(Place.local(t)), ty: ty, temp: true, extent: ExtentValue.None }
     }
 
     // A place to change, from `&place`: an `inout` argument, or the value
@@ -2351,9 +2729,16 @@ impl sema.Sema {
 
     // Converts a value to the expected type, where the language allows it.
     pub fn coerce(inout self, inout fb: Fb, sink v: Val, to: u32, span: Span) -> Result(Val, Diag) {
-        if v.ty == to || v.ty == types.NEVER {
-            let t = if v.ty == types.NEVER { types.NEVER } else { to }
-            return Ok(Val { vk: v.vk.clone(), ty: t, temp: v.temp })
+        if v.ty == to {
+            return Ok(v)
+        }
+        if v.ty == types.NEVER {
+            return Ok(Val {
+                vk: v.vk.clone(),
+                ty: types.NEVER,
+                temp: v.temp,
+                extent: ExtentValue.None
+            })
         }
         let from = v.ty
         // An integer literal typed before its type was known. A high u128
@@ -2835,7 +3220,7 @@ impl sema.Sema {
                 _ => {}
             }
         }
-        self.expr_plain(&fb, e, exp, span)
+        self.expr_plain(&fb, e, exp, span, ExtentMode.Normal)
     }
 
     fn tuple_field(
@@ -2864,7 +3249,12 @@ impl sema.Sema {
         }
         let temp = bv.temp
         let (p, _) = self.as_place(&fb, bv, span)
-        Ok(Val { vk: VK.Place(p.with(Proj.Field(i))), ty: ts[i as i64], temp: temp })
+        Ok(Val {
+            vk: VK.Place(p.with(Proj.Field(i))),
+            ty: ts[i as i64],
+            temp: temp,
+            extent: ExtentValue.None
+        })
     }
 
     fn expr_plain(
@@ -2872,7 +3262,8 @@ impl sema.Sema {
         inout fb: Fb,
         e: ast.Expr,
         exp: Option(u32),
-        span: Span
+        span: Span,
+        mode: ExtentMode
     ) -> Result(Val, Diag) {
         match e.kind {
             Int(v) => {
@@ -2902,7 +3293,9 @@ impl sema.Sema {
                     m.push('`')
                     return Err(err(span, m.as_str()))
                 }
-                Ok(val_op(int_const(v as i128, t), t))
+                var val = val_op(int_const(v as i128, t), t)
+                if mode != ExtentMode.Normal { val.extent = ExtentValue.Literal }
+                Ok(val)
             }
             Char(c) => {
                 var t = types.U8
@@ -2935,8 +3328,29 @@ impl sema.Sema {
                 Ok(val_op(Operand.Const(Const.Str(s.clone())), types.STR))
             }
             Unit => Ok(val_unit())
-            Name(n) => self.name_expr(&fb, n.as_str(), exp, span)
-            Field(base, name) => self.field_expr(&fb, e, base.deref(), name.as_str(), exp)
+            Name(n) => {
+                var v = self.name_expr(&fb, n.as_str(), exp, span)?
+                if (mode == ExtentMode.Leaf || mode == ExtentMode.Shape) && v.ty == types.U64 {
+                    match self.extent_atom(fb, v, false) {
+                        Some(a) => v.extent = ExtentValue.Scalar(a)
+                        None => {}
+                    }
+                }
+                Ok(v)
+            }
+            Field(base, name) => {
+                var v = self.field_expr(&fb, e, base.deref(), name.as_str(), exp)?
+                if (mode == ExtentMode.Leaf || mode == ExtentMode.Shape) && name == "len" {
+                    match base.kind {
+                        Name(_) => match self.extent_length(fb, v) {
+                            Some(a) => v.extent = ExtentValue.Length(a)
+                            None => {}
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(v)
+            }
             TupleField(base, i) => {
                 let bv = self.expr(&fb, base.deref(), None)?
                 let bv = self.auto_deref(&fb, bv, span)?
@@ -2946,13 +3360,14 @@ impl sema.Sema {
             Unary(op, inner) => self.unary_expr(&fb, op, inner.deref(), exp, span)
             Binary(op, a, b) => {
                 match op {
-                    LogAnd | LogOr => return self.logic(&fb, op, a.deref(), b.deref(), span)
+                    LogAnd | LogOr => return self.logic(&fb, op, a.deref(), b.deref(), span, mode)
                     _ => {}
                 }
                 // A shift has its left side's type, so `let b: u8 = 1 << 3`
                 // makes the `1` a `u8`.
                 let ea: Option(u32) = if op.is_compare() { None } else { exp }
-                var av = self.expr(&fb, a.deref(), ea)?
+                let operand_mode = extent_operand_mode(mode, op)
+                var av = self.extent_expr(&fb, a.deref(), ea, operand_mode)?
                 // `1 + x`: let the literal take the other side's type (not for
                 // a shift, whose sides may differ).
                 let shift = match op {
@@ -2963,13 +3378,13 @@ impl sema.Sema {
                     match self.peek_type(fb, b.deref()) {
                         Some(bt) => {
                             if self.types.is_int(bt) || self.types.is_float(bt) {
-                                av = self.expr(&fb, a.deref(), Some(bt))?
+                                av = self.extent_expr(&fb, a.deref(), Some(bt), operand_mode)?
                             }
                         }
                         None => {}
                     }
                 }
-                self.binary_on(&fb, op, av, b.deref(), span)
+                self.binary_on(&fb, op, av, b.deref(), span, mode)
             }
             Cast(inner, t) => {
                 let env = fb.env.clone()
@@ -2990,7 +3405,7 @@ impl sema.Sema {
                     }
                     _ => {}
                 }
-                self.cast(&fb, inner.deref(), to, span)
+                self.cast(&fb, inner.deref(), to, span, mode)
             }
             Move(inner) => {
                 match inner.kind {
@@ -3009,7 +3424,12 @@ impl sema.Sema {
                         None => {}
                     }
                 }
-                Ok(Val { vk: VK.Op(Operand.Move(p)), ty: v.ty, temp: false })
+                Ok(Val {
+                    vk: VK.Op(Operand.Move(p)),
+                    ty: v.ty,
+                    temp: false,
+                    extent: ExtentValue.None
+                })
             }
             Tuple(items) => {
                 var exps = Vec(Option(u32)).new()
@@ -3681,7 +4101,8 @@ impl sema.Sema {
                             return Ok(Val {
                                 vk: VK.Place(p.with(Proj.Field(i as u32))),
                                 ty: ft,
-                                temp: temp
+                                temp: temp,
+                                extent: ExtentValue.None
                             })
                         }
                         None => {}
@@ -4128,20 +4549,22 @@ impl sema.Sema {
                 self.bounds_check(&fb, copy_of(il), int_const(n as i128, types.I64), span)
                 let temp = bv.temp
                 let (p, _) = self.as_place(&fb, bv, span)
-                Ok(Val { vk: VK.Place(p.with(Proj.Index(il))), ty: et, temp: temp })
+                Ok(Val {
+                    vk: VK.Place(p.with(Proj.Index(il))),
+                    ty: et,
+                    temp: temp,
+                    extent: ExtentValue.None
+                })
             }
             Slice(et) => {
                 let iv = self.expr(&fb, idx, Some(types.I64))?
                 let iv = self.coerce(&fb, iv, types.I64, idx.span)?
                 let io = self.operand(&fb, iv, idx.span)?
-                let pt = self.types.ptr(et)
                 let (bp, _) = self.as_place(&fb, bv, span)
-                let data = Operand.Copy(bp.with(Proj.Field(0)))
                 let il = self.operand_local(&fb, io, types.I64, span)
                 let len = Operand.Copy(bp.with(Proj.Field(1)))
                 self.bounds_check(&fb, copy_of(il), len, span)
-                let a = self.rvalue(&fb, Rvalue.Offset(data, copy_of(il)), pt, span)
-                let ap = self.place_of_val(a)
+                let ap = self.slice_offset(&fb, bp, copy_of(il), et, span)
                 Ok(val_place(ap.with(Proj.Deref), et))
             }
             Ptr(et) => {
@@ -4301,20 +4724,10 @@ impl sema.Sema {
         // which need no `+ 1` that could overflow.
         self.bound_check(&fb, copy_of(hi_l), len.clone(), Op.Le, span)
         self.bound_check(&fb, copy_of(lo_l), copy_of(hi_l), Op.Le, span)
-        let pt = self.types.ptr(elem)
-        let data = self.rvalue(
-            &fb,
-            Rvalue.Offset(Operand.Copy(bp.with(Proj.Field(0))), copy_of(lo_l)),
-            pt,
-            span
-        )
+        let dp = self.slice_offset(&fb, bp, copy_of(lo_l), elem, span)
         let n = fb.temp(types.I64, span)
         fb.assign(Place.local(n), Rvalue.Bin(Op.Sub, copy_of(hi_l), copy_of(lo_l)), span)
-        let dp = self.place_of_val(data)
-        var ops = Vec(Operand).new()
-        ops.push(Operand.Copy(dp))
-        ops.push(copy_of(n))
-        Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.View(view), ops), view, span))
+        Ok(self.slice_view(&fb, dp, copy_of(n), view, span))
     }
 
     fn unary_expr(
@@ -4428,10 +4841,16 @@ impl sema.Sema {
         op: Op,
         a: ast.Expr,
         b: ast.Expr,
-        span: Span
+        span: Span,
+        mode: ExtentMode
     ) -> Result(Val, Diag) {
         let r = fb.temp(types.BOOL, span)
-        let av = self.expr(&fb, a, Some(types.BOOL))?
+        let branch = if op == Op.LogAnd && mode == ExtentMode.Condition {
+            mode
+        } else {
+            ExtentMode.Normal
+        }
+        let av = self.extent_expr(&fb, a, Some(types.BOOL), branch)?
         let av = self.coerce(&fb, av, types.BOOL, a.span)?
         let ao = self.operand(&fb, av, a.span)?
         fb.assign(Place.local(r), Rvalue.Use(ao.clone()), span)
@@ -4444,7 +4863,7 @@ impl sema.Sema {
         fb.term(Term.Switch(ao, switch1(0, f), t))
         fb.switch_to(rhs)
         fb.push_scope(true)
-        let bv = self.expr(&fb, b, Some(types.BOOL))?
+        let bv = self.extent_expr(&fb, b, Some(types.BOOL), branch)?
         let bv = self.coerce(&fb, bv, types.BOOL, b.span)?
         let bo = self.operand(&fb, bv, b.span)?
         if fb.replay {
@@ -4480,7 +4899,7 @@ impl sema.Sema {
         let o = self.operand(&fb, v, span)?
         let l = fb.temp(t, span)
         fb.assign(Place.local(l), Rvalue.Use(o), span)
-        Ok(Val { vk: VK.Place(Place.local(l)), ty: t, temp: true })
+        Ok(Val { vk: VK.Place(Place.local(l)), ty: t, temp: true, extent: ExtentValue.None })
     }
 
     fn peek_is_adt(inout self, fb: Fb, e: ast.Expr) -> bool {
@@ -4566,13 +4985,14 @@ impl sema.Sema {
         Ok(v)
     }
 
-    pub fn binary_on(
+    fn binary_on(
         inout self,
         inout fb: Fb,
         op: Op,
         sink av: Val,
         b: ast.Expr,
-        span: Span
+        span: Span,
+        mode: ExtentMode
     ) -> Result(Val, Diag) {
         let av = self.scalar_deref(&fb, av, span)?
         let at = av.ty
@@ -4589,7 +5009,7 @@ impl sema.Sema {
             _ => false
         }
         let bexp: Option(u32) = if shift { None } else { Some(at) }
-        let bv = self.expr(&fb, b, bexp)?
+        let bv = self.extent_expr(&fb, b, bexp, extent_operand_mode(mode, op))?
         let bv = self.scalar_deref(&fb, bv, b.span)?
         let bt = bv.ty
         let num_at = self.types.is_int(at) || self.types.is_float(at)
@@ -4660,6 +5080,12 @@ impl sema.Sema {
             }
             LogAnd | LogOr => panic("unreachable")
         }
+        let provenance = if mode == ExtentMode.Shape && at == types.U128 {
+            self.extent_shape_bin(&fb, op, av, bv)
+        } else {
+            if mode == ExtentMode.Condition { self.extent_comparison(&fb, op, av, bv) }
+            ExtentValue.None
+        }
         let ao = self.operand(&fb, av, span)?
         var bo = self.operand(&fb, bv, b.span)?
         if fb.replay {
@@ -4683,7 +5109,9 @@ impl sema.Sema {
             let c = self.rvalue(&fb, Rvalue.Cast(bo, at, mir.CastKind.Numeric), at, span)
             bo = Operand.Copy(self.place_of_val(c))
         }
-        Ok(self.rvalue(&fb, Rvalue.Bin(op, ao, bo), rt, span))
+        var v = self.rvalue(&fb, Rvalue.Bin(op, ao, bo), rt, span)
+        v.extent = provenance
+        Ok(v)
     }
 
     fn op_err(self, op: Op, a: u32, b: u32, span: Span) -> Diag {
@@ -4696,13 +5124,32 @@ impl sema.Sema {
         err(span, m.as_str())
     }
 
-    fn cast(inout self, inout fb: Fb, inner: ast.Expr, to: u32, span: Span) -> Result(Val, Diag) {
+    fn cast(
+        inout self,
+        inout fb: Fb,
+        inner: ast.Expr,
+        to: u32,
+        span: Span,
+        mode: ExtentMode
+    ) -> Result(Val, Diag) {
         let num_to = self.types.is_int(to) || self.types.is_float(to)
         let ex: Option(u32) = if num_to { None } else { Some(to) }
-        let v = self.expr(&fb, inner, ex)?
+        let source = if mode == ExtentMode.Shape && to == types.U128 ||
+            mode != ExtentMode.Normal && to == types.U64 {
+            ExtentMode.Leaf
+        } else { ExtentMode.Normal }
+        let v = self.extent_expr(&fb, inner, ex, source)?
         let from = v.ty
         if from == to {
+            var v = v
+            v.extent = ExtentValue.None
             return Ok(v)
+        }
+        let provenance = match v.extent {
+            Length(a) if to == types.U64 => ExtentValue.Scalar(a)
+            Length(a) if to == types.U128 => ExtentValue.Widened(a)
+            Scalar(a) if to == types.U128 && a % 2 == 0 => ExtentValue.Widened(a)
+            _ => ExtentValue.None
         }
         let fk = self.types.kind(from).clone()
         let tk = self.types.kind(to).clone()
@@ -4781,7 +5228,9 @@ impl sema.Sema {
                 "` to `" + self.types.show(to).as_str() + "` with `as`").as_str()))
         }
         let o = self.operand(&fb, v, span)?
-        Ok(self.rvalue(&fb, Rvalue.Cast(o, to, kind), to, span))
+        var v = self.rvalue(&fb, Rvalue.Cast(o, to, kind), to, span)
+        v.extent = provenance
+        Ok(v)
     }
 
     fn if_expr(
@@ -4793,7 +5242,9 @@ impl sema.Sema {
         exp: Option(u32),
         span: Span
     ) -> Result(Val, Diag) {
-        let cv = self.expr(&fb, c, Some(types.BOOL))?
+        // Only the true continuation can use evidence from the condition.
+        let extent_base = fb.extents.facts.len()
+        let cv = self.extent_expr(&fb, c, Some(types.BOOL), ExtentMode.Condition)?
         let cv = self.coerce(&fb, cv, types.BOOL, c.span)?
         let co = self.operand(&fb, cv, c.span)?
         let tb = fb.new_block()
@@ -4811,6 +5262,7 @@ impl sema.Sema {
         fb.switch_to(tb)
         let then_exp: Option(u32) = if want { exp } else { Some(types.UNIT) }
         let tv = self.block(&fb, then, then_exp, want)?
+        fb.extents.facts.truncate(extent_base)
         var rty: Option(u32) = if tv.ty == types.NEVER { None } else { Some(tv.ty) }
         match result {
             Some(r) => {
@@ -4875,7 +5327,7 @@ impl sema.Sema {
         }
         // Register the result where the statement's temporaries are.
         fb.body.locals[r as i64].ty = t
-        Ok(Val { vk: VK.Place(Place.local(r)), ty: t, temp: true })
+        Ok(Val { vk: VK.Place(Place.local(r)), ty: t, temp: true, extent: ExtentValue.None })
     }
 
     // `inline if`: only the selected branch is checked and lowered.
@@ -5119,7 +5571,7 @@ impl sema.Sema {
             )
         }
         fb.push(Stmt.Forget(tmp))
-        Ok(Val { vk: VK.Place(Place.local(out)), ty: pt, temp: true })
+        Ok(Val { vk: VK.Place(Place.local(out)), ty: pt, temp: true, extent: ExtentValue.None })
     }
 
     // ---- loops ----
@@ -5182,7 +5634,7 @@ impl sema.Sema {
         // A literal has no runtime evaluation: let the upper bound type it.
         // Otherwise copy the lower bound now, before the upper can change it.
         let (hint, upper) = if is_integer_literal(lo) {
-            let v = self.expr(&fb, hi, Some(types.I64))?
+            let v = self.extent_expr(&fb, hi, Some(types.I64), ExtentMode.Leaf)?
             let hint = if self.types.is_int(v.ty) { Some(v.ty) } else { None }
             (hint, Some(v))
         } else { (None, None) }
@@ -5195,13 +5647,14 @@ impl sema.Sema {
         }
         let hv = match upper {
             Some(v) => v
-            None => self.expr(&fb, hi, Some(t))?
+            None => self.extent_expr(&fb, hi, Some(t), ExtentMode.Leaf)?
         }
         if !self.types.is_int(t) || hv.ty != t {
             return Err(err(it_span, ("a range needs two integers of the same type, found `" +
                 self.types.show(t).as_str() + "` and `" + self.types.show(hv.ty).as_str() +
                 "`").as_str()))
         }
+        let extent_end = if t == types.U64 { extent_leaf(hv) } else { None }
         let hi_o = self.operand(&fb, hv, hi.span)?
         let end = fb.scope_local(t, false, span)
         fb.assign(Place.local(end), Rvalue.Use(hi_o), span)
@@ -5217,10 +5670,20 @@ impl sema.Sema {
         fb.term(Term.Switch(copy_of(c), switch1(0, exit), bb))
         fb.switch_to(bb)
         fb.push_scope(false)
+        let extent_base = fb.extents.facts.len()
         match pat.kind {
             Name(n, _) => {
                 let x = fb.declare(n.as_str(), t, false, VarKind.Owned, pat.span)
                 fb.assign(Place.local(x), Rvalue.Use(copy_of(i)), span)
+                if t == types.U64 {
+                    let bound = match extent_end {
+                        Some(b) => b.clone()
+                        None => extent.Leaf.Atom(extent.scalar(end))
+                    }
+                    fb.extents.facts.push(extent.Fact.Cut(
+                        extent.Leaf.Atom(extent.scalar(x)), bound, !inclusive
+                    ))
+                }
             }
             Wild => {}
             _ => return Err(err(pat.span, "a range loop binds one name"))
@@ -5230,6 +5693,7 @@ impl sema.Sema {
         }
         fb.loops.push(LoopCtx { brk: exit, cont: step, depth: fb.depth() - 1 })
         self.block(&fb, body, Some(types.UNIT), false)?
+        fb.extents.facts.truncate(extent_base)
         fb.loops.pop()
         self.pop_scope(&fb)
         fb.goto(step)
@@ -5361,7 +5825,8 @@ impl sema.Sema {
         let item = Val {
             vk: VK.Op(Operand.Move(Place.local(cur).with(Proj.Variant(some)).with(Proj.Field(0)))),
             ty: et,
-            temp: false
+            temp: false,
+            extent: ExtentValue.None
         }
         match index {
             Some(ix) => {
@@ -5833,7 +6298,12 @@ impl sema.Sema {
         }
         fb.assign(Place.local(envl), Rvalue.Aggregate(mir.Agg.Struct(env_t), ops), span)
         if scoped_work {
-            return Ok(Val { vk: VK.Place(Place.local(envl)), ty: env_t, temp: true })
+            return Ok(Val {
+                vk: VK.Place(Place.local(envl)),
+                ty: env_t,
+                temp: true,
+                extent: ExtentValue.None
+            })
         }
         let er = fb.block_temp(env_ref, span)
         fb.assign(Place.local(er), Rvalue.Ref(Place.local(envl)), span)
@@ -6459,7 +6929,7 @@ impl sema.Sema {
         if projection && self.types.is_ref(ret) {
             return Ok(val_place(Place.deref(dest), self.types.pointee(ret).unwrap()))
         }
-        Ok(Val { vk: VK.Place(Place.local(dest)), ty: ret, temp: true })
+        Ok(Val { vk: VK.Place(Place.local(dest)), ty: ret, temp: true, extent: ExtentValue.None })
     }
 
     fn call_comptime_closure(
@@ -7378,7 +7848,12 @@ impl sema.Sema {
                     let o = self.operand(&fb, lent, sp)?
                     let keep = fb.block_temp(vt, sp)
                     fb.assign(Place.local(keep), Rvalue.Use(o), sp)
-                    v = Val { vk: VK.Place(Place.local(keep)), ty: vt, temp: true }
+                    v = Val {
+                        vk: VK.Place(Place.local(keep)),
+                        ty: vt,
+                        temp: true,
+                        extent: ExtentValue.None
+                    }
                 } else {
                     v = self.coerce(&fb, v, vt, sp)?
                 }
@@ -8338,6 +8813,7 @@ impl sema.Sema {
         }
         self.exit_to(&fb, 0)
         fb.term(Term.Return)
+        fb.check_extent_sources()?
         let root = mir.Function {
             symbol: String.from("comptime")
             name: String.from("comptime")
@@ -9827,7 +10303,7 @@ impl sema.Sema {
         }
         self.exit_to(&fb, 0)
         fb.term(Term.Return)
-        Ok(())
+        fb.check_extent_sources()
     }
 
     fn emit_rev_block(

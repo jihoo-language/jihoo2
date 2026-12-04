@@ -20,6 +20,7 @@ same on GitHub.
 
 - [Values and ownership](language/ownership.md)
 - [Borrowing](language/borrowing.md)
+- [Certified slice extents](language/extents.md)
 
 ### Data and code
 

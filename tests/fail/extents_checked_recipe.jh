@@ -1,0 +1,4 @@
+// error: unsupported extent recipe
+fn bad(xs: [i64], i: u64) -> i64 {
+    if i < xs.len as u64 { extent_at(xs, i + 0) } else { 0 }
+}

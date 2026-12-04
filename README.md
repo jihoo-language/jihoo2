@@ -139,6 +139,11 @@ Integer [range loops](docs/language/data.md#loops) now accept `lo..=hi`
 to include both ends, even when `hi` is the type's maximum. `inline for`
 and reversible functions accept this spelling too.
 
+[Certified slice extents](docs/language/extents.md) use shape guards and
+unsigned coordinate cuts to check `extent_at` and `extent_slice` at compile
+time. The opt-in `std.extent` module provides matrix, partition and tensor
+helpers.
+
 Functions marked `#[reversible(inv)]` synthesize an ordinary callable
 inverse. The reversible subset supports integer updates, whole-value
 swaps of owned state, and a `sink` slot threaded through paired calls

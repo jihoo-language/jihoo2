@@ -1,0 +1,158 @@
+// run-release
+import std.extent
+
+struct Pair {
+    a: i64
+    b: i64
+}
+
+#[no_panic]
+fn rectangular(xs: [i64], h: u64, w: u64, i: u64, j: u64) -> i64 {
+    if j < w && h > i && xs.len as u128 == (h as u128) *% (w as u128) {
+        let r = extent_slice(xs, i *% w, w)
+        extent_at(xs, i *% w +% j) +% extent_at(r, j)
+    } else { -1 }
+}
+
+fn square(xs: [i64], n: u64, i: u64, j: u64) {
+    if xs.len as u128 == (n as u128) * (n as u128) && i < n && j < n {
+        assert(extent_at(xs, i *% n +% j) == xs[(i * n + j) as i64], "extent test")
+        assert(extent_at(xs, j *% n +% i) == xs[(j * n + i) as i64], "extent test")
+        assert(extent_at(xs, i *% n +% i) == xs[(i * n + i) as i64], "extent test")
+        // The residual for this product needs the lower bound n >= 1.
+        assert(extent_at(xs, i *% j) == xs[(i * j) as i64], "extent test")
+    }
+}
+
+fn one_dimensional(xs: [i64], i: u64, j: u64) {
+    let n: u64 = xs.len as u64
+    if i <= n && i < n && n > j &&
+        extent_at(xs, i) == xs[i as i64] {
+        assert(extent_at(xs, j) == xs[j as i64], "extent test")
+        let whole: [i64] = extent_slice(xs, 0, n)
+        assert(extent_at(whole, j) == xs[j as i64], "extent test")
+    }
+    let k: u64 = i
+    if k < n {
+        assert(extent_at(xs, k) == xs[i as i64], "extent test")
+    }
+}
+
+fn observe(inout calls: i64, value: i64) -> bool {
+    calls += 1
+    value > 0
+}
+
+fn short_circuit(xs: [i64], i: u64) -> i64 {
+    var calls = 0
+    if i < xs.len as u64 && observe(&calls, extent_at(xs, i)) {
+        assert(calls == 1, "right operand must run once")
+    }
+    calls
+}
+
+// Definitions that the proof never traverses can conflict or form cycles.
+fn unused_shapes(xs: [i64], i: u64, a: u64, b: u64, c: u64) -> i64 {
+    if a as u128 == b as u128 && b as u128 == a as u128 &&
+        a as u128 == c as u128 && i < xs.len as u64 {
+        extent_at(xs, i)
+    } else { 0 }
+}
+
+fn padded(xs: [i64], a: u64, b: u64, c: u64, i: u64, j: u64) {
+    if xs.len as u128 == (a as u128) * (b as u128) + (c as u128) && i < a && j < b {
+        assert(extent_at(xs, i *% b +% j) == xs[(i * b + j) as i64], "extent test")
+        let padding = extent_slice(xs, a *% b, c)
+        let normal = xs[(a * b) as i64..]
+        assert(padding.len == normal.len && padding[0] == normal[0], "extent test")
+    }
+}
+
+fn loops(xs: [i64], a: u64, b: u64) -> i64 {
+    var total = 0
+    if xs.len as u128 == (a as u128) *% (b as u128) {
+        for i in 0..a {
+            for j in 0..b {
+                total += extent_at(xs, i *% b +% j)
+            }
+        }
+    }
+    let end = xs.len as u64
+    for i in end..=end {
+        assert(extent_slice(xs, i, 0).len == 0, "extent test")
+        continue
+    }
+    assert(extent_slice(xs, end, 0).len == 0, "extent test")
+    assert(extent_slice(xs, 0, 0).len == 0, "extent test")
+    let zero: u64 = 0
+    if 1 < xs.len as u64 {
+        for i in zero..=1 {
+            assert(extent_at(xs, i) == xs[i as i64], "extent test")
+        }
+    }
+    let max: u64 = 18446744073709551615
+    var iterations = 0
+    for i in max..=18446744073709551615 {
+        assert(i == max, "extent test")
+        iterations += 1
+        continue
+    }
+    assert(iterations == 1, "extent test")
+    total
+}
+
+fn frozen_copy(xs: [i64], initial: u64) {
+    var original = initial
+    let frozen = original
+    if frozen < xs.len as u64 {
+        original = 18446744073709551615
+        assert(extent_at(xs, frozen) == xs[initial as i64], "extent test")
+        assert(original > frozen, "extent test")
+    }
+}
+
+fn load_plain(xs: [Pair], text: [str], owners: [String], one: u64) {
+    if 0 < xs.len as u64 && 0 < text.len as u64 &&
+        owners.len as u128 == one as u128 {
+        let pair = extent_at(xs, 0)
+        let s = extent_at(text, 0)
+        let row = extent_slice(owners, 0, one)
+        assert(pair.a + pair.b == 12, "extent test")
+        assert(s == "plain view", "extent test")
+        assert(row[0].as_str() == "owner", "extent test")
+    }
+}
+
+fn ctfe_load(xs: [i64], i: u64) -> i64 {
+    if i < xs.len as u64 {
+        let prefix = extent_slice(xs, 0, xs.len as u64)
+        extent_at(prefix, i)
+    } else { 0 }
+}
+
+const FOLDED = ctfe_load([11, 22, 33], 1)
+
+fn main() {
+    let numbers = [1, 2, 3, 4, 5, 6]
+    assert(rectangular(numbers, 2, 3, 1, 2) == 12, "extent test")
+    assert(rectangular(numbers, 3, 3, 1, 2) == -1, "extent test")
+    let sq = [1, 2, 3, 4]
+    square(sq, 2, 0, 1)
+    one_dimensional(numbers, 2, 4)
+    assert(short_circuit(numbers, 1) == 1, "true left operand")
+    assert(short_circuit(numbers, 9) == 0, "false left operand")
+    assert(unused_shapes(numbers, 1, 2, 2, 2) == 2, "unrelated shape facts")
+    padded(numbers, 2, 2, 2, 1, 0)
+    assert(loops(numbers, 2, 3) == 21, "extent test")
+    assert(loops(numbers[0..0], 0, 0) == 0, "empty slice")
+    let (left, right) = extent.split2(numbers, 2, 4).unwrap()
+    assert(left[1] == 2 && right[0] == 3, "extent test")
+    assert(extent.cell3d(numbers, 1, 2, 3, 6, 0, 1, 2).unwrap() == 6, "extent test")
+    let empty = extent.row(numbers[0..0], 7, 0, 4).unwrap()
+    assert(empty.len == 0, "extent test")
+    frozen_copy(numbers, 1)
+    load_plain([Pair { a: 5, b: 7 }], ["plain view"], [String.from("owner")], 1)
+    assert(FOLDED == 22, "extent test")
+    println("certified extents")
+    //> certified extents
+}

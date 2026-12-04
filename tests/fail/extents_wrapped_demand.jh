@@ -1,0 +1,4 @@
+// error: extent proof has no sufficient bound
+fn bad(xs: [i64]) -> [i64] {
+    extent_slice(xs, 18446744073709551615 +% 1, 1)
+}

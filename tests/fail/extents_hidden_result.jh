@@ -1,0 +1,7 @@
+// error: unstable extent operand
+fn extent_slice(xs: [i64], start: u64, count: u64) -> [i64] { xs }
+
+fn bad(xs: [i64]) -> i64 {
+    let row = extent_slice(xs, 0, xs.len as u64)
+    extent_at(row, 0)
+}

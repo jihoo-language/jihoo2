@@ -1,0 +1,11 @@
+// error: `a` is changed here while it is borrowed
+fn row(xs: [i64]) -> [i64] {
+    extent_slice(xs, 0, xs.len as u64)
+}
+
+fn main() {
+    var a = [1, 2]
+    let sl = row(a)
+    a[0] = 5
+    println(sl[0])
+}

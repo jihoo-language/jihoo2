@@ -1,0 +1,8 @@
+// error: unstable extent operand `i`
+fn bad(xs: [i64], i: u64) -> i64 {
+    if i < xs.len as u64 {
+        let item = extent_at(xs, i)
+        let p = &i
+        item
+    } else { 0 }
+}

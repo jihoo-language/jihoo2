@@ -1,0 +1,564 @@
+// Exact slice extent proofs. Atom IDs are local to one body builder.
+// The low bit distinguishes a slice length from a scalar.
+pub fn scalar(local: u32) -> u64 { (local as u64) * 2 }
+pub fn length(local: u32) -> u64 { scalar(local) + 1 }
+pub fn local(atom: u64) -> u32 { (atom / 2) as u32 }
+
+pub const MAX_DEPTH: i64 = 64
+pub const MAX_STEPS: i64 = 16384
+const MAX_DEGREE: i64 = 16
+const MAX_TERMS: i64 = 256
+const PREDECESSOR: u64 = 8589934592
+
+#[derive(Clone, Eq)]
+pub enum Leaf {
+    Literal(u128)
+    Atom(u64)
+}
+
+#[derive(Clone, Eq)]
+pub enum Expr {
+    Value(Leaf)
+    Add(u32, u32)
+    Mul(u32, u32)
+    Limit
+}
+
+impl Hash for Expr {
+    fn hash(self) -> u64 {
+        match self {
+            Value(Leaf.Literal(n)) => n.hash()
+            Value(Leaf.Atom(a)) => (a ^ 1).hash()
+            Add(a, b) => ((a as u64) << 32 | b as u64).hash() ^ 2
+            Mul(a, b) => ((a as u64) << 32 | b as u64).hash() ^ 3
+            Limit => 4
+        }
+    }
+}
+
+pub enum Fact {
+    Exact(u64, u32)
+    Cut(Leaf, Leaf, bool)
+    Inexact(u64)
+}
+
+pub struct Evidence {
+    pub nodes: Vec(Expr)
+    pub facts: Vec(Fact)
+    // Direct let definitions refer only to bindings already in scope.
+    pub bindings: Map(u64, u32)
+    aliases: Map(u64, u64)
+    interned: Map(Expr, u32)
+}
+
+impl Evidence {
+    pub fn new() -> Evidence {
+        Evidence {
+            nodes: Vec(Expr).new(),
+            facts: Vec(Fact).new(),
+            bindings: Map(u64, u32).new(),
+            aliases: Map(u64, u64).new(),
+            interned: Map(Expr, u32).new()
+        }
+    }
+
+    pub fn node(inout self, sink e: Expr) -> u32 {
+        match self.interned.get(e) {
+            Some(id) => return id
+            None => {}
+        }
+        let id = self.nodes.len() as u32
+        self.interned.insert(e.clone(), id)
+        self.nodes.push(e)
+        id
+    }
+
+    pub fn alias(inout self, target: u64, source: u64) {
+        let root = self.alias_root(source)
+        self.aliases.insert(target, root)
+        let id = self.node(Expr.Value(Leaf.Atom(source)))
+        self.bindings.insert(target, id)
+    }
+
+    fn alias_root(self, atom: u64) -> u64 {
+        match self.aliases.get(atom) {
+            Some(a) => a
+            None => atom
+        }
+    }
+}
+
+pub enum Failure {
+    Limit
+    Conflict
+    ShapeCycle
+    OrderCycle
+    Insufficient
+    Inexact
+}
+
+impl Failure {
+    pub fn message(self) -> str {
+        match self {
+            Limit => "extent proof exceeds limit"
+            Conflict => "extent proof has conflicting exact shape definitions"
+            ShapeCycle => "extent proof has cyclic exact shape definitions"
+            OrderCycle => "extent proof has a cyclic upper bound"
+            Insufficient => "extent proof has no sufficient bound; a read may need `<` instead of `<=`"
+            Inexact => "extent proof has no sufficient bound; shape is not exact at machine width"
+        }
+    }
+}
+
+// Powers and terms are sorted lexicographically. Zero coefficients are absent.
+type Powers = Vec((u64, i64))
+
+#[derive(Clone)]
+struct Term {
+    powers: Powers
+    degree: i64
+    coefficient: i128
+}
+
+type Poly = Vec(Term)
+
+fn compare(a: Powers, b: Powers) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i].0 < b[i].0 { return -1 }
+        if a[i].0 > b[i].0 { return 1 }
+        if a[i].1 < b[i].1 { return -1 }
+        if a[i].1 > b[i].1 { return 1 }
+    }
+    a.len() - b.len()
+}
+
+fn constant(c: i128) -> Poly {
+    var p = Poly.new()
+    if c != 0 {
+        p.push(Term { powers: Powers.new(), degree: 0, coefficient: c })
+    }
+    p
+}
+
+fn atom_poly(a: u64) -> Poly {
+    var powers = Powers.new()
+    powers.push((a, 1))
+    var p = Poly.new()
+    p.push(Term { powers: powers, degree: 1, coefficient: 1 })
+    p
+}
+
+fn insert(inout p: Poly, sink t: Term) -> Result((), Failure) {
+    if t.coefficient == 0 { return Ok(()) }
+    var lo = 0
+    var hi = p.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cmp = compare(p[mid].powers, t.powers)
+        if cmp == 0 {
+            let (sum, overflow) = overflowing_add(p[mid].coefficient, t.coefficient)
+            if overflow { return Err(Failure.Limit) }
+            if sum == 0 { p.remove(mid); }
+            else { p[mid].coefficient = sum }
+            return Ok(())
+        }
+        if cmp < 0 { lo = mid + 1 }
+        else { hi = mid }
+    }
+    if p.len() == MAX_TERMS { return Err(Failure.Limit) }
+    p.insert(lo, t)
+    Ok(())
+}
+
+fn product(a: Term, b: Term) -> Result(Term, Failure) {
+    let degree = a.degree + b.degree
+    if degree > MAX_DEGREE { return Err(Failure.Limit) }
+    let (c, overflow) = overflowing_mul(a.coefficient, b.coefficient)
+    if overflow { return Err(Failure.Limit) }
+    var powers = Powers.new()
+    var i = 0
+    var j = 0
+    while i < a.powers.len() || j < b.powers.len() {
+        if j == b.powers.len() || (i < a.powers.len() && a.powers[i].0 < b.powers[j].0) {
+            powers.push(a.powers[i])
+            i += 1
+        } else if i == a.powers.len() || b.powers[j].0 < a.powers[i].0 {
+            powers.push(b.powers[j])
+            j += 1
+        } else {
+            powers.push((a.powers[i].0, a.powers[i].1 + b.powers[j].1))
+            i += 1
+            j += 1
+        }
+    }
+    Ok(Term { powers: powers, degree: degree, coefficient: c })
+}
+
+fn same(a: Poly, b: Poly) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].coefficient != b[i].coefficient || compare(a[i].powers, b[i].powers) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+struct Solver {
+    remaining: i64
+    shapes: Vec(u64)
+    promotions: Vec(u64)
+    used: Map(u32, bool)
+    inexact: bool
+}
+
+impl Solver {
+    fn charge(inout self, depth: i64, steps: i64) -> Result((), Failure) {
+        if depth > MAX_DEPTH || steps > self.remaining { return Err(Failure.Limit) }
+        self.remaining -= steps
+        Ok(())
+    }
+
+    fn add(inout self, sink a: Poly, b: Poly, sign: i128) -> Result(Poly, Failure) {
+        self.charge(0, b.len())?
+        var a = a
+        for t in b {
+            let (c, overflow) = overflowing_mul(t.coefficient, sign)
+            if overflow { return Err(Failure.Limit) }
+            insert(&a, Term { powers: t.powers.clone(), degree: t.degree, coefficient: c })?
+        }
+        Ok(a)
+    }
+
+    fn mul(inout self, a: Poly, b: Poly) -> Result(Poly, Failure) {
+        self.charge(0, a.len() * b.len())?
+        var p = Poly.new()
+        for x in a {
+            for y in b {
+                insert(&p, product(x, y)?)?
+            }
+        }
+        Ok(p)
+    }
+
+    fn expand(inout self, ev: Evidence, id: u32, depth: i64) -> Result(Poly, Failure) {
+        self.charge(depth, 1)?
+        match ev.nodes[id as i64] {
+            Value(leaf) => self.expand_leaf(ev, leaf, depth)
+            Add(a, b) => {
+                let a = self.expand(ev, a, depth + 1)?
+                let b = self.expand(ev, b, depth + 1)?
+                self.add(a, b, 1)
+            }
+            Mul(a, b) => {
+                let a = self.expand(ev, a, depth + 1)?
+                let b = self.expand(ev, b, depth + 1)?
+                self.mul(a, b)
+            }
+            Limit => Err(Failure.Limit)
+        }
+    }
+
+    fn expand_leaf(inout self, ev: Evidence, leaf: Leaf, depth: i64) -> Result(Poly, Failure) {
+        match leaf {
+            Literal(n) => {
+                if (n as i128) < 0 { return Err(Failure.Limit) }
+                Ok(constant(n as i128))
+            }
+            Atom(a) => self.expand_atom(ev, a, depth)
+        }
+    }
+
+    fn expand_atom(inout self, ev: Evidence, atom: u64, depth: i64) -> Result(Poly, Failure) {
+        self.charge(depth, 1)?
+        self.used.insert(local(atom), true)
+        if self.shapes.contains(atom) { return Err(Failure.ShapeCycle) }
+        self.shapes.push(atom)
+        var ids = Vec(u32).new()
+        match ev.bindings.get(atom) {
+            Some(id) => ids.push(id)
+            None => {}
+        }
+        for f in ev.facts {
+            match f {
+                Exact(a, id) if a == atom => {
+                    if !ids.contains(id) {
+                        self.charge(depth, 1)?
+                        ids.push(id)
+                    }
+                }
+                Inexact(a) if a == atom => self.inexact = true
+                _ => {}
+            }
+        }
+        var out = atom_poly(atom)
+        for i, id in ids {
+            let p = self.expand(ev, id, depth + 1)?
+            if i == 0 { out = p }
+            else if !same(out, p) { return Err(Failure.Conflict) }
+        }
+        self.shapes.pop()
+        Ok(out)
+    }
+
+    fn upper(inout self, ev: Evidence, atom: u64, depth: i64) -> Result(Poly, Failure) {
+        self.charge(depth, 1)?
+        var bound: Option(Leaf) = None
+        var strict = false
+        var source = atom
+        for f in ev.facts {
+            match f {
+                Cut(Leaf.Atom(a), b, cut) if ev.alias_root(a) == atom => {
+                    match bound {
+                        Some(prior) if prior != b => return Ok(atom_poly(atom))
+                        _ => {}
+                    }
+                    if bound.is_none() || cut && !strict { source = a }
+                    bound = Some(b.clone())
+                    strict = strict || cut
+                }
+                _ => {}
+            }
+        }
+        let Some(b) = bound else { return Ok(atom_poly(atom)) }
+        if self.promotions.contains(atom) { return Err(Failure.OrderCycle) }
+        self.promotions.push(atom)
+        if source != atom { self.expand_atom(ev, source, depth + 1)?; }
+        let expanded = self.expand_leaf(ev, b, depth + 1)?
+        let envelope = self.substitute(ev, expanded, true, depth + 1)?
+        self.promotions.pop()
+        if strict { self.add(envelope, constant(1), -1) } else { Ok(envelope) }
+    }
+
+    fn shifted(inout self, ev: Evidence, atom: u64) -> Result(Poly, Failure) {
+        self.charge(0, 1)?
+        var lower: i128 = 0
+        var source: Option(u64) = None
+        var bound = atom
+        for f in ev.facts {
+            match f {
+                Cut(a, Leaf.Atom(b), strict) if ev.alias_root(b) == atom => {
+                    let increment: i128 = if strict { 1 } else { 0 }
+                    let k = match a {
+                        Literal(n) => {
+                            let (k, overflow) = overflowing_add(n as i128, increment)
+                            if (n as i128) < 0 || overflow { return Err(Failure.Limit) }
+                            k
+                        }
+                        Atom(_) => increment
+                    }
+                    if k > lower {
+                        lower = k
+                        bound = b
+                        source = match a {
+                            Atom(a) => Some(a)
+                            _ => None
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if lower == 0 { return Ok(atom_poly(atom)) }
+        if bound != atom { self.expand_atom(ev, bound, 1)?; }
+        match source {
+            Some(a) => { self.used.insert(local(a), true); }
+            None => {}
+        }
+        self.add(constant(lower), atom_poly(PREDECESSOR + atom), 1)
+    }
+
+    // Compose each original monomial with its atom replacements. The upper
+    // envelope is called only on natural polynomials, including expanded bounds.
+    fn substitute(
+        inout self,
+        ev: Evidence,
+        p: Poly,
+        upper: bool,
+        depth: i64
+    ) -> Result(Poly, Failure) {
+        self.charge(depth, p.len())?
+        var out = Poly.new()
+        var cache = Map(u64, Poly).new()
+        for t in p {
+            var path = constant(t.coefficient)
+            for pair in t.powers {
+                let a = pair.0
+                if !cache.contains(a) {
+                    let q = if upper { self.upper(ev, a, depth + 1)? } else { self.shifted(ev, a)? }
+                    cache.insert(a, q)
+                }
+                let q = cache.get(a).unwrap()
+                for _ in 0..pair.1 { path = self.mul(path, q)? }
+            }
+            out = self.add(out, path, 1)?
+        }
+        Ok(out)
+    }
+
+    fn cancel(inout self, inout demand: Poly, inout supply: Poly) -> Result((), Failure) {
+        self.charge(0, demand.len() + supply.len())?
+        var i = 0
+        var j = 0
+        while i < demand.len() && j < supply.len() {
+            let cmp = compare(demand[i].powers, supply[j].powers)
+            if cmp < 0 { i += 1 }
+            else if cmp > 0 { j += 1 }
+            else {
+                let d = demand[i].coefficient
+                let s = supply[j].coefficient
+                // Both sides are natural, so the differences fit i128.
+                if d <= s { demand.remove(i); } else { demand[i].coefficient = d - s; i += 1 }
+                if s <= d { supply.remove(j); } else { supply[j].coefficient = s - d; j += 1 }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn certify(ev: Evidence, demand: u32, supply: u64) -> Result(Map(u32, bool), Failure) {
+    var solver = Solver {
+        remaining: MAX_STEPS,
+        shapes: Vec(u64).new(),
+        promotions: Vec(u64).new(),
+        used: Map(u32, bool).new(),
+        inexact: false
+    }
+    var d = solver.expand(ev, demand, 1)?
+    var s = solver.expand_atom(ev, supply, 1)?
+    solver.cancel(&d, &s)?
+    let upper = solver.substitute(ev, d, true, 1)?
+    let residual = solver.add(s, upper, -1)?
+    let residual = solver.substitute(ev, residual, false, 1)?
+    for t in residual {
+        if t.coefficient < 0 {
+            return Err(if solver.inexact { Failure.Inexact } else { Failure.Insufficient })
+        }
+    }
+    match solver { Solver { used, .. } => Ok(used) }
+}
+
+fn test_atom(inout ev: Evidence, a: u64) -> u32 {
+    ev.node(Expr.Value(Leaf.Atom(a)))
+}
+
+fn test_literal(inout ev: Evidence, n: u128) -> u32 {
+    ev.node(Expr.Value(Leaf.Literal(n)))
+}
+
+#[test]
+fn accepted_proofs_hold_on_small_valuations() {
+    let x = scalar(1)
+    let y = scalar(2)
+    let n = scalar(3)
+    let supply = length(4)
+    var accepted = 0
+    var declined = 0
+    for mode in 0..4 {
+        let strict_x = mode % 2 == 0
+        let strict_y = mode < 2
+        for slack in 0..3 {
+            for extra in 0..4 {
+                for product_demand in [false, true] {
+                    var ev = Evidence.new()
+                    let xn = test_atom(&ev, x)
+                    let yn = test_atom(&ev, y)
+                    let nn = test_atom(&ev, n)
+                    let base = ev.node(Expr.Mul(nn, nn))
+                    let slack_node = test_literal(&ev, slack as u128)
+                    let size = ev.node(Expr.Add(base, slack_node))
+                    ev.facts.push(Fact.Exact(supply, size))
+                    ev.facts.push(Fact.Cut(Leaf.Atom(x), Leaf.Atom(n), strict_x))
+                    ev.facts.push(Fact.Cut(Leaf.Atom(y), Leaf.Atom(n), strict_y))
+                    let offset = test_literal(&ev, extra as u128)
+                    let p = if product_demand {
+                        ev.node(Expr.Mul(xn, yn))
+                    } else {
+                        let row = ev.node(Expr.Mul(xn, nn))
+                        ev.node(Expr.Add(row, yn))
+                    }
+                    let demand = ev.node(Expr.Add(p, offset))
+                    if certify(ev, demand, supply).is_ok() {
+                        accepted += 1
+                        for b in 0..5 {
+                            for i in 0..5 {
+                                for j in 0..5 {
+                                    let in_x = if strict_x { i < b } else { i <= b }
+                                    let in_y = if strict_y { j < b } else { j <= b }
+                                    if in_x && in_y {
+                                        let p = if product_demand { i * j } else { i * b + j }
+                                        assert(p + extra <= b * b + slack, "unsound extent proof")
+                                    }
+                                }
+                            }
+                        }
+                    } else { declined += 1 }
+                }
+            }
+        }
+    }
+    assert(accepted > 0 && declined > 0, "oracle must exercise both outcomes")
+}
+
+fn expect_failure(ev: Evidence, demand: u32, supply: u64, message: str) {
+    match certify(ev, demand, supply) {
+        Err(failure) => assert(failure.message() == message, failure.message())
+        Ok(_) => assert(false, "extent proof should have failed")
+    }
+}
+
+#[test]
+fn exact_definitions_are_lazy_and_cycles_fail() {
+    let x = scalar(1)
+    let y = scalar(2)
+    let supply = length(3)
+    var ev = Evidence.new()
+    let xn = test_atom(&ev, x)
+    let yn = test_atom(&ev, y)
+    let zero = test_literal(&ev, 0)
+    let one = test_literal(&ev, 1)
+    ev.facts.push(Fact.Exact(x, yn))
+    ev.facts.push(Fact.Exact(y, xn))
+    assert(certify(ev, zero, supply).is_ok(), "unused cycle")
+    expect_failure(ev, xn, supply, "extent proof has cyclic exact shape definitions")
+    ev.facts.truncate(0)
+    ev.facts.push(Fact.Exact(supply, one))
+    ev.facts.push(Fact.Exact(supply, one))
+    assert(certify(ev, one, supply).is_ok(), "duplicate definitions")
+    ev.facts.push(Fact.Exact(supply, zero))
+    expect_failure(ev, one, supply, "extent proof has conflicting exact shape definitions")
+    ev.facts.truncate(0)
+    ev.facts.push(Fact.Cut(Leaf.Atom(x), Leaf.Atom(y), true))
+    ev.facts.push(Fact.Cut(Leaf.Atom(y), Leaf.Atom(x), false))
+    expect_failure(ev, xn, supply, "extent proof has a cyclic upper bound")
+}
+
+#[test]
+fn proof_limits() {
+    let supply = length(50)
+    var ev = Evidence.new()
+    let x = test_atom(&ev, scalar(1))
+    var p = x
+    for _ in 0..16 { p = ev.node(Expr.Mul(p, x)) }
+    expect_failure(ev, p, supply, "extent proof exceeds limit")
+
+    let one = test_literal(&ev, 1)
+    p = one
+    for _ in 0..64 { p = ev.node(Expr.Add(p, one)) }
+    expect_failure(ev, p, supply, "extent proof exceeds limit")
+    p = one
+    for i in 1..10 {
+        let a = test_atom(&ev, scalar(i as u32))
+        let binomial = ev.node(Expr.Add(a, one))
+        p = ev.node(Expr.Mul(p, binomial))
+    }
+    expect_failure(ev, p, supply, "extent proof exceeds limit")
+    p = one
+    for _ in 0..16 { p = ev.node(Expr.Add(p, p)) }
+    expect_failure(ev, p, supply, "extent proof exceeds limit")
+
+    let large = test_literal(&ev, 170141183460469231731687303715884105727)
+    let overflowing = ev.node(Expr.Add(large, one))
+    expect_failure(ev, overflowing, supply, "extent proof exceeds limit")
+}

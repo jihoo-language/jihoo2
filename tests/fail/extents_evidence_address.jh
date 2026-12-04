@@ -1,0 +1,11 @@
+// error: unstable extent operand `cols`
+fn bad(xs: [i64], rows: u64, cols: u64, i: u64, j: u64) -> i64 {
+    if xs.len as u128 == (rows as u128) *% (cols as u128) && i < rows && j < cols {
+        let r = extent_slice(xs, i *% cols, cols)
+        let value = extent_at(r, j)
+        let ptr = &cols
+        value
+    } else {
+        0
+    }
+}

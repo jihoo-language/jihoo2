@@ -1,0 +1,4 @@
+// error: extent proof has no sufficient bound
+fn bad(xs: [i64], i: u64, other: [i64]) -> i64 {
+    if i < other.len as u64 { extent_at(xs, i) } else { 0 }
+}

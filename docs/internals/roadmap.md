@@ -596,8 +596,9 @@ README's Status and the language pages describe 0.4.
 
 Programs state contracts (`requires`, `ensures`, `invariant`), and the
 compiler proves while compiling that the checks MIR inserts cannot fail and
-that functions meet their contracts. jihoo2 has no dependent types: this
-verifier over MIR is the only verification path.
+that functions meet their contracts. jihoo2 has no dependent types. [Certified slice extents](../language/extents.md)
+are checked during lowering using exact shapes and lexical order cuts. They
+produce no bounds assertions for the MIR verifier to remove.
 
 Research ([design](verification.md)): 0.5 proves, while compiling, that
 the checks MIR inserts cannot fail and that functions meet their contracts.

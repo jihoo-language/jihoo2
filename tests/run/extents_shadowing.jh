@@ -1,0 +1,12 @@
+fn extent_at(xs: [i64], i: u64) -> i64 {
+    7
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    println(extent_at(xs, 999))
+    //> 7
+    let extent_slice = fn(xs: [i64], start: i64) { xs[start] }
+    println(extent_slice(xs, 1))
+    //> 2
+}

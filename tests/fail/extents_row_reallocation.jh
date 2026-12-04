@@ -1,0 +1,12 @@
+// error: `v` is changed here while it is borrowed
+fn row(xs: [i64]) -> [i64] {
+    extent_slice(xs, 0, xs.len as u64)
+}
+
+fn main() {
+    var v = Vec(i64).new()
+    v.push(1)
+    let r = row(v.as_slice())
+    v.push(2)
+    println(r[0])
+}

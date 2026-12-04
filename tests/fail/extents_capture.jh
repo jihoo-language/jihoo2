@@ -1,0 +1,7 @@
+// error: unstable extent operand
+fn bad(xs: [i64], i: u64) -> i64 {
+    if i < xs.len as u64 {
+        let read = fn() { extent_at(xs, i) }
+        read()
+    } else { 0 }
+}

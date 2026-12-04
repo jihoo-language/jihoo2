@@ -1,0 +1,4 @@
+// error: extent_at requires a Plain slice element
+fn bad(xs: [String], i: u64) -> String {
+    if i < xs.len as u64 { extent_at(xs, i) } else { String.new() }
+}

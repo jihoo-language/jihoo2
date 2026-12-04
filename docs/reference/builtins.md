@@ -11,6 +11,8 @@ name, which then hides the builtin.
 | `type_name(T)` | the type's name, as a `str` |
 | `needs_drop(T)` | whether values of `T` have a destructor |
 | `trap()` | stops the program at once |
+| `extent_at(xs, position)` | copy a Plain element from `[T]` with a [certified extent](../language/extents.md) |
+| `extent_slice(xs, start, count)` | borrow `count` elements of `[T]` with a [certified extent](../language/extents.md) |
 | `forget(x)` | gives up `x` without running its destructor |
 | `sqrt`, `floor`, `ceil`, `trunc`, `round`, `abs`, `copysign` | floats (`abs` also on signed integers) |
 | `overflowing_add(a, b)`, `overflowing_sub(a, b)`, `overflowing_mul(a, b)` | integers of one type: the wrapped result and whether the exact one does not fit, as `(T, bool)`; never traps |

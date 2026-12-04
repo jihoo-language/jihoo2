@@ -1,0 +1,63 @@
+// Opt-in helpers for certified access to flat slices with rectangular shapes.
+
+#[no_panic]
+pub fn cell(comptime T: Plain, xs: [T], rows: u64, cols: u64, i: u64, j: u64) -> Option(T) {
+    if xs.len as u128 == (rows as u128) *% (cols as u128) && i < rows && j < cols {
+        Some(extent_at(xs, i *% cols +% j))
+    } else {
+        None
+    }
+}
+
+#[no_panic]
+pub fn row(comptime T: type, xs: [T], rows: u64, cols: u64, i: u64) -> Option([T]) {
+    if xs.len as u128 == (rows as u128) *% (cols as u128) && i < rows {
+        Some(extent_slice(xs, i *% cols, cols))
+    } else {
+        None
+    }
+}
+
+#[no_panic]
+pub fn split2(comptime T: type, xs: [T], a: u64, b: u64) -> Option(([T], [T])) {
+    if xs.len as u128 == (a as u128) +% (b as u128) {
+        Some((extent_slice(xs, 0, a), extent_slice(xs, a, b)))
+    } else {
+        None
+    }
+}
+
+#[no_panic]
+pub fn cell3d(
+    comptime T: Plain, xs: [T], d0: u64, d1: u64, d2: u64, stride: u64, i: u64, j: u64, k: u64
+) -> Option(T) {
+    if stride as u128 == (d1 as u128) *% (d2 as u128) &&
+        xs.len as u128 == (d0 as u128) *% (stride as u128) &&
+        i < d0 && j < d1 && k < d2 {
+        Some(extent_at(xs, i *% stride +% j *% d2 +% k))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn matrix_access() {
+    let xs = [10, 20, 30, 40, 50, 60]
+    assert(cell(xs, 2, 3, 1, 0).unwrap() == 40, "extent test")
+    assert(cell(xs, 2, 3, 2, 0).is_none(), "extent test")
+    assert(cell(xs, 3, 3, 1, 0).is_none(), "extent test")
+    let r = row(xs, 2, 3, 0).unwrap()
+    assert(r[2] == 30, "extent test")
+    assert(cell3d(xs, 1, 2, 3, 6, 0, 1, 2).unwrap() == 60, "extent test")
+    assert(cell3d(xs, 1, 2, 3, 5, 0, 1, 2).is_none(), "extent test")
+}
+
+#[test]
+fn partitions() {
+    let xs = [10, 20, 30]
+    let (first, last) = split2(xs, 2, 1).unwrap()
+    assert(first.len == 2 && last[0] == 30, "extent test")
+    let (_, empty) = split2(xs, 3, 0).unwrap()
+    assert(empty.len == 0, "extent test")
+    assert(split2(xs, 3, 1).is_none(), "extent test")
+}

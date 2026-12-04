@@ -1,0 +1,8 @@
+// error: unstable extent recipe operand
+fn bad(xs: [i64], i: u64) -> i64 {
+    var n = i
+    if n < xs.len as u64 {
+        n = 20
+        extent_at(xs, n)
+    } else { 0 }
+}

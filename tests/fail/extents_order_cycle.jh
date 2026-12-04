@@ -1,0 +1,4 @@
+// error: cyclic upper bound
+fn bad(xs: [i64], i: u64, j: u64) -> i64 {
+    if i < j && j <= i { extent_at(xs, i) } else { 0 }
+}

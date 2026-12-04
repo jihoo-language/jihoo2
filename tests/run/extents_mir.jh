@@ -1,0 +1,14 @@
+// The certified operations emit offsets and a view with no per-access Assert.
+// The adjacent ordinary read retains its bounds assertion in unoptimized MIR.
+fn mixed(xs: [i64], i: u64) -> i64 {
+    if i < xs.len as u64 {
+        let whole = extent_slice(xs, 0, xs.len as u64)
+        let certified = extent_at(whole, i)
+        certified +% xs[i as i64]
+    } else { 0 }
+}
+
+fn main() {
+    println(mixed([3, 5, 7], 1))
+    //> 10
+}

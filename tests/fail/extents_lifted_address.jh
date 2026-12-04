@@ -1,0 +1,13 @@
+// error: unstable extent operand `i`
+fn main() {
+    let read = fn(xs: [i64], i: u64) -> i64 {
+        if i < xs.len as u64 {
+            let value = extent_at(xs, i)
+            let p = &i
+            value
+        } else {
+            0
+        }
+    }
+    println(read([1, 2, 3], 1))
+}
