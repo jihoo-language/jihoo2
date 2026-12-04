@@ -14,10 +14,9 @@ python3 scripts/dev.py tests/run/basics.jh
 ```
 
 The task builds `out/dev-jihoo` from the seed when needed, and builds
-`out/dev-runner` only if tests are requested. Both builds use `-O0 --no-verify`
-and the seed's single-unit clang backend. The verification flag belongs
-to the 0.3.0 seed. Selected cases use the new compiler's ordinary runtime
-checks, ownership checks and effect attributes.
+`out/dev-runner` only if tests are requested. Both builds use `-O0`
+and the seed's single-unit clang backend. Selected cases use the new compiler's
+ordinary runtime checks, ownership checks and effect attributes.
 
 Name exact paths relative to the checkout: direct
 `tests/{run,test,fail}/*.jh` and `examples/*.jh` files, or `lib/` files

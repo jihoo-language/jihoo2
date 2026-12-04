@@ -15,8 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path("out/.dev")
-# The 0.3.0 seed still accepts --no-verify. Only use it to build the dev tools.
-BUILD = ("build", "-O0", "--no-verify")
+BUILD = ("build", "-O0")
 BUILD_BACKEND = "clang"
 # Bump for build changes not already represented by the flags, env or inputs.
 BUILD_RECIPE = 1
@@ -30,7 +29,7 @@ def arguments():
         description=__doc__,
         epilog="Run in graft develop. With no cases, only build or reuse out/dev-jihoo. "
         f"Private seed builds use {' '.join(BUILD)} with the {BUILD_BACKEND} backend. "
-        "The verification flag is seed-only. The new compiler handles case verification. "
+        "The new compiler checks selected cases with its ordinary backend. "
         "Name files in tests/{run,test,fail}, examples/, or lib/ (with #[test]) "
         "relative to the checkout. JIHOO_THREADS overrides the one-CPU default.",
         allow_abbrev=False,
@@ -111,8 +110,8 @@ def sources(path, excluded=(), ancestors=()):
 
 
 def fallback(seed):
-    # 0.3.0 has no `deps` command. Cover the first library beside or above
-    # the seed, in addition to the explicit JIHOO_PATH and local imports.
+    # Cover the first library beside or above the seed, in addition to the
+    # explicit JIHOO_PATH and local imports.
     for parent in seed.resolve().parents:
         for relative in ("lib", "share/jihoo/lib"):
             path = parent / relative

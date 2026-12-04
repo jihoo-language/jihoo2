@@ -71,9 +71,8 @@ python3 scripts/dev.py tests/run/basics.jh
 ```
 
 `graft task dev` prepares `out/dev-jihoo` and builds `out/dev-runner` only
-when needed. The seed builds these tools with `-O0 --no-verify` and a
-single-unit clang backend. The verification flag belongs to the 0.3.0 seed.
-Selected cases use the new compiler's runtime, ownership and effect checks.
+when needed. The seed builds these tools with `-O0` and a
+single-unit clang backend. Selected cases use the new compiler's runtime, ownership and effect checks.
 The task runs only named cases with `--cache` in a clean, pinned environment.
 Runs are serialized per checkout and default to one allowed CPU
 (`JIHOO_THREADS` overrides the limit).

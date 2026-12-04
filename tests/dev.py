@@ -108,7 +108,7 @@ class DevTest(unittest.TestCase):
             self.dev(*args, status=2)
         self.env.pop("GRAFT_ENV")
         help_text = self.dev("--help")
-        for text in ("CASE.jh", "--no-verify", "clang", "case verification"):
+        for text in ("CASE.jh", "-O0", "clang", "ordinary backend"):
             self.assertIn(text, help_text)
         self.dev(status=2)
         self.assertEqual(self.calls(), [])
@@ -118,10 +118,10 @@ class DevTest(unittest.TestCase):
         del self.env["JIHOO_THREADS"]
         output = self.dev()
         self.assertIn("build out/dev-jihoo", output)
-        self.assertIn("seed, clang, -O0 --no-verify", output)
+        self.assertIn("seed, clang, -O0", output)
         self.assertIn("reuse out/dev-jihoo", self.dev())
         [(kind, args, env, cpus)] = self.calls()
-        self.assertEqual((kind, args[:-2]), ("seed", ["build", "-O0", "--no-verify", "compiler/main.jh"]))
+        self.assertEqual((kind, args[:-2]), ("seed", ["build", "-O0", "compiler/main.jh"]))
         self.assertEqual(env["JIHOO_BACKEND"], "clang")
         self.assertEqual((env["JIHOO_THREADS"], len(cpus)), ("1", 1))
         self.assertFalse((self.root / "out/dev-runner").exists())
