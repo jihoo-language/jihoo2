@@ -1,0 +1,11 @@
+// error: callable and dynamic values are not admitted
+
+trait Marker {}
+impl(T: Plain) Marker for T {}
+
+fn main() {
+    world W (items: i64) {
+        let k = items.add(1)
+        let erased: dyn Marker = k
+    }
+}

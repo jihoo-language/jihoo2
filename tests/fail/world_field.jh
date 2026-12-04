@@ -1,0 +1,8 @@
+// error: field
+
+fn main() {
+    world W (items: i64) {
+        let id = items.add(1)
+        let x = field(id, 0)
+    }
+}

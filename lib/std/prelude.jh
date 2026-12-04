@@ -1,6 +1,7 @@
 // The prelude: what every module sees without importing it. The modules it
 // imports with `pub import` are seen everywhere too.
 
+import std.world_storage
 pub import std.mem
 pub import std.boxed
 pub import std.vec

@@ -1,0 +1,14 @@
+// error: call is not admitted in a world
+
+struct Lookalike {}
+impl Lookalike {
+    fn get(self, comptime T: type, id: T) -> i64 { 0 }
+}
+
+fn main() {
+    world W (items: i64) {
+        let k = items.add(1)
+        let fake = Lookalike {}
+        fake.get(k)
+    }
+}

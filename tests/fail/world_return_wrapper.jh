@@ -1,0 +1,11 @@
+// error: current world binder
+
+struct Wrapper(T: type) { value: T }
+
+fn f() -> Wrapper(WorldId(W)) {
+    world W (items: i64) {
+        Wrapper(WorldId(W)) { value: items.add(1) }
+    }
+}
+
+fn main() {}

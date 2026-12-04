@@ -1,0 +1,12 @@
+// error: while it is borrowed
+
+struct Payload { n: i64, values: Vec(i64) }
+
+fn main() {
+    world W (items: Payload) {
+        let k = items.add(Payload { n: 1, values: Vec(i64).new() })
+        let view = items.get(k)
+        items.add(Payload { n: 2, values: Vec(i64).new() })
+        assert(view.n == 1, "use view")
+    }
+}

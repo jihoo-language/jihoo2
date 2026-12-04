@@ -1,0 +1,5 @@
+// error: requires an active world
+
+fn f(comptime W: world, a: WorldArena(i64, W), id: WorldId(W)) -> WorldId(W) { id }
+const ID = f(0, 0)
+fn main() { ID }

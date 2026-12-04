@@ -1,0 +1,108 @@
+// Private runtime representation of the compiler's WorldArena type.
+
+import std.mem
+import std.sys
+
+struct WorldStorage(T: type) {
+    data: *T
+    len: i64
+    cap: i64
+}
+
+const LIMIT: i64 = 4294967296
+
+// Return the existing capacity or the next one, provided that appending
+// can commit a length and a byte extent representable by the allocator.
+fn append_capacity(len: i64, cap: i64, stride: i64) -> Option((i64, i64)) {
+    if len < 0 || len >= LIMIT || cap < len || cap > LIMIT || stride < 0 {
+        return None
+    }
+    var next = cap
+    if len == cap {
+        next = if cap == 0 { 4 } else if cap > LIMIT / 2 { LIMIT } else { cap * 2 }
+    }
+    let (bytes, overflow) = overflowing_mul(next, stride)
+    if overflow { return None }
+    Some((next, bytes))
+}
+
+fn append(comptime T: type, inout storage: WorldStorage(T), sink value: T) -> u32 {
+    let index = storage.len
+    let Some((cap, bytes)) = append_capacity(index, storage.cap, size_of(T)) else {
+        panic("world arena capacity overflow")
+    }
+    unsafe {
+        inline if size_of(T) == 0 {
+            storage.data = align_of(T) as *T
+            write(storage.data, value)
+        } else {
+            if cap != storage.cap {
+                storage.data = if storage.cap == 0 {
+                    sys.alloc_bytes(bytes) as *T
+                } else {
+                    sys.realloc_bytes(storage.data as *u8, bytes) as *T
+                }
+            }
+            write(storage.data + index, value)
+        }
+    }
+    storage.cap = cap
+    storage.len = index + 1
+    index as u32
+}
+
+fn length(comptime T: type, storage: WorldStorage(T)) -> i64 {
+    storage.len
+}
+
+impl(T: type) Drop for WorldStorage(T) {
+    fn drop(inout self) {
+        unsafe {
+            if needs_drop(T) {
+                var i = 0
+                while i < self.len {
+                    mem.drop_at(T, self.data + i)
+                    i += 1
+                }
+            }
+            mem.dealloc(T, self.data, self.cap)
+        }
+    }
+}
+
+// These functions are selected by the compiler exclusively for WorldId.
+fn id_eq(comptime T: Plain, id: T, other: T) -> bool {
+    unsafe { read((&id) as *u32) == read((&other) as *u32) }
+}
+
+fn id_hash(comptime T: Plain, id: T) -> u64 {
+    let bits = unsafe { read((&id) as *u32) }
+    // SplitMix64, applied to the zero-extended ID bits.
+    var x = bits as u64
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb
+    x ^ (x >> 31)
+}
+
+#[test]
+fn capacity_limits() {
+    let max_bytes = 9223372036854775807
+    let (cap, bytes) = append_capacity(LIMIT - 1, LIMIT, 1).unwrap()
+    assert(cap == LIMIT && bytes == LIMIT, "last ID")
+    assert((LIMIT - 1) as u32 == 4294967295, "last ID retains all of its bits")
+    let (cap, bytes) = append_capacity(LIMIT - 1, LIMIT - 1, 0).unwrap()
+    assert(cap == LIMIT && bytes == 0, "zero stride")
+    assert(append_capacity(LIMIT, LIMIT, 0).is_none(), "ID space exhausted")
+    let (cap, bytes) = append_capacity(3, 4, max_bytes / 4).unwrap()
+    assert(cap == 4 && bytes == max_bytes - 3, "last fitting byte size")
+    assert(append_capacity(3, 4, max_bytes / 4 + 1).is_none(), "existing capacity overflows")
+    assert(append_capacity(4, 4, max_bytes / 4).is_none(), "growth overflows")
+}
+
+#[test]
+fn append_last_zero_sized_id() {
+    var storage = WorldStorage([i128; 0]) { data: null, len: LIMIT - 1, cap: LIMIT }
+    let last = append(&storage, [])
+    assert(last == 4294967295 && storage.len == LIMIT, "last append commits before narrowing")
+    assert(storage.data as u64 == align_of([i128; 0]) as u64, "aligned zero-sized storage")
+}

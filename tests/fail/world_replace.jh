@@ -1,0 +1,9 @@
+// error: call is not admitted in a world
+
+import std.mem
+
+fn main() {
+    world W (items: i64) {
+        mem.replace(&items, items)
+    }
+}

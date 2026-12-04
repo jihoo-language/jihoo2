@@ -1,0 +1,6 @@
+// error: sealed against user impls
+
+impl(W: world) WorldArena(i64, W) {
+    fn clear(inout self) {}
+}
+fn main() {}

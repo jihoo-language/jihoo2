@@ -1,0 +1,9 @@
+// error: a compile-time constant cannot contain a world type
+
+struct Phantom(T: type) {}
+
+fn main() {
+    world W (items: i64) {
+        let erased = comptime (Phantom(WorldId(W)) {})
+    }
+}

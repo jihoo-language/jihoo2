@@ -739,6 +739,11 @@ Done ([data by index](../language/data-oriented.md)): `std.arena`.
 - `Soa(T)`, a struct-of-arrays vector built from `T`'s fields at compile
   time with reflection (step 1).
 
+[Closed monotone arena worlds](../language/worlds.md) add a closed arena
+entry, first-order same-world helpers, and typed MIR element projections.
+They cover append-only activation-local storage with check-free
+lookup, including for IDs loaded from ordinary containers.
+
 ### 4. Errors in one function
 
 Done: one run reports every function's errors, in source order. A use

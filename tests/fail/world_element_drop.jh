@@ -1,0 +1,9 @@
+// error: type is not admitted
+
+struct Payload { value: i64 }
+impl Drop for Payload { fn drop(inout self) {} }
+
+fn main() {
+    world W (items: Payload) {
+    }
+}

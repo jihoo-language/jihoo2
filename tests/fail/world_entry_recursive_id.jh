@@ -1,0 +1,9 @@
+// error: expected `i64`
+
+fn recurse(n: i64) -> i64 {
+    world W (items: i64) {
+        recurse(items.add(n))
+    }
+}
+
+fn main() {}

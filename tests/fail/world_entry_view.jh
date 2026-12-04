@@ -1,0 +1,9 @@
+// error: must return a world-free scalar
+
+fn f(xs: [i64]) -> [i64] {
+    world W (items: i64) {
+        xs
+    }
+}
+
+fn main() {}

@@ -1,0 +1,7 @@
+// error: world arenas only support
+
+fn main() {
+    world W (items: i64) {
+        items.clone()
+    }
+}

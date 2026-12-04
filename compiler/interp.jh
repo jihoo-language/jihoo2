@@ -535,6 +535,26 @@ impl Interpreter {
                         }
                     }
                 }
+                WorldBuffer => ty = t.world_storage(ty)
+                WorldElem(l) => {
+                    let id_ty = body.locals[l as i64].ty
+                    let id = self.read_typed(&t, fr.locals[l as i64], id_ty, span)?
+                    let index = bits(id, span)? as u64
+                    let data = bits(self.read(addr, t.ptr_size, span)?, span)? as u64
+                    ty = t.world_element(ty)
+                    let stride = t.layout(ty).size
+                    if stride != 0 {
+                        let (offset, overflow) = overflowing_mul(index, stride)
+                        let (element, wrapped) = overflowing_add(data, offset)
+                        if overflow || wrapped {
+                            return Err(error(span, "invalid world element address"))
+                        }
+                        self.check(element, stride, false, span)?
+                        addr = element
+                    } else {
+                        addr = data
+                    }
+                }
                 Index(l) => {
                     let it = body.locals[l as i64].ty
                     let iv = self.read_typed(&t, fr.locals[l as i64], it, span)?
@@ -566,6 +586,8 @@ impl Interpreter {
             match pr {
                 Deref => ty = t.pointee(ty).unwrap()
                 Variant(v) => variant = Some(v)
+                WorldElem(_) => ty = t.world_element(ty)
+                WorldBuffer => ty = t.world_storage(ty)
                 Index(_) => match t.kind(ty) { Array(el, _) => ty = el, _ => {} }
                 Field(i) => {
                     ty = match variant {
@@ -759,10 +781,13 @@ impl Interpreter {
                 }
                 Ok(integer(v, t.layout(ty).size))
             }
-            Cast(a, to, _) => {
+            Cast(a, to, kind) => {
                 let from = Interpreter.op_ty(t, body, a)
                 let av = self.operand(&t, body, fr, a, span)?
-                self.cast(&t, av, from, to, span)
+                match kind {
+                    MintWorldId => Ok(av)
+                    _ => self.cast(&t, av, from, to, span)
+                }
             }
             Aggregate(agg, os) => {
                 let size = t.layout(ty).size
@@ -1046,6 +1071,15 @@ impl Interpreter {
                 }
             }
             Lambda(_, e, _) => self.drop_value(&t, fns, addr, e, checked, depth, span)?
+            WorldArena(_, _, storage) => self.drop_value(
+                &t,
+                fns,
+                addr,
+                storage,
+                checked,
+                depth,
+                span
+            )?
             Adt(_) => match t.variants(ty) {
                 Some(vs) => {
                     let variants = vs.clone()
@@ -1469,6 +1503,7 @@ fn drop_parts(inout t: Types, ty: u32, inout out: Vec(u32)) {
         Array(el, _) => drop_parts(&t, el, &out)
         Tuple(ts) => { for f in ts { drop_parts(&t, f, &out) } }
         Lambda(_, e, _) => drop_parts(&t, e, &out)
+        WorldArena(_, _, storage) => drop_parts(&t, storage, &out)
         Adt(i) => {
             if t.adts[i as i64].has_drop {
                 for x in out { if x == ty { return } }

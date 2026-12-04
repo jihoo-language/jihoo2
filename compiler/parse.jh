@@ -1205,6 +1205,24 @@ impl Parser {
                 ExprKind.Bool(false)
             }
             Ident => {
+                if self.text() == "world" && self.peek(1) == Tok.Ident &&
+                    self.peek(2) == Tok.LParen &&
+                    self.peek(3) == Tok.Ident && self.peek(4) == Tok.Colon &&
+                    !self.toks[self.i + 1].nl_before {
+                    self.bump()
+                    let w = self.ident()?
+                    self.list_open(Tok.LParen)?
+                    let a_span = self.span()
+                    let a = self.ident()?
+                    self.expect(Tok.Colon)?
+                    let t = self.ty()?
+                    self.expect(Tok.RParen)?
+                    let b = self.block()?
+                    return Ok(Expr {
+                        kind: ExprKind.World(w, a, a_span, t, b),
+                        span: start.to(self.prev_span())
+                    })
+                }
                 if self.text() == "inline" && (self.peek(1) == Tok.For || self.peek(1) == Tok.If) {
                     self.bump()
                     return self.inline_expr(start)

@@ -1,0 +1,8 @@
+// error: type is not admitted
+
+struct Phantom(T: type) {}
+
+fn main() {
+    world W (items: Phantom(*i64)) {
+    }
+}

@@ -1,0 +1,6 @@
+// error: sealed against user impls
+
+impl(W: world) WorldId(W) {
+    fn from_index(x: u32) -> u32 { x }
+}
+fn main() {}

@@ -1,0 +1,9 @@
+// error: statics are not admitted
+
+static global: i64 = 0
+
+fn main() {
+    world W (items: i64) {
+        let n = global
+    }
+}

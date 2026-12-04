@@ -103,13 +103,16 @@ impl sema.Sema {
         span: Span
     ) -> Result(Option(Val), Diag) {
         if n == "extent_at" || n == "extent_slice" {
+            if fb.env.world.is_some() {
+                return Err(Diag.new(span, "extent operations are not admitted in a world"))
+            }
             let slice = n == "extent_slice"
             arity(args, if slice { 3 } else { 2 }, n, span)?
             return Ok(Some(self.extent_access(&fb, args, slice, span)?))
         }
         if n == "inverse" {
             let f = self.inverse_decl(fb, args, span)?
-            return Ok(Some(self.fn_value(f, Vec(CVal).new(), span)?))
+            return Ok(Some(self.fn_value(f, Vec(CVal).new(), span, fb.env.world.is_some())?))
         }
         let env = fb.env.clone()
         match self.reflect_const(n, args, env, exp, span)? {
@@ -324,6 +327,9 @@ impl sema.Sema {
             )?))
         }
         if n == "forget" {
+            if fb.env.world.is_some() {
+                return Err(Diag.new(span, "forget is not admitted in a world"))
+            }
             // forget(v): v's destructor does not run.
             arity(args, 1, n, span)?
             let v = self.expr(&fb, args[0], None)?

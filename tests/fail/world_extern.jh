@@ -1,0 +1,9 @@
+// error: call is not admitted in a world
+
+extern fn foreign()
+
+fn main() {
+    world W (items: i64) {
+        foreign()
+    }
+}

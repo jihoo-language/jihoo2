@@ -1,0 +1,7 @@
+// error: reborrow a world arena as a helper argument
+
+fn main() {
+    world W (items: i64) {
+        inout alias = &items
+    }
+}

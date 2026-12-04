@@ -1,0 +1,7 @@
+// error: cannot be copied or moved
+
+fn main() {
+    world W (items: i64) {
+        let gone = move items
+    }
+}

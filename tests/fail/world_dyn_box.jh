@@ -1,0 +1,12 @@
+// error: call is not admitted in a world
+
+import std.mem
+trait Marker {}
+impl(T: Plain) Marker for T {}
+
+fn main() {
+    world W (items: i64) {
+        let k = items.add(1)
+        let erased: dyn Marker = mem.dyn_box(k)
+    }
+}

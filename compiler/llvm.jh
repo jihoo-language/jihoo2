@@ -343,6 +343,7 @@ impl Gen {
     fn scalar(self, t: u32) -> String {
         match self.p.types.kind(t) {
             Bool => String.from("i1")
+            WorldId(_) => String.from("i32")
             Int(i) => "i" + fmt.n(i.bits as i128)
             Float(b) => String.from(if b == 32 { "float" } else { "double" })
             Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => String.from("ptr")
@@ -763,6 +764,8 @@ impl Gen {
         let bits = self.size(t) * 8
         let n = match k {
             Bool => self.dbasic("bool", 8, "DW_ATE_boolean")
+            WorldId(_) => self.dbasic("WorldId", 32, "DW_ATE_unsigned")
+            WorldArena(_, _, _) => self.dbasic("WorldArena", bits, "DW_ATE_unsigned")
             Int(i) => self.dbasic(
                 name.as_str(),
                 i.bits as u64,
@@ -1647,6 +1650,34 @@ impl Gen {
                         }
                     }
                 }
+                WorldBuffer => t = self.p.types.world_storage(t)
+                WorldElem(l) => {
+                    let e = self.p.types.world_element(t)
+                    let data = cx.t()
+                    cx.line(fmt.f("{} = load ptr, ptr {}", [data.as_str(), ptr.as_str()]).as_str())
+                    let id_place = cx.locals[l as i64].clone()
+                    let id = self.load_scalar(&cx, body.locals[l as i64].ty, id_place.as_str())
+                    let index = cx.t()
+                    cx.line(fmt.f(
+                        "{} = zext i32 {} to i64",
+                        [index.as_str(), id.as_str()]
+                    ).as_str())
+                    let stride = self.size(e)
+                    if stride != 0 {
+                        let off = cx.t()
+                        cx.line(fmt.f("{} = mul i64 {}, {}", [
+                            off.as_str(), index.as_str(), fmt.n(stride as i128).as_str()
+                        ]).as_str())
+                        let next = cx.t()
+                        cx.line(fmt.f("{} = getelementptr inbounds i8, ptr {}, i64 {}", [
+                            next.as_str(), data.as_str(), off.as_str()
+                        ]).as_str())
+                        ptr = next
+                    } else {
+                        ptr = data
+                    }
+                    t = e
+                }
                 Index(l) => {
                     let e = match self.p.types.kind(t) {
                         Array(e, _) => e
@@ -1726,6 +1757,8 @@ impl Gen {
                     }
                     None => t = self.field_ty(t, i)
                 }
+                WorldElem(_) => t = self.p.types.world_element(t)
+                WorldBuffer => t = self.p.types.world_storage(t)
                 Index(_) => match self.p.types.kind(t) {
                     Array(e, _) => t = e
                     _ => panic("index of non-array")
@@ -1987,6 +2020,7 @@ impl Gen {
             }
             // An owned closure is laid out as its captures.
             Lambda(_, e, _) => self.call_drop(&cx, e, "%p")
+            WorldArena(_, _, storage) => self.call_drop(&cx, storage, "%p")
             Array(e, n) => {
                 let es = self.size(e)
                 for i in 0..n {
@@ -2103,11 +2137,14 @@ impl Gen {
                 }
                 self.store_scalar(&cx, t, r.as_str(), dst.as_str())
             }
-            Cast(a, to, _) => {
+            Cast(a, to, kind) => {
                 let at = self.operand_ty(body, a)
                 let av = self.operand(&cx, body, a)
                 let av = self.imm(&cx, av, at)
-                let r = self.cast(&cx, av.as_str(), at, to)
+                let r = match kind {
+                    MintWorldId => av.clone()
+                    _ => self.cast(&cx, av.as_str(), at, to)
+                }
                 self.store_scalar(&cx, t, r.as_str(), dst.as_str())
             }
             Ref(q) => self.store_addr(&cx, body, q, dst.as_str())
@@ -2320,6 +2357,13 @@ impl Gen {
                 r
             }
             Int(i) => self.int_binop(&cx, op, i, lt.as_str(), r, a, b)
+            WorldId(_) => {
+                cx.line(fmt.f(
+                    "{} = icmp {} i32 {}, {}",
+                    [r.as_str(), icmp(op, false), a, b]
+                ).as_str())
+                r
+            }
             Bool => {
                 let inst = match op {
                     Eq => "icmp eq"

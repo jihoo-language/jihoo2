@@ -128,6 +128,12 @@ fnptr_ty = "(" [ [ "inout" | "sink" ] type { "," [ "inout" | "sink" ] type }
 
 A function type lists types, not names: `fn(i64, i64) -> i64`.
 
+`world` is contextual. The binder expression must occupy the entire body
+of a named, safe, nongeneric free function. In a world-local helper,
+the first parameter is `comptime W: world`. The type applications
+`WorldId(W)` and `WorldArena(T, W)` resolve `W` in the world namespace.
+[Closed monotone arena worlds](../language/worlds.md)
+
 Type arguments are expressions, so a number can be one (`[T; N]`,
 `Matrix(f64, 3)`). The `(` of type arguments, and the `->` of a function
 type, must be on the same line as what comes before.
@@ -172,6 +178,7 @@ primary  = literal | name | "(" ")" | "(" expr ")"
          | "[" [ expr { sep expr } ] "]"            array
          | "[" expr ";" expr "]"                    array of copies
          | block | "unsafe" block | "comptime" unary
+         | "world" name "(" name ":" type ")" block
          | "if" cond block [ "else" ( if | block ) ]
          | "match" cond "{" { pattern [ "if" expr ] "=>" stmt sep } "}"
          | "while" cond block

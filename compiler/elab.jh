@@ -83,6 +83,10 @@ pub fn run(inout f: mir.Function, t: types.Types) -> Result((), Failure) {
     let at = f.span
     match &f.body {
         Some(body) => {
+            match world_moves(body, t) {
+                Some(d) => return Err(Failure { diagnostic: d, erasure: false })
+                None => {}
+            }
             let first_guard = match run_body(&body) {
                 Ok(b) => b
                 Err(d) => return Err(Failure { diagnostic: d, erasure: false })
@@ -104,6 +108,56 @@ pub fn run(inout f: mir.Function, t: types.Types) -> Result((), Failure) {
         None => {}
     }
     Ok(())
+}
+
+fn world_moves(body: Body, t: types.Types) -> Option(Diag) {
+    var has_arena = false
+    for l in body.locals {
+        let ty = if t.is_ref(l.ty) { t.pointee(l.ty).unwrap() } else { l.ty }
+        match t.kind(ty) {
+            WorldArena(_, _, _) => {
+                has_arena = true
+                break
+            }
+            _ => {}
+        }
+    }
+    if !has_arena { return None }
+    for block in body.blocks {
+        for stmt in block.stmts {
+            match stmt {
+                Assign(_, r, span) => for o in rvalue_operands(r) {
+                    if moves_world_element(o) {
+                        return Some(Diag.new(
+                            span,
+                            "cannot move an owned value out of a world element"
+                        ))
+                    }
+                }
+                _ => {}
+            }
+        }
+        match block.term {
+            Call(_, args, _, _, span) => for o in args {
+                if moves_world_element(o) {
+                    return Some(Diag.new(span, "cannot move an owned value out of a world element"))
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn moves_world_element(o: Operand) -> bool {
+    let Operand.Move(p) = o else { return false }
+    for proj in p.proj {
+        match proj {
+            WorldElem(_) => return true
+            _ => {}
+        }
+    }
+    false
 }
 
 fn linear_drop(body: Body, t: types.Types, first_guard: i64) -> Option(Diag) {
@@ -534,6 +588,12 @@ fn use_place(st: Vec(St), p: Place, body: Body, span: Span, check: bool) -> Resu
     if !check {
         return Ok(())
     }
+    for pr in p.proj {
+        match pr {
+            Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span, check)?
+            _ => {}
+        }
+    }
     match st[p.local as i64] {
         Init | Bottom => Ok(())
         Partial => {
@@ -773,12 +833,6 @@ fn op_transfer(
     match o {
         Copy(p) => {
             use_place(st, p, body, span, check)?
-            for x in p.proj {
-                match x {
-                    Index(l) => use_place(st, Place.local(l), body, span, check)?
-                    _ => {}
-                }
-            }
         }
         Move(p) => {
             use_place(st, p, body, span, check)?
@@ -806,6 +860,12 @@ fn transfer(inout st: Vec(St), s: Stmt, check: bool, body: Body) -> Result((), D
             if p.proj.len() == 0 {
                 st[p.local as i64] = St.Init
             } else {
+                for pr in p.proj {
+                    match pr {
+                        Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span, check)?
+                        _ => {}
+                    }
+                }
                 // Writing a part: the whole must hold a value (or the write
                 // goes through a borrow).
                 let d = starts_deref(p)

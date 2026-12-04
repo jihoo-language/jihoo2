@@ -1,0 +1,7 @@
+// error: safe free function
+
+struct S {}
+impl S {
+    fn f(self) { world W (items: i64) {} }
+}
+fn main() {}

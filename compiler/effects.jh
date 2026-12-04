@@ -124,6 +124,7 @@ fn drops(p: mir.Program, t: u32, inout seen: Vec(u32), inout out: Vec(i64)) -> b
             }
         }
         Lambda(_, e, _) => return drops(p, e, &seen, &out)
+        WorldArena(_, _, storage) => return drops(p, storage, &seen, &out)
         Array(e, n) => if n > 0 { return drops(p, e, &seen, &out) }
         Adt(_) => match p.types.variants(t) {
             Some(vs) => {
@@ -153,6 +154,8 @@ fn place_type(t: Types, b: mir.Body, pl: mir.Place) -> Option(u32) {
                 Some(y) => ty = y
                 None => return None
             }
+            WorldElem(_) => ty = t.world_element(ty)
+            WorldBuffer => ty = t.world_storage(ty)
             Field(k) => {
                 let fs = t.field_tys(ty)
                 if (k as i64) >= fs.len() { return None }

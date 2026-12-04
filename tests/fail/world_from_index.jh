@@ -1,0 +1,7 @@
+// error: from_index
+
+fn main() {
+    world W (items: i64) {
+        WorldId(W).from_index(0)
+    }
+}

@@ -1,0 +1,6 @@
+// error: world-free
+
+fn f(comptime T: type, x: T) {
+    world W (items: i64) {}
+}
+fn main() {}

@@ -612,6 +612,17 @@ impl Dump {
                 self.s(" ")
                 self.block(b)
             }
+            World(w, a, _, t, b) => {
+                self.open("world", sp)
+                self.s(" ")
+                self.s(w.as_str())
+                self.s(" ")
+                self.s(a.as_str())
+                self.s(" ")
+                self.ty(t)
+                self.s(" ")
+                self.block(b)
+            }
             Unsafe(b) => {
                 self.open("unsafe", sp)
                 self.s(" ")

@@ -1,0 +1,11 @@
+// error: current world binder
+
+struct Phantom(T: type) {}
+
+fn f() -> Phantom(WorldId(W)) {
+    world W (items: i64) {
+        Phantom(WorldId(W)) {}
+    }
+}
+
+fn main() {}

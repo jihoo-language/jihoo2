@@ -1783,7 +1783,7 @@ impl Server {
                 "fn", "let", "var", "if", "else", "match", "for", "in", "while", "loop", "return",
                 "break", "continue", "struct", "enum", "impl", "trait", "import", "pub", "const",
                 "static", "type", "inout", "sink", "comptime", "unsafe", "move", "true", "false",
-                "self", "inline"
+                "self", "inline", "world"
             ] {
                 out.push(Candidate { name: String.from(k), kind: 14, detail: String.new() })
             }
@@ -1818,13 +1818,24 @@ impl Server {
         inout out: Vec(Candidate)
     ) {
         let root = a.modules[a.root as i64]
-        var binding: Option(Span) = None
+        var binding: Option(Binding) = None
         for b in locals(root.ast, at as u32) {
-            if b.name == q { binding = Some(narrow(sources, b.span, q)) }
+            if b.name == q { binding = Some(b.clone()) }
         }
         match binding {
-            Some(sp) => {
+            Some(b) => {
+                if b.world_owner {
+                    for name in ["add", "get", "get_mut", "len"] {
+                        out.push(Candidate {
+                            name: name.to_string(),
+                            kind: 2,
+                            detail: String.new()
+                        })
+                    }
+                    return
+                }
                 // A value: its type's fields and methods taking `self`.
+                let sp = narrow(sources, b.span, q)
                 let (fns, types) = sema.lowered(a, self.tgt, self.workers)
                 for t in lowered_local_types(fns, types, sp, q) {
                     let ty = bare_type(t.as_str())
@@ -2326,6 +2337,13 @@ fn path_uri(path: str) -> String {
 struct Binding {
     name: String
     span: Span
+    world_owner: bool
+}
+
+impl Clone for Binding {
+    fn clone(self) -> Binding {
+        Binding { name: self.name.clone(), span: self.span, world_owner: self.world_owner }
+    }
 }
 
 // The definitions of the identifier at `offset` in the root module: a
@@ -2376,9 +2394,14 @@ fn resolve_in(a: load.Ast, module: u32, sources: diag.Sources, offset: i64) -> V
     if at >= 2 && toks[at - 1].tok == lex.Tok.Dot && toks[at - 2].tok == lex.Tok.Ident {
         let q = toks[at - 2].text.as_str()
         var shadowed = false
+        var world_owner = false
         for b in locals(root.ast, toks[at - 2].span.lo) {
-            if b.name == q { shadowed = true }
+            if b.name == q {
+                shadowed = true
+                world_owner = b.world_owner
+            }
         }
+        if world_owner { return out }
         if !shadowed {
             // A module: its item.
             for imp in root.imports {
@@ -2590,7 +2613,14 @@ fn item_locals(it: ast.Item, off: u32, inout out: Vec(Binding)) {
     match it.kind {
         Fn(f) => {
             for p in f.params {
-                out.push(Binding { name: p.name.clone(), span: p.span })
+                let world_owner = match p.ty {
+                    Some(t) => match t.kind {
+                        Path(path, Some(_)) => path.len() == 1 && path[0] == "WorldArena"
+                        _ => false
+                    }
+                    None => false
+                }
+                out.push(Binding { name: p.name.clone(), span: p.span, world_owner: world_owner })
             }
             match f.body {
                 Some(b) => block_locals(b, off, &out)
@@ -2659,6 +2689,12 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
     if !contains(e.span, off) { return }
     match e.kind {
         Block(b) => block_locals(b, off, &out)
+        World(_, a, span, _, b) => {
+            if contains(b.span, off) {
+                out.push(Binding { name: a.clone(), span: span, world_owner: true })
+                block_locals(b, off, &out)
+            }
+        }
         Unsafe(b) => block_locals(b, off, &out)
         Loop(b) => block_locals(b, off, &out)
         If(c, t, f) => {
@@ -2692,7 +2728,11 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
             expr_locals(iter, off, &out)
             if !contains(iter.span, off) {
                 match index {
-                    Some(ix) => out.push(Binding { name: ix.name.clone(), span: ix.span })
+                    Some(ix) => out.push(Binding {
+                        name: ix.name.clone(),
+                        span: ix.span,
+                        world_owner: false
+                    })
                     None => {}
                 }
                 pat_bindings(pat, &out)
@@ -2702,13 +2742,13 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
         InlineFor(name, range, body) => {
             expr_locals(range, off, &out)
             if !contains(range.span, off) {
-                out.push(Binding { name: name.clone(), span: e.span })
+                out.push(Binding { name: name.clone(), span: e.span, world_owner: false })
                 block_locals(body, off, &out)
             }
         }
         Lambda(params, _, body) => {
             for p in params {
-                out.push(Binding { name: p.name.clone(), span: p.span })
+                out.push(Binding { name: p.name.clone(), span: p.span, world_owner: false })
             }
             block_locals(body, off, &out)
         }
@@ -2759,7 +2799,7 @@ fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
 fn pat_bindings(p: ast.Pat, inout out: Vec(Binding)) {
     match p.kind {
         Name(n, _) => if n.len() > 0 && !(n.as_str()[0] >= 'A' && n.as_str()[0] <= 'Z') {
-            out.push(Binding { name: n.clone(), span: p.span })
+            out.push(Binding { name: n.clone(), span: p.span, world_owner: false })
         }
         Tuple(ps) => {
             for q in ps { pat_bindings(q, &out) }

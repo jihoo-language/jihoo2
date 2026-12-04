@@ -1,0 +1,9 @@
+// error: call is not admitted in a world
+
+fn identity(comptime T: Plain, x: T) -> T { x }
+
+fn main() {
+    world W (items: i64) {
+        identity(items.add(1))
+    }
+}

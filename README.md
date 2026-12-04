@@ -291,6 +291,11 @@ plain borrows.
 and arenas, generational handles and pools, and `Soa(T)`, a
 struct-of-arrays vector that reflection lays out from `T`'s fields.
 
+[Closed monotone arena worlds](docs/language/worlds.md) give a function
+one append-only arena per call. Branded IDs stay valid through buffer
+growth and support bounds-check-free lookup even after being loaded
+from a container.
+
 [Dynamic dispatch](docs/language/dyn.md): `dyn Trait` values own a value of
 any type with the trait and call it through a table of functions;
 `dyn fn` closures own what they capture, so they can be returned and

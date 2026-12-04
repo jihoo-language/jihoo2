@@ -36,6 +36,9 @@ impl Eq for Sig {
 
 pub enum TyKind {
     Bool
+    WorldId(u32)
+    // Element, rigid world slot, and compiler-private buffer representation.
+    WorldArena(u32, u32, u32)
     Int(IntTy)
     Float(u32)
     // The type of `return`, `break`, `panic(...)`: no value.
@@ -78,6 +81,8 @@ impl Clone for TyKind {
     fn clone(self) -> TyKind {
         match self {
             Bool => TyKind.Bool
+            WorldId(w) => TyKind.WorldId(w)
+            WorldArena(e, w, s) => TyKind.WorldArena(e, w, s)
             Int(i) => TyKind.Int(i)
             Float(b) => TyKind.Float(b)
             Never => TyKind.Never
@@ -110,6 +115,16 @@ pub fn kind_key(k: TyKind) -> String {
     var s = String.new()
     match k {
         Bool => s.push('b')
+        WorldId(w) => {
+            s.push('w')
+            w.show(&s)
+        }
+        WorldArena(e, w, _) => {
+            s.push('W')
+            e.show(&s)
+            s.push(',')
+            w.show(&s)
+        }
         Int(i) => {
             s.push(if i.signed { 'i' } else { 'u' })
             i.bits.show(&s)
@@ -263,6 +278,7 @@ pub struct EnumLayout {
 }
 
 pub struct Types {
+    pub has_world_types: bool
     pub kinds: Vec(TyKind)
     map: Map(String, u32)
     pub adts: Vec(AdtDef)
@@ -342,6 +358,7 @@ impl Types {
 
     pub fn new() -> Types {
         var t = Types {
+            has_world_types: false
             kinds: Vec(TyKind).new()
             map: Map(String, u32).new()
             adts: Vec(AdtDef).new()
@@ -373,6 +390,10 @@ impl Types {
     }
 
     pub fn intern(inout self, sink k: TyKind) -> u32 {
+        match k {
+            WorldId(_) | WorldArena(_, _, _) => self.has_world_types = true
+            _ => {}
+        }
         let key = kind_key(k)
         match self.map.get(key) {
             Some(id) => return id
@@ -480,8 +501,22 @@ impl Types {
     // A value kept in one register: numbers, pointers, borrows.
     pub fn is_scalar(self, t: u32) -> bool {
         match self.kind(t) {
-            Bool | Int(_) | Float(_) | Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => true
+            Bool | WorldId(_) | Int(_) | Float(_) | Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => true
             _ => false
+        }
+    }
+
+    pub fn world_element(self, t: u32) -> u32 {
+        match self.kind(t) {
+            WorldArena(e, _, _) => e
+            _ => panic("world element of a non-arena")
+        }
+    }
+
+    pub fn world_storage(self, t: u32) -> u32 {
+        match self.kind(t) {
+            WorldArena(_, _, s) => s
+            _ => panic("world buffer of a non-arena")
         }
     }
 
@@ -561,7 +596,7 @@ impl Types {
         self.needs_drop_cache.insert(t, false)
         let k = self.kind(t).clone()
         let b = self.is_linear(t) || match k {
-            Dyn(_) | DynFn(_) => true
+            WorldArena(_, _, _) | Dyn(_) | DynFn(_) => true
             Tuple(ts) => self.any_needs_drop(ts)
             Lambda(_, e, _) => self.needs_drop(e)
             Array(e, n) => n > 0 && self.needs_drop(e)
@@ -793,6 +828,8 @@ impl Types {
         let k = self.kind(t).clone()
         let l = match k {
             Bool => Layout { size: 1, align: 1 }
+            WorldId(_) => Layout { size: 4, align: 4 }
+            WorldArena(_, _, storage) => self.layout(storage)
             Int(i) => Layout { size: (i.bits / 8) as u64, align: (i.bits / 8) as u64 }
             Float(b) => Layout { size: (b / 8) as u64, align: (b / 8) as u64 }
             Never | Type => Layout { size: 0, align: 1 }
@@ -949,6 +986,18 @@ impl Types {
         if s.len() > limit { return }
         match self.kind(t) {
             Bool => s.push_str("bool")
+            WorldId(w) => {
+                s.push_str("WorldId(")
+                w.show(&s)
+                s.push(')')
+            }
+            WorldArena(e, w, _) => {
+                s.push_str("WorldArena(")
+                self.show_into(&s, e, limit - 1)
+                s.push_str(", ")
+                w.show(&s)
+                s.push(')')
+            }
             Int(i) => {
                 s.push(if i.signed { 'i' } else { 'u' })
                 i.bits.show(&s)

@@ -1,0 +1,59 @@
+//> 6
+//> 9
+
+import std.arena
+
+struct Node(I: type) {
+    value: i64
+    edges: Vec(I)
+}
+
+#[no_alloc]
+#[no_panic]
+fn read_world(
+    comptime W: world,
+    nodes: WorldArena(Node(WorldId(W)), W),
+    k: WorldId(W)
+) -> ref Node(WorldId(W)) {
+    nodes.get(k)
+}
+
+#[no_alloc]
+#[no_panic]
+fn write_world(
+    comptime W: world,
+    inout nodes: WorldArena(Node(WorldId(W)), W),
+    k: WorldId(W)
+) -> inout Node(WorldId(W)) {
+    nodes.get_mut(k)
+}
+
+fn read_edge(
+    comptime W: world,
+    nodes: WorldArena(Node(WorldId(W)), W),
+    k: WorldId(W)
+) -> ref Node(WorldId(W)) {
+    let next: WorldId(W) = nodes.get(k).edges[0]
+    nodes.get(next)
+}
+
+fn read_ordinary(nodes: arena.Arena(i64), k: arena.Id(i64)) -> i64 {
+    nodes.index(k)
+}
+
+fn score() -> i64 {
+    world W (nodes: Node(WorldId(W))) {
+        let x = nodes.add(Node(WorldId(W)) { value: 0, edges: Vec(WorldId(W)).new() })
+        let y = nodes.add(Node(WorldId(W)) { value: 7, edges: Vec(WorldId(W)).new() })
+        nodes.get_mut(x).edges.push(y)
+        write_world(&nodes, y).value = 3
+        read_world(nodes, y).value + read_edge(nodes, x).value
+    }
+}
+
+fn main() {
+    println(score())
+    var nodes = arena.Arena(i64).new()
+    let k = nodes.add(9)
+    println(read_ordinary(nodes, k))
+}

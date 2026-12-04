@@ -1,0 +1,7 @@
+// error: entire body
+
+fn main() {
+    world W (items: i64) {
+        world V (other: i64) { other.add(1) }
+    }
+}

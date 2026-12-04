@@ -1,0 +1,170 @@
+import std.thread
+
+//> 7
+//> 12
+//> 13
+
+struct Node(I: type) {
+    value: i64
+    edges: Vec(I)
+}
+
+#[no_panic]
+#[no_alloc]
+fn lookup(
+    comptime W: world,
+    nodes: WorldArena(Node(WorldId(W)), W),
+    id: WorldId(W)
+) -> ref Node(WorldId(W)) {
+    nodes.get(id)
+}
+
+fn edit(
+    comptime W: world,
+    inout nodes: WorldArena(Node(WorldId(W)), W),
+    id: WorldId(W)
+) -> inout Node(WorldId(W)) {
+    nodes.get_mut(id)
+}
+
+#[no_panic]
+#[no_alloc]
+fn count(comptime W: world, nodes: WorldArena(Node(WorldId(W)), W)) -> i64 {
+    nodes.len()
+}
+
+fn same_id(comptime W: world, id: WorldId(W), depth: i64) -> WorldId(W) {
+    if depth == 0 { return id }
+    same_id(W, id, depth - 1)
+}
+
+fn score(n: i64) -> i64 {
+    world W (nodes: Node(WorldId(W))) {
+        assert(size_of(WorldId(W)) == 4 && align_of(WorldId(W)) == 4, "ID layout")
+        assert(!needs_drop(WorldId(W)) && !is_struct(WorldId(W)), "sealed plain ID")
+        assert(
+            count(nodes) == 0 && !is_struct(WorldArena(Node(WorldId(W)), W)),
+            "empty sealed owner"
+        )
+        let x = nodes.add(Node(WorldId(W)) { value: n, edges: Vec(WorldId(W)).new() })
+        assert(nodes.len() == 1, "singleton")
+        let y = nodes.add(Node(WorldId(W)) { value: 7, edges: Vec(WorldId(W)).new() })
+        nodes.get_mut(x).edges.push(y)
+        let other = copy_plain(same_id(W, x, 2))
+        let link = make(Link(WorldId(W)), fn(i) { other })
+        assert(link.target == x, "reflection can use existing IDs")
+        assert(other == x && x != y, "copied branded ID")
+        var scores = Map(WorldId(W), i64).new()
+        scores.insert(x, n)
+        scores.insert(y, 7)
+        var targets = Map(WorldId(W), WorldId(W)).new()
+        targets.insert(y, x)
+        for i in 0..70 {
+            let next = nodes.add(Node(WorldId(W)) { value: i, edges: Vec(WorldId(W)).new() })
+            scores.insert(next, i)
+        }
+        assert(scores.len() == 72 && scores.contains(x), "rehashed branded keys")
+        assert(scores.get(x).unwrap() == n, "map reads original key")
+        let next: WorldId(W) = nodes.get(x).edges[0]
+        let from_map: WorldId(W) = targets.get(next).unwrap()
+        edit(&nodes, from_map).value += 1
+        for _ in 0..80 { nodes.add(Node(WorldId(W)) { value: 0, edges: Vec(WorldId(W)).new() }) }
+        assert(nodes.get(from_map).value == n + 1, "mutation survived later growth")
+        lookup(nodes, next).value
+    }
+}
+
+struct Link(I: type) {
+    target: I
+}
+
+fn copy_plain(comptime W: world, comptime T: Plain, value: T) -> T {
+    value
+}
+
+struct Payload {
+    chunks: Vec(Vec(String))
+}
+
+fn owned(early: bool) -> i64 {
+    world W (data: Payload) {
+        var strings = Vec(String).new()
+        var pieces = Vec(Vec(String)).new()
+        strings.push(String.from("abc"))
+        pieces.push(strings)
+        let k = data.add(Payload { chunks: pieces })
+        if early { return data.get(k).chunks[0][0].len() }
+        data.get_mut(k).chunks[0].push(String.from("d"))
+        data.get(k).chunks[0].len()
+    }
+}
+
+fn zst() -> i64 {
+    world W (items: ()) {
+        let first = items.add(())
+        for _ in 0..31 { items.add(()) }
+        items.get(first)
+        items.get_mut(first)
+        items.len()
+    }
+}
+
+struct Tree(I: type) {
+    link: Option(I)
+    children: Vec(Tree(I))
+}
+
+fn recursive_data() -> bool {
+    world W (roots: Tree(WorldId(W))) {
+        let root = roots.add(Tree(WorldId(W)) {
+            link: None, children: Vec(Tree(WorldId(W))).new()
+        })
+        roots.get_mut(root).children.push(Tree(WorldId(W)) {
+            link: Some(root), children: Vec(Tree(WorldId(W))).new()
+        })
+        roots.get(root).children[0].link.unwrap() == root
+    }
+}
+
+fn recurse(n: i64) -> i64 {
+    world W (items: i64) {
+        let id = items.add(n)
+        if n == 0 { return items.get(id) }
+        let subtotal = recurse(n - 1)
+        items.get(id) + subtotal
+    }
+}
+
+fn from_slice(xs: [i64], text: str, use_text: bool) -> i64 {
+    world W (items: i64) {
+        let id = items.add(xs[0])
+        items.get(id) + if use_text { text.len } else { 0 }
+    }
+}
+
+fn generic_caller(comptime T: Int, n: T) -> i64 {
+    recurse(n as i64)
+}
+
+fn with_callback(comptime f: fn(i64) -> i64, n: i64) -> i64 {
+    f(n)
+}
+
+const CTFE_ZST: i64 = zst()
+const CTFE: i64 = score(11) + owned(true) + recurse(2)
+
+fn world(world: i64) -> i64 { world }
+
+fn main() {
+    let (a, b) = thread.join(fn() { recurse(2) }, fn() { recurse(3) })
+    assert(a + b == 9 && world(1) == 1, "concurrent calls and contextual keyword")
+    assert(recursive_data(), "recursive owned data with branded IDs")
+    assert(CTFE == 13, "CTFE runs worlds with owned allocations")
+    assert(owned(true) == 3 && owned(false) == 2, "owned results")
+    assert(zst() == 32 && CTFE_ZST == 32, "zero sized arena elements")
+    assert(from_slice([4, 5], "xy", true) == 6, "read-only inputs")
+    for i in 0..5 { assert(recurse(i) == i * (i + 1) / 2, "fresh activation") }
+    println(score(1))
+    println(generic_caller(3 as u8) + with_callback(fn(n) { recurse(n) }, 3))
+    println(CTFE)
+}

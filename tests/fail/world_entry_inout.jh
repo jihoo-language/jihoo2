@@ -1,0 +1,9 @@
+// error: world-free
+
+fn f(inout x: i64) {
+    world W (items: i64) {
+        items.add(x)
+    }
+}
+
+fn main() {}

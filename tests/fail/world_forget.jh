@@ -1,0 +1,7 @@
+// error: forget is not admitted
+
+fn main() {
+    world W (items: i64) {
+        forget(items)
+    }
+}

@@ -1,0 +1,9 @@
+// error: closures are not admitted
+
+fn main() {
+    world W (items: i64) {
+        let k = items.add(1)
+        let f = fn() { k }
+        f
+    }
+}

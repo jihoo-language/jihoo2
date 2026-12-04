@@ -1,0 +1,10 @@
+// error: while it is borrowed
+
+fn main() {
+    world W (items: i64) {
+        let id = items.add(1)
+        let view: ref i64 = items.get(id)
+        items.add(2)
+        assert(view == 1, "live scalar reference")
+    }
+}

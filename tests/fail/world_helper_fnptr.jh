@@ -1,0 +1,9 @@
+// error: cannot be used as a function value
+
+fn helper(comptime W: world, x: i64) -> i64 { x }
+
+fn main() {
+    world W (items: i64) {
+        let f: fnptr(i64) -> i64 = helper
+    }
+}

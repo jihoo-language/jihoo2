@@ -1,0 +1,6 @@
+// error: entire body
+
+fn main() {
+    let f = fn() { world W (items: i64) { items.add(1) } }
+    f()
+}

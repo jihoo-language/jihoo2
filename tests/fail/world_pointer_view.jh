@@ -1,0 +1,9 @@
+// error: view data pointers are not admitted in a world
+
+fn address(xs: [i64]) -> u64 {
+    world W (items: i64) {
+        xs.ptr as u64
+    }
+}
+
+fn main() {}

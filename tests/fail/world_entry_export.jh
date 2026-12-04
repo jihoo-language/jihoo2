@@ -1,0 +1,4 @@
+// error: safe free function
+
+export fn f() { world W (items: i64) {} }
+fn main() {}

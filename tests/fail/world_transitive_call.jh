@@ -1,0 +1,12 @@
+// error: a world operation dispatches to an unaudited declaration
+
+impl(T: type) Vec(T) {
+    pub fn reserve(inout self, n: i64) {}
+}
+
+fn main() {
+    world W (items: i64) {
+        var values = Vec(i64).new()
+        values.push(1)
+    }
+}

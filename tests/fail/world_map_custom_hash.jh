@@ -1,0 +1,12 @@
+// error: audited Eq and Hash
+
+struct Key { n: i64 }
+impl Eq for Key { fn eq(self, other: Key) -> bool { self.n == other.n } }
+impl Hash for Key { fn hash(self) -> u64 { self.n as u64 } }
+
+fn main() {
+    world W (items: i64) {
+        var m = Map(Key, WorldId(W)).new()
+        m.insert(Key { n: 1 }, items.add(1))
+    }
+}

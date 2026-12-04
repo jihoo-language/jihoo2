@@ -1,0 +1,10 @@
+// error: borrowed
+
+struct Payload { value: Vec(i64) }
+
+fn main() {
+    world W (items: Payload) {
+        let k = items.add(Payload { value: Vec(i64).new() })
+        var v = items.get(k).value
+    }
+}

@@ -46,6 +46,9 @@ pub struct Ast {
     pub divisor: Option(u32)
     // The standard memory module, identified by its loaded file.
     pub mem: Option(u32)
+    pub world_storage: Option(u32)
+    pub world_std: Map(String, u32)
+    pub standard_modules: Set(u32)
     // Loaded only on explicit import or when it is the root.
     pub quantum: Option(u32)
     pub erasure: Option(u32)
@@ -392,6 +395,20 @@ fn load_all(
     let history = l.standard_module("std/history", &cache)
     let divisor = l.standard_module("std/divisor", &cache)
     let mem = l.standard_module("std/mem", &cache)
+    let world_storage = l.standard_module("std/world_storage", &cache)
+    var world_std = Map(String, u32).new()
+    for name in ["vec", "map", "string", "io"] {
+        match l.standard_module(("std/" + name).as_str(), &cache) {
+            Some(m) => { world_std.insert(name.to_string(), m); }
+            None => {}
+        }
+    }
+    var standard_modules = Set(u32).new()
+    for i, m in l.modules {
+        if m.name.as_str().starts_with("std.") && l.root_name(m.path.as_str(), &cache) == m.name {
+            standard_modules.insert(i as u32)
+        }
+    }
     let quantum = l.standard_module("std/quantum", &cache)
     let erasure = l.standard_module("std/erasure", &cache)
     match l {
@@ -402,6 +419,9 @@ fn load_all(
             history: history,
             divisor: divisor,
             mem: mem,
+            world_storage: world_storage,
+            world_std: world_std,
+            standard_modules: standard_modules,
             quantum: quantum,
             erasure: erasure,
             derive: derive,

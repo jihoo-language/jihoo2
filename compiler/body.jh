@@ -16,6 +16,7 @@ import pat
 import sema
 import suggest
 import types
+import worlds
 
 type Diag = diag.Diag
 type Span = diag.Span
@@ -858,6 +859,8 @@ impl sema.Sema {
                         }
                     }
                 }
+                WorldElem(_) => t = self.types.world_element(t)
+                WorldBuffer => t = self.types.world_storage(t)
                 Index(_) => match self.types.kind(t) {
                     Array(e, _) => t = e
                     _ => {}
@@ -991,7 +994,35 @@ impl sema.Sema {
             self.types.pointee(sig.ret).unwrap()
         }
         match d.body {
-            Some(body) => self.lower_body(&fb, body, ret_val_ty)?
+            Some(body) => {
+                let owner_local = match worlds.binder(body) {
+                    Some(e) => {
+                        let ast.ExprKind.World(w, a, span, elem, inner) = e.kind else {
+                            panic("world binder")
+                        }
+                        fb.env.push(w.as_str(), CVal.World(decl))
+                        let elem = self.resolve_ty(elem, fb.env)?
+                        let arena = self.world_arena(elem, decl, span)?
+                        fb.push_scope(false)
+                        let local = fb.declare(a.as_str(), arena, true, VarKind.Owned, span)
+                        fb.assign(
+                            Place.local(local),
+                            Rvalue.Use(Operand.Const(Const.Zeroed(arena))),
+                            span
+                        )
+                        self.lower_body(&fb, inner, ret_val_ty)?
+                        Some(local)
+                    }
+                    None => {
+                        self.lower_body(&fb, body, ret_val_ty)?
+                        None
+                    }
+                }
+                match fb.env.world {
+                    Some(pair) => self.check_world_body(fb.body, pair.1, owner_local)?
+                    None => {}
+                }
+            }
             None => {}
         }
         self.clear_closures(id)
@@ -1490,6 +1521,12 @@ impl sema.Sema {
 
     // Evaluates and throws away a value (an expression statement).
     fn discard(inout self, inout fb: Fb, sink v: Val, span: Span) -> Result((), Diag) {
+        if self.is_world_owner(v.ty) {
+            return Err(err(
+                span,
+                "a world arena is only used through its methods or a helper borrow"
+            ))
+        }
         match v.vk {
             Op(o) => {
                 let moving = match o { Move(_) => true, _ => false }
@@ -1672,6 +1709,9 @@ impl sema.Sema {
                 _ => return Err(err(pat.span, "`inout` binds one name"))
             }
             let (p, t) = self.mut_place(&fb, value)?
+            if self.is_world_owner(t) {
+                return Err(err(span, "reborrow a world arena as a helper argument"))
+            }
             match exp {
                 Some(e) => {
                     if e != t {
@@ -1692,6 +1732,9 @@ impl sema.Sema {
         }
         if v.ty == types.NEVER {
             return Ok(())
+        }
+        if self.is_world_owner(v.ty) {
+            return Err(err(span, "a world arena cannot be bound to another local"))
         }
         let is_var = match kind {
             Var => true
@@ -1741,6 +1784,9 @@ impl sema.Sema {
         mutable: bool,
         span: Span
     ) -> Result(u32, Diag) {
+        if self.is_world_owner(v.ty) {
+            return Err(err(span, "a world arena cannot be bound to another local"))
+        }
         let known = match v.vk {
             Place(p) => self.known_closure(fb, p)
             _ => None
@@ -1809,6 +1855,9 @@ impl sema.Sema {
 
     // The operand for a value used up: a copy of a plain place, or a move.
     pub fn operand(inout self, inout fb: Fb, sink v: Val, span: Span) -> Result(Operand, Diag) {
+        if self.is_world_owner(v.ty) {
+            return Err(err(span, "a world arena cannot be copied or moved"))
+        }
         // A part of a temporary (`pair().1`): it moves out now, and the
         // temporary's other parts are dropped, so that it is never dropped
         // whole with a part missing.
@@ -2014,6 +2063,14 @@ impl sema.Sema {
 
     // Converts a value to the expected type, where the language allows it.
     pub fn coerce(inout self, inout fb: Fb, sink v: Val, to: u32, span: Span) -> Result(Val, Diag) {
+        if fb.env.world.is_some() {
+            match self.types.kind(to) {
+                Dyn(_) | DynFn(_) | FnPtr(_) | Closure(_) | Lambda(_, _, _) =>
+                    return Err(err(span, "callable and dynamic values are not admitted in a world")),
+                Ptr(_) => return Err(err(span, "raw pointers are not admitted in a world"))
+                _ => {}
+            }
+        }
         if v.ty == to {
             return Ok(v)
         }
@@ -2698,6 +2755,9 @@ impl sema.Sema {
                     _ => {}
                 }
                 let v = self.expr(&fb, inner.deref(), exp)?
+                if self.is_world_owner(v.ty) {
+                    return Err(err(span, "a world arena cannot be copied or moved"))
+                }
                 let p = match v.vk.clone() {
                     Place(p) => p
                     Op(_) => return Ok(v)
@@ -2845,7 +2905,14 @@ impl sema.Sema {
                 Ok(self.rvalue(&fb, Rvalue.Repeat(o, n as u64), t, span))
             }
             Block(b) => self.block(&fb, b, exp, true)
+            World(_, _, _, _, _) => Err(err(
+                span,
+                "a world binder must be the entire body of a named world entry"
+            ))
             Unsafe(b) => {
+                if fb.env.world.is_some() {
+                    return Err(err(span, "unsafe code is not admitted in a world"))
+                }
                 fb.unsafe_depth += 1
                 let r = self.block(&fb, b, exp, true)
                 fb.unsafe_depth -= 1
@@ -2999,6 +3066,7 @@ impl sema.Sema {
                         _ => {}
                     }
                     let h = self.find_method(t, "deref").ok()??
+                    if fb.env.world.is_some() { self.world_call_declaration(h.imp, e.span).ok()? }
                     let id = self.instance(h.imp, h.args.clone(), e.span).ok()?
                     t = self.out[id as i64].sig.ret
                 }
@@ -3013,6 +3081,9 @@ impl sema.Sema {
                     }
                     match self.lookup(fb.env.module, n.as_str())? {
                         Fn(f) => {
+                            if fb.env.world.is_some() {
+                                self.world_call_declaration(f, e.span).ok()?
+                            }
                             let id = self.instance(f, Vec(CVal).new(), e.span).ok()?
                             Some(self.out[id as i64].sig.ret)
                         }
@@ -3025,7 +3096,16 @@ impl sema.Sema {
                     if self.types.is_ref(bt) || self.types.is_ptr(bt) {
                         t = self.types.pointee(bt).unwrap()
                     }
+                    match self.types.kind(t) {
+                        WorldArena(e, _, _) => return match name.as_str() {
+                            "get" | "get_mut" => Some(e)
+                            "len" => Some(types.I64)
+                            _ => None
+                        }
+                        _ => {}
+                    }
                     let h = self.find_method(t, name.as_str()).ok()??
+                    if fb.env.world.is_some() { self.world_call_declaration(h.imp, e.span).ok()? }
                     let id = self.instance(h.imp, h.args.clone(), e.span).ok()?
                     Some(self.out[id as i64].sig.ret)
                 }
@@ -3096,11 +3176,17 @@ impl sema.Sema {
                 }
                 UintHigh(i) => Ok(val_op(int_const(i as i128, types.U128), types.U128))
                 Bool(b) => Ok(val_op(Operand.Const(Const.Bool(b)), types.BOOL))
+                World(_) => Err(err(span, "a world binder is not a value"))
                 Type(_) => Err(err(span, ("`" + n + "` is a type, not a value").as_str()))
                 Lambda(_, _) => Err(err(span, "a compile-time closure can only be called"))
-                Function(f) => self.fn_value(f, Vec(CVal).new(), span)
+                Function(f) => self.fn_value(f, Vec(CVal).new(), span, fb.env.world.is_some())
             }
             None => {}
+        }
+        match fb.env.world {
+            Some(pair) if n == pair.0 && self.lookup(fb.env.module, n).is_none() =>
+                return Err(err(span, "a world binder is not a runtime value")),
+            _ => {}
         }
         if n == "null" {
             match exp {
@@ -3124,7 +3210,7 @@ impl sema.Sema {
                     Ok(val_op(Operand.Const(r.c.clone()), r.ty))
                 }
                 Static(i) => self.static_place(&fb, i, span)
-                Fn(f) => self.fn_value(f, Vec(CVal).new(), span)
+                Fn(f) => self.fn_value(f, Vec(CVal).new(), span, fb.env.world.is_some())
                 Module(_) => Err(err(span, ("`" + n + "` is a module, not a value").as_str()))
                 _ => Err(err(span, ("`" + n + "` is not a value").as_str()))
             }
@@ -3161,6 +3247,7 @@ impl sema.Sema {
 
     // A `static` as a place, through its address.
     fn static_place(inout self, inout fb: Fb, i: u32, span: Span) -> Result(Val, Diag) {
+        if fb.env.world.is_some() { return Err(err(span, "statics are not admitted in a world")) }
         if fb.unsafe_depth == 0 {
             return Err(err(
                 span,
@@ -3174,7 +3261,13 @@ impl sema.Sema {
         Ok(val_place(Place.deref(a), t))
     }
 
-    pub fn fn_value(inout self, f: u32, args: Vec(CVal), span: Span) -> Result(Val, Diag) {
+    pub fn fn_value(
+        inout self, f: u32, args: Vec(CVal), span: Span, confined: bool
+    ) -> Result(Val, Diag) {
+        if self.world_helper(f) {
+            return Err(err(span, "a world-local helper cannot be used as a function value"))
+        }
+        if confined { return Err(err(span, "function values are not admitted in a world")) }
         let d = sema.at(self.fns[f as i64].decl)
         var generic = false
         for p in d.params {
@@ -3391,6 +3484,9 @@ impl sema.Sema {
                         if name == "len" {
                             return Ok(val_op(Operand.Copy(p.with(Proj.Field(1))), types.I64))
                         }
+                        if fb.env.world.is_some() {
+                            return Err(err(span, "view data pointers are not admitted in a world"))
+                        }
                         let pt = self.types.ptr(et)
                         return Ok(val_op(Operand.Copy(p.with(Proj.Field(0))), pt))
                     }
@@ -3471,7 +3567,7 @@ impl sema.Sema {
                     let r = self.const_value(c)?
                     Ok(Some(val_op(Operand.Const(r.c.clone()), r.ty)))
                 }
-                Fn(f) => Ok(Some(self.fn_value(f, Vec(CVal).new(), span)?))
+                Fn(f) => Ok(Some(self.fn_value(f, Vec(CVal).new(), span, fb.env.world.is_some())?))
                 Static(i) => Ok(Some(self.static_place(&fb, i, span)?))
                 _ => Err(err(span, ("`" + sema.join_path(p).as_str() +
                     "` is not a value").as_str()))
@@ -4086,6 +4182,9 @@ impl sema.Sema {
                 }
             }
             Addr => {
+                if fb.env.world.is_some() {
+                    return Err(err(span, "raw addresses are not admitted in a world"))
+                }
                 // The address of a place, as a raw pointer.
                 let v = self.expr(&fb, inner, None)?
                 let t = v.ty
@@ -4245,8 +4344,11 @@ impl sema.Sema {
         var v = v
         while self.types.is_ref(v.ty) {
             let inner = self.types.pointee(v.ty).unwrap()
-            let scalar = self.types.is_int(inner) || self.types.is_float(inner) ||
-                inner == types.BOOL || self.types.is_ptr(inner) || self.types.is_ref(inner)
+            let scalar = match self.types.kind(inner) {
+                WorldId(_) => true
+                _ => self.types.is_int(inner) || self.types.is_float(inner) ||
+                    inner == types.BOOL || self.types.is_ptr(inner) || self.types.is_ref(inner)
+            }
             if !scalar { break }
             v = self.auto_deref(&fb, v, span)?
         }
@@ -4333,7 +4435,8 @@ impl sema.Sema {
                     FnPtr(_) => true
                     _ => false
                 }
-                let comparable = num_at || at == types.BOOL || self.types.is_ptr(at) || fnptr
+                let id = match self.types.kind(at) { WorldId(_) => true, _ => false }
+                let comparable = num_at || at == types.BOOL || self.types.is_ptr(at) || fnptr || id
                 if !comparable || at != bt {
                     return Err(self.op_err(op, at, bt, span))
                 }
@@ -4341,7 +4444,7 @@ impl sema.Sema {
                     Eq | Ne => true
                     _ => false
                 }
-                if at == types.BOOL && !eq {
+                if (at == types.BOOL || id) && !eq {
                     return Err(self.op_err(op, at, bt, span))
                 }
                 rt = types.BOOL
@@ -4408,6 +4511,9 @@ impl sema.Sema {
         } else { ExtentMode.Normal }
         let v = self.extent_expr(&fb, inner, ex, source)?
         let from = v.ty
+        if fb.env.world.is_some() && (self.types.is_ptr(from) || self.types.is_ptr(to)) {
+            return Err(err(span, "raw pointer casts are not admitted in a world"))
+        }
         if from == to {
             var v = v
             v.extent = ExtentValue.None
@@ -5203,6 +5309,8 @@ impl sema.Sema {
         expected_params: Option(Vec(u32)),
         span: Span
     ) -> Result(Val, Diag) {
+        if fb.env.world.is_some() { return Err(err(span, "closures are not admitted in a world")) }
+
         let scoped_work = fb.scoped_work
         fb.scoped_work = false
         let moving = fb.moving_lambda
@@ -6220,6 +6328,66 @@ impl sema.Sema {
         self.emit_call(&fb, mir.Callee.Fn(lf), ops, sig.ret, span)
     }
 
+    fn world_method(
+        inout self, inout fb: Fb, sink recv: Val, name: str, args: Vec(ast.Expr), span: Span
+    ) -> Result(Val, Diag) {
+        let arena = recv.ty
+        let TyKind.WorldArena(elem, world, storage) = self.types.kind(arena).clone() else {
+            return Err(err(span, "expected a world arena owner"))
+        }
+        match fb.env.world {
+            Some(pair) if pair.1 == world => {}
+            _ => return Err(err(span, "arena receiver must belong to the current world"))
+        }
+        let argc = match name {
+            "add" | "get" | "get_mut" => 1
+            "len" => 0
+            _ => return Err(err(span, "world arenas only support add, get, get_mut and len"))
+        }
+        if args.len() != argc {
+            return Err(err(span, "wrong number of world arena method arguments"))
+        }
+        let Place(owner) = recv.vk.clone() else {
+            return Err(err(span, "expected a world arena place"))
+        }
+        let mutable = name == "add" || name == "get_mut"
+        if mutable && !self.place_mutable(fb, owner) {
+            return Err(err(span, self.not_mutable_msg(fb, owner).as_str()))
+        }
+        let id_ty = self.types.intern(TyKind.WorldId(world))
+        if name == "get" || name == "get_mut" {
+            let v = self.expr(&fb, args[0], Some(id_ty))?
+            let v = self.coerce(&fb, v, id_ty, args[0].span)?
+            let id = self.operand(&fb, v, args[0].span)?
+            let id = self.operand_local(&fb, id, id_ty, args[0].span)
+            let element = owner.with(Proj.WorldElem(id))
+            let rt = if mutable { self.types.refmut(elem) } else { self.types.refty(elem) }
+            let r = if mutable { Rvalue.RefMut(element) } else { Rvalue.Ref(element) }
+            let loan = self.rvalue(&fb, r, rt, span)
+            return Ok(val_place(Place.deref(self.place_of_val(loan).local), elem))
+        }
+        var payload: Option(Operand) = None
+        if name == "add" {
+            let v = self.expr(&fb, args[0], Some(elem))?
+            let v = self.coerce(&fb, v, elem, args[0].span)?
+            let v = self.value_operand_val(&fb, v, args[0].span)?
+            payload = Some(self.operand(&fb, v, args[0].span)?)
+        }
+        let rt = if mutable { self.types.refmut(storage) } else { self.types.refty(storage) }
+        var ops = Vec(Operand).new()
+        ops.push(self.borrow_op(&fb, owner.with(Proj.WorldBuffer), mutable, rt, span))
+        match payload { Some(o) => ops.push(o.clone()), None => {} }
+        let Some(d) = self.world_runtime(if mutable { "append" } else { "length" }) else {
+            return Err(err(span, "missing standard arena runtime method"))
+        }
+        let f = self.instance(d, [CVal.Type(elem)].to_vec(), span)?
+        let ret = if mutable { types.U32 } else { types.I64 }
+        let v = self.emit_call(&fb, mir.Callee.Fn(f), ops, ret, span)?
+        if !mutable { return Ok(v) }
+        let o = self.operand(&fb, v, span)?
+        Ok(self.rvalue(&fb, Rvalue.Cast(o, id_ty, mir.CastKind.MintWorldId), id_ty, span))
+    }
+
     // A method call `recv.name(args)`.
     pub fn method_call(
         inout self,
@@ -6231,6 +6399,10 @@ impl sema.Sema {
         exp: Option(u32)
     ) -> Result(Val, Diag) {
         var recv = recv
+        if self.is_world_owner(recv.ty) {
+            if self.types.is_ref(recv.ty) { recv = self.auto_deref(&fb, recv, span)? }
+            return self.world_method(&fb, recv, name, args, span)
+        }
         for _ in 0..8 {
             if self.types.is_ptr(recv.ty) {
                 recv = self.auto_deref(&fb, recv, span)?
@@ -6571,6 +6743,41 @@ impl sema.Sema {
         exp: Option(u32),
         visible: bool
     ) -> Result(Val, Diag) {
+        if self.world_helper(fid) && fb.env.world.is_none() {
+            return Err(err(span, "a world-local helper requires an active world"))
+        }
+        if fb.env.world.is_some() { self.world_call_declaration(fid, span)? }
+        let internal_id = self.world_runtime("id_eq") == Some(fid) ||
+            self.world_runtime("id_hash") == Some(fid)
+        if internal_id {
+            let Some(CVal.Type(ty)) = iargs.first() else {
+                return Err(err(span, "this runtime function requires a branded ID receiver"))
+            }
+            let id = self.instance(fid, iargs, span)?
+            let arity = self.out[id as i64].sig.params.len()
+            var ops = Vec(Operand).new()
+            match recv {
+                Some(v) => {
+                    let v = self.coerce(&fb, v.clone(), ty, span)?
+                    ops.push(self.operand(&fb, v, span)?)
+                }
+                None => {}
+            }
+            for arg in args {
+                let v = self.expr(&fb, arg, Some(ty))?
+                let v = self.coerce(&fb, v, ty, arg.span)?
+                ops.push(self.operand(&fb, v, arg.span)?)
+            }
+            for v in vargs {
+                let v = self.coerce(&fb, v.clone(), ty, span)?
+                ops.push(self.operand(&fb, v, span)?)
+            }
+            if ops.len() != arity {
+                return Err(err(span, "wrong number of branded ID method arguments"))
+            }
+            let ret = self.out[id as i64].sig.ret
+            return self.emit_call(&fb, mir.Callee.Fn(id), ops, ret, span)
+        }
         let info_module = self.fns[fid as i64].module
         let decl = sema.at(self.fns[fid as i64].decl)
         let module = info_module
@@ -6801,7 +7008,21 @@ impl sema.Sema {
                 continue
             }
             if p.mode == ast.Mode.Comptime {
-                if explicit_ct && !is_implied_param(p) {
+                if worlds.parameter(p) && self.world_helper(fid) {
+                    let slot = if explicit_ct {
+                        let a = args[ai]
+                        ai += 1
+                        self.world_argument(a, fb.env)?
+                    } else {
+                        let Some(pair) = fb.env.world else {
+                            return Err(err(span, "a world-local helper requires an active world"))
+                        }
+                        pair.1
+                    }
+                    let cv = CVal.World(slot)
+                    env.push(p.name.as_str(), cv.clone())
+                    cargs[ci] = Some(cv)
+                } else if explicit_ct && !is_implied_param(p) {
                     if ai >= args.len() {
                         return Err(err(span, "compile-time arguments must be written"))
                     }
@@ -7037,6 +7258,10 @@ impl sema.Sema {
             ci += 1
         }
         let id = self.instance(fid, all, span)?
+        match fb.env.world {
+            Some(pair) => self.world_call(id, pair.1, span)?
+            None => {}
+        }
         let lc = match self.fns[fid as i64].literal_check {
             Some((pname, check)) => Some((pname.clone(), check.clone()))
             None => None
@@ -7653,6 +7878,7 @@ pub fn collect_names(e: ast.Expr, inout out: Vec(String)) {
         }
         Block(b) => collect_names_block(b, &out)
         Unsafe(b) => collect_names_block(b, &out)
+        World(_, _, _, _, b) => collect_names_block(b, &out)
         Loop(b) => collect_names_block(b, &out)
         If(c, t, e2) => {
             collect_names(c.deref(), &out)
@@ -7791,7 +8017,11 @@ impl sema.Sema {
                     self.written_names(x, &out)
                 }
             }
-            Block(b) | Unsafe(b) | Loop(b) | Lambda(_, _, b) => self.written_names_block(b, &out)
+            Block(b) | World(_, _, _, _, b) | Unsafe(b) | Loop(b) |
+                Lambda(_, _, b) => self.written_names_block(
+                b,
+                &out
+            )
             If(c, t, e2) | InlineIf(c, t, e2) => {
                 self.written_names(c.deref(), &out)
                 self.written_names_block(t, &out)
@@ -8051,6 +8281,13 @@ impl sema.Sema {
         span: Span
     ) -> Result((mir.Function, Option(interp.Buffer)), Diag) {
         var fb = fb
+        if self.has_world_type(v.ty) {
+            return Err(err(span, "a compile-time constant cannot contain a world type"))
+        }
+        match fb.env.world {
+            Some(pair) => self.check_world_body(fb.body, pair.1, None)?
+            None => {}
+        }
         if self.types.is_linear(v.ty) {
             return Err(err(span, "a constant cannot have a linear type"))
         }
@@ -8125,6 +8362,7 @@ impl sema.Sema {
                 None => {}
             }
         }
+        self.check_world_trusted_calls(drops, Some(seen.clone()))?
         // Check snapshots: the normal compilation pipeline must still see
         // the original MIR, including when JIHOO_NO_ELAB is requested.
         var functions = Vec(mir.Function).new()

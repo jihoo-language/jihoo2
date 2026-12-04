@@ -1,0 +1,13 @@
+// error: while it is borrowed
+
+struct Payload { value: Vec(i64) }
+
+fn main() {
+    world W (items: Payload) {
+        let x = items.add(Payload { value: Vec(i64).new() })
+        let y = items.add(Payload { value: Vec(i64).new() })
+        let view = items.get_mut(x)
+        items.get_mut(y)
+        assert(view.value.len() == 0, "live loan")
+    }
+}

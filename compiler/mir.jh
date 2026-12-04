@@ -21,6 +21,10 @@ pub enum Proj {
     Variant(u32)
     // An array element; sema checks the bounds before.
     Index(u32)
+    // An element selected by a branded ID. Loans cover the arena.
+    WorldElem(u32)
+    // The private header, used only by compiler-generated storage calls.
+    WorldBuffer
     Deref
 }
 
@@ -30,6 +34,8 @@ impl Clone for Proj {
             Field(i) => Proj.Field(i)
             Variant(v) => Proj.Variant(v)
             Index(l) => Proj.Index(l)
+            WorldElem(l) => Proj.WorldElem(l)
+            WorldBuffer => Proj.WorldBuffer
             Deref => Proj.Deref
         }
     }
@@ -48,6 +54,14 @@ impl Eq for Proj {
             }
             Index(i) => match other {
                 Index(j) => i == j
+                _ => false
+            }
+            WorldElem(i) => match other {
+                WorldElem(j) => i == j
+                _ => false
+            }
+            WorldBuffer => match other {
+                WorldBuffer => true
                 _ => false
             }
             Deref => match other {
@@ -98,6 +112,8 @@ impl Place {
                         _ => ty = t.field_tys(ty)[i as i64]
                     }
                 }
+                WorldElem(_) => ty = t.world_element(ty)
+                WorldBuffer => ty = t.world_storage(ty)
                 Index(_) => match t.kind(ty) {
                     Array(e, _) => ty = e
                     _ => panic("index of a non-array")
@@ -200,6 +216,8 @@ pub enum Agg {
 pub enum CastKind {
     // Between integers, floats, pointers and integers.
     Numeric
+    // The equal-width conversion performed only after an arena append.
+    MintWorldId
     // A pointer to another pointer type, a borrow to a pointer.
     Ptr
 }
@@ -442,6 +460,12 @@ pub fn show_place_from(inout s: String, p: Place, sink base: String) {
                 w.push(')')
                 out = w
             }
+            WorldElem(l) => {
+                out.push_str(".WorldElem(_")
+                l.show(&out)
+                out.push(')')
+            }
+            WorldBuffer => out.push_str(".WorldBuffer")
             Index(l) => {
                 out.push_str("[_")
                 l.show(&out)
@@ -917,6 +941,7 @@ impl Clone for CastKind {
     fn clone(self) -> CastKind {
         match self {
             Numeric => CastKind.Numeric
+            MintWorldId => CastKind.MintWorldId
             Ptr => CastKind.Ptr
         }
     }

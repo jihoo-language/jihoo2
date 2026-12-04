@@ -1,0 +1,7 @@
+// error: cannot convert
+
+fn main() {
+    world W (items: i64) {
+        let id = 1 as WorldId(W)
+    }
+}

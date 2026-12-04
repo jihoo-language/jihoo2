@@ -1,0 +1,668 @@
+// Closed arena worlds and the admissibility rules for their instantiated code.
+
+import ast
+import diag
+import interp
+import mir
+import sema
+import types
+
+type Span = diag.Span
+type Diag = diag.Diag
+
+pub fn binder(body: ast.Block) -> Option(ast.Expr) {
+    if body.stmts.len() == 0 {
+        match body.tail {
+            Some(t) => match t.kind {
+                World(_, _, _, _, _) => return Some(t.deref().clone()),
+                _ => {}
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+pub fn parameter(p: ast.Param) -> bool {
+    if p.mode != ast.Mode.Comptime { return false }
+    match p.ty {
+        Some(t) => match t.kind {
+            Path(path, None) => path.len() == 1 && path[0] == "world"
+            _ => false
+        }
+        None => false
+    }
+}
+
+pub fn entry_result(t: types.Types, ty: u32) -> bool {
+    match t.kind(ty) {
+        Bool | Int(_) | Float(_) => true
+        _ => ty == types.UNIT
+    }
+}
+
+pub fn entry_input(t: types.Types, ty: u32, mode: ast.Mode) -> bool {
+    if mode == ast.Mode.Inout || mode == ast.Mode.Comptime { return false }
+    match t.kind(ty) {
+        Int(_) | Bool => true
+        Str => mode == ast.Mode.Let
+        Slice(e) => mode == ast.Mode.Let && t.is_int(e)
+        _ => false
+    }
+}
+
+impl sema.Sema {
+    pub fn world_entry(self, f: u32) -> bool {
+        match sema.at(self.fns[f as i64].decl).body {
+            Some(b) => binder(b).is_some()
+            None => false
+        }
+    }
+
+    pub fn world_helper(self, f: u32) -> bool {
+        let info = self.fns[f as i64]
+        let ps = sema.at(info.decl).params
+        ps.len() > 0 && parameter(ps[0]) && self.world_parameter_keyword(info.module)
+    }
+
+    fn world_parameter_keyword(self, module: u32) -> bool {
+        match self.lookup(module, "world") {
+            Some(Adt(_) | Alias(_) | Family(_) | Trait(_)) => false
+            _ => true
+        }
+    }
+
+    pub fn world_declaration(self, f: u32) -> Result((), Diag) {
+        let info = self.fns[f as i64]
+        let d = sema.at(info.decl)
+        let entry = self.world_entry(f)
+        let free = match info.owner { Free => true, _ => false }
+        let normal = match d.kind { Normal => true, _ => false }
+        if entry && (!free || !normal || d.is_unsafe || info.reversible.is_some() ||
+            self.erasure_annotations.contains(f)) {
+                return Err(Diag.new(
+                    d.name_span,
+                    "a world entry must be an ordinary safe free function"
+                ))
+            }
+        for i, p in d.params {
+            if entry && (
+                p.mode == ast.Mode.Comptime || p.mode == ast.Mode.Inout || p.name == "self"
+            ) {
+                return Err(Diag.new(
+                    p.span,
+                    "a world entry requires world-free value or read-only parameters"
+                ))
+            }
+            if parameter(p) && self.world_parameter_keyword(info.module) &&
+                (i != 0 || p.bounds.len() != 0 || !free || !normal || d.is_unsafe ||
+                info.reversible.is_some() || self.erasure_annotations.contains(f)) {
+                    return Err(Diag.new(
+                        p.span,
+                        "a world parameter must be the first comptime parameter of a safe free helper"
+                    ))
+                }
+        }
+        Ok(())
+    }
+
+    pub fn world_type(
+        inout self, name: str, args: Vec(ast.Expr), env: sema.Env, span: Span
+    ) -> Result(u32, Diag) {
+        let arena = name == "WorldArena"
+        if args.len() != (if arena { 2 } else { 1 }) {
+            return Err(Diag.new(span, "expected WorldId(W) or WorldArena(T, W)"))
+        }
+        let w = self.world_argument(args[args.len() - 1], env)?
+        if !arena { return Ok(self.types.intern(types.TyKind.WorldId(w))) }
+        let elem = self.expr_ty(args[0], env)?
+        self.world_arena(elem, w, span)
+    }
+
+    pub fn world_argument(self, arg: ast.Expr, env: sema.Env) -> Result(u32, Diag) {
+        match arg.kind {
+            Name(n) => match env.world {
+                Some(pair) if n == pair.0 => return Ok(pair.1)
+                _ => {}
+            }
+            _ => {}
+        }
+        Err(Diag.new(arg.span, "expected the current world binder"))
+    }
+
+    pub fn world_arena(inout self, elem: u32, w: u32, span: Span) -> Result(u32, Diag) {
+        self.world_data(elem, w, false, span)?
+        var checked = Set(u32).new()
+        if !self.world_layout_fits(elem, &checked) {
+            return Err(Diag.new(
+                span,
+                "world arena element layout exceeds the signed byte-size limit"
+            ))
+        }
+        let Some(m) = sema.at(self.ast).world_storage else {
+            return Err(Diag.new(span, "worlds require the standard arena runtime"))
+        }
+        let Some(sema.Sym.Adt(d)) = self.lookup(m, "WorldStorage") else {
+            return Err(Diag.new(span, "missing standard arena runtime storage"))
+        }
+        let args = [sema.CVal.Type(elem)].to_vec()
+        let storage = self.adt_instance(d, args, span)?
+        Ok(self.types.intern(types.TyKind.WorldArena(elem, w, storage)))
+    }
+
+    // Validate affine byte offsets before asking the general layout engine
+    // for this element's stride. Pointer fields stop the inline walk.
+    fn world_layout_fits(inout self, t: u32, inout checked: Set(u32)) -> bool {
+        if checked.contains(t) { return true }
+        let limit: u64 = 9223372036854775807
+        match self.types.kind(t).clone() {
+            Array(e, n) => {
+                if !self.world_layout_fits(e, &checked) { return false }
+                if n != 0 && self.types.layout(e).size > limit / n { return false }
+            }
+            Tuple(ts) => if !self.world_fields_fit(ts, 0, &checked) { return false }
+            Adt(i) => {
+                let body = self.types.adts[i as i64].body.clone()
+                match body {
+                    Struct(_) => {
+                        let fields = self.types.field_tys(t)
+                        if !self.world_fields_fit(fields, 0, &checked) { return false }
+                    }
+                    Enum(vs) => {
+                        let tag: u64 = if vs.len() <= 256 { 1 } else { 4 }
+                        var align = tag
+                        for v in vs {
+                            if !self.world_fields_fit(v.fields, tag, &checked) { return false }
+                            for f in v.fields { align = max(align, self.types.layout(f).align) }
+                        }
+                        // A variant is rounded to the alignment of the whole enum.
+                        for v in vs {
+                            var end = tag
+                            for f in v.fields {
+                                let l = self.types.layout(f)
+                                end = types.round_up(end, l.align) + l.size
+                            }
+                            if types.round_up(end, align) > limit { return false }
+                        }
+                    }
+                    Pending => return false
+                }
+            }
+            _ => {}
+        }
+        checked.insert(t)
+        true
+    }
+
+    fn world_fields_fit(
+        inout self, fields: Vec(u32), start: u64, inout checked: Set(u32)
+    ) -> bool {
+        let limit: u64 = 9223372036854775807
+        var end = start
+        var align: u64 = 1
+        for f in fields {
+            if !self.world_layout_fits(f, &checked) { return false }
+            let l = self.types.layout(f)
+            let offset = types.round_up(end, l.align)
+            if offset > limit || l.size > limit - offset { return false }
+            end = offset + l.size
+            align = max(align, l.align)
+        }
+        types.round_up(end, align) <= limit
+    }
+
+    pub fn world_runtime(self, name: str) -> Option(u32) {
+        let Some(m) = sema.at(self.ast).world_storage else { return None }
+        match self.lookup(m, name) { Some(sema.Sym.Fn(f)) => Some(f), _ => None }
+    }
+
+    pub fn world_id_method(self, t: u32, name: str) -> Option(sema.ImplHit) {
+        match self.types.kind(t) {
+            WorldId(_) => {}
+            _ => return None
+        }
+        let f = match name { "eq" => "id_eq", "hash" => "id_hash", _ => return None }
+        let Some(fid) = self.world_runtime(f) else { return None }
+        Some(sema.ImplHit { imp: fid, args: [sema.CVal.Type(t)].to_vec() })
+    }
+
+    fn world_module(self, name: str, module: u32) -> bool {
+        match sema.at(self.ast).world_std.get(name) {
+            Some(m) => m == module
+            None => false
+        }
+    }
+
+    fn world_storage_decl(self, decl: u32, module: str, name: str) -> bool {
+        let d = self.adts[decl as i64]
+        self.world_module(module, d.module) && d.name == name
+    }
+
+    // Check type arguments as well as fields. In particular a phantom
+    // parameter cannot hide authority or a type with a custom destructor.
+    pub fn world_data(
+        inout self, t: u32, w: u32, view: bool, span: Span
+    ) -> Result((), Diag) {
+        var seen = Set(u64).new()
+        if self.world_data_inner(t, w, view, &seen)? { return Ok(()) }
+        Err(Diag.new(
+            span,
+            ("type is not admitted in a world: " + self.types.show(t).as_str()).as_str()
+        ))
+    }
+
+    fn world_data_inner(
+        inout self, t: u32, w: u32, view: bool, inout seen: Set(u64)
+    ) -> Result(bool, Diag) {
+        let key = (t as u64) * 2 + (if view { 1 } else { 0 })
+        if seen.contains(key) { return Ok(true) }
+        seen.insert(key)
+        match self.types.kind(t).clone() {
+            Bool | Int(_) | Float(_) | Never => return Ok(true)
+            WorldId(slot) => return Ok(slot == w)
+            Str => return Ok(view)
+            Ref(e) | RefMut(e) | Slice(e) => {
+                return Ok(view && self.world_data_inner(e, w, true, &seen)?)
+            }
+            Array(e, _) => return self.world_data_inner(e, w, view, &seen)
+            Tuple(ts) => {
+                for e in ts {
+                    if !self.world_data_inner(e, w, view, &seen)? { return Ok(false) }
+                }
+                return Ok(true)
+            }
+            Adt(i) => {
+                let a = self.types.adts[i as i64]
+                let decl = a.decl
+                let vec = self.world_storage_decl(decl, "vec", "Vec")
+                let map = self.world_storage_decl(decl, "map", "Map")
+                let string = self.world_storage_decl(decl, "string", "String")
+                if a.linear || a.interior || (!view && a.view) { return Ok(false) }
+                if a.has_drop {
+                    if !vec && !map && !string { return Ok(false) }
+                    let Some(tr) = self.lang.drop else { return Ok(false) }
+                    let Some(hit) = self.find_impl(tr, t)? else { return Ok(false) }
+                    if !self.world_module(if vec { "vec" } else if map { "map" } else { "string" },
+                        self.impls[hit.imp as i64].module) { return Ok(false) }
+                }
+                match self.adt_args_of.get(t) {
+                    Some(args) => {
+                        let args = args.clone()
+                        for a in args {
+                            match a {
+                                Type(e) => if !self.world_data_inner(
+                                    e,
+                                    w,
+                                    view && !vec && !map,
+                                    &seen
+                                )? {
+                                    return Ok(false)
+                                }
+                                Int(_) | UintHigh(_) | Bool(_) => {}
+                                _ => return Ok(false)
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                if vec || map || string { return Ok(true) }
+                let body = self.types.adts[i as i64].body.clone()
+                match body {
+                    Struct(fs) => for f in fs {
+                        if !self.world_data_inner(f.ty, w, view, &seen)? { return Ok(false) }
+                    }
+                    Enum(vs) => for v in vs {
+                        for e in v.fields {
+                            if !self.world_data_inner(e, w, view, &seen)? { return Ok(false) }
+                        }
+                    }
+                    Pending => return Ok(false)
+                }
+                return Ok(true)
+            }
+            _ => return Ok(false)
+        }
+    }
+
+    pub fn has_world_type(self, t: u32) -> bool {
+        self.world_slot(t).is_some()
+    }
+
+    pub fn world_slot(self, t: u32) -> Option(u32) {
+        if !self.types.has_world_types { return None }
+        var seen = Set(u32).new()
+        self.world_slot_inner(t, &seen)
+    }
+
+    fn world_slot_inner(self, t: u32, inout seen: Set(u32)) -> Option(u32) {
+        if seen.contains(t) { return None }
+        seen.insert(t)
+        match self.types.kind(t) {
+            WorldId(w) | WorldArena(_, w, _) => return Some(w)
+            Array(e, _) | Slice(e) | Ref(e) | RefMut(e) | Ptr(e) => return self.world_slot_inner(
+                e,
+                &seen
+            )
+            Closure(s) | FnPtr(s) | DynFn(s) => {
+                let slot = self.world_slot_inner(s.ret, &seen)
+                if slot.is_some() { return slot }
+                for e in s.params {
+                    let slot = self.world_slot_inner(e, &seen)
+                    if slot.is_some() { return slot }
+                }
+            }
+            Lambda(_, e, _) => return self.world_slot_inner(e, &seen)
+            Tuple(ts) => for e in ts {
+                let slot = self.world_slot_inner(e, &seen)
+                if slot.is_some() { return slot }
+            }
+            Adt(i) => {
+                match self.adt_args_of.get(t) {
+                    Some(args) => for a in args {
+                        match a {
+                            Type(e) => {
+                                let slot = self.world_slot_inner(e, &seen)
+                                if slot.is_some() { return slot }
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => {}
+                }
+                match self.types.adts[i as i64].body {
+                    Struct(fs) => for f in fs {
+                        let slot = self.world_slot_inner(f.ty, &seen)
+                        if slot.is_some() { return slot }
+                    }
+                    Enum(vs) => for v in vs {
+                        for e in v.fields {
+                            let slot = self.world_slot_inner(e, &seen)
+                            if slot.is_some() { return slot }
+                        }
+                    }
+                    Pending => {}
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    // Type arguments carry confinement into compile-time expressions in
+    // generic type declarations and computed types. They add no source binder.
+    pub fn world_const_env(self, env: sema.Env) -> Option(sema.Env) {
+        if sema.at(self.ast).standard_modules.contains(env.module) { return None }
+        for n in env.names {
+            match n.val {
+                Type(t) => match self.world_slot(t) {
+                    Some(w) => {
+                        var confined = env.clone()
+                        confined.world = Some((String.new(), w))
+                        return Some(confined)
+                    }
+                    None => {}
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn is_world_owner(self, t: u32) -> bool {
+        let t = if self.types.is_ref(t) { self.types.pointee(t).unwrap() } else { t }
+        match self.types.kind(t) { WorldArena(_, _, _) => true, _ => false }
+    }
+
+    fn world_receiver_decl(self, env: sema.Env) -> Option(u32) {
+        let Some(t) = env.self_ty else { return None }
+        let Some(a) = self.types.adt_index(t) else { return None }
+        Some(self.types.adts[a as i64].decl)
+    }
+
+    // Resolve the selected implementation too. Map's private probing code
+    // calls these traits even when the surface operation is just insert.
+    fn world_key(inout self, t: u32, span: Span) -> Result((), Diag) {
+        for tr in [self.lang.eq, self.lang.hash] {
+            let Some(tr) = tr else { continue }
+            let Some(hit) = self.find_impl(tr, t)? else { continue }
+            if hit.imp == sema.BUILTIN_IMPL { continue }
+            if hit.imp != sema.DERIVED_IMPL &&
+                (sema.at(self.ast).prelude == Some(self.impls[hit.imp as i64].module) ||
+                self.world_module("string", self.impls[hit.imp as i64].module)) { continue }
+            return Err(Diag.new(span, "world Map keys require audited Eq and Hash implementations"))
+        }
+        Ok(())
+    }
+
+    // Ordinary code cannot specialize arbitrary declarations with a brand,
+    // including calls made while resolving a generic type's fields.
+    pub fn world_specialization(
+        self,
+        f: u32,
+        args: Vec(sema.CVal),
+        span: Span
+    ) -> Result((), Diag) {
+        if self.world_helper(f) { return Ok(()) }
+        let m = self.fns[f as i64].module
+        let a = sema.at(self.ast)
+        if a.world_storage == Some(m) || a.prelude == Some(m) || a.mem == Some(m) ||
+            self.world_module("vec", m) || self.world_module("map", m) { return Ok(()) }
+        for arg in args {
+            match arg {
+                Type(t) if self.has_world_type(t) =>
+                    return Err(Diag.new(span, "unaudited specialization with a world type"))
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn world_call_declaration(self, fid: u32, span: Span) -> Result((), Diag) {
+        if self.world_entry(fid) || self.world_helper(fid) { return Ok(()) }
+        let d = self.fns[fid as i64]
+        let m = d.module
+        let a = sema.at(self.ast)
+        if self.module_name(m) == "std.thread" {
+            return Err(Diag.new(span, "threads are not admitted in a world"))
+        }
+        if a.prelude == Some(m) || a.world_storage == Some(m) || self.world_module("vec", m) ||
+            self.world_module("map", m) || self.world_module("string", m) || self.world_module(
+            "io",
+            m
+        ) {
+            return Ok(())
+        }
+        Err(Diag.new(span, ("call is not admitted in a world: " +
+            sema.at(d.decl).name.as_str()).as_str()))
+    }
+
+    pub fn world_call(inout self, id: u32, w: u32, span: Span) -> Result((), Diag) {
+        let Some(info) = self.inst_info[id as i64] else {
+            return Err(Diag.new(span, "a world requires a direct call to an audited declaration"))
+        }
+        let fid = info.decl
+        let env = info.env.clone()
+        if self.world_entry(fid) { return Ok(()) }
+        let helper = self.world_helper(fid)
+        if helper {
+            match env.world {
+                Some(pair) if pair.1 == w => {}
+                _ => return Err(Diag.new(span, "a world helper requires the current world"))
+            }
+        }
+        if !helper && !self.world_operation(fid, env, span)? {
+            let name = sema.at(self.fns[fid as i64].decl).name.as_str()
+            return Err(Diag.new(span, ("call is not admitted in a world: " + name).as_str()))
+        }
+        for n in env.names {
+            match n.val {
+                Type(t) => self.world_data(t, w, true, span)?
+                Int(_) | UintHigh(_) | Bool(_) => {}
+                _ => return Err(Diag.new(span, "callable compile-time argument in a world"))
+            }
+        }
+        if !helper { self.world_trusted_calls.insert(id, span) }
+        Ok(())
+    }
+
+    fn world_operation(inout self, fid: u32, env: sema.Env, span: Span) -> Result(bool, Diag) {
+        let d = self.fns[fid as i64]
+        let m = d.module
+        let name = sema.at(d.decl).name.as_str()
+        let a = sema.at(self.ast)
+        if a.world_storage == Some(m) {
+            return Ok(["append", "length", "id_eq", "id_hash"].contains(name))
+        }
+        let Some(r) = self.world_receiver_decl(env) else {
+            if a.prelude == Some(m) {
+                return Ok(["assert", "panic", "eq", "compare"].contains(name))
+            }
+            if !self.world_module("io", m) || name != "println" { return Ok(false) }
+            let Some(sema.CVal.Type(t)) = env.get("T") else { return Ok(false) }
+            // Limit printing to the audited scalar Show implementations.
+            if !entry_result(self.types, t) && t != types.STR { return Ok(false) }
+            let Some(tr) = self.lang.show else { return Ok(false) }
+            let Some(hit) = self.find_impl(tr, t)? else { return Ok(false) }
+            return Ok(hit.imp < sema.BUILTIN_IMPL &&
+                self.world_module("string", self.impls[hit.imp as i64].module))
+        }
+        if self.world_module("vec", m) && self.world_storage_decl(r, "vec", "Vec") {
+            return Ok(["new", "push", "index", "index_mut", "len", "as_slice"].contains(name))
+        }
+        if self.world_module("map", m) && self.world_storage_decl(r, "map", "Map") {
+            let allowed = [
+                "new",
+                "insert",
+                "get",
+                "contains",
+                "len",
+                "index",
+                "index_mut",
+                "get_mut"
+            ].contains(name)
+            if allowed {
+                let t = env.self_ty.unwrap()
+                let args = self.adt_args_of.get(t).unwrap()
+                let sema.CVal.Type(k) = args[0] else { panic("map key type") }
+                self.world_key(k, span)?
+            }
+            return Ok(allowed)
+        }
+        if self.world_module("string", m) && self.world_storage_decl(r, "string", "String") {
+            return Ok(["new", "from", "from_static", "as_str", "as_bytes", "len",
+                "push", "push_str", "eq", "to_string"].contains(name))
+        }
+        if a.prelude == Some(m) && (self.lang.option == Some(r) || self.lang.result == Some(r)) {
+            return Ok(["is_some", "is_none", "is_ok", "is_err", "unwrap", "unwrap_err",
+                "unwrap_or", "expect", "ok", "err", "as_ref", "or", "ok_or"].contains(name))
+        }
+        Ok(false)
+    }
+
+    // The audited wrappers may use raw memory and call the platform allocator.
+    // Their instantiated call graph must stay within the standard library.
+    // This also catches user overrides reached through a wrapper's dispatch.
+    pub fn check_world_trusted_calls(
+        inout self, drops: Map(u32, u32), reachable: Option(Map(u32, bool))
+    ) -> Result((), Diag) {
+        if self.world_trusted_calls.len() == 0 { return Ok(()) }
+        var seen = Set(u32).new()
+        var pending = Vec((u32, Span)).new()
+        for k in self.world_trusted_calls.keys() {
+            let id = k
+            if id as i64 >= self.out.len() { continue }
+            match reachable {
+                Some(set) if !set.contains(id) => continue
+                _ => {}
+            }
+            pending.push((id, self.world_trusted_calls.get(id).unwrap()))
+        }
+        while !pending.is_empty() {
+            let (id, span) = pending.pop().unwrap()
+            if seen.contains(id) { continue }
+            seen.insert(id)
+            match self.inst_info[id as i64] {
+                Some(info) if !sema.at(self.ast).standard_modules.contains(
+                    self.fns[info.decl as i64].module
+                ) =>
+                    return Err(
+                    Diag.new(span, "a world operation dispatches to an unaudited declaration")
+                        .note(Some(self.out[id as i64].span), "selected here")
+                )
+                _ => {}
+            }
+            match self.out[id as i64].body.clone() {
+                Some(b) => {
+                    for f in interp.function_ids(b) { pending.push((f, span)) }
+                    for t in interp.drop_types(&self.types, b) {
+                        match drops.get(t) {
+                            Some(f) => pending.push((f, span))
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_world_body(
+        inout self,
+        body: mir.Body,
+        w: u32,
+        owner: Option(u32)
+    ) -> Result((), Diag) {
+        for i, l in body.locals {
+            if owner == Some(i as u32) { continue }
+            // Implicit pointers used by safe slice operations never leave
+            // their MIR temporaries. Source address formation is rejected.
+            match self.types.kind(l.ty) {
+                Ref(e) | RefMut(e) if self.is_world_owner(e) && l.kind == mir.LocalKind.Arg => {
+                    let types.TyKind.WorldArena(elem, slot, _) = self.types.kind(e) else {
+                        return Err(Diag.new(l.span, "invalid arena parameter"))
+                    }
+                    if slot != w {
+                        return Err(Diag.new(l.span, "arena belongs to a different world"))
+                    }
+                    self.world_data(elem, w, false, l.span)?
+                }
+                Ref(e) | RefMut(e) if self.is_world_owner(e) && l.kind == mir.LocalKind.Temp => {}
+                Ref(e) | RefMut(e) if l.kind == mir.LocalKind.Temp => {
+                    let internal = match self.types.adt_index(e) {
+                        Some(a) => sema.at(self.ast).world_storage ==
+                            Some(self.adts[self.types.adts[a as i64].decl as i64].module)
+                        None => false
+                    }
+                    if !internal { self.world_data(l.ty, w, true, l.span)? }
+                }
+                Ptr(e) if l.kind == mir.LocalKind.Temp => self.world_data(e, w, true, l.span)?
+                _ => self.world_data(l.ty, w, true, l.span)?
+            }
+        }
+        for block in body.blocks {
+            match block.term {
+                Call(c, _, _, _, span) => match c {
+                    Fn(id) => self.world_call(id, w, span)?
+                    Intrinsic(i) => match i {
+                        Sqrt(_) | Floor(_) | Ceil(_) | Trunc(_) | Round(_) |
+                            Abs(_) | Copysign(_) | Overflowing(_, _) => {}
+                        _ => return Err(Diag.new(span, "intrinsic is not admitted in a world"))
+                    }
+                    _ => return Err(Diag.new(
+                        span,
+                        "indirect or unaudited intrinsic call in a world"
+                    ))
+                }
+                _ => {}
+            }
+            for stmt in block.stmts {
+                match stmt {
+                    Assign(_, Addr(_), span) => return Err(Diag.new(span, "raw address in a world"))
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}

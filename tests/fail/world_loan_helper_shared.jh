@@ -1,0 +1,14 @@
+// error: while it is borrowed
+
+struct Payload { value: Vec(i64) }
+
+fn loan(comptime W: world, a: WorldArena(Payload, W), id: WorldId(W)) -> ref Payload { a.get(id) }
+
+fn main() {
+    world W (items: Payload) {
+        let id = items.add(Payload { value: Vec(i64).new() })
+        let view = loan(items, id)
+        items.add(Payload { value: Vec(i64).new() })
+        assert(view.value.len() == 0, "live returned loan")
+    }
+}

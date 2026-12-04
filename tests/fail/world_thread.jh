@@ -1,0 +1,9 @@
+// error: threads are not admitted
+
+import std.thread
+
+fn main() {
+    world W (items: i64) {
+        thread.scope(fn(s) { s.spawn(fn() { 1 }) })
+    }
+}

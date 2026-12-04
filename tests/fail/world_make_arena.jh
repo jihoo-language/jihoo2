@@ -1,0 +1,7 @@
+// error: struct
+
+fn main() {
+    world W (items: i64) {
+        let other = make(WorldArena(i64, W), fn(i) { 0 })
+    }
+}

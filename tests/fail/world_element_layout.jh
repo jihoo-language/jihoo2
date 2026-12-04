@@ -1,0 +1,5 @@
+// error: world arena element layout exceeds the signed byte-size limit
+
+fn main() {
+    world W (items: [i64; 2305843009213693952]) {}
+}

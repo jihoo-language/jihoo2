@@ -1,0 +1,8 @@
+// error: struct
+
+fn main() {
+    world W (items: i64) {
+        let id = items.add(1)
+        let WorldId { index } = id
+    }
+}

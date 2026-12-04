@@ -23,6 +23,7 @@ import suggest
 import target
 import types
 import type_family
+import worlds
 
 type Diag = diag.Diag
 type Span = diag.Span
@@ -38,6 +39,7 @@ pub const DERIVED_IMPL: u32 = 4294967295
 
 // A compile-time value: a generic argument or a constant.
 pub enum CVal {
+    World(u32)
     Type(u32)
     Int(i128)
     // Unsigned integers too large to be represented by Int.
@@ -53,6 +55,7 @@ pub enum CVal {
 impl Clone for CVal {
     fn clone(self) -> CVal {
         match self {
+            World(w) => CVal.World(w)
             Type(t) => CVal.Type(t)
             Int(i) => CVal.Int(i)
             UintHigh(i) => CVal.UintHigh(i)
@@ -77,6 +80,10 @@ fn cval_integer(bits: i128, ty: u32) -> CVal {
 pub fn cval_key(c: CVal) -> String {
     var s = String.new()
     match c {
+        World(w) => {
+            s.push('w')
+            w.show(&s)
+        }
         Type(t) => {
             s.push('t')
             t.show(&s)
@@ -295,17 +302,23 @@ pub struct Env {
     pub module: u32
     pub names: Vec(EnvName)
     pub self_ty: Option(u32)
+    pub world: Option((String, u32))
 }
 
 impl Clone for Env {
     fn clone(self) -> Env {
-        Env { module: self.module, names: self.names.clone(), self_ty: self.self_ty }
+        Env {
+            module: self.module,
+            names: self.names.clone(),
+            self_ty: self.self_ty,
+            world: self.world.clone()
+        }
     }
 }
 
 impl Env {
     pub fn new(module: u32) -> Env {
-        Env { module: module, names: Vec(EnvName).new(), self_ty: None }
+        Env { module: module, names: Vec(EnvName).new(), self_ty: None, world: None }
     }
 
     pub fn get(self, n: str) -> Option(CVal) {
@@ -320,6 +333,13 @@ impl Env {
     }
 
     pub fn push(inout self, n: str, v: CVal) {
+        match v {
+            World(w) => {
+                self.world = Some((n.to_string(), w))
+                return
+            }
+            _ => {}
+        }
         self.names.push(EnvName { name: n.to_string(), val: v })
     }
 }
@@ -468,6 +488,7 @@ pub struct Sema {
     pub profile: target.Profile
     pub target: target.Target
     pub checked: bool
+    pub world_trusted_calls: Map(u32, Span)
     lambda_count: u32
     // The lifted function of each `move fn` expression, by instance,
     // position and compile-time names.
@@ -585,6 +606,7 @@ impl Sema {
             profile: profile
             target: tgt
             checked: checked
+            world_trusted_calls: Map(u32, Span).new()
             lambda_count: 0
             lambda_ids: Map(String, u32).new()
             inferring: Vec(u32).new()
@@ -686,6 +708,14 @@ impl Sema {
         for i in 0..self.impls.len() {
             let module = self.impls[i].module
             let decl = at(self.impls[i].decl)
+            match decl.self_ty.kind {
+                Path(p, _) if p.len() == 1 && (p[0] == "WorldId" || p[0] == "WorldArena") =>
+                    return Err(ty_err(
+                    decl.self_ty.span,
+                    "world types are sealed against user impls"
+                ))
+                _ => {}
+            }
             match decl.trait_ {
                 Some(tr) => {
                     let t = self.resolve_trait(module, tr)?
@@ -721,6 +751,7 @@ impl Sema {
             self.traits[t].impls = first
         }
         self.find_lang()
+        for f in 0..self.fns.len() { self.world_declaration(f as u32)? }
         if self.types.has_linear_decls {
             for i, d in self.adts {
                 let name = d.name.as_str()
@@ -1451,6 +1482,9 @@ impl Sema {
         match t.kind {
             Path(p, args) => self.resolve_path_ty(p, args, env, t.span)
             Ptr(inner) => {
+                if env.world.is_some() {
+                    return Err(ty_err(t.span, "raw pointers are not admitted in a world"))
+                }
                 let i = self.resolve_ty(inner.deref(), env)?
                 Ok(self.types.ptr(i))
             }
@@ -1642,6 +1676,12 @@ impl Sema {
         env: Env,
         span: Span
     ) -> Result(u32, Diag) {
+        if p.len() == 1 && (p[0] == "WorldId" || p[0] == "WorldArena") {
+            let Some(a) = args else {
+                return Err(ty_err(span, "world types require a world binder"))
+            }
+            return self.world_type(p[0].as_str(), a, env, span)
+        }
         let no_args = args.is_none()
         match args {
             Some(a) => {
@@ -1895,6 +1935,9 @@ impl Sema {
                         self.resolve_path_ty(p, Some(args.clone()), env, e.span)?
                     }
                     None => {
+                        if p.len() == 1 && (p[0] == "WorldId" || p[0] == "WorldArena") {
+                            return Ok(Some(self.world_type(p[0].as_str(), args, env, e.span)?))
+                        }
                         if p.len() != 1 || !is_reflect_ty(p[0].as_str()) {
                             return Ok(None)
                         }
@@ -2117,7 +2160,7 @@ impl Sema {
         let module = self.adts[decl as i64].module
         let params = self.adts[decl as i64].params()
         let kind = self.adts[decl as i64].kind
-        var env = Env { module: module, names: Vec(EnvName).new(), self_ty: Some(t) }
+        var env = Env { module: module, names: Vec(EnvName).new(), self_ty: Some(t), world: None }
         for i, p in params {
             if i < args.len() {
                 env.push(p.name.as_str(), args[i].clone())
@@ -2413,6 +2456,7 @@ impl Sema {
 
     pub fn show_cval(self, c: CVal) -> String {
         match c {
+            World(w) => "world " + w.to_string().as_str()
             Type(t) => self.types.show(t)
             Int(i) => i.to_string()
             UintHigh(i) => i.to_string()
@@ -2465,7 +2509,12 @@ impl Sema {
 
     pub fn impl_env(self, imp: u32, args: Vec(CVal), self_ty: u32) -> Env {
         let ii = self.impls[imp as i64]
-        var env = Env { module: ii.module, names: Vec(EnvName).new(), self_ty: Some(self_ty) }
+        var env = Env {
+            module: ii.module,
+            names: Vec(EnvName).new(),
+            self_ty: Some(self_ty),
+            world: None
+        }
         for i, p in at(ii.decl).params {
             if i < args.len() {
                 env.push(p.name.as_str(), args[i].clone())
@@ -2510,6 +2559,10 @@ impl Sema {
     }
 
     pub fn match_impl(inout self, imp: u32, t: u32) -> Result(Option(Vec(CVal)), Diag) {
+        match self.types.kind(t) {
+            WorldId(_) | WorldArena(_, _, _) => return Ok(None)
+            _ => {}
+        }
         let module = self.impls[imp as i64].module
         let decl = at(self.impls[imp as i64].decl)
         let Some(binds) = self.bind_impl_head(imp, t)? else { return Ok(None) }
@@ -2717,6 +2770,11 @@ impl Sema {
 
     // The impl of a trait for a type, with the impl's arguments.
     pub fn find_impl(inout self, tr: u32, t: u32) -> Result(Option(ImplHit), Diag) {
+        match self.types.kind(t) {
+            WorldId(_) if self.lang.eq == Some(tr) || self.lang.hash == Some(tr) =>
+                return Ok(Some(ImplHit { imp: BUILTIN_IMPL, args: Vec(CVal).new() }))
+            _ => {}
+        }
         if (self.lang.drop == Some(tr) || self.lang.clone == Some(tr) ||
             self.lang.plain == Some(tr)) && self.types.is_linear(t) {
                 return Ok(None)
@@ -2885,6 +2943,11 @@ impl Sema {
     }
 
     pub fn find_method(inout self, t: u32, name: str) -> Result(Option(ImplHit), Diag) {
+        match self.types.kind(t) {
+            WorldId(_) => return Ok(self.world_id_method(t, name))
+            WorldArena(_, _, _) => return Ok(None)
+            _ => {}
+        }
         let candidates = self.impl_candidates(t)
         for imp in candidates {
             let fid = match self.impls[imp as i64].fns.get(name) {
@@ -2939,6 +3002,13 @@ impl Sema {
         name: str,
         default_fid: u32
     ) -> Result(Option(ImplHit), Diag) {
+        if (name == "eq" && self.lang.eq == Some(tr)) ||
+            (name == "hash" && self.lang.hash == Some(tr)) {
+            match self.world_id_method(t, name) {
+                Some(h) => return Ok(Some(h))
+                None => {}
+            }
+        }
         let Some(hit) = self.find_impl(tr, t)? else { return Ok(None) }
         if hit.imp == BUILTIN_IMPL {
             return Ok(None)
@@ -3074,6 +3144,7 @@ impl Sema {
     // The instance of a function for its compile-time arguments; its body
     // is lowered later.
     pub fn instance(inout self, fid: u32, args: Vec(CVal), span: Span) -> Result(u32, Diag) {
+        if self.types.has_world_types { self.world_specialization(fid, args, span)? }
         let key = inst_key(fid, args)
         match self.fn_insts.get(key) {
             Some(id) => {
@@ -3133,6 +3204,11 @@ impl Sema {
                 used += 1
             }
         }
+        let entry = self.world_entry(fid)
+        let helper = self.world_helper(fid)
+        if helper && env.world.is_none() {
+            return Err(ty_err(span, "a world-local helper requires an active world"))
+        }
         let quantum = reversible.is_some() && self.quantum_signature(decl, env)?
         var params = Vec(u32).new()
         var pass = Vec(mir.ParamPass).new()
@@ -3157,6 +3233,15 @@ impl Sema {
                 None => match env.self_ty {
                     Some(t) => t
                     None => return Err(ty_err(p.span, "`self` outside an impl"))
+                }
+            }
+            if entry && !worlds.entry_input(self.types, t, p.mode) {
+                return Err(ty_err(p.span, "type is not admitted in a world entry signature"))
+            }
+            if helper && self.is_world_owner(t) {
+                match self.types.kind(t) {
+                    WorldArena(_, _, _) if p.mode == ast.Mode.Let || p.mode == ast.Mode.Inout => {}
+                    _ => return Err(ty_err(p.span, "a helper may only borrow a world arena"))
                 }
             }
             let plain_mode = match p.mode { Let => true, _ => false }
@@ -3228,6 +3313,18 @@ impl Sema {
             }
         }
         let value_ret = match decl.ret_mode { Value => true, _ => false }
+        if entry && (!value_ret || opaque.is_some() || !worlds.entry_result(self.types, ret_t)) {
+            return Err(ty_err(
+                decl.name_span,
+                "a world entry must return a world-free scalar or unit"
+            ))
+        }
+        if helper && (opaque.is_some() || self.is_world_owner(ret_t)) {
+            return Err(ty_err(
+                decl.name_span,
+                "a world helper cannot return arena authority or an opaque type"
+            ))
+        }
         if reversible.is_some() &&
             (!value_ret || ret_t != sink_ty.unwrap_or(types.UNIT) || opaque.is_some() ||
             (sink_ty.is_some() && decl.ret.is_none())) {
@@ -3556,7 +3653,8 @@ impl Sema {
             }
             let (at, from) = match self.inst_info[cur as i64] {
                 Some(info) => {
-                    if info.env.names.len() == 0 && info.env.self_ty.is_none() {
+                    if info.env.names.len() == 0 && info.env.self_ty.is_none() &&
+                        info.env.world.is_none() {
                         break
                     }
                     (info.at, info.from)
@@ -3696,6 +3794,12 @@ impl Sema {
         env: Env,
         exp: Option(u32)
     ) -> Result(TypedConst, Diag) {
+        if self.types.has_world_types && env.world.is_none() {
+            match self.world_const_env(env) {
+                Some(confined) => return self.const_expr(e, confined, exp)
+                None => {}
+            }
+        }
         var exp_int: Option(u32) = None
         var exp_float: Option(u32) = None
         match exp {
@@ -4596,6 +4700,9 @@ fn compile_inner(
         None => {}
     }
     s.check_linear_instances()?
+    if s.errors.len() == 0 {
+        s.check_world_trusted_calls(drop_impls, None)?
+    }
     // Literal checks run last, so that the functions they need, and only
     // those, are the ones made from here on; the program leaves them out.
     let lowered = s.out.len()

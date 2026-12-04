@@ -1,0 +1,9 @@
+// error: type is not admitted
+
+#[linear]
+struct Payload { value: i64 }
+
+fn main() {
+    world W (items: Payload) {
+    }
+}

@@ -1,0 +1,7 @@
+// error: unsafe code is not admitted
+
+fn main() {
+    world W (items: i64) {
+        unsafe { items.add(1) }
+    }
+}

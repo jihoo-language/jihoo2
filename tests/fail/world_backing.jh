@@ -1,0 +1,7 @@
+// error: field
+
+fn main() {
+    world W (items: i64) {
+        let v = items.data
+    }
+}

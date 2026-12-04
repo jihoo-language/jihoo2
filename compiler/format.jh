@@ -140,6 +140,10 @@ fn layout(
         let range_end = i >= 2 && previous == Tok.Assign && tokens[i - 2].tok == Tok.DotDot
         var spaced = comment || (!range_end && needs_space(previous, kind, previous_prefix))
         if closed_impl && kind == Tok.LBracket { spaced = true }
+        if kind == Tok.LParen && i >= 2 && i + 2 < tokens.len() &&
+            tokens[i - 2].text == "world" && previous == Tok.Ident &&
+            !tokens[i - 1].nl_before && tokens[i + 1].tok == Tok.Ident &&
+            tokens[i + 2].tok == Tok.Colon { spaced = true }
         if !spaced && !f.line_start && i > 0 {
             // Removing a gap must not turn two operators into one, make a
             // comment, or turn a tuple field followed by a dot into a float.

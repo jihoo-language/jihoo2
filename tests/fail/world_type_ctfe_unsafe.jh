@@ -1,0 +1,11 @@
+// error: unsafe code is not admitted in a world
+
+struct Storage(T: type) {
+    bytes: [u8; comptime unsafe { size_of(T) }]
+}
+
+fn main() {
+    world W (items: i64) {
+        assert(size_of(Storage(WorldId(W))) == 4, "size")
+    }
+}

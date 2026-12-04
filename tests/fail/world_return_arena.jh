@@ -1,0 +1,9 @@
+// error: current world binder
+
+fn f() -> WorldArena(i64, W) {
+    world W (items: i64) {
+        items
+    }
+}
+
+fn main() {}

@@ -13,6 +13,10 @@ into tables. `std.arena` makes this style safe and short:
 
 ## Arenas and ids
 
+[Closed monotone arena worlds](worlds.md) provide activation-local IDs
+and bounds-check-free arena lookup. `std.arena` provides ordinary owners
+and IDs that can cross function boundaries.
+
 ```jihoo
 import std.arena
 
