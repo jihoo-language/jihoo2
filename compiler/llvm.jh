@@ -161,6 +161,9 @@ fn audited(list: [(i64, i64)], block: i64, stmt: i64) -> bool {
 
 struct FnCx {
     body: String
+    // The allocas of temporaries, written at the start of the entry block:
+    // one in a later block would take more stack each time a loop ran it.
+    allocas: String
     tmp: i64
     locals: Vec(String)
     sret: Option(String)
@@ -186,6 +189,7 @@ impl FnCx {
     fn new(tmp: i64) -> FnCx {
         FnCx {
             body: String.new(),
+            allocas: String.new(),
             tmp: tmp,
             locals: Vec(String).new(),
             sret: None,
@@ -218,6 +222,20 @@ impl FnCx {
             if !l.ends_with(":") { self.body.push_str(self.dbg.as_str()) }
             self.body.push('\n')
         }
+    }
+
+    // A temporary of `size` bytes, allocated once at the function's entry.
+    fn alloca(inout self, size: u64, align: u64) -> String {
+        let p = self.t()
+        self.allocas.push_str(fmt.f(
+            "  {} = alloca [{} x i8], align {}\n",
+            [
+                p.as_str(),
+                fmt.n((if size == 0 { 1 as u64 } else { size }) as i128).as_str(),
+                fmt.n(align as i128).as_str()
+            ]
+        ).as_str())
+        p
     }
 
     // Starts a block.
@@ -1077,16 +1095,7 @@ impl Gen {
     }
 
     fn c_alloca(inout self, inout cx: FnCx, size: u64, align: u64) -> String {
-        let p = cx.t()
-        cx.line(fmt.f(
-            "{} = alloca [{} x i8], align {}",
-            [
-                p.as_str(),
-                fmt.n((if size == 0 { 1 as u64 } else { size }) as i128).as_str(),
-                fmt.n(align as i128).as_str()
-            ]
-        ).as_str())
-        p
+        cx.alloca(size, align)
     }
 
     fn c_copy(inout self, inout cx: FnCx, dst: str, src: str, size: u64) {
@@ -1233,6 +1242,7 @@ impl Gen {
             }
             self.term(&cx, f, body, b.term)
         }
+        self.out.push_str(cx.allocas.as_str())
         self.out.push_str(cx.body.as_str())
         self.out.push_str("}\n\n")
         self.p.fns[f as i64].body = Some(body)
@@ -1566,6 +1576,7 @@ impl Gen {
             }
             self.term(&cx, f, body, b.term)
         }
+        self.out.push_str(cx.allocas.as_str())
         self.out.push_str(cx.body.as_str())
         self.out.push_str("}\n\n")
         self.p.fns[f as i64].body = Some(body)
@@ -1586,8 +1597,11 @@ impl Gen {
         if t == types.BOOL {
             let b = cx.t()
             cx.line(fmt.f("{} = load i8, ptr {}", [b.as_str(), ptr]).as_str())
+            // A bool's byte is 0 or 1 (docs/language/unsafe.md): `nuw`
+            // lets LLVM use the byte where it widens the bool again,
+            // without masking it.
             let r = cx.t()
-            cx.line(fmt.f("{} = trunc i8 {} to i1", [r.as_str(), b.as_str()]).as_str())
+            cx.line(fmt.f("{} = trunc nuw i8 {} to i1", [r.as_str(), b.as_str()]).as_str())
             r
         } else {
             let lt = self.scalar(t)
@@ -2030,6 +2044,7 @@ impl Gen {
                                 [tb.as_str(), vn.as_str(), vn.as_str()]
                             ).as_str())
                             blocks.push_str(fmt.f("v{}:\n", [vn.as_str()]).as_str())
+                            cx.allocas.push_str(inner.allocas.as_str())
                             blocks.push_str(inner.body.as_str())
                             blocks.push_str("  br label %done\n")
                         }
@@ -2052,8 +2067,8 @@ impl Gen {
         }
         cx.line("ret void")
         self.out.push_str(fmt.f(
-            "define internal void {}(ptr %p) {\nentry:\n{}}\n\n",
-            [g.as_str(), cx.body.as_str()]
+            "define internal void {}(ptr %p) {\nentry:\n{}{}}\n\n",
+            [g.as_str(), cx.allocas.as_str(), cx.body.as_str()]
         ).as_str())
     }
 
@@ -2804,16 +2819,7 @@ impl Gen {
                 let p = match direct {
                     Some(m) => m
                     None => {
-                        var s = self.size(pt)
-                        if s == 0 {
-                            s = 1
-                        }
-                        let a = self.align(pt)
-                        let tmp = cx.t()
-                        cx.line(fmt.f(
-                            "{} = alloca [{} x i8], align {}",
-                            [tmp.as_str(), fmt.n(s as i128).as_str(), fmt.n(a as i128).as_str()]
-                        ).as_str())
+                        let tmp = cx.alloca(self.size(pt), self.align(pt))
                         self.store(&cx, pt, v, tmp.as_str())
                         tmp
                     }

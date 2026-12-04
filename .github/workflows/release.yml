@@ -1,6 +1,6 @@
 # Package and smoke-test both native Linux archives before publishing either.
 # Archives require glibc and LLVM 23 (libLLVM-23.so, clang, ld.lld).
-# Existing release assets are never replaced: flake.nix pins the seed's hash.
+# Existing release assets are never replaced: bootstrap/SHA256SUMS pins the seed.
 name: Release
 
 on:
@@ -21,6 +21,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  GRAFT_VERSION: v0.3.1
 
 jobs:
   build:
@@ -66,26 +69,27 @@ jobs:
           if [[ -n "$CANDIDATE_SHA" ]]; then
             test "$source_sha" = "$CANDIDATE_SHA"
           fi
-      - uses: cachix/install-nix-action@v31
+      - uses: ./.github/actions/graft
+        with:
+          arch: ${{ matrix.arch }}
       - name: select expected version
         run: |
           if [[ -n "$CANDIDATE_SHA" ]]; then
-            version=$(nix eval --raw .#jihoo.version)
+            version=$(sed -n 's/^const VERSION = "\(.*\)"$/\1/p' compiler/main.jh)
           else
             version=${RELEASE_TAG#v}
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
           echo "EXPECTED_VERSION=$version" >> "$GITHUB_ENV"
-      - name: nix build
-        run: nix build -L .#jihoo
+      # seed -> stage 1 -> stage 2, which must write the same IR; the
+      # compiler is unpatched and uses the system loader.
+      - name: graft build
+        run: graft build --locked -o result
       - name: package
         run: |
           name="jihoo-$TAG-${{ matrix.arch }}-linux"
           mkdir -p "$name/bin" "$name/share/jihoo"
-          # The compiler itself, not the Nix wrapper that sets its paths.
-          install -m755 result/bin/.jihoo-wrapped "$name/bin/jihoo"
-          nix shell --inputs-from . nixpkgs#patchelf -c patchelf \
-            --set-interpreter '${{ matrix.loader }}' --remove-rpath "$name/bin/jihoo"
+          install -m755 result/bin/jihoo "$name/bin/jihoo"
           cp -r result/share/jihoo/lib "$name/share/jihoo/lib"
           chmod -R u+w "$name"
           cp LICENSE README.md "$name/"
@@ -94,15 +98,12 @@ jobs:
       - name: smoke-test the archive
         timeout-minutes: 10
         run: |
-          # Test the system loader and bundled modules first. Code generation
-          # then uses the pinned Nix runtime: its LLVM can require a newer glibc
-          # than Ubuntu. This does not certify a distribution LLVM installation.
           name="jihoo-$TAG-${{ matrix.arch }}-linux"
           sha256sum -c "$name.tar.gz.sha256"
-          smoke=$(mktemp -d)
-          trap 'rm -rf "$smoke"' EXIT
+          smoke=out/smoke
+          rm -rf "$smoke"
+          mkdir -p "$smoke/work"
           tar -xzf "$name.tar.gz" -C "$smoke"
-          mkdir "$smoke/work"
           cd "$smoke/work"
           cat > hello.jh <<'JIHOO'
           import std.libc
@@ -116,50 +117,32 @@ jobs:
               println("Hello, jihoo!")
           }
           JIHOO
+          # On the runner's own system (Ubuntu), with only the archive: its
+          # loader, glibc and bundled modules.
           # shellcheck disable=SC2016
           env -i HOME="$PWD" PATH=/usr/bin:/bin /bin/bash -euo pipefail -c '
             test "$("$1" --version)" = "jihoo $2"
             "$1" check hello.jh
-          ' smoke "$smoke/$name/bin/jihoo" "$EXPECTED_VERSION"
+          ' smoke "../$name/bin/jihoo" "$EXPECTED_VERSION"
+          # Code generation, with LLVM 23 from the dev shell; the archive's
+          # modules, found above its binary, not the checkout's.
+          cd "$GITHUB_WORKSPACE"
           # shellcheck disable=SC2016
-          runtime=$(nix eval --raw --impure --expr '
-            let f = builtins.getFlake (builtins.getEnv "GITHUB_WORKSPACE");
-            in f.inputs.nixpkgs.legacyPackages.${builtins.currentSystem}.glibc.outPath')
-          loader="$runtime/lib/$(basename '${{ matrix.loader }}')"
-          test -x "$loader"
-          # The shell is resolved from the source flake, but the test's cwd
-          # and source files are outside it. The first check has no path overrides.
-          # Variables in the quoted scripts expand in their child shells.
-          # shellcheck disable=SC2016
-          nix shell --inputs-from "$GITHUB_WORKSPACE" \
-            nixpkgs#llvmPackages_23.clang nixpkgs#llvmPackages_23.lld \
-            nixpkgs#llvmPackages_23.llvm.dev -c bash -euo pipefail -c '
-              compiler=$1
-              expected=$2
-              loader=$3
-              # Explicit loader changes executable discovery; use only shipped modules.
-              env -i HOME="$PWD" PATH="$PATH" \
-                JIHOO_PATH="$(dirname "$compiler")/../share/jihoo/lib" \
-                JIHOO_CC="$(command -v clang)" \
-                JIHOO_LD="$(command -v ld.lld)" \
-                JIHOO_LLVM="$(llvm-config --libdir)/libLLVM-23.so" \
-                bash -euo pipefail -c '\''
-                  compiler=$1
-                  loader=$3
-                  run_compiler() { "$loader" "$compiler" "$@"; }
-                  test "$("$compiler" --version)" = "jihoo $2"
-                  "$compiler" check hello.jh
-                  run_compiler run hello.jh > run.out
-                  printf "Hello, jihoo!\n" > expected.out
-                  cmp expected.out run.out
-                  run_compiler build hello.jh -o hello
-                  ./hello > build.out
-                  cmp expected.out build.out
-                  run_compiler build freestanding.jh -o freestanding
-                  ./freestanding > freestanding.out
-                  cmp expected.out freestanding.out
-                '\'' smoke "$compiler" "$expected" "$loader"
-            ' smoke "$smoke/$name/bin/jihoo" "$EXPECTED_VERSION" "$loader"
+          graft develop --locked -q -c bash -euo pipefail -c '
+            cd "$1"
+            unset JIHOO_PATH
+            compiler=../$2/bin/jihoo
+            test "$("$compiler" --version)" = "jihoo $3"
+            printf "Hello, jihoo!\n" > expected.out
+            "$compiler" run hello.jh > run.out
+            cmp expected.out run.out
+            "$compiler" build hello.jh -o hello
+            ./hello > build.out
+            cmp expected.out build.out
+            "$compiler" build freestanding.jh -o freestanding
+            ./freestanding > freestanding.out
+            cmp expected.out freestanding.out
+          ' smoke "out/smoke/work" "$name" "$EXPECTED_VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.arch }}

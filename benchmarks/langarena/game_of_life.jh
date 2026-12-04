@@ -1,0 +1,93 @@
+import helper
+
+struct Cell {
+    alive: bool
+    next_state: bool
+    neighbors: Vec((i64, i64))
+}
+
+struct Grid {
+    width: i64
+    height: i64
+    cells: Vec(Vec(Cell))
+}
+
+impl Grid {
+    fn new(width: i64, height: i64) -> Grid {
+        var cells = Vec(Vec(Cell)).new()
+        for _ in 0..height {
+            var row = Vec(Cell).new()
+            for _ in 0..width {
+                row.push(Cell { alive: false, next_state: false, neighbors: Vec.with_capacity(8) })
+            }
+            cells.push(row)
+        }
+        var g = Grid { width: width, height: height, cells: cells }
+        for y in 0..height {
+            for x in 0..width {
+                for dy in -1..2 {
+                    for dx in -1..2 {
+                        if dx == 0 && dy == 0 { continue }
+                        let ny = (y + dy + height) % height
+                        let nx = (x + dx + width) % width
+                        g.cells[y][x].neighbors.push((nx, ny))
+                    }
+                }
+            }
+        }
+        g
+    }
+
+    fn next_generation(inout self) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                var alive = 0
+                for (nx, ny) in self.cells[y][x].neighbors.iter() {
+                    if self.cells[ny][nx].alive { alive += 1 }
+                }
+                let next = if self.cells[y][x].alive { alive == 2 || alive == 3 } else { alive == 3 }
+                self.cells[y][x].next_state = next
+            }
+        }
+        for y in 0..self.height {
+            for x in 0..self.width {
+                self.cells[y][x].alive = self.cells[y][x].next_state
+            }
+        }
+    }
+}
+
+struct GameOfLife {
+    grid: Grid
+}
+
+impl helper.Benchmark for GameOfLife {
+    fn prepare(inout self) {
+        for y in 0..self.grid.height {
+            for x in 0..self.grid.width {
+                if helper.next_float(1.0) < 0.1 { self.grid.cells[y][x].alive = true }
+            }
+        }
+    }
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, it: i64) { self.grid.next_generation() }
+    fn checksum(self) -> u32 {
+        var hash: u32 = 2166136261
+        var alive: u32 = 0
+        for row in self.grid.cells.iter() {
+            for c in row.iter() {
+                let a: u32 = if c.alive { 1 } else { 0 }
+                alive += a
+                hash = (hash ^ a) *% 16777619
+            }
+        }
+        hash +% alive
+    }
+}
+
+fn main() {
+    var b = GameOfLife { grid: Grid.new(500, 500) }
+    helper.measure(GameOfLife, "Etc::GameOfLife", &b, 500, helper.default_warmup(500), 3805797673)
+}

@@ -15,14 +15,14 @@ tests/run without `unsafe`, `extern`, threads, processes or input get only
 edits that keep them well formed (numbers and operators replaced, or a
 statement swapped with the next, doubled or deleted), and each one the
 compiler accepts is built at -O0 and run under valgrind (which must be on
-PATH: `nix-shell -p valgrind`). A program that compiles without `unsafe`
+PATH, as in the dev shell). A program that compiles without `unsafe`
 must not touch memory it does not own, nor lose memory it allocated (a
 skipped drop); one that does is kept. Panics, traps and nonzero exits are
 fine.
 
     scripts/fuzz_compiler.py --compiler out/jihoo                  # 1000 of each
     scripts/fuzz_compiler.py --seed 7 --count 5000 --keep crashes
-    nix-shell -p valgrind --run 'scripts/fuzz_compiler.py --valgrind --count 500'
+    scripts/fuzz_compiler.py --valgrind --count 500
 
 With --threads it tests the absence of data races likewise: the programs
 of tests/run that start threads (and have no `unsafe`) get the same edits,

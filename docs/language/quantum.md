@@ -165,6 +165,30 @@ execution to succeed. It accepts `JIHOO_COMPILER` and passes
 `JIHOO_GPU_DEVICE` through to the example. The benchmark compares CPU
 and GPU at 18 and 20 qubits and runs GPU-only at 22 and 24 qubits.
 
+### Compute jobs
+
+`gpu.quantum_gpu` is built on `gpu.vulkan`, whose `Device.with_job` lends
+a `Job` (a storage buffer, its staging memory and a compute pipeline) to a
+closure and destroys it when the closure returns. Only `with_job` is
+`unsafe`, because the GPU runs the shader unchecked. The job's methods
+are safe: `write`, `begin_gates`, `dispatch`, `submit` and `download` check
+the job's state and return `GpuError.InvalidUse` when they are called out
+of order. `view(T)` shows the staging memory as a `[T]`. `T` must be a
+`Scalar` (`f32`, `f64`, `i32` or `u32`), so every bit pattern is a valid
+value. The view borrows the job. The borrow checker therefore rejects using
+it after a later call that runs GPU work, and the job cannot leave the
+closure:
+
+```jihoo
+let total = unsafe {
+    device.with_job(f64, size, shader, push_size, fn(job) -> Result(f64, vulkan.GpuError) {
+        job.download()?
+        let state = job.view(f32)?   // borrows `job`
+        Ok(state[0] as f64)          // `job.submit()` before this line is an error
+    })
+}?
+```
+
 ## Circuit representation
 
 `wire_count()` gives the number of addressable wires used by the circuit.

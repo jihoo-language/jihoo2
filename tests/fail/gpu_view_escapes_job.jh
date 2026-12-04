@@ -1,0 +1,13 @@
+// A GPU job lives only inside `Device.with_job`: a view of its memory cannot
+// be returned from the closure.
+// error: `job` goes away here while it is still borrowed
+import gpu.vulkan
+
+fn main() {
+    var device = vulkan.Device.open(None, false).unwrap()
+    let shader = [0 as u32]
+    let state = unsafe {
+        device.with_job([f32], 64, shader, 0, fn(job) { job.view(f32) })
+    }.unwrap()
+    println(state.len)
+}

@@ -1,0 +1,46 @@
+import helper
+
+struct Sieve {
+    limit: i64
+    sum: u32
+}
+
+impl helper.Benchmark for Sieve {
+    fn prepare(inout self) {}
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, i: i64) {
+        let limit = self.limit
+        var primes = Vec.filled(limit + 1, 1 as u8)
+        primes[0] = 0
+        primes[1] = 0
+        let sqrt_limit = sqrt(limit as f64) as i64
+        for p in 2..sqrt_limit + 1 {
+            if primes[p] == 1 {
+                var m = p * p
+                while m <= limit {
+                    primes[m] = 0
+                    m += p
+                }
+            }
+        }
+        var last_prime = 2
+        var count = 1
+        var n = 3
+        while n <= limit {
+            if primes[n] == 1 {
+                last_prime = n
+                count += 1
+            }
+            n += 2
+        }
+        self.sum = self.sum +% (last_prime + count) as u32
+    }
+    fn checksum(self) -> u32 { self.sum }
+}
+
+fn main() {
+    var b = Sieve { limit: 3000000, sum: 0 }
+    helper.measure(Sieve, "Etc::Sieve", &b, 270, helper.default_warmup(270), 1042248060)
+}

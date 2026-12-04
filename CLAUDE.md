@@ -25,11 +25,13 @@ test (`tests/run/from_rust.jh`).
 
 ## Environment and build
 
-Everything comes from `flake.nix` (clang, lld from LLVM 23, and the seed: the
-compiler of the latest GitHub release). There is no Rust. Work inside
-`nix develop` (or `direnv allow`), where `jihoo` is the seed and
-`JIHOO_PATH` is the checkout's `lib/`; for tools not in the dev shell use
-`nix-shell -p <pkg>`.
+Everything comes from `graft.graft`, pinned by `graft.lock`
+([graft](https://github.com/graft-os/graft): Debian 13 packages, LLVM 23's
+release tarball, and the seed: the compiler of the release in `bootstrap/`).
+There is no Rust and no Nix. Work inside `graft develop` (or `direnv allow`),
+where `jihoo` is the seed and `JIHOO_PATH` is the checkout's `lib/`; for tools
+not in the dev shell use `graft run debian#<pkg> -- <cmd>`, or add them to
+`graft.graft` and run `graft lock --arch x86_64 --arch aarch64`.
 
 ```sh
 jihoo build -O2 compiler/main.jh -o out/jihoo    # the current compiler, built by the seed
@@ -46,8 +48,8 @@ out/jihoo test f.jh -- name                      # f.jh's #[test] functions (wit
 out/jihoo build examples/freestanding.jh -o out/hello
 out/jihoo emit-mir examples/hello.jh             # the compiler's MIR
 out/jihoo emit-llvm examples/hello.jh            # the LLVM IR it writes
-nix build                                        # seed → stage 1 → stage 2 → ./result/bin/jihoo
-nix build .#jihoo-seed                           # the seed alone
+graft task bootstrap                             # seed → stage 1 → stage 2 (out/jihoo), same IR
+graft build -o result                            # the same, as ./result/bin/jihoo with its lib/
 ```
 
 The compiler writes LLVM IR text in memory and uses LLVM 23's C API
@@ -63,7 +65,8 @@ jihoo run tests/runner.jh                          # everything (tests compiler/
 jihoo run tests/runner.jh -- check fail            # suites: format check run test fail examples backend selfhost uefi
 JIHOO_TEST=maps jihoo run tests/runner.jh          # those whose path contains `maps`
 JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh # with a compiler already built
-nix flake check                                    # everything CI runs
+graft task test -- format check run test fail      # what CI's core job runs (after bootstrap)
+graft task test                                    # every suite against out/jihoo (CI's full job)
 ```
 
 - `tests/run/*.jh`: `//> text` lines are expected stdout in order, `// exit: N`
@@ -117,10 +120,11 @@ only as parameters and enums/match/Vec/Map. Each pass has a dump command
 ## Self-hosting and releases
 
 `compiler/` and the `lib/std` it imports use only what the seed (the latest
-release, pinned in `flake.nix`) knows. To use a new feature there: add it
-without using it in `compiler/`, tag a release (`.github/workflows/release.yml`
-attaches x86_64 and aarch64 binaries), move the seed's version and hashes in
-`flake.nix`, then use it. Never replace a released archive. `nix build` checks
+release in `bootstrap/`, pinned by `bootstrap/VERSION` and `bootstrap/SHA256SUMS`)
+knows. To use a new feature there: add it without using it in `compiler/`, tag a
+release (`.github/workflows/release.yml` attaches x86_64 and aarch64 binaries),
+move the seed with `scripts/bump-version.sh seed X.Y.Z`, then use it. Never
+replace a released archive. `graft task bootstrap` (and `graft build`) checks
 that stage 1 (built by the seed) and stage 2 (built by stage 1) write the same
 IR for `compiler/main.jh`. See `docs/internals/self-hosting.md`.
 
@@ -135,7 +139,7 @@ see each other's private items.
 
 `docs/` is the website's source (one Markdown file per page) along with `examples/*.jh`
 (header comment becomes the page text). Every page must be listed in `docs/README.md`;
-the site build (`site/`, Astro: `nix develop .#site; cd site; npm ci; npm run build`)
+the site build (`site/`, Astro: `graft develop .#site`, then `cd site; npm ci; npm run build`)
 fails on missing TOC entries or broken links/anchors. When a feature changes, update the
 relevant `docs/` page, README's Status section and `docs/internals/roadmap.md` as appropriate.
 Docs and comments are written in English.

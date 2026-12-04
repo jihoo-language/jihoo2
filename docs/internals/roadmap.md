@@ -132,7 +132,7 @@ connects the two through a verified data exchange.
      (`1002:7590`, RADV GFX1200) against the CPU `f64` reference across Bell,
      GHZ, QFT/inverse QFT, Deutsch–Jozsa, Bernstein–Vazirani and five-wire
      CCCX, with 24-qubit (128 MiB) compute in ~9 ms.
-     [Example](../../examples/quantum_gpu.jh) · [Hardware check](../../scripts/gpu_check.sh) · [Documentation](../language/quantum.md#hardware-vulkan-execution)
+     [Example](../../examples/quantum_gpu.jh) · [Hardware check](../../scripts/gpu_check.sh) · [Documentation](../language/quantum.md#hardware-vulkan-execution) · [Next steps](gpu-roadmap.md)
 4. **Clifford circuits and stabilizers (Done).** `std.stabilizer` simulates
    Clifford circuits with bit-packed symplectic tableaux and seeded Pauli
    measurement. Signed tableau comparison checks exact projective Clifford
@@ -968,7 +968,7 @@ pointer without `(*p)`.
   user-written derives, when concrete library users need them.
 - **Dynamic dispatch extensions**: traits with parameters, methods returning
   borrows, and borrowed trait objects without allocation.
-- **Project tooling**: use the existing Nix setup while collecting concrete
+- **Project tooling**: use the existing graft setup while collecting concrete
   requirements for project manifests, dependency management and caching.
   A package registry is not an immediate milestone.
 - **The standard library on another operating system**: a library object

@@ -8,11 +8,34 @@ jihoo run tests/runner.jh -- format             # formatting and syntax preserva
 JIHOO_TEST=maps jihoo run tests/runner.jh       # the files whose path has `maps`
 JIHOO_TEST_OPT=-O0 jihoo run tests/runner.jh -- run
 JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh  # with this compiler
-nix flake check --max-jobs 1 -L                  # what CI runs
 ```
 
-Run them from the checkout, in the dev shell (`nix develop`), where
-`jihoo` is the seed and `JIHOO_PATH` the checkout's `lib`.
+Run them from the checkout, in the dev shell, where `jihoo` is the seed and
+`JIHOO_PATH` the checkout's `lib`. The environment is
+[graft](https://github.com/graft-os/graft)'s, from Debian 13 packages and
+LLVM 23's release tarball ([`graft.graft`](../../graft.graft), pinned for
+x86_64 and aarch64 by `graft.lock`):
+
+```sh
+graft develop                  # the dev shell: `jihoo` is the seed, UEFI tools on x86_64
+graft task bootstrap           # seed -> stage 1 -> stage 2 (out/jihoo), same IR
+graft task test                # tests/runner.jh against out/jihoo, every suite
+graft task test -- run fail    # some suites
+graft lock --arch x86_64 --arch aarch64   # after changing graft.graft
+```
+
+## CI
+
+`.github/workflows/test.yml` runs in the same environment, in two tiers:
+
+- **core**, on every pull request: on x86_64, the bootstrap and the suites
+  format, check, run, test and fail; with the seed and release script
+  tests, a few minutes. This is what a pull request waits for.
+- **full**, on every push to main and on pull requests with the `full-ci`
+  label: on x86_64 and aarch64, every suite (examples, backend, selfhost and,
+  on x86_64, uefi), and the benchmarks' deterministic checks. A failure
+  there after merging is fixed by a following pull request. Label pull
+  requests that change the backend, the targets, threads, UEFI or the seed.
 
 ## The runner
 
@@ -52,8 +75,8 @@ the runner. Its suites:
   and absence of generated files. `tests/diagnostics.py` uses Python's JSON
   parser to validate structured errors against the negative corpus and text
   diagnostics, checking both ends of source ranges, related notes, Unicode,
-  invalid UTF-8, escaping and truncation. Python is supplied by the dev shell
-  and Nix test derivation, not required by the installed compiler.
+  invalid UTF-8, escaping and truncation. Python is supplied by the dev shell,
+  not required by the installed compiler.
 - **test**: `jihoo test` runs every file in `tests/test/`, with the
   directives of `tests/run`: the expected output is the list of tests,
   failures and the summary, and `// args:` holds `--` and names. Modules
@@ -88,12 +111,11 @@ the runner. Its suites:
   runner compares them with the `//>` lines and `// exit:`. Without those
   variables the programs are only built.
 
-`nix flake check` runs every suite with the installed compiler; on x86_64
-it sets the UEFI variables. In a checkout, `nix develop .#uefi` is the dev
-shell with them:
+On x86_64 the dev shell sets them (QEMU, OVMF and the UEFI shell from
+Debian):
 
 ```sh
-nix develop .#uefi -c jihoo run tests/runner.jh -- uefi
+graft task test -- uefi
 ```
 
 Unit tests of the standard library are `#[test]` functions at the end of
@@ -216,7 +238,7 @@ touch memory it does not own, nor lose memory it allocated (valgrind's
 since what they leave is still reachable.
 
 ```sh
-nix-shell -p valgrind --run 'scripts/fuzz_compiler.py --valgrind --count 500'
+scripts/fuzz_compiler.py --valgrind --count 500        # valgrind is in the dev shell
 ```
 
 `--threads` does the same for data races: the programs of `tests/run` that
@@ -235,7 +257,7 @@ Programs should neither leak nor touch memory they do not own. Build with
 
 ```sh
 jihoo build -O0 tests/run/maps.jh -o /tmp/maps
-nix-shell -p valgrind --run 'valgrind --leak-check=full --error-exitcode=9 /tmp/maps'
+valgrind --leak-check=full --error-exitcode=9 /tmp/maps
 ```
 
 ## Banana
@@ -259,7 +281,7 @@ scripts/banana_regression.py --banana ../banana --compiler out/jihoo
 ## Other machines
 
 `jihoo build --target aarch64` cross-compiles; freestanding programs run
-under `qemu-aarch64` (`nix-shell -p qemu`). The aggregate C ABI test can
+under `qemu-aarch64` (`graft run debian#qemu-user -p qemu-aarch64 -- ./program`). The aggregate C ABI test can
 also run without libc on either target; the C oracle only needs Clang's
 freestanding headers:
 

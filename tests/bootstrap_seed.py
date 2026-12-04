@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check both vendored release archives without Nix, network access or execution."""
+"""Check both vendored release archives against bootstrap/SHA256SUMS and
+bootstrap/VERSION, without network access or execution."""
 from pathlib import Path
-import base64
 import hashlib
 import re
 import tarfile
@@ -9,24 +9,30 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def pins(root):
+    """The seed's version and each archive's SHA-256, from bootstrap/."""
+    version = (root / 'bootstrap' / 'VERSION').read_text().strip()
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise ValueError(f'bootstrap/VERSION: bad version {version!r}')
+    hashes = {}
+    for line in (root / 'bootstrap' / 'SHA256SUMS').read_text().splitlines():
+        record = re.fullmatch(r'([0-9a-f]{64})  (jihoo-[a-z0-9_]+-linux\.tar\.gz)', line)
+        if record is None or record[2] in hashes:
+            raise ValueError(f'bootstrap/SHA256SUMS: bad record {line!r}')
+        hashes[record[2]] = record[1]
+    return version, hashes
+
+
 def check(root=ROOT):
-    flake = (root / 'flake.nix').read_text()
-    seed = re.search(r'^      seed = \{\n(.*?)^      \};', flake, re.M | re.S)
-    if seed is None:
-        raise ValueError('missing seed declaration in flake.nix')
-    version = re.search(r'version = "([0-9]+\.[0-9]+\.[0-9]+)";', seed[1])
-    if version is None:
-        raise ValueError('missing seed version')
+    version, hashes = pins(root)
     for system, machine in [('x86_64-linux', 62), ('aarch64-linux', 183)]:
-        pin = re.search(rf'^          {system} = "(sha256-[^"]+)";', seed[1], re.M)
-        if pin is None:
-            raise ValueError(f'missing seed hash for {system}')
         archive = root / 'bootstrap' / f'jihoo-{system}.tar.gz'
+        if archive.name not in hashes:
+            raise ValueError(f'bootstrap/SHA256SUMS: no record for {archive.name}')
         contents = archive.read_bytes()
-        digest = 'sha256-' + base64.b64encode(hashlib.sha256(contents).digest()).decode()
-        if digest != pin[1]:
-            raise ValueError(f'{archive.name}: SHA-256 differs from flake.nix')
-        prefix = f'jihoo-v{version[1]}-{system}'
+        if hashlib.sha256(contents).hexdigest() != hashes[archive.name]:
+            raise ValueError(f'{archive.name}: SHA-256 differs from bootstrap/SHA256SUMS')
+        prefix = f'jihoo-v{version}-{system}'
         with tarfile.open(archive, 'r:gz') as tar:
             for member in tar.getmembers():
                 parts = Path(member.name).parts
@@ -42,7 +48,7 @@ def check(root=ROOT):
             if (header[:6] != b'\x7fELF\x02\x01' or len(header) != 20 or
                     int.from_bytes(header[18:20], 'little') != machine):
                 raise ValueError(f'{archive.name}: compiler architecture differs from {system}')
-        print(f'{archive.name}: {len(contents):,} bytes, release v{version[1]}, SHA-256 and ELF architecture verified')
+        print(f'{archive.name}: {len(contents):,} bytes, release v{version}, SHA-256 and ELF architecture verified')
 
 
 if __name__ == '__main__':

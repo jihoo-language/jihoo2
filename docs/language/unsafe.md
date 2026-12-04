@@ -35,6 +35,11 @@ In `unsafe` code:
 
 See [Builtins](../reference/builtins.md) for all of them.
 
+A `bool` in memory is the byte 0 or 1, and the compiler assumes so when it
+reads one: unsafe code that reads a `bool` from bytes holding anything else
+(a `*u8` cast to `*bool`, memory written by C) has no defined behavior.
+Read the byte as `u8` and compare it with 0 instead.
+
 ## Device registers
 
 `read(p)` and `write(p, v)` are ordinary memory accesses: the optimizer may

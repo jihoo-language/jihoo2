@@ -1,0 +1,11 @@
+// A view of GPU memory needs an element type for which every bit pattern is
+// valid: not `bool`.
+// error: `bool` does not implement `Scalar`
+import gpu.vulkan
+
+fn first(job: vulkan.Job) -> bool {
+    let flags = job.view(bool).unwrap()
+    flags[0]
+}
+
+fn main() {}

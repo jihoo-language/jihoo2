@@ -1,0 +1,155 @@
+import helper
+
+const PROGRAM: str = ">++[<+++++++++++++>-]<[[>+>+<<-]>[<+>-]++++++++[>++++++++<-]>.[-]<<>++++++++++[>++++++++++[>++++++++++[>++++++++++[>++++++++++[>++++++++++[>++++++++++[-]<-]<-]<-]<-]<-]<-]<-]++++++++++."
+const WARMUP: str = "++++++++++[>+++++++>++++++++++>+++>+<<<<-]>++.>+.+++++++..+++.>++.<<+++++++++++++++.>.+++.------.--------.>+.>."
+
+// Brainfuck::Array: the commands in a Vec, jumps precomputed.
+
+struct Tape {
+    tape: Vec(u8)
+    pos: i64
+}
+
+impl Tape {
+    fn get(self) -> u8 { self.tape[self.pos] }
+    fn inc(inout self) { self.tape[self.pos] = self.tape[self.pos] +% 1 }
+    fn dec(inout self) { self.tape[self.pos] = self.tape[self.pos] -% 1 }
+    fn advance(inout self) {
+        self.pos += 1
+        if self.pos >= self.tape.len() { self.tape.push(0) }
+    }
+    fn devance(inout self) {
+        if self.pos > 0 { self.pos -= 1 }
+    }
+}
+
+fn run_array(text: str) -> u32 {
+    var commands = Vec(u8).new()
+    for c in text.as_bytes() {
+        match c {
+            '+' | '-' | '>' | '<' | '[' | ']' | '.' | ',' => commands.push(c)
+            _ => {}
+        }
+    }
+    var jumps = Vec.filled(commands.len(), 0)
+    var stack = Vec(i64).new()
+    for i in 0..commands.len() {
+        match commands[i] {
+            '[' => stack.push(i)
+            ']' => {
+                let start = stack.pop().unwrap()
+                jumps[start] = i
+                jumps[i] = start
+            }
+            _ => {}
+        }
+    }
+    var tape = Tape { tape: Vec.filled(30000, 0 as u8), pos: 0 }
+    var pc = 0
+    var result: u32 = 0
+    while pc < commands.len() {
+        match commands[pc] {
+            '+' => tape.inc()
+            '-' => tape.dec()
+            '>' => tape.advance()
+            '<' => tape.devance()
+            '[' => if tape.get() == 0 { pc = jumps[pc] }
+            ']' => if tape.get() != 0 { pc = jumps[pc] }
+            '.' => result = (result << 2) +% tape.get() as u32
+            _ => return 0
+        }
+        pc += 1
+    }
+    result
+}
+
+// Brainfuck::Recursion: a tree of operations, run recursively.
+
+enum Op {
+    Dec
+    Inc
+    Prev
+    Next
+    Print
+    Loop(Vec(Op))
+}
+
+fn parse(code: [u8], inout pos: i64) -> Vec(Op) {
+    var buf = Vec(Op).new()
+    while pos < code.len {
+        let c = code[pos]
+        pos += 1
+        match c {
+            '-' => buf.push(Op.Dec)
+            '+' => buf.push(Op.Inc)
+            '<' => buf.push(Op.Prev)
+            '>' => buf.push(Op.Next)
+            '.' => buf.push(Op.Print)
+            '[' => buf.push(Op.Loop(parse(code, &pos)))
+            ']' => break
+            _ => {}
+        }
+    }
+    buf
+}
+
+struct Tape2 {
+    pos: i64
+    tape: Vec(u8)
+}
+
+fn execute(program: [Op], inout tape: Tape2, inout result: i64) {
+    for op in program {
+        match op {
+            Dec => tape.tape[tape.pos] = tape.tape[tape.pos] -% 1
+            Inc => tape.tape[tape.pos] = tape.tape[tape.pos] +% 1
+            Prev => if tape.pos > 0 { tape.pos -= 1 }
+            Next => {
+                tape.pos += 1
+                if tape.pos >= tape.tape.len() { tape.tape.resize(tape.pos + 1, 0) }
+            }
+            Print => result = (result << 2) +% tape.tape[tape.pos] as i64
+            Loop(inner) => {
+                while tape.tape[tape.pos] != 0 { execute(inner.as_slice(), &tape, &result) }
+            }
+        }
+    }
+}
+
+fn run_recursion(text: str) -> i64 {
+    var pos = 0
+    let ops = parse(text.as_bytes(), &pos)
+    var tape = Tape2 { pos: 0, tape: Vec.filled(1, 0 as u8) }
+    var result = 0
+    execute(ops.as_slice(), &tape, &result)
+    result
+}
+
+struct Brainfuck {
+    recursion: bool
+    result: u32
+}
+
+impl helper.Benchmark for Brainfuck {
+    fn prepare(inout self) {}
+    fn warmup(inout self, n: i64) {
+        for _ in 0..n {
+            if self.recursion { run_recursion(WARMUP) } else { run_array(WARMUP) as i64 }
+        }
+    }
+    fn run(inout self, it: i64) {
+        if self.recursion {
+            self.result = self.result +% run_recursion(PROGRAM) as u32
+        } else {
+            self.result = self.result +% run_array(PROGRAM)
+        }
+    }
+    fn checksum(self) -> u32 { self.result }
+}
+
+fn main() {
+    var a = Brainfuck { recursion: false, result: 0 }
+    helper.measure(Brainfuck, "Brainfuck::Array", &a, 1, 1000, 954437102)
+    var b = Brainfuck { recursion: true, result: 0 }
+    helper.measure(Brainfuck, "Brainfuck::Recursion", &b, 1, 1000, 954437102)
+}

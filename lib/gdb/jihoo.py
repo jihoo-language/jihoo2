@@ -76,7 +76,8 @@ class MapPrinter:
         keys, vals = self.val["keys"], self.val["vals"]
         n = 0
         for i in range(min(cap, 1 << 20)):
-            if int((flags + i).dereference()) == 1:
+            # A full slot has the top bit set (std.map).
+            if int((flags + i).dereference()) & 0x80:
                 yield "[%d]" % n, (keys + i).dereference()
                 yield "[%d]" % (n + 1), (vals + i).dereference()
                 n += 2

@@ -1,0 +1,63 @@
+import helper
+
+fn crc32(data: [u8]) -> u32 {
+    var crc: u32 = 0xffffffff
+    for b in data {
+        crc = crc ^ b as u32
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb88320
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xffffffff
+}
+
+fn sha256ish(data: [u8]) -> u32 {
+    var hashes: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+        0x1f83d9ab, 0x5be0cd19]
+    for i in 0..data.len {
+        let idx = i % 8
+        var h = hashes[idx]
+        h = (h << 5) +% h +% data[i] as u32
+        h = (h +% (h << 10)) ^ (h >> 6)
+        hashes[idx] = h
+    }
+    // The first four bytes of the digest, big-endian, read back little-endian.
+    let h = hashes[0]
+    (h >> 24) | ((h >> 16) & 0xff) << 8 | ((h >> 8) & 0xff) << 16 | (h & 0xff) << 24
+}
+
+// 0: SHA256 (a simplified one), 1: CRC32.
+struct Hash {
+    kind: i64
+    size: i64
+    data: Vec(u8)
+    result: u32
+}
+
+impl helper.Benchmark for Hash {
+    fn prepare(inout self) {
+        self.data = Vec.filled(self.size, 0 as u8)
+        for i in 0..self.size { self.data[i] = helper.next_int(256) as u8 }
+    }
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, it: i64) {
+        let ch = helper.next_int(256) as u8
+        self.data[helper.next_int(self.size)] = ch
+        let h = if self.kind == 0 { sha256ish(self.data.as_slice()) } else { crc32(self.data.as_slice()) }
+        self.result = self.result +% h
+    }
+    fn checksum(self) -> u32 { self.result }
+}
+
+fn main() {
+    var a = Hash { kind: 0, size: 1100000, data: Vec.new(), result: 0 }
+    helper.measure(Hash, "Hash::SHA256", &a, 1200, helper.default_warmup(1200), 346753887)
+    var b = Hash { kind: 1, size: 1200000, data: Vec.new(), result: 0 }
+    helper.measure(Hash, "Hash::CRC32", &b, 98, helper.default_warmup(98), 2412799940)
+}

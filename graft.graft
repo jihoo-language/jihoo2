@@ -1,99 +1,163 @@
--- Graft build recipe for jihoo2 (Debian 13 "trixie" + LLVM 23.1.7 from GitHub Releases)
---   graft build .#llvm23      # fetch LLVM 23.1.7 and build libLLVM-23.so from static archives
+-- Graft build recipe and dev shell for jihoo2: Debian 13 (trixie) binaries,
+-- unpatched, plus LLVM 23 from its official release tarball.
+--   graft build .#libllvm     # libLLVM-23.so from LLVM's static archives
 --   graft build .#jihoo_seed  # unpack the bootstrap seed compiler
---   graft build               # stage 1 -> stage 2 self-hosted jihoo compiler
---   graft develop .#default   # dev shell with LLVM 23, clang, lld, and jihoo seed mounted
+--   graft build               # seed -> stage 1 -> stage 2, which must write the same IR
+--   graft develop             # dev shell (#dev): LLVM 23, the seed as `jihoo`, test tools
+--   graft develop .#site      # Node.js for the website (site/)
+--   graft task                # bootstrap, test (what .github/workflows/test.yml runs)
+import debian from registry.debian { release = "trixie" }
 
-import debian from registry.debian { release = "trixie", arch = "x86_64" }
-
-let baseToolchain = compose debian.{
-  bash,
-  coreutils,
-  curl,
-  ca-certificates,
-  tar,
-  xz-utils,
-  gzip,
-  gcc,
-  "g++",
-  binutils,
-  libc6-dev,
-  zlib1g-dev,
-  libzstd-dev,
-  libxml2-dev,
-  python3,
-  gdb,
-  time,
-  findutils,
-  grep,
-  diffutils,
-  sed,
+let llvm = github {
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  asset = {
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  },
+  sha256 = {
+    x86_64 = "14d2f701eb68fb799001bdea6231048f3990690fa2f406d563555ff8f744daba",
+    aarch64 = "1154f37ec15b5654fcb8cc3a8a2352a4cc4eef44bdff7ddd47fb10ea85c82f01",
+  },
+  strip = 1,
+  domain = debian,
 }
 
-let llvm23 = build {
-  name = "llvm23",
-  toolchain = baseToolchain,
-  network = true,
-  run = cmd """
-    set -euo pipefail
-    URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-X64.tar.xz"
-    curl -fL --retry 3 "$URL" -o /tmp/llvm23.tar.xz
-    tar -xf /tmp/llvm23.tar.xz --strip-components=1 -C "$OUT"
-    rm -f /tmp/llvm23.tar.xz
-
-    if [ ! -e "$OUT/lib/libLLVM-23.so" ]; then
-      if [ -e "$OUT/lib/libLLVM.so.23.1" ]; then
-        ln -s libLLVM.so.23.1 "$OUT/lib/libLLVM-23.so"
-      else
-        LIBS=$("$OUT/bin/llvm-config" --libfiles)
-        SYSLIBS=$("$OUT/bin/llvm-config" --system-libs)
-        "$OUT/bin/clang++" -fuse-ld=lld -shared \
-          -Wl,-soname,libLLVM-23.so \
-          -Wl,--whole-archive $LIBS -Wl,--no-whole-archive \
-          $SYSLIBS -lpthread -ldl -lm \
-          -o "$OUT/lib/libLLVM-23.so"
-      fi
-    fi
-
-    # Verify the shared library loads and exports LLVM C API symbols.
-    python3 -c 'import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); assert hasattr(lib, "LLVMContextCreate") and hasattr(lib, "LLVMRunPasses")' "$OUT/lib/libLLVM-23.so"
-  """,
+-- The release tarball has LLVM only as static archives: link the C API the
+-- backend uses (both targets, passes, IR reading and bitcode) into one shared
+-- library that needs only glibc.
+let libllvm = build {
+  name = "libllvm",
+  toolchain = compose(
+    debian.{ bash, coreutils, libc6-dev, zlib1g-dev, libzstd-dev } ++ [
+      debian."libstdc++-14-dev",
+      llvm,
+    ],
+  ),
+  run = cmd "set -euo pipefail; mkdir -p \"$OUT/lib\"; printf '{ global: LLVM*; local: *; };\\n' > /tmp/llvm.ver; LIBS=$(\"${llvm}/bin/llvm-config\" --libfiles x86 aarch64 passes irreader bitwriter analysis); \"${llvm}/bin/clang++\" -fuse-ld=lld -shared -o \"$OUT/lib/libLLVM.so.23.1\" -Wl,-soname,libLLVM.so.23.1 -Wl,-z,defs -Wl,--version-script=/tmp/llvm.ver -Wl,--gc-sections -static-libstdc++ -static-libgcc -Wl,--whole-archive $LIBS -Wl,--no-whole-archive -Wl,-Bstatic -lz -lzstd -Wl,-Bdynamic -lpthread -ldl -lm; ln -s libLLVM.so.23.1 \"$OUT/lib/libLLVM-23.so\"",
 }
 
+-- The seed: the release archive checked into bootstrap/ (it needs only glibc).
+-- Builds run as root in a user namespace that maps only the caller, so tar
+-- must not restore the archive's owners.
 let jihoo_seed = build {
   name = "jihoo_seed",
   toolchain = compose debian.{ bash, coreutils, tar, gzip },
   src = ./bootstrap,
   run = cmd """
     set -euo pipefail
-    tar -xzf "$SRC/jihoo-x86_64-linux.tar.gz" --strip-components=1 -C "$OUT"
+    tar -xzf "$SRC/jihoo-$(uname -m)-linux.tar.gz" --no-same-owner --strip-components=1 -C "$OUT"
   """,
 }
+
+-- clang links native programs with binutils' ld and GCC's crt files and
+-- libgcc, as on Debian.
+let toolchain = compose(
+  debian.{
+    bash,
+    coreutils,
+    findutils,
+    grep,
+    sed,
+    diffutils,
+    libc6-dev,
+    libgcc-14-dev,
+    binutils,
+  } ++ [
+    debian."libstdc++6",
+    llvm,
+  ],
+)
 
 let default = build {
   name = "jihoo",
   main = "jihoo",
-  toolchain = baseToolchain,
+  toolchain = toolchain,
   src = ./.,
-  inputs = [ llvm23, jihoo_seed ],
+  inputs = [libllvm, jihoo_seed],
   run = cmd """
     set -euo pipefail
     export JIHOO_PATH="$SRC/lib"
-    export JIHOO_CC="$INPUT_LLVM23/bin/clang"
-    export JIHOO_LLVM="$INPUT_LLVM23/lib/libLLVM-23.so"
-    export JIHOO_LD="$INPUT_LLVM23/bin/ld.lld"
-    export PATH="$INPUT_LLVM23/bin:$INPUT_JIHOO_SEED/bin:$PATH"
-
+    export JIHOO_CC="${llvm}/bin/clang"
+    export JIHOO_LD="${llvm}/bin/ld.lld"
+    export JIHOO_LLVM="$INPUT_LIBLLVM/lib/libLLVM-23.so"
     mkdir -p "$OUT/bin" "$OUT/share/jihoo"
     cp -r "$SRC/lib" "$OUT/share/jihoo/lib"
-
     cd "$SRC"
     "$INPUT_JIHOO_SEED/bin/jihoo" build -O2 compiler/main.jh -o /tmp/stage1
     /tmp/stage1 build -O2 compiler/main.jh -o /tmp/stage2
     /tmp/stage1 emit-llvm compiler/main.jh -o /tmp/stage1.ll
     /tmp/stage2 emit-llvm compiler/main.jh -o /tmp/stage2.ll
-    cmp -s /tmp/stage1.ll /tmp/stage2.ll
-    cp /tmp/stage2 "$OUT/bin/jihoo"
-    chmod +x "$OUT/bin/jihoo"
+    cmp -s /tmp/stage1.ll /tmp/stage2.ll || { echo "stages 1 and 2 write different IR for compiler/main.jh" >&2; exit 1; }
+    install -m755 /tmp/stage2 "$OUT/bin/jihoo"
   """,
+}
+
+-- Besides the compiler, tests/runner.jh and the scripts call python3
+-- (tests/*.py), gdb (pretty printers), time (benchmark memory), valgrind
+-- (docs/internals/testing.md, scripts/fuzz_compiler.py) and git; on
+-- x86_64, the uefi suite runs UEFI programs in QEMU with OVMF and the UEFI
+-- shell.
+let uefi = optionals(
+  hostArch == "x86_64",
+  debian.{ qemu-system-x86, ovmf, efi-shell-x64 },
+)
+
+let dev = shell {
+  env = toolchain & compose(
+    debian.{ gawk, tar, gzip, git, python3, gdb, time, valgrind, ca-certificates } ++ uefi,
+  ),
+  inputs = [libllvm, jihoo_seed],
+  vars = {
+    JIHOO_CC = "${llvm}/bin/clang",
+    JIHOO_LD = "${llvm}/bin/ld.lld",
+    JIHOO_LLVM = "${libllvm}/lib/libLLVM-23.so",
+  } & fromEntries(
+    optionals(
+      hostArch == "x86_64",
+      [
+        { name = "JIHOO_QEMU", value = "/usr/bin/qemu-system-x86_64" },
+        { name = "JIHOO_OVMF", value = "/usr/share/ovmf/OVMF.fd" },
+        { name = "JIHOO_UEFI_SHELL", value = "/usr/share/efi-shell-x64/shellx64.efi" },
+      ],
+    ),
+  ),
+  -- `jihoo` is the seed (/inputs/jihoo_seed/bin), with the checkout's library.
+  hook = "export JIHOO_PATH=\"$PWD/lib\"",
+  scripts = {
+    bootstrap = {
+      exec = "set -e; mkdir -p out; jihoo build -O2 compiler/main.jh -o out/stage1; out/stage1 build -O2 compiler/main.jh -o out/jihoo; out/stage1 emit-llvm compiler/main.jh -o out/stage1.ll; out/jihoo emit-llvm compiler/main.jh -o out/stage2.ll; cmp -s out/stage1.ll out/stage2.ll || { echo 'stages 1 and 2 write different IR for compiler/main.jh' >&2; exit 1; }",
+      desc = "Seed -> stage 1 -> stage 2 (out/jihoo), which must write the same IR",
+    },
+    test = {
+      exec = "JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- \"$@\"",
+      desc = "Run tests/runner.jh against out/jihoo, all suites or those named (UEFI programs in QEMU on x86_64)",
+    },
+  },
+}
+
+-- The website (site/) needs a newer Node.js than Debian's: the official build.
+let nodejs = archive {
+  name = "nodejs",
+  version = "24.23.0",
+  url = {
+    x86_64 = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz",
+    aarch64 = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-arm64.tar.xz",
+  },
+  sha256 = {
+    x86_64 = "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369",
+    aarch64 = "2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b",
+  },
+  strip = 1,
+  domain = debian,
+}
+
+let site = shell {
+  env = compose(
+    debian.{ bash, coreutils, findutils, grep, sed, git, ca-certificates } ++ [
+      debian."libstdc++6",
+      nodejs,
+    ],
+  ),
 }

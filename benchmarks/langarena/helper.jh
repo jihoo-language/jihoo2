@@ -1,0 +1,96 @@
+// What every LangArena benchmark shares: the generator of pseudo-random
+// numbers, the checksums, and the harness that prepares, warms up and times
+// a benchmark, as LangArena's `c/src/helper.c` and `benchmark.c` do.
+
+import std.fmt
+
+const IM: u32 = 139968
+const IA: u32 = 3877
+const IC: u32 = 29573
+const INIT: u32 = 42
+
+static LAST: u32 = 42
+
+struct Timespec {
+    sec: i64
+    nsec: i64
+}
+
+extern fn clock_gettime(clock: i32, ts: *Timespec) -> i32
+
+pub fn reset() {
+    unsafe { LAST = INIT }
+}
+
+pub fn next_int(max: i64) -> i64 {
+    let last = unsafe {
+        LAST = (LAST * IA + IC) % IM
+        LAST
+    }
+    last as i64 * max / IM as i64
+}
+
+pub fn next_float(max: f64) -> f64 {
+    let last = unsafe {
+        LAST = (LAST * IA + IC) % IM
+        LAST
+    }
+    max * last as f64 / IM as f64
+}
+
+pub fn checksum_bytes(v: [u8]) -> u32 {
+    var hash: u32 = 5381
+    for b in v {
+        hash = (hash << 5) +% hash +% b as u32
+    }
+    hash
+}
+
+pub fn checksum_str(v: str) -> u32 {
+    checksum_bytes(v.as_bytes())
+}
+
+pub fn checksum_f64(v: f64) -> u32 {
+    checksum_str(fmt.format("{:.7}", (v,)).as_str())
+}
+
+pub fn now() -> f64 {
+    var ts = Timespec { sec: 0, nsec: 0 }
+    unsafe { clock_gettime(1, &ts) }
+    ts.sec as f64 + ts.nsec as f64 * 0.000000001
+}
+
+pub trait Benchmark {
+    fn prepare(inout self)
+    fn warmup(inout self, n: i64)
+    fn run(inout self, i: i64)
+    fn checksum(self) -> u32
+}
+
+// Runs `b` as LangArena does: prepare, `warmup` runs (by default a fifth of
+// `iterations`), reset the generator, then `iterations` timed runs. Prints
+// `name: OK in 1.234s`, the format of LangArena's C harness.
+pub fn measure(comptime B: Benchmark, name: str, inout b: B, iterations: i64, warmup: i64,
+    expected: u32) {
+    reset()
+    b.prepare()
+    b.warmup(warmup)
+    reset()
+    let start = now()
+    for i in 0..iterations {
+        b.run(i)
+    }
+    let t = now() - start
+    let sum = b.checksum()
+    if sum == expected {
+        fmt.println("{}: OK in {:.3}s", (name, t))
+    } else {
+        fmt.println("{}: ERR[actual={}, expected={}] in {:.3}s", (name, sum, expected, t))
+    }
+}
+
+// A fifth of `iterations`, at least one: LangArena's default warmup.
+pub fn default_warmup(iterations: i64) -> i64 {
+    let w = (iterations as f64 * 0.2) as i64
+    if w < 1 { 1 } else { w }
+}

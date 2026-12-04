@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repeat the original C comparison, then use longer CPU-pinned paired runs.
 
-Run inside nix develop. All measurements are sequential. The control pair
+Run inside the dev shell (graft develop). All measurements are sequential. The control pair
 functional/handwritten has identical function bytes in this experiment.
 """
 import argparse

@@ -1,47 +1,15 @@
 ---
 title: Getting started
-description: Install jihoo with Nix, then run and build your first programs.
+description: Install jihoo, then run and build your first programs.
 source: site/src/content/docs/start/getting-started.md
 ---
 
 ## Install
 
-jihoo is packaged with [Nix](https://nixos.org): the `jihoo` command, the
-clang and lld it uses to finish programs, and the standard library.
-
-Try it without installing:
-
-```sh
-nix run github:jihoo-language/jihoo2 -- run hello.jh
-```
-
-Install it into your profile:
-
-```sh
-nix profile install github:jihoo-language/jihoo2
-```
-
-Or use it from your own flake:
-
-```nix
-{
-  inputs.jihoo.url = "github:jihoo-language/jihoo2";
-
-  outputs = { self, nixpkgs, jihoo }: {
-    # jihoo.packages.<system>.default is the compiler;
-    # jihoo.overlays.default adds `pkgs.jihoo`.
-  };
-}
-```
-
-jihoo compiles for x86_64 and aarch64 Linux.
-
-### Without Nix
-
 Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
 compiler for x86_64 and aarch64 Linux with its standard library. It needs
-glibc and LLVM 23: libLLVM, clang to link native programs and lld for
-freestanding ones. If they are not found under their usual names, set
+glibc 2.38 or later and LLVM 23: libLLVM, clang to link native programs and
+lld for freestanding ones. If they are not found under their usual names, set
 `JIHOO_LLVM` to the shared library, `JIHOO_CC` and `JIHOO_LD`.
 
 ```sh
@@ -51,11 +19,14 @@ jihoo-v0.3.0-x86_64-linux/bin/jihoo run hello.jh
 
 ### From source
 
+The checkout describes its toolchain for [graft](https://github.com/graft-os/graft):
+Debian 13 packages, LLVM 23 and the seed compiler in `bootstrap/`.
+
 ```sh
 git clone https://github.com/jihoo-language/jihoo2
 cd jihoo2
-nix build                       # bootstraps the compiler: ./result/bin/jihoo
-./result/bin/jihoo run examples/hello.jh
+graft build -o result           # bootstraps the compiler: ./result/bin/jihoo
+graft develop                   # a shell with LLVM 23 and the seed as `jihoo`
 ```
 
 ## Your first program

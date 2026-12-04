@@ -1,0 +1,19 @@
+// A view of a GPU job's staging memory borrows the job, so it cannot be used
+// after a call that runs more GPU work and changes that memory.
+// error: `job` is changed here while it is borrowed
+import gpu.vulkan
+
+fn sum(inout job: vulkan.Job) -> Result(f32, vulkan.GpuError) {
+    job.download()?
+    let state = job.view(f32)?
+    job.begin_gates()?
+    job.submit()?
+    Ok(state[0])
+}
+
+fn main() {
+    var device = vulkan.Device.open(None, false).unwrap()
+    let shader = [0 as u32]
+    let s = unsafe { device.with_job(f32, 64, shader, 0, fn(job) { sum(&job) }) }
+    println(s.unwrap())
+}

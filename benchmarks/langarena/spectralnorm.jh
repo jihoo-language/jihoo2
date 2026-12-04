@@ -1,0 +1,66 @@
+import helper
+
+fn eval_a(i: i64, j: i64) -> f64 {
+    let ij = (i + j) as f64
+    1.0 / (ij * (ij + 1.0) / 2.0 + i as f64 + 1.0)
+}
+
+fn a_times_u(u: [f64]) -> Vec(f64) {
+    let n = u.len
+    var r = Vec.filled(n, 0.0)
+    for i in 0..n {
+        var s = 0.0
+        for j in 0..n { s += eval_a(i, j) * u[j] }
+        r[i] = s
+    }
+    r
+}
+
+fn at_times_u(u: [f64]) -> Vec(f64) {
+    let n = u.len
+    var r = Vec.filled(n, 0.0)
+    for i in 0..n {
+        var s = 0.0
+        for j in 0..n { s += eval_a(j, i) * u[j] }
+        r[i] = s
+    }
+    r
+}
+
+fn ata_times_u(u: [f64]) -> Vec(f64) {
+    let t = a_times_u(u)
+    at_times_u(t.as_slice())
+}
+
+struct Spectralnorm {
+    n: i64
+    u: Vec(f64)
+    v: Vec(f64)
+}
+
+impl helper.Benchmark for Spectralnorm {
+    fn prepare(inout self) {}
+    fn warmup(inout self, n: i64) {
+        for i in 0..n { self.run(i) }
+    }
+    fn run(inout self, i: i64) {
+        self.v = ata_times_u(self.u.as_slice())
+        self.u = ata_times_u(self.v.as_slice())
+    }
+    fn checksum(self) -> u32 {
+        var vbv = 0.0
+        var vv = 0.0
+        for i in 0..self.n {
+            let vi = self.v[i]
+            vbv += self.u[i] * vi
+            vv += vi * vi
+        }
+        helper.checksum_f64(sqrt(vbv / vv))
+    }
+}
+
+fn main() {
+    let n = 1200
+    var b = Spectralnorm { n: n, u: Vec.filled(n, 1.0), v: Vec.filled(n, 1.0) }
+    helper.measure(Spectralnorm, "CLBG::Spectralnorm", &b, 132, helper.default_warmup(132), 1052198219)
+}

@@ -4,14 +4,14 @@
 #   scripts/bump-version.sh release 0.1.2   # on main: bump, commit, tag, push, wait for binaries
 #   scripts/bump-version.sh seed 0.1.2      # vendor and pin the released seed archives
 #
-# `release` sets the package and compiler versions and the download link in
-# the getting started page, commits "Release <version>", tags v<version>, pushes both and
-# waits for .github/workflows/release.yml to attach the x86_64 and aarch64
-# archives. `seed` verifies both released archives against their published
-# checksums, replaces bootstrap/'s copies, and updates flake.nix's seed version
-# and hashes. It commits on the current branch (not pushed); check it
-# with `nix build` before opening a pull request. See
-# docs/internals/self-hosting.md.
+# `release` sets the compiler's version (compiler/main.jh) and the download
+# links in the getting started page and the site's install command, commits "Release <version>", tags
+# v<version>, pushes both and waits for .github/workflows/release.yml to attach
+# the x86_64 and aarch64 archives. `seed` verifies both released archives
+# against their published checksums, replaces bootstrap/'s copies, and writes
+# their version and hashes to bootstrap/VERSION and bootstrap/SHA256SUMS. It
+# commits on the current branch (not pushed); check it with `graft build`
+# before opening a pull request. See docs/internals/self-hosting.md.
 set -euo pipefail
 
 repo=jihoo-language/jihoo2
@@ -47,24 +47,24 @@ release() {
 
   # Validate every input before editing any file. In particular, a missing or
   # duplicated compiler VERSION must not leave a partially bumped checkout.
-  old=$(sed -n 's/^      version = "\(.*\)";$/\1/p' flake.nix)
+  old=$(sed -n 's/^const VERSION = "\(.*\)"$/\1/p' compiler/main.jh)
   [[ $old =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-    { echo "expected one package version in flake.nix" >&2; exit 1; }
-  compiler_version=$(sed -n 's/^const VERSION = "\(.*\)"$/\1/p' compiler/main.jh)
-  [ "$compiler_version" = "$old" ] ||
-    { echo "expected one compiler VERSION matching package version $old" >&2; exit 1; }
+    { echo "expected one compiler VERSION in compiler/main.jh" >&2; exit 1; }
   [ "$version" != "$old" ] || { echo "version is already $version" >&2; exit 1; }
   page=site/src/content/docs/start/getting-started.md
   grep -Eq 'releases/download/v[0-9.]+/jihoo-v[0-9.]+-' "$page" &&
     grep -Eq 'jihoo-v[0-9.]+-x86_64-linux/bin' "$page" ||
     { echo "missing release references in $page" >&2; exit 1; }
+  site=site/src/lib/site.ts
+  [ "$(grep -c "^export const RELEASE = '[0-9.]*';$" "$site")" = 1 ] ||
+    { echo "expected one RELEASE in $site" >&2; exit 1; }
 
-  sed -i "s/^      version = \".*\";$/      version = \"$version\";/" flake.nix
   sed -i "s/^const VERSION = \".*\"$/const VERSION = \"$version\"/" compiler/main.jh
   sed -i "s|releases/download/v[0-9.]*/jihoo-v[0-9.]*-|releases/download/$tag/jihoo-$tag-|g; \
           s|jihoo-v[0-9.]*-x86_64-linux/bin|jihoo-$tag-x86_64-linux/bin|g" "$page"
-  git add flake.nix compiler/main.jh "$page"
-  git commit -q -m "Release $version" -m "Version $old becomes $version in flake.nix and compiler/main.jh, and the getting started page downloads $tag."
+  sed -i "s/^export const RELEASE = '[0-9.]*';$/export const RELEASE = '$version';/" "$site"
+  git add compiler/main.jh "$page" "$site"
+  git commit -q -m "Release $version" -m "Version $old becomes $version in compiler/main.jh, and the getting started page and the site's install command download $tag."
   git tag -a "$tag" -m "jihoo $tag"
   git push origin main "$tag"
 
@@ -80,7 +80,7 @@ seed() {
   gh release view -R "$repo" "$tag" >/dev/null
   seed_tmp=$(mktemp -d)
   trap 'rm -rf -- "$seed_tmp"' EXIT
-  declare -A hashes
+  declare -A digests
   # Finish both downloads and checksum checks before changing the checkout.
   for arch in x86_64 aarch64; do
     archive=jihoo-$tag-$arch-linux.tar.gz
@@ -92,20 +92,19 @@ seed() {
     [[ $digest =~ ^[0-9a-fA-F]{64}$ && $filename == "$archive" && -z $extra ]] || \
       { echo "invalid checksum record: $archive" >&2; exit 1; }
     (cd "$seed_tmp" && printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict)
-    hashes[$arch]=$(nix hash file --type sha256 --sri "$seed_tmp/$archive")
-    [[ ${hashes[$arch]} == sha256-* ]] || { echo "no hash for $archive" >&2; exit 1; }
+    digests[$arch]=$(sha256sum "$seed_tmp/$archive" | cut -d' ' -f1)
   done
+  : > bootstrap/SHA256SUMS
   for arch in x86_64 aarch64; do
     install -m644 "$seed_tmp/jihoo-$tag-$arch-linux.tar.gz" "bootstrap/jihoo-$arch-linux.tar.gz"
-    sed -i "s|^\(          $arch-linux = \"\).*\(\";\)$|\1${hashes[$arch]}\2|" flake.nix
+    printf '%s  %s\n' "${digests[$arch]}" "jihoo-$arch-linux.tar.gz" >> bootstrap/SHA256SUMS
   done
-  # The seed's version is the one followed by its hashes.
-  sed -i "/^      seed = {$/,/^      };$/s/^        version = \".*\";$/        version = \"$version\";/" flake.nix
+  echo "$version" > bootstrap/VERSION
   git diff --stat
   python3 tests/bootstrap_seed.py
-  git add flake.nix bootstrap/jihoo-*-linux.tar.gz
+  git add bootstrap/VERSION bootstrap/SHA256SUMS bootstrap/jihoo-*-linux.tar.gz
   git commit -q -m "Bootstrap from $version" -m "Vendor the exact released $tag archives and pin their hashes, so compiler/ and the lib/ it imports may use what that compiler knows."
-  echo "committed; check it with: nix build"
+  echo "committed; check it with: graft build"
 }
 
 case $cmd in

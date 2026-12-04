@@ -67,6 +67,7 @@ pub enum GpuError {
     NoMemoryType(String)
     MissingEntryPoint(String)
     Vulkan(String, i32)
+    InvalidUse(String)
     AncillaLeakage(i64, u32, f64)
 }
 
@@ -91,6 +92,7 @@ impl GpuError {
                 (name.as_str(),)
             )
             Vulkan(name, result) => fmt.format("{} returned VkResult {}", (name.as_str(), result))
+            InvalidUse(reason) => reason.clone()
             AncillaLeakage(gates, wire, p) => fmt.format(
                 "after {} gates, released wire {} has |1> probability {}",
                 (gates, wire, p)
@@ -657,10 +659,48 @@ unsafe fn destroy_buffer(sink api: DeviceApi, device: vk.Handle, sink buffer: Bu
     if buffer.memory != null { api.free_memory(device, buffer.memory, null) }
 }
 
-// The exclusive device loan keeps jobs from using the queue concurrently.
-#[view]
+extern fn memset(p: *u8, byte: i32, size: u64) -> *u8
+extern fn memcpy(to: *u8, from: *u8, size: u64) -> *u8
+
+// Element types for which every bit pattern is a valid value, so a view of
+// memory the GPU wrote never holds an invalid one.
+pub trait Scalar {}
+impl Scalar for f32 {}
+impl Scalar for f64 {}
+impl Scalar for i32 {}
+impl Scalar for u32 {}
+
+impl Device {
+    // Runs `f` with a job: a storage buffer of `size` bytes, whose contents
+    // are undefined until `write`, and a compute pipeline for `shader`. The
+    // job is destroyed when `f` returns. The device stays borrowed mutably
+    // meanwhile, so jobs never share the queue and none outlives the device.
+    //
+    // Unsafe because the GPU runs `shader` unchecked: it must declare one
+    // storage buffer (set 0, binding 0) and a push block of `push_size` bytes,
+    // and every dispatch `f` records must stay inside the buffer.
+    pub unsafe fn with_job(
+        inout self,
+        comptime R: type,
+        size: u64,
+        shader: [u32],
+        push_size: u32,
+        f: fn(inout Job) -> Result(R, GpuError)
+    ) -> Result(R, GpuError) {
+        var job = Job.new(self, size, shader, push_size)?
+        f(&job)
+    }
+}
+
+// A storage buffer, its host-visible staging copy and a compute pipeline,
+// lent by `Device.with_job`. A job holds copies of the device's handles and
+// no borrow, so a view of its staging memory (`view`) borrows the job itself:
+// none can be held across a call that runs GPU work and changes that memory.
 pub struct Job {
-    device: inout Device
+    api: DeviceApi
+    dev: vk.Handle
+    queue: vk.Handle
+    atom: u64
     size: u64
     push_size: u32
     storage: Buffer
@@ -675,14 +715,17 @@ pub struct Job {
     command_pool: vk.Handle
     command: vk.Handle
     fence: vk.Handle
+    // A submission that may still run: set until its fence is signaled.
     pending: bool
+    // Between `begin_gates` and `submit`.
+    recording: bool
 }
 
 impl Drop for Job {
     fn drop(inout self) {
         unsafe {
-            let api = self.device.api
-            let dev = self.device.logical.handle
+            let api = self.api
+            let dev = self.dev
             if self.pending { api.device_wait_idle(dev) }
             if self.fence != null { api.destroy_fence(dev, self.fence, null) }
             if self.command_pool != null { api.destroy_command_pool(dev, self.command_pool, null) }
@@ -704,14 +747,19 @@ impl Drop for Job {
     }
 }
 
+fn invalid_use(what: str, state: str) -> GpuError {
+    GpuError.InvalidUse(fmt.format("{} {}", (what, state)))
+}
+
 impl Job {
-    // The shader must use one storage buffer and a push block of push_size bytes.
-    pub unsafe fn new(
-        inout device: Device,
+    unsafe fn new(
+        device: Device,
         size: u64,
         shader: [u32],
         push_size: u32
     ) -> Result(Job, GpuError) {
+        if size == 0 { return Err(invalid_use("a job", "needs a nonempty storage buffer")) }
+        if shader.len == 0 { return Err(invalid_use("a job", "needs a shader")) }
         check_limit("maxStorageBufferRange", size, device.limits.max_storage_buffer_range as u64)?
         check_limit(
             "maxPushConstantsSize",
@@ -719,7 +767,10 @@ impl Job {
             device.limits.max_push_constants_size as u64
         )?
         var job = Job {
-            device: device,
+            api: device.api,
+            dev: device.logical.handle,
+            queue: device.queue,
+            atom: device.limits.non_coherent_atom_size,
             size: size,
             push_size: push_size,
             storage: zeroed(Buffer),
@@ -734,38 +785,38 @@ impl Job {
             command_pool: null,
             command: null,
             fence: null,
-            pending: false
+            pending: false,
+            recording: false
         }
         let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-        let api = job.device.api
-        let dev = job.device.logical.handle
-        let memory = job.device.memory
-        let atom = job.device.limits.non_coherent_atom_size
+        let api = job.api
+        let dev = job.dev
         allocate_buffer(
             api,
             dev,
-            memory,
-            atom,
+            device.memory,
+            job.atom,
             &job.storage,
             size,
             usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             "device-local state"
         )?
-        allocate_buffer(api, dev, memory, atom, &job.staging, size, usage,
+        allocate_buffer(api, dev, device.memory, job.atom, &job.staging, size, usage,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, "host-visible staging")?
+        // vkMapMemory aligns the pointer to minMemoryMapAlignment (at least 64).
         var mapped: *u8 = null
         check("vkMapMemory", api.map_memory(dev, job.staging.memory, 0, VK_WHOLE_SIZE, 0, &mapped))?
         job.mapped = mapped
         job.create_pipeline(shader)?
         job.create_descriptors()?
-        job.create_commands()?
+        job.create_commands(device.family)?
         Ok(job)
     }
 
     unsafe fn create_pipeline(inout self, shader: [u32]) -> Result((), GpuError) {
-        let api = self.device.api
-        let dev = self.device.logical.handle
+        let api = self.api
+        let dev = self.dev
         let binding = vk.VkDescriptorSetLayoutBinding { binding: 0,
             descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1,
             stage_flags: VK_SHADER_STAGE_COMPUTE_BIT, p_immutable_samplers: null }
@@ -819,8 +870,8 @@ impl Job {
     }
 
     unsafe fn create_descriptors(inout self) -> Result((), GpuError) {
-        let api = self.device.api
-        let dev = self.device.logical.handle
+        let api = self.api
+        let dev = self.dev
         let count = vk.VkDescriptorPoolSize {
             descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptor_count: 1
@@ -860,12 +911,12 @@ impl Job {
         Ok(())
     }
 
-    unsafe fn create_commands(inout self) -> Result((), GpuError) {
-        let api = self.device.api
-        let dev = self.device.logical.handle
+    unsafe fn create_commands(inout self, family: u32) -> Result((), GpuError) {
+        let api = self.api
+        let dev = self.dev
         var pool = zeroed(vk.VkCommandPoolCreateInfo)
         pool.s_type = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
-        pool.queue_family_index = self.device.family
+        pool.queue_family_index = family
         self.command_pool = create(pool, api.create_command_pool, dev, "vkCreateCommandPool")?
         var alloc = zeroed(vk.VkCommandBufferAllocateInfo)
         alloc.s_type = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
@@ -879,15 +930,11 @@ impl Job {
     }
 
     unsafe fn begin(self) -> Result((), GpuError) {
-        let api = self.device.api
-        check(
-            "vkResetCommandPool",
-            api.reset_command_pool(self.device.logical.handle, self.command_pool, 0)
-        )?
+        check("vkResetCommandPool", self.api.reset_command_pool(self.dev, self.command_pool, 0))?
         var start = zeroed(vk.VkCommandBufferBeginInfo)
         start.s_type = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
         start.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
-        check("vkBeginCommandBuffer", api.begin_command_buffer(self.command, &start))
+        check("vkBeginCommandBuffer", self.api.begin_command_buffer(self.command, &start))
     }
 
     unsafe fn barrier(
@@ -909,128 +956,169 @@ impl Job {
             offset: 0,
             size: self.size
         }
-        self.device.api.cmd_pipeline_barrier(
-            self.command,
-            src_stage,
-            dst_stage,
-            0,
-            0,
-            null,
-            1,
-            &range,
-            0,
-            null
-        )
+        self.api.cmd_pipeline_barrier(self.command, src_stage, dst_stage, 0, 0, null, 1, &range, 0,
+            null)
     }
 
     unsafe fn copy(self, from: vk.Handle, to: vk.Handle) {
         let region = vk.VkBufferCopy { src_offset: 0, dst_offset: 0, size: self.size }
-        self.device.api.cmd_copy_buffer(self.command, from, to, 1, &region)
+        self.api.cmd_copy_buffer(self.command, from, to, 1, &region)
     }
 
     unsafe fn sync_mapping(self, flush: bool) -> Result((), GpuError) {
         if (self.staging.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 { return Ok(()) }
         let range = vk.VkMappedMemoryRange { s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
             p_next: null, memory: self.staging.memory, offset: 0,
-            size: align_up(self.size, self.device.limits.non_coherent_atom_size) }
-        let dev = self.device.logical.handle
+            size: align_up(self.size, self.atom) }
         if flush {
             check(
                 "vkFlushMappedMemoryRanges",
-                self.device.api.flush_mapped_memory_ranges(dev, 1, &range)
+                self.api.flush_mapped_memory_ranges(self.dev, 1, &range)
             )
         }
         else {
             check(
                 "vkInvalidateMappedMemoryRanges",
-                self.device.api.invalidate_mapped_memory_ranges(dev, 1, &range)
+                self.api.invalidate_mapped_memory_ranges(self.dev, 1, &range)
             )
         }
     }
 
-    // The pointer is valid only while this job is alive and no submission is pending.
-    pub unsafe fn mapping(self) -> *u8 { self.mapped }
-
-    pub unsafe fn upload(inout self) -> Result((), GpuError) {
-        self.sync_mapping(true)?
-        self.begin()?
-        self.copy(self.staging.handle, self.storage.handle)
-        self.barrier(
-            self.storage.handle,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
-        )
-        self.submit()
-    }
-
-    pub unsafe fn begin_gates(self) -> Result((), GpuError) {
-        self.begin()?
-        let api = self.device.api
-        api.cmd_bind_pipeline(self.command, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline)
-        api.cmd_bind_descriptor_sets(self.command, VK_PIPELINE_BIND_POINT_COMPUTE,
-            self.pipeline_layout, 0, 1, &self.descriptor_set, 0, null)
-        Ok(())
-    }
-
-    // Must be inside a gate batch. params points to push_size readable bytes.
-    pub unsafe fn dispatch(self, params: *u8, x: u32, y: u32) {
-        let api = self.device.api
-        api.cmd_push_constants(
-            self.command,
-            self.pipeline_layout,
-            VK_SHADER_STAGE_COMPUTE_BIT,
-            0,
-            self.push_size,
-            params
-        )
-        api.cmd_dispatch(self.command, x, y, 1)
-        // This also covers the first gate of the next submission on this queue.
-        self.barrier(
-            self.storage.handle,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_SHADER_WRITE_BIT,
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
-        )
-    }
-
-    pub unsafe fn submit(inout self) -> Result((), GpuError) {
-        let api = self.device.api
-        let dev = self.device.logical.handle
-        check("vkEndCommandBuffer", api.end_command_buffer(self.command))?
-        check("vkResetFences", api.reset_fences(dev, 1, &self.fence))?
+    // Ends the command buffer, submits it and waits for it.
+    unsafe fn execute(inout self) -> Result((), GpuError) {
+        check("vkEndCommandBuffer", self.api.end_command_buffer(self.command))?
+        check("vkResetFences", self.api.reset_fences(self.dev, 1, &self.fence))?
         var info = zeroed(vk.VkSubmitInfo)
         info.s_type = VK_STRUCTURE_TYPE_SUBMIT_INFO
         info.command_buffer_count = 1
         info.p_command_buffers = &self.command
         self.pending = true
-        check("vkQueueSubmit", api.queue_submit(self.device.queue, 1, &info, self.fence))?
-        check("vkWaitForFences", api.wait_for_fences(dev, 1, &self.fence, 1, 0xffffffffffffffff))?
+        check("vkQueueSubmit", self.api.queue_submit(self.queue, 1, &info, self.fence))?
+        check(
+            "vkWaitForFences",
+            self.api.wait_for_fences(self.dev, 1, &self.fence, 1, 0xffffffffffffffff)
+        )?
         self.pending = false
         Ok(())
     }
 
-    pub unsafe fn download(inout self) -> Result((), GpuError) {
-        self.begin()?
-        self.barrier(
-            self.storage.handle,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT
-        )
-        self.copy(self.storage.handle, self.staging.handle)
-        self.barrier(
-            self.staging.handle,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_HOST_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_ACCESS_HOST_READ_BIT
-        )
-        self.submit()?
-        self.sync_mapping(false)
+    // Errors unless the job is idle: no batch open, no submission unfinished.
+    fn idle(self, what: str) -> Result((), GpuError) {
+        if self.pending { return Err(invalid_use(what, "after a submission that did not finish")) }
+        if self.recording { return Err(invalid_use(what, "inside a batch of dispatches")) }
+        Ok(())
+    }
+
+    // The storage buffer's size in bytes.
+    pub fn size(self) -> u64 { self.size }
+
+    // Sets the storage buffer to `values` followed by zero bytes.
+    pub fn write(inout self, comptime T: Scalar, values: [T]) -> Result((), GpuError) {
+        self.idle("write")?
+        let bytes = values.len as u64 * size_of(T) as u64
+        check_limit("bytes written", bytes, self.size)?
+        unsafe {
+            memset(self.mapped, 0, self.size)
+            if bytes > 0 { memcpy(self.mapped, &values[0] as *u8, bytes) }
+            self.sync_mapping(true)?
+            self.begin()?
+            self.copy(self.staging.handle, self.storage.handle)
+            self.barrier(
+                self.storage.handle,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+            )
+            self.execute()
+        }
+    }
+
+    // Opens a batch of dispatches, which `submit` runs.
+    pub fn begin_gates(inout self) -> Result((), GpuError) {
+        self.idle("begin_gates")?
+        unsafe {
+            self.begin()?
+            self.api.cmd_bind_pipeline(self.command, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline)
+            self.api.cmd_bind_descriptor_sets(self.command, VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.pipeline_layout, 0, 1, &self.descriptor_set, 0, null)
+        }
+        self.recording = true
+        Ok(())
+    }
+
+    // Records a dispatch of `x` by `y` workgroups with `params` as the push
+    // block, whose size must be the job's `push_size`. Each dispatch waits for
+    // the previous one's writes to the storage buffer.
+    pub fn dispatch(
+        inout self,
+        comptime P: type,
+        params: P,
+        x: u32,
+        y: u32
+    ) -> Result((), GpuError) {
+        if !self.recording { return Err(invalid_use("dispatch", "outside a batch of dispatches")) }
+        if size_of(P) as u64 != self.push_size as u64 {
+            return Err(GpuError.LimitExceeded(
+                String.from("push block size"),
+                size_of(P) as u64,
+                self.push_size as u64
+            ))
+        }
+        unsafe {
+            self.api.cmd_push_constants(self.command, self.pipeline_layout,
+                VK_SHADER_STAGE_COMPUTE_BIT, 0, self.push_size, &params as *u8)
+            self.api.cmd_dispatch(self.command, x, y, 1)
+            // This also covers the first dispatch of the next batch on this queue.
+            self.barrier(
+                self.storage.handle,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+            )
+        }
+        Ok(())
+    }
+
+    // Runs the batch opened by `begin_gates` and waits for it.
+    pub fn submit(inout self) -> Result((), GpuError) {
+        if !self.recording { return Err(invalid_use("submit", "without a batch of dispatches")) }
+        self.recording = false
+        unsafe { self.execute() }
+    }
+
+    // Copies the storage buffer to the staging memory that `view` shows.
+    pub fn download(inout self) -> Result((), GpuError) {
+        self.idle("download")?
+        unsafe {
+            self.begin()?
+            self.barrier(
+                self.storage.handle,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT
+            )
+            self.copy(self.storage.handle, self.staging.handle)
+            self.barrier(
+                self.staging.handle,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_HOST_READ_BIT
+            )
+            self.execute()?
+            self.sync_mapping(false)
+        }
+    }
+
+    // The staging memory as `T`s: the storage buffer as of the last `download`,
+    // or what the last `write` wrote. The view borrows the job, so it is no
+    // longer used once more GPU work runs.
+    pub fn view(self, comptime T: Scalar) -> Result([T], GpuError) {
+        self.idle("view")?
+        Ok(unsafe { make_slice(self.mapped as *T, (self.size / size_of(T) as u64) as i64) })
     }
 }
 
