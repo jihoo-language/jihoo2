@@ -186,7 +186,9 @@ def dependencies(compiler, tmp):
     edge, = graph[native["root"]]["imports"]
     assert edge["alias"] == "mylib" and graph[edge["module"]]["real"] == str(inc / "mylib.aarch64.jh")
     assert native == manifest("--target", "aarch64")
-    lines = okay(call(compiler, "deps", "-I", inc, source)).stdout.decode().splitlines()
+    # An explicit target: the default is the host's, and on aarch64 that
+    # picks mylib.aarch64.jh.
+    lines = okay(call(compiler, "deps", "--target", "x86_64", "-I", inc, source)).stdout.decode().splitlines()
     assert lines == sorted(set(lines)) and str(source) in lines and str(inc / "mylib.jh") in lines
     assert str(ROOT / "lib/std/env.jh") not in lines
     tests = manifest("--tests")
@@ -248,6 +250,8 @@ def runner(compiler, tmp):
     # Use the real binary for wrapped toolchains.
     reported = okay(call(compiler, "--compiler-executable")).stdout.decode().strip()
     shutil.copy2(reported, copy)
+    # A compiler from the Nix store is read-only, and copy2 keeps its mode.
+    copy.chmod(0o755)
 
     def trial(*args, **settings):
         settings.setdefault("JIHOO_TEST", "cached_case")
