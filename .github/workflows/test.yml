@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GRAFT_VERSION: v0.3.1
+  GRAFT_VERSION: v0.3.2
 
 jobs:
   scripts:
