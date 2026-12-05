@@ -41,8 +41,8 @@ JIHOO_COMPILER=out/jihoo2 jihoo run tests/runner.jh
 ## The seed and releases
 
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
-the compiler of that tag with `graft build` on x86_64 and aarch64 (Debian 13,
-so it needs glibc 2.38 or later), smoke-tests the archive, and attaches
+the compiler of that tag with `graft build` on x86_64 and aarch64 (Debian forky;
+the binary needs glibc 2.38 or later), smoke-tests the archive, and attaches
 `jihoo-vX.Y.Z-<arch>-linux.tar.gz` (`bin/jihoo` and `share/jihoo/lib`) to
 the release. The binary is not patched: it uses the system's dynamic loader.
 

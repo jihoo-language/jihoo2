@@ -37,8 +37,8 @@ runs:
     - name: graft doctor
       shell: bash
       run: graft doctor
-    # The store holds the Debian packages, the LLVM tarball and the libLLVM
-    # build, all pinned by graft.lock.
+    # The store holds the Debian packages and the libLLVM build, all pinned
+    # by graft.lock.
     - uses: actions/cache@v4
       with:
         path: ~/.graft

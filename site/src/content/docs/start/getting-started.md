@@ -20,7 +20,7 @@ jihoo-v0.4.1-x86_64-linux/bin/jihoo run hello.jh
 ### From source
 
 The checkout describes its toolchain for [graft](https://github.com/graft-os/graft):
-Debian 13 packages, LLVM 23 and the seed compiler in `bootstrap/`.
+Debian forky packages, LLVM 23 among them, and the seed compiler in `bootstrap/`.
 
 ```sh
 git clone https://github.com/jihoo-language/jihoo2

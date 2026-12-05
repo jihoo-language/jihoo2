@@ -8,8 +8,8 @@ See [CLAUDE.md](CLAUDE.md) for the language, architecture and test conventions.
 ## Environment
 
 Everything comes from `graft.graft`, pinned by `graft.lock`
-([graft](https://github.com/graft-os/graft): Debian 13 packages, LLVM 23's
-release tarball and the seed in `bootstrap/`). There is no Nix. Work inside
+([graft](https://github.com/graft-os/graft): Debian forky packages, LLVM 23
+among them, and the seed in `bootstrap/`). There is no Nix. Work inside
 `graft develop` (or `direnv allow`): there `jihoo` is the seed, `JIHOO_PATH`
 is the checkout's `lib/`, and `JIHOO_CC`, `JIHOO_LD`, `JIHOO_LLVM` (and on
 x86_64 the UEFI variables) are set. Without entering the shell, run one

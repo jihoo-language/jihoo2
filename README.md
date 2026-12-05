@@ -71,8 +71,8 @@ glibc 2.38 or later and LLVM 23 (libLLVM, clang, lld).
 ## Build from source
 
 jihoo is written in jihoo. Everything comes from `graft.graft`, pinned by
-`graft.lock` ([graft](https://github.com/graft-os/graft): Debian 13 packages,
-LLVM 23's release tarball, and the seed: the compiler of the latest selected
+`graft.lock` ([graft](https://github.com/graft-os/graft): Debian forky packages,
+LLVM 23 among them, and the seed: the compiler of the latest selected
 release, bundled in `bootstrap/` with pinned hashes). Building does not
 download the seed from GitHub Releases.
 

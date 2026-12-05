@@ -26,8 +26,8 @@ test (`tests/run/from_rust.jh`).
 ## Environment and build
 
 Everything comes from `graft.graft`, pinned by `graft.lock`
-([graft](https://github.com/graft-os/graft): Debian 13 packages, LLVM 23's
-release tarball, and the seed: the compiler of the release in `bootstrap/`).
+([graft](https://github.com/graft-os/graft): Debian forky packages, LLVM 23
+among them, and the seed: the compiler of the release in `bootstrap/`).
 There is no Rust and no Nix. Work inside `graft develop` (or `direnv allow`),
 where `jihoo` is the seed and `JIHOO_PATH` is the checkout's `lib/`; for tools
 not in the dev shell use `graft run debian#<pkg> -- <cmd>`, or add them to

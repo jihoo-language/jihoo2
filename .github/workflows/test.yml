@@ -1,5 +1,5 @@
-# Tests in the environment graft.graft describes (Debian trixie binaries and
-# LLVM 23's release tarball, pinned by graft.lock), in two tiers:
+# Tests in the environment graft.graft describes (Debian forky binaries, LLVM
+# 23 among them, pinned by graft.lock), in two tiers:
 #
 # - core, on every pull request: x86_64 bootstraps the compiler (seed,
 #   stage 1, stage 2, which must write the same IR) and runs the suites that

@@ -37,8 +37,8 @@ graft develop -c jihoo check compiler/main.jh
 
 Run the direct runner from the checkout in the dev shell, where `jihoo` is
 the seed and `JIHOO_PATH` is the checkout's `lib`. The environment comes from
-[graft](https://github.com/graft-os/graft): Debian 13 packages and LLVM 23's
-release tarball ([`graft.graft`](../../graft.graft), pinned for x86_64 and
+[graft](https://github.com/graft-os/graft): Debian forky packages, LLVM 23
+among them ([`graft.graft`](../../graft.graft), pinned for x86_64 and
 aarch64 by `graft.lock`).
 
 ```sh
