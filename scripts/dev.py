@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -66,6 +67,20 @@ def cpu_budget():
     return str(len(cpus))
 
 
+def resolve_tool(key, value):
+    if not value:
+        raise ValueError(f"expected {key} from graft develop")
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    if "/" in value:
+        raise ValueError(f"expected an absolute path or tool name for {key}: {value}")
+    found = shutil.which(value, path=SYSTEM_PATH)
+    if not found:
+        raise ValueError(f"{key} tool not found on {SYSTEM_PATH}: {value}")
+    return Path(found)
+
+
 def environment(threads):
     # Do not use a `jihoo` found on PATH, or inherit alternate import roots,
     # backend switches, linker overrides (LIBRARY_PATH, etc.) or cache knobs.
@@ -73,11 +88,13 @@ def environment(threads):
         raise ValueError("run this helper inside graft develop")
     env = {"PATH": SYSTEM_PATH, "LC_ALL": "C", "JIHOO_PATH": str(ROOT / "lib"),
            "JIHOO_THREADS": threads}
-    for key in ("INPUT_JIHOO_SEED", "JIHOO_CC", "JIHOO_LD", "JIHOO_LLVM"):
+    for key in ("INPUT_JIHOO_SEED", "JIHOO_LLVM"):
         path = Path(os.environ.get(key, ""))
         if not path.is_absolute():
             raise ValueError(f"expected an absolute {key} from graft develop")
         env[key] = str(path)
+    for key in ("JIHOO_CC", "JIHOO_LD"):
+        env[key] = str(resolve_tool(key, os.environ.get(key, "")))
     seed = Path(env.pop("INPUT_JIHOO_SEED")) / "bin/jihoo"
     if not executable(seed):
         raise ValueError(f"graft seed is not executable: {seed}")

@@ -245,6 +245,17 @@ class DevTest(unittest.TestCase):
         self.assertEqual([row[0] for row in self.calls()],
                          ["seed", "seed", "runner", "done", "runner", "done"])
 
+    def test_bare_tool_names_resolve_on_system_path(self):
+        self.env["JIHOO_CC"] = "true"
+        self.env["JIHOO_LD"] = "false"
+        self.dev()
+        [(_, _, env, _)] = self.calls()
+        self.assertEqual(env["JIHOO_CC"], shutil.which("true", path="/usr/bin:/bin"))
+        self.assertEqual(env["JIHOO_LD"], shutil.which("false", path="/usr/bin:/bin"))
+        for bad in ("./clang-23", "sub/clang-23", "definitely-missing-jihoo-cc"):
+            self.env["JIHOO_CC"] = bad
+            self.dev(status=2)
+
 
 if __name__ == "__main__":
     unittest.main()
