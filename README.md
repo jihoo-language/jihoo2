@@ -191,7 +191,14 @@ and an ASL data bridge for toric and planar stabilizer codes.
 `std.pebble` plans clean XOR computations with Bennett reversible chain
 pebbling and reverse adjoint sweeps with Revolve binomial checkpointing.
 Plans can be built at run time or materialized as static action slices at
-compile time. [Pebbling and checkpointing](docs/language/pebbling.md)
+compile time, and `RevolveStream` streams optimal schedules on the stack under
+`#[no_alloc]`. [Pebbling and checkpointing](docs/language/pebbling.md)
+
+`#[adjoint(name)]` and `#[adjoint(name, C)]` synthesize `#[no_alloc]`
+reverse-mode VJP companions in MIR: zero checkpoints for bit-exact signed
+permutations and reverse-dead linear accumulators, and stack-only Revolve
+checkpointing via `std.pebble.RevolveStream` for nonlinear stateful loops.
+[Reverse-mode automatic differentiation](docs/language/adjoint.md)
 
 Experimental observer-indexed history types ask how two resource schedules
 can be told apart. `history.Observe(H, S)` computes the final observation

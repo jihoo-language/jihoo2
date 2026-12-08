@@ -1,0 +1,14 @@
+// Nested loops are not supported in #[adjoint].
+// error: nested loops are not supported in `#[adjoint]`
+#[adjoint(bad_vjp)]
+fn bad(x: f64, n: i64) -> f64 {
+    var s = 0.0
+    for _ in 0..n {
+        for _ in 0..n {
+            s += x
+        }
+    }
+    s
+}
+
+fn main() {}

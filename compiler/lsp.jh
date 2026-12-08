@@ -14,6 +14,7 @@ import std.sys
 import ast
 import check
 import diag
+import adjoint
 import erasure
 import format
 import interp
@@ -1078,7 +1079,7 @@ impl Server {
             } else {
                 let decl = match generated_at(a, sp) {
                     Some((f, public, g)) => "```jihoo\n" +
-                        generated_signature(sources, f, public, g).as_str() + "\n```"
+                        generated_signature(a, sources, f, public, g).as_str() + "\n```"
                     None => declaration(sources, sp)
                 }
                 if decl.len() > 0 { parts.push(decl) }
@@ -1552,10 +1553,10 @@ impl Server {
             var labels = Vec(Json).new()
             let label = match generated_at(a, sp) {
                 Some((f, public, g)) => {
-                    for part in generated_params(sources, f, g) {
+                    for part in generated_params(a, sources, f, g) {
                         labels.push(json.obj().with("label", json.text(part.as_str())))
                     }
-                    generated_signature(sources, f, public, g)
+                    generated_signature(a, sources, f, public, g)
                 }
                 None => {
                     let Some((decl, item_span)) = fn_named_at(a, sp) else { continue }
@@ -1593,6 +1594,7 @@ enum GeneratedKind {
     Inverse
     Record
     Undo
+    Adjoint
 }
 
 struct Generated {
@@ -1626,6 +1628,14 @@ fn generated_names(it: ast.Item) -> Vec(Generated) {
         }
         _ => {}
     }
+    match adjoint.attribute(it, true).ok() {
+        Some(Some(a)) => out.push(Generated {
+            name: a.companion.clone(),
+            span: a.companion_span,
+            kind: GeneratedKind.Adjoint
+        })
+        _ => {}
+    }
     out
 }
 
@@ -1642,7 +1652,75 @@ fn generated_at(a: load.Ast, sp: Span) -> Option((ast.FnDecl, bool, Generated)) 
     None
 }
 
-fn generated_params(sources: diag.Sources, f: ast.FnDecl, g: Generated) -> Vec(String) {
+fn resolve_adjoint_ty_name(a: load.Ast, sources: diag.Sources, file: u32, t: ast.Ty) -> String {
+    var cur_file = file
+    var cur_ty = t.clone()
+    var depth = 0
+    while depth < 16 {
+        depth += 1
+        let ast.TyKind.Path(path, None) = cur_ty.kind else { break }
+        if path.len() == 1 {
+            let name = path[0].as_str()
+            if name == "f32" || name == "f64" || name == "bool" || name == "i8" || name == "i16" ||
+                name == "i32" || name == "i64" || name == "i128" || name == "u8" || name == "u16" ||
+                name == "u32" || name == "u64" || name == "u128" {
+                return name.to_string()
+            }
+            var found = false
+            for m in a.modules {
+                if m.ast.file != cur_file { continue }
+                for it in m.ast.items {
+                    match it.kind {
+                        TypeAlias(ta_name, Some(ta_ty)) if ta_name == name => {
+                            cur_ty = ta_ty.clone()
+                            found = true
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+                break
+            }
+            if !found { break }
+        } else if path.len() == 2 {
+            let alias = path[0].as_str()
+            let name = path[1].as_str()
+            var found = false
+            for m in a.modules {
+                if m.ast.file != cur_file { continue }
+                for im in m.imports {
+                    if im.alias != alias { continue }
+                    let target = a.modules[im.module as i64]
+                    for it in target.ast.items {
+                        match it.kind {
+                            TypeAlias(ta_name, Some(ta_ty)) if ta_name == name => {
+                                cur_file = target.ast.file
+                                cur_ty = ta_ty.clone()
+                                found = true
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                    break
+                }
+                break
+            }
+            if !found { break }
+        } else {
+            break
+        }
+    }
+    let text = sources.files[cur_file as i64].text.as_str()
+    source_text(text, cur_ty.span).to_string()
+}
+
+fn generated_params(
+    a: load.Ast,
+    sources: diag.Sources,
+    f: ast.FnDecl,
+    g: Generated
+) -> Vec(String) {
     let text = sources.files[f.name_span.file as i64].text.as_str()
     var out = Vec(String).new()
     match g.kind {
@@ -1655,16 +1733,56 @@ fn generated_params(sources: diag.Sources, f: ast.FnDecl, g: Generated) -> Vec(S
             out.push(name + ": " + source_text(text, ty.span))
             out.push("inout tape: erasure.Tape".to_string())
         }
+        Adjoint => {
+            let file = f.name_span.file
+            var resolved = Vec(String).new()
+            for p in f.params {
+                let ty_s = match p.ty {
+                    Some(t) => resolve_adjoint_ty_name(a, sources, file, t)
+                    None => String.new()
+                }
+                resolved.push(ty_s.clone())
+                if p.mode == ast.Mode.Inout {
+                    out.push("inout " + p.name.as_str() + ": " + ty_s.as_str())
+                } else {
+                    out.push(p.name.as_str() + ": " + ty_s.as_str())
+                }
+            }
+            match f.ret {
+                Some(t) => {
+                    let rt = resolve_adjoint_ty_name(a, sources, file, t)
+                    if rt != "()" { out.push("seed: " + rt.as_str()) }
+                }
+                None => {}
+            }
+            for i, p in f.params {
+                if p.mode == ast.Mode.Inout {
+                    out.push("seed_" + p.name.as_str() + ": " + resolved[i].as_str())
+                }
+            }
+            for i, p in f.params {
+                let ty_s = resolved[i].as_str()
+                if p.mode == ast.Mode.Inout || ty_s == "f32" || ty_s == "f64" {
+                    out.push("inout bar_" + p.name.as_str() + ": " + ty_s)
+                }
+            }
+        }
     }
     out
 }
 
-fn generated_signature(sources: diag.Sources, f: ast.FnDecl, public: bool, g: Generated) -> String {
+fn generated_signature(
+    a: load.Ast,
+    sources: diag.Sources,
+    f: ast.FnDecl,
+    public: bool,
+    g: Generated
+) -> String {
     let text = sources.files[f.name_span.file as i64].text.as_str()
     var label = if public { String.from("pub fn ") } else { String.from("fn ") }
     label.push_str(g.name.as_str())
     label.push('(')
-    for i, p in generated_params(sources, f, g) {
+    for i, p in generated_params(a, sources, f, g) {
         if i > 0 { label.push_str(", ") }
         label.push_str(p.as_str())
     }
@@ -1674,6 +1792,16 @@ fn generated_signature(sources: diag.Sources, f: ast.FnDecl, public: bool, g: Ge
             label.push_str(" -> Result(")
             label.push_str(source_text(text, f.params[0].ty.clone().unwrap().span))
             label.push_str(", erasure.UndoError)")
+        }
+        Adjoint => match f.ret {
+            Some(t) => {
+                let rt = resolve_adjoint_ty_name(a, sources, f.name_span.file, t)
+                if rt != "()" {
+                    label.push_str(" -> ")
+                    label.push_str(rt.as_str())
+                }
+            }
+            None => {}
         }
         _ => match f.ret {
             Some(t) => {
@@ -1858,7 +1986,7 @@ impl Server {
         }
         for imp in root.imports {
             if imp.alias == q {
-                module_candidates(a.modules[imp.module as i64], sources, true, &out)
+                module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
                 return
             }
         }
@@ -1979,6 +2107,7 @@ fn type_candidates(
 
 // The items of a module (its public ones with `public`).
 fn module_candidates(
+    a: load.Ast,
     m: load.ModuleAst,
     sources: diag.Sources,
     public: bool,
@@ -2003,7 +2132,9 @@ fn module_candidates(
         let ast.ItemKind.Fn(f) = it.kind else { continue }
         for g in generated_names(it) {
             out.push(Candidate {
-                name: g.name.clone(), kind: 3, detail: generated_signature(sources, f, it.public, g)
+                name: g.name.clone(),
+                kind: 3,
+                detail: generated_signature(a, sources, f, it.public, g)
             })
         }
     }
@@ -2021,17 +2152,17 @@ fn scope_candidates(a: load.Ast, sources: diag.Sources, at: i64, inout out: Vec(
         k -= 1
         out.push(Candidate { name: ls[k].name.clone(), kind: 6, detail: String.new() })
     }
-    module_candidates(root, sources, false, &out)
+    module_candidates(a, root, sources, false, &out)
     for imp in root.imports {
         out.push(Candidate { name: imp.alias.clone(), kind: 9, detail: String.new() })
     }
     match a.prelude {
         Some(p) => {
             let pm = a.modules[p as i64]
-            module_candidates(pm, sources, true, &out)
+            module_candidates(a, pm, sources, true, &out)
             for imp in pm.imports {
                 if imp.public {
-                    module_candidates(a.modules[imp.module as i64], sources, true, &out)
+                    module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
                 }
             }
         }

@@ -1,0 +1,7 @@
+// #[adjoint] cannot be combined with #[reversible].
+// error: `#[adjoint]` cannot be combined with `#[reversible]`
+#[reversible(unstep)]
+#[adjoint(step_vjp)]
+fn step(inout x: f64) {}
+
+fn main() {}

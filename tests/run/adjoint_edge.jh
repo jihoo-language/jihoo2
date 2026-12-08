@@ -1,0 +1,110 @@
+//> adjoint edge ok
+import std.pebble
+
+const LIMIT: i64 = 3
+
+// User-defined `abs` shadows the float intrinsic in this module.
+#[adjoint(abs_vjp)]
+fn abs(x: f64) -> f64 {
+    x * x
+}
+
+#[adjoint(use_shadow_abs_vjp)]
+fn use_shadow_abs(x: f64) -> f64 {
+    abs(x)
+}
+
+#[adjoint(double_it_vjp)]
+fn double_it(inout x: f64) -> f64 {
+    x *= 2.0
+    x
+}
+
+// Ordinary evaluation order: `x + double_it(&x)` and `x += double_it(&x)` read
+// `x` after evaluating the right-hand side.
+#[adjoint(order_bin_vjp)]
+fn order_bin(inout x: f64) -> f64 {
+    x + double_it(&x)
+}
+
+#[adjoint(order_op_assign_vjp)]
+fn order_op_assign(inout x: f64) -> f64 {
+    x += double_it(&x)
+    x
+}
+
+// Overwriting a float after a loop must not corrupt the loop's reverse replay.
+#[adjoint(overwrite_after_loop_vjp)]
+fn overwrite_after_loop(y0: f64, k: f64) -> f64 {
+    var y = y0
+    var acc = 0.0
+    for _ in 0..2 {
+        acc += y * k
+    }
+    y = 100.0
+    acc + y
+}
+
+// Dead `sqrt(0.0)` must not inject `0 / 0 = NaN` into the gradient of `x`.
+#[adjoint(dead_sqrt_vjp)]
+fn dead_sqrt(x: f64) -> f64 {
+    let unused = sqrt(x)
+    x + 1.0
+}
+
+// Type-directed binding inference (`let n = LIMIT`, `let y = 2 * x`) and
+// comparison literal inference (`if 0 < n32`).
+#[adjoint(inferred_bindings_vjp)]
+fn inferred_bindings(x: f64, n32: i32) -> f64 {
+    let n = LIMIT
+    let y = 2 * x
+    var out = y
+    if 0 < n32 {
+        out += x
+    }
+    for _ in 0..n {
+        out += x
+    }
+    out
+}
+
+fn main() {
+    // 1) User-defined `abs` shadows the intrinsic.
+    var bx = 0.0
+    let y_abs = use_shadow_abs_vjp(3.0, 1.0, &bx)
+    assert(y_abs == use_shadow_abs(3.0) && y_abs == 9.0 && bx == 6.0, "shadowed abs")
+
+    // 2) Operand evaluation order around `inout` calls.
+    var x1 = 3.0
+    var x1p = 3.0
+    var bx1 = 0.0
+    let r1 = order_bin_vjp(&x1, 1.0, 0.0, &bx1)
+    let r1p = order_bin(&x1p)
+    assert(r1 == r1p && r1 == 12.0 && x1 == 6.0 && bx1 == 4.0, "x + double_it(&x)")
+
+    var x2 = 3.0
+    var x2p = 3.0
+    var bx2 = 0.0
+    let r2 = order_op_assign_vjp(&x2, 1.0, 0.0, &bx2)
+    let r2p = order_op_assign(&x2p)
+    assert(r2 == r2p && r2 == 12.0 && x2 == 12.0 && bx2 == 4.0, "x += double_it(&x)")
+
+    // 3) Loop-boundary primal restoration after later overwrite.
+    var by = 0.0
+    var bk = 0.0
+    let ro = overwrite_after_loop_vjp(2.0, 5.0, 1.0, &by, &bk)
+    assert(ro == overwrite_after_loop(2.0, 5.0) && ro == 120.0, "overwrite_after_loop primal")
+    assert(by == 10.0 && bk == 4.0, "overwrite_after_loop gradient uses loop-boundary y = 2")
+
+    // 4) Dead `sqrt(0.0)` pullback skipped.
+    var bds = 0.0
+    let rds = dead_sqrt_vjp(0.0, 1.0, &bds)
+    assert(rds == 1.0 && bds == 1.0, "dead sqrt(0.0) does not produce NaN")
+
+    // 5) Inferred const/int/float bindings and `0 < n32`.
+    var bi = 0.0
+    let ri = inferred_bindings_vjp(4.0, 1 as i32, 1.0, &bi)
+    assert(ri == inferred_bindings(4.0, 1 as i32) && ri == 24.0 && bi == 6.0, "inferred bindings")
+
+    println("adjoint edge ok")
+}

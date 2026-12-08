@@ -1,0 +1,2748 @@
+// Reverse-mode automatic differentiation (`#[adjoint(name)]` and
+// `#[adjoint(name, C)]`) synthesized in MIR.
+//
+// Zero-checkpoint loops are certified when every loop-carried float variable
+// whose pre-step value is needed in reverse is updated only by a bit-exact
+// signed permutation (identity, swaps/copies, unary negation), while linear
+// accumulators whose pre-step value is never read by any derivative need no
+// reconstruction. Non-reversible loops use `std.pebble.RevolveStream` with a
+// stack-only `[State; C]` checkpoint buffer so every companion stays `#[no_alloc]`.
+
+import ast
+import diag
+import lex
+import mir
+import types
+
+type Span = diag.Span
+type Diag = diag.Diag
+type Op = lex.Op
+type Place = mir.Place
+type Proj = mir.Proj
+type Operand = mir.Operand
+type Rvalue = mir.Rvalue
+type Const = mir.Const
+type Stmt = mir.Stmt
+type Term = mir.Term
+type LocalKind = mir.LocalKind
+
+pub const MAX_CHECKPOINTS: i64 = 64
+// Cap the stack checkpoint frame `[State; C]` to 64 KiB.
+pub const MAX_CHECKPOINT_BYTES: u64 = 65536
+
+pub struct Attribute {
+    pub companion: String
+    pub companion_span: Span
+    pub has_budget: bool
+    pub literal: Option(u128)
+    pub budget: String
+    pub budget_span: Span
+    pub span: Span
+}
+
+impl Clone for Attribute {
+    fn clone(self) -> Attribute {
+        Attribute {
+            companion: self.companion.clone(),
+            companion_span: self.companion_span,
+            has_budget: self.has_budget,
+            literal: self.literal,
+            budget: self.budget.clone(),
+            budget_span: self.budget_span,
+            span: self.span
+        }
+    }
+}
+
+pub fn attribute(item: ast.Item, free: bool) -> Result(Option(Attribute), Diag) {
+    var found: Option(Attribute) = None
+    for a in item.attrs {
+        if a.name != "adjoint" { continue }
+        if found.is_some() { return Err(Diag.new(a.span, "duplicate `#[adjoint]` attribute")) }
+        if !a.parenthesized || (a.args.len() != 1 && a.args.len() != 2) {
+            return Err(Diag.new(
+                a.span,
+                "`#[adjoint]` needs a companion name and an optional checkpoint budget"
+            ))
+        }
+        let msg = "`#[adjoint]` requires a safe nongeneric free function with a body and a by-value `()`, `f32` or `f64` result"
+        let ast.ItemKind.Fn(f) = item.kind else { return Err(Diag.new(a.span, msg)) }
+        let normal = match f.kind { Normal => true, _ => false }
+        let by_value = match f.ret_mode { Value => true, _ => false }
+        if !free || !normal || f.is_unsafe || f.variadic || !by_value || f.body.is_none() {
+            return Err(Diag.new(a.span, msg))
+        }
+        for p in f.params {
+            if p.mode == ast.Mode.Comptime {
+                return Err(Diag.new(p.span, "a generic function cannot have `#[adjoint]`"))
+            }
+            if p.mode == ast.Mode.Sink {
+                return Err(Diag.new(p.span, "`#[adjoint]` does not support `sink` parameters"))
+            }
+        }
+        let has_budget = a.args.len() == 2
+        found = Some(Attribute {
+            companion: a.args[0].clone(),
+            companion_span: a.arg_spans[0],
+            has_budget: has_budget,
+            literal: if has_budget { a.integer_arg } else { None },
+            budget: if has_budget { a.args[1].clone() } else { String.new() },
+            budget_span: if has_budget { a.arg_spans[1] } else { a.span },
+            span: a.span
+        })
+    }
+    Ok(found)
+}
+
+pub fn is_float_ty(ty: u32) -> bool {
+    ty == types.F32 || ty == types.F64
+}
+
+pub fn is_readonly_scalar_ty(t: types.Types, ty: u32) -> bool {
+    ty == types.BOOL || t.int(ty).is_some()
+}
+
+pub struct SigInfo {
+    pub param_tys: Vec(u32)
+    pub param_inout: Vec(bool)
+    pub param_float: Vec(bool)
+    pub ret_ty: u32
+    pub has_float_ret: bool
+    pub budget: Option(i64)
+}
+
+impl Clone for SigInfo {
+    fn clone(self) -> SigInfo {
+        SigInfo {
+            param_tys: self.param_tys.clone(),
+            param_inout: self.param_inout.clone(),
+            param_float: self.param_float.clone(),
+            ret_ty: self.ret_ty,
+            has_float_ret: self.has_float_ret,
+            budget: self.budget
+        }
+    }
+}
+
+fn prim_ast_ty(t: types.Types, ty: u32, span: Span) -> ast.Ty {
+    var path = Vec(String).new()
+    path.push(t.show(ty))
+    ast.Ty { kind: ast.TyKind.Path(path, None), span }
+}
+
+fn fresh_param_name(used: Vec(String), base: str) -> String {
+    var candidate = base.to_string()
+    while true {
+        var clash = false
+        for u in used {
+            if u == candidate.as_str() { clash = true }
+        }
+        if !clash { return candidate }
+        candidate.push('_')
+    }
+    candidate
+}
+
+// Placeholder companion declaration used while collecting module symbols before
+// type aliases are resolved.
+pub fn placeholder_companion(f: ast.FnDecl, a: Attribute) -> ast.FnDecl {
+    var d = f.clone()
+    d.name = a.companion.clone()
+    d.name_span = a.companion_span
+    d.body = Some(ast.Block { stmts: Vec(ast.Stmt).new(), tail: None, span: a.companion_span })
+    d
+}
+
+// Finalized companion declaration built from resolved forward parameter/return
+// types: original parameters, return seed (if float), final-state seed per
+// `inout` float, and `inout` accumulator per float parameter.
+pub fn companion(f: ast.FnDecl, a: Attribute, sig: SigInfo, t: types.Types) -> ast.FnDecl {
+    var d = f.clone()
+    d.name = a.companion.clone()
+    d.name_span = a.companion_span
+    d.params = Vec(ast.Param).new()
+    var used = Vec(String).new()
+    for i, p in f.params {
+        used.push(p.name.clone())
+        var np = p.clone()
+        np.ty = Some(prim_ast_ty(t, sig.param_tys[i], p.span))
+        d.params.push(np)
+    }
+    if sig.has_float_ret {
+        let name = fresh_param_name(used, "seed")
+        used.push(name.clone())
+        d.params.push(ast.Param {
+            name: name,
+            mode: ast.Mode.Let,
+            ty: Some(prim_ast_ty(t, sig.ret_ty, a.companion_span)),
+            bounds: Vec(ast.Ty).new(),
+            span: a.companion_span
+        })
+    }
+    for i, p in f.params {
+        if sig.param_float[i] && sig.param_inout[i] {
+            let name = fresh_param_name(used, ("seed_" + p.name.as_str()).as_str())
+            used.push(name.clone())
+            d.params.push(ast.Param {
+                name: name,
+                mode: ast.Mode.Let,
+                ty: Some(prim_ast_ty(t, sig.param_tys[i], p.span)),
+                bounds: Vec(ast.Ty).new(),
+                span: a.companion_span
+            })
+        }
+    }
+    for i, p in f.params {
+        if sig.param_float[i] {
+            let name = fresh_param_name(used, ("bar_" + p.name.as_str()).as_str())
+            used.push(name.clone())
+            d.params.push(ast.Param {
+                name: name,
+                mode: ast.Mode.Inout,
+                ty: Some(prim_ast_ty(t, sig.param_tys[i], p.span)),
+                bounds: Vec(ast.Ty).new(),
+                span: a.companion_span
+            })
+        }
+    }
+    if sig.has_float_ret {
+        d.ret = Some(prim_ast_ty(t, sig.ret_ty, a.companion_span))
+    } else {
+        d.ret = None
+    }
+    d.body = Some(ast.Block { stmts: Vec(ast.Stmt).new(), tail: None, span: a.companion_span })
+    d
+}
+
+// ---- Structured AD IR ----
+
+pub struct AdVar {
+    pub name: String
+    pub ty: u32
+    pub is_float: bool
+    pub is_mut: bool
+    pub is_param: bool
+    pub param_idx: i64
+    pub is_inout: bool
+    pub span: Span
+}
+
+impl Clone for AdVar {
+    fn clone(self) -> AdVar {
+        AdVar {
+            name: self.name.clone(),
+            ty: self.ty,
+            is_float: self.is_float,
+            is_mut: self.is_mut,
+            is_param: self.is_param,
+            param_idx: self.param_idx,
+            is_inout: self.is_inout,
+            span: self.span
+        }
+    }
+}
+
+// Pure integer/bool expressions that can be replayed identically in reverse.
+pub enum AdPure {
+    Int(i128, u32)
+    Bool(bool)
+    Var(i64, u32)
+    Unary(mir.UnOp, Box(AdPure), u32)
+    Binary(Op, Box(AdPure), Box(AdPure), u32)
+}
+
+impl Clone for AdPure {
+    fn clone(self) -> AdPure {
+        match self {
+            Int(v, t) => AdPure.Int(v, t)
+            Bool(b) => AdPure.Bool(b)
+            Var(v, t) => AdPure.Var(v, t)
+            Unary(op, x, t) => AdPure.Unary(op, Box.new(x.deref().clone()), t)
+            Binary(op, a, b, t) => AdPure.Binary(
+                op,
+                Box.new(a.deref().clone()),
+                Box.new(b.deref().clone()),
+                t
+            )
+        }
+    }
+}
+
+pub fn pure_ty(e: AdPure) -> u32 {
+    match e {
+        Int(_, t) => t
+        Bool(_) => types.BOOL
+        Var(_, t) => t
+        Unary(_, _, t) => t
+        Binary(_, _, _, t) => t
+    }
+}
+
+pub enum CallArg {
+    FloatIn(i64, u32)
+    FloatInout(i64, i64, u32) // (var vid, pre_val id, float ty)
+    Pure(AdPure)
+}
+
+impl Clone for CallArg {
+    fn clone(self) -> CallArg {
+        match self {
+            FloatIn(val_id, ty) => CallArg.FloatIn(val_id, ty)
+            FloatInout(vid, pre_id, ty) => CallArg.FloatInout(vid, pre_id, ty)
+            Pure(e) => CallArg.Pure(e.clone())
+        }
+    }
+}
+
+pub enum AdOp {
+    // Pure integer/bool local binding (replayed in reverse when entering block).
+    PureLet(i64, AdPure, Span)
+    // Float SSA-like value definitions (each writes val[id]).
+    FloatConst(i64, f64, u32, Span)
+    Read(i64, i64, u32, Span) // (val_id, vid, ty, span)
+    Add(i64, i64, i64, u32, Span)
+    Sub(i64, i64, i64, u32, Span)
+    Mul(i64, i64, i64, u32, Span)
+    Div(i64, i64, i64, u32, Span)
+    Neg(i64, i64, u32, Span)
+    Sqrt(i64, i64, u32, Span)
+    Abs(i64, i64, u32, Span)
+    // Float variable mutation: var[vid] = val[src_id].
+    Assign(i64, i64, u32, Span)
+    // Call to another #[adjoint] function:
+    // (fwd_inst, comp_inst, args, ret_val_id, ret_ty, span)
+    Call(u32, u32, Vec(CallArg), Option(i64), u32, Span)
+    // Branch on a pure integer/bool condition.
+    If(AdPure, Vec(AdOp), Vec(AdOp), Span)
+}
+
+impl Clone for AdOp {
+    fn clone(self) -> AdOp {
+        match self {
+            PureLet(v, e, s) => AdOp.PureLet(v, e.clone(), s)
+            FloatConst(id, x, t, s) => AdOp.FloatConst(id, x, t, s)
+            Read(id, v, t, s) => AdOp.Read(id, v, t, s)
+            Add(id, a, b, t, s) => AdOp.Add(id, a, b, t, s)
+            Sub(id, a, b, t, s) => AdOp.Sub(id, a, b, t, s)
+            Mul(id, a, b, t, s) => AdOp.Mul(id, a, b, t, s)
+            Div(id, a, b, t, s) => AdOp.Div(id, a, b, t, s)
+            Neg(id, a, t, s) => AdOp.Neg(id, a, t, s)
+            Sqrt(id, a, t, s) => AdOp.Sqrt(id, a, t, s)
+            Abs(id, a, t, s) => AdOp.Abs(id, a, t, s)
+            Assign(v, id, t, s) => AdOp.Assign(v, id, t, s)
+            Call(f, c, args, r, t, s) => AdOp.Call(f, c, args.clone(), r, t, s)
+            If(c, th, el, s) => AdOp.If(c.clone(), th.clone(), el.clone(), s)
+        }
+    }
+}
+
+pub struct AdLoop {
+    pub index_var: Option(i64)
+    pub lo: AdPure
+    pub hi: AdPure
+    pub inclusive: bool
+    pub body: Vec(AdOp)
+    pub span: Span
+}
+
+impl Clone for AdLoop {
+    fn clone(self) -> AdLoop {
+        AdLoop {
+            index_var: self.index_var,
+            lo: self.lo.clone(),
+            hi: self.hi.clone(),
+            inclusive: self.inclusive,
+            body: self.body.clone(),
+            span: self.span
+        }
+    }
+}
+
+pub enum TopItem {
+    Op(AdOp)
+    Loop(AdLoop)
+}
+
+impl Clone for TopItem {
+    fn clone(self) -> TopItem {
+        match self {
+            Op(o) => TopItem.Op(o.clone())
+            Loop(l) => TopItem.Loop(l.clone())
+        }
+    }
+}
+
+pub struct AdFn {
+    pub name: String
+    pub sig: SigInfo
+    pub vars: Vec(AdVar)
+    pub val_tys: Vec(u32)
+    pub items: Vec(TopItem)
+    pub ret_val: Option(i64)
+    pub has_loop: bool
+    pub span: Span
+}
+
+impl Clone for AdFn {
+    fn clone(self) -> AdFn {
+        AdFn {
+            name: self.name.clone(),
+            sig: self.sig.clone(),
+            vars: self.vars.clone(),
+            val_tys: self.val_tys.clone(),
+            items: self.items.clone(),
+            ret_val: self.ret_val,
+            has_loop: self.has_loop,
+            span: self.span
+        }
+    }
+}
+
+// Resolved `std.pebble.RevolveStream` hooks passed in by Sema when a
+// checkpointed loop is lowered.
+pub struct StreamHooks {
+    pub stream_ty: u32
+    pub new_fn: u32
+    pub next_tag_fn: u32
+    pub arg_fn: u32
+    pub pos_fn: u32
+}
+
+// ---- Zero-checkpoint loop classifier ----
+
+// Symbolic value of a float variable or SSA value during zero-checkpoint loop
+// analysis.
+enum SymState {
+    // Exact signed copy of loop-entry variable `src` (with optional `fneg`).
+    SignedVar(i64, bool)
+    // Pure additive accumulation onto loop-entry variable `src`: its previous
+    // value is never read by any derivative, so no reconstruction is needed.
+    Linear(i64)
+    // Depends on other expressions or lossy operations.
+    Other
+}
+
+impl Clone for SymState {
+    fn clone(self) -> SymState {
+        match self {
+            SignedVar(v, neg) => SymState.SignedVar(v, neg)
+            Linear(v) => SymState.Linear(v)
+            Other => SymState.Other
+        }
+    }
+}
+
+pub struct PermStep {
+    pub dst: i64
+    pub src: i64
+    pub neg: bool
+}
+
+impl Clone for PermStep {
+    fn clone(self) -> PermStep {
+        PermStep { dst: self.dst, src: self.src, neg: self.neg }
+    }
+}
+
+pub enum InvPlan {
+    // Restore pre-iteration state of permuted variables by running these
+    // simultaneous assignments (`dst = -src` or `dst = src`).
+    Perm(Vec(PermStep))
+    // Replay pure condition and invert the taken branch.
+    Branch(AdPure, Box(InvPlan), Box(InvPlan))
+}
+
+impl Clone for InvPlan {
+    fn clone(self) -> InvPlan {
+        match self {
+            Perm(ps) => InvPlan.Perm(ps.clone())
+            Branch(c, a, b) => InvPlan.Branch(
+                c.clone(),
+                Box.new(a.deref().clone()),
+                Box.new(b.deref().clone())
+            )
+        }
+    }
+}
+
+pub enum LoopPlan {
+    ZeroTape(Vec(i64), InvPlan) // (permuted vids, inverse plan)
+    Revolve(Vec(i64), i64) // (all carried vids, budget C)
+}
+
+impl Clone for LoopPlan {
+    fn clone(self) -> LoopPlan {
+        match self {
+            ZeroTape(v, inv) => LoopPlan.ZeroTape(v.clone(), inv.clone())
+            Revolve(v, c) => LoopPlan.Revolve(v.clone(), c)
+        }
+    }
+}
+
+fn contains_i64(xs: Vec(i64), v: i64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+fn push_unique(inout xs: Vec(i64), v: i64) {
+    if !contains_i64(xs, v) { xs.push(v) }
+}
+
+fn collect_written_outer(ops: Vec(AdOp), outer_limit: i64, inout out: Vec(i64)) {
+    for op in ops {
+        match op {
+            Assign(v, _, _, _) => if v < outer_limit { push_unique(&out, v) }
+            Call(_, _, args, _, _, _) => for a in args {
+                match a {
+                    FloatInout(v, _, _) => if v < outer_limit { push_unique(&out, v) }
+                    _ => {}
+                }
+            }
+            If(_, th, el, _) => {
+                collect_written_outer(th, outer_limit, &out)
+                collect_written_outer(el, outer_limit, &out)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn union_deps(a: Vec(i64), b: Vec(i64)) -> Vec(i64) {
+    var out = a.clone()
+    for x in b { push_unique(&out, x) }
+    out
+}
+
+struct LoopAnalysis {
+    carried: Vec(i64)
+    needs_primal: Vec(bool)
+    // True if a carried var is mutated inside a Call (never zero-tape).
+    call_mutated: Vec(bool)
+}
+
+fn carried_pos(carried: Vec(i64), vid: i64) -> i64 {
+    for i, c in carried {
+        if c == vid { return i }
+    }
+    -1
+}
+
+fn mark_deps(inout an: LoopAnalysis, deps: Vec(i64)) {
+    for vid in deps {
+        let p = carried_pos(an.carried, vid)
+        if p >= 0 { an.needs_primal[p] = true }
+    }
+}
+
+struct SymEnv {
+    var_sym: Vec(SymState)
+    var_deps: Vec(Vec(i64))
+    val_sym: Vec(SymState)
+    val_deps: Vec(Vec(i64))
+}
+
+impl Clone for SymEnv {
+    fn clone(self) -> SymEnv {
+        SymEnv {
+            var_sym: self.var_sym.clone(),
+            var_deps: self.var_deps.clone(),
+            val_sym: self.val_sym.clone(),
+            val_deps: self.val_deps.clone()
+        }
+    }
+}
+
+fn is_linear_self(s: SymState, vid: i64) -> bool {
+    match s {
+        SignedVar(v, neg) => v == vid && !neg
+        Linear(v) => v == vid
+        Other => false
+    }
+}
+
+// Analyze a block symbolically and return an `InvPlan` if every carried
+// variable is either part of a bijective signed permutation or a reverse-dead
+// linear accumulator.
+fn analyze_block(
+    ops: Vec(AdOp),
+    inout env: SymEnv,
+    inout an: LoopAnalysis
+) -> Option(InvPlan) {
+    for op in ops {
+        match op {
+            PureLet(_, _, _) => {}
+            FloatConst(id, _, _, _) => {
+                env.val_sym[id] = SymState.Other
+                env.val_deps[id] = Vec(i64).new()
+            }
+            Read(id, vid, _, _) => {
+                env.val_sym[id] = env.var_sym[vid].clone()
+                env.val_deps[id] = env.var_deps[vid].clone()
+            }
+            Neg(id, a, _, _) => {
+                env.val_sym[id] = match env.val_sym[a] {
+                    SignedVar(v, neg) => SymState.SignedVar(v, !neg)
+                    _ => SymState.Other
+                }
+                env.val_deps[id] = env.val_deps[a].clone()
+            }
+            Add(id, a, b, _, _) => {
+                env.val_sym[id] = SymState.Other
+                env.val_deps[id] = union_deps(env.val_deps[a], env.val_deps[b])
+            }
+            Sub(id, a, b, _, _) => {
+                env.val_sym[id] = SymState.Other
+                env.val_deps[id] = union_deps(env.val_deps[a], env.val_deps[b])
+            }
+            Mul(id, a, b, _, _) => {
+                mark_deps(&an, env.val_deps[a])
+                mark_deps(&an, env.val_deps[b])
+                env.val_sym[id] = SymState.Other
+                env.val_deps[id] = union_deps(env.val_deps[a], env.val_deps[b])
+            }
+            Div(id, a, b, _, _) => {
+                mark_deps(&an, env.val_deps[a])
+                mark_deps(&an, env.val_deps[b])
+                env.val_sym[id] = SymState.Other
+                env.val_deps[id] = union_deps(env.val_deps[a], env.val_deps[b])
+            }
+            Sqrt(id, a, _, _) => {
+                mark_deps(&an, env.val_deps[a])
+                env.val_sym[id] = SymState.Other
+                env.val_deps[id] = env.val_deps[a].clone()
+            }
+            Abs(id, a, _, _) => {
+                mark_deps(&an, env.val_deps[a])
+                env.val_sym[id] = SymState.Other
+                env.val_deps[id] = env.val_deps[a].clone()
+            }
+            Assign(vid, src, _, _) => {
+                // Detect `v += rhs` / `v -= rhs` where `v` is not read by `rhs`.
+                var new_sym = env.val_sym[src].clone()
+                if carried_pos(an.carried, vid) >= 0 {
+                    // Check if the immediately preceding op was `Add`/`Sub`
+                    // linearly accumulating onto `vid`.
+                    let cur = env.var_sym[vid].clone()
+                    if is_linear_self(cur, vid) {
+                        new_sym = classify_assign_linear(ops, vid, src, env, new_sym)
+                    }
+                }
+                env.var_sym[vid] = new_sym
+                env.var_deps[vid] = env.val_deps[src].clone()
+            }
+            Call(_, _, args, ret, _, _) => {
+                // Collect dependencies of all arguments before mutating any
+                // argument's symbolic state. `FloatInout` reads `var_deps[v]`
+                // directly because `pre_id` is populated during MIR emission.
+                var all_deps = Vec(i64).new()
+                for a in args {
+                    match a {
+                        FloatIn(id, _) => {
+                            mark_deps(&an, env.val_deps[id])
+                            all_deps = union_deps(all_deps, env.val_deps[id])
+                        }
+                        FloatInout(v, _, _) => {
+                            mark_deps(&an, env.var_deps[v])
+                            all_deps = union_deps(all_deps, env.var_deps[v])
+                        }
+                        Pure(_) => {}
+                    }
+                }
+                for a in args {
+                    match a {
+                        FloatInout(v, _, _) => {
+                            let p = carried_pos(an.carried, v)
+                            if p >= 0 { an.call_mutated[p] = true }
+                            env.var_sym[v] = SymState.Other
+                            env.var_deps[v] = all_deps.clone()
+                        }
+                        _ => {}
+                    }
+                }
+                match ret {
+                    Some(id) => {
+                        env.val_sym[id] = SymState.Other
+                        env.val_deps[id] = all_deps
+                    }
+                    None => {}
+                }
+            }
+            If(cond, th, el, _) => {
+                var env_t = env.clone()
+                var env_e = env.clone()
+                let _ = analyze_block(th, &env_t, &an)
+                let _ = analyze_block(el, &env_e, &an)
+                // Merge symbolic state and dependencies for all variables
+                // (both carried variables and loop-local variables in scope).
+                for v in 0..env.var_sym.len() {
+                    let st = env_t.var_sym[v].clone()
+                    let se = env_e.var_sym[v].clone()
+                    env.var_deps[v] = union_deps(env_t.var_deps[v], env_e.var_deps[v])
+                    if same_sym(st, se) {
+                        env.var_sym[v] = st
+                    } else if is_linear_self(st, v) && is_linear_self(se, v) {
+                        env.var_sym[v] = SymState.Linear(v)
+                    } else {
+                        env.var_sym[v] = SymState.Other
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn same_sym(a: SymState, b: SymState) -> bool {
+    match a {
+        SignedVar(v1, n1) => match b {
+            SignedVar(v2, n2) => v1 == v2 && n1 == n2
+            _ => false
+        }
+        Linear(v1) => match b {
+            Linear(v2) => v1 == v2
+            _ => false
+        }
+        Other => false
+    }
+}
+
+fn classify_assign_linear(
+    ops: Vec(AdOp),
+    vid: i64,
+    src: i64,
+    env: SymEnv,
+    fallback: SymState
+) -> SymState {
+    for op in ops {
+        match op {
+            Add(id, a, b, _, _) if id == src => {
+                if is_linear_self(env.val_sym[a], vid) && !contains_i64(env.val_deps[b], vid) {
+                    return SymState.Linear(vid)
+                }
+                if is_linear_self(env.val_sym[b], vid) && !contains_i64(env.val_deps[a], vid) {
+                    return SymState.Linear(vid)
+                }
+            }
+            Sub(id, a, b, _, _) if id == src => {
+                if is_linear_self(env.val_sym[a], vid) && !contains_i64(env.val_deps[b], vid) {
+                    return SymState.Linear(vid)
+                }
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+fn build_perm_inverse(
+    carried: Vec(i64),
+    env: SymEnv,
+    an: LoopAnalysis
+) -> Option((Vec(i64), InvPlan)) {
+    var perm_vids = Vec(i64).new()
+    var perm_srcs = Vec(i64).new()
+    var perm_negs = Vec(bool).new()
+    for i, v in carried {
+        if an.call_mutated[i] { return None }
+        match env.var_sym[v] {
+            SignedVar(src, neg) => {
+                if carried_pos(carried, src) < 0 { return None }
+                perm_vids.push(v)
+                perm_srcs.push(src)
+                perm_negs.push(neg)
+            }
+            Linear(src) => {
+                if src != v || an.needs_primal[i] { return None }
+            }
+            Other => return None
+        }
+    }
+    // Check that `{perm_srcs}` is a bijection onto `{perm_vids}` and no
+    // `Linear` variable feeds into a `perm_vid`.
+    var inv_steps = Vec(PermStep).new()
+    for i, dst in perm_vids {
+        let src = perm_srcs[i]
+        let neg = perm_negs[i]
+        if !contains_i64(perm_vids, src) { return None }
+        // Check `src` appears only once in `perm_srcs`.
+        var count = 0
+        for s in perm_srcs {
+            if s == src { count += 1 }
+        }
+        if count != 1 { return None }
+        // Forward: dst_new = (neg ? -src_old : src_old)
+        // Inverse: src_old = (neg ? -dst_new : dst_new)
+        inv_steps.push(PermStep { dst: src, src: dst, neg: neg })
+    }
+    Some((perm_vids, InvPlan.Perm(inv_steps)))
+}
+
+// Classify a top-level loop as either zero-checkpoint (bit-exact inverse) or
+// Revolve-checkpointed. Returns an error if the loop requires checkpoints and
+// no budget was declared.
+pub fn classify_loop(f: AdFn, lp: AdLoop, outer_limit: i64) -> Result(LoopPlan, Diag) {
+    var carried = Vec(i64).new()
+    collect_written_outer(lp.body, outer_limit, &carried)
+    if carried.len() == 0 {
+        return Ok(LoopPlan.ZeroTape(Vec(i64).new(), InvPlan.Perm(Vec(PermStep).new())))
+    }
+    var var_sym = Vec(SymState).new()
+    var var_deps = Vec(Vec(i64)).new()
+    for i in 0..f.vars.len() {
+        var_sym.push(SymState.SignedVar(i, false))
+        var d = Vec(i64).new()
+        d.push(i)
+        var_deps.push(d)
+    }
+    var val_sym = Vec(SymState).new()
+    var val_deps = Vec(Vec(i64)).new()
+    for _ in 0..f.val_tys.len() {
+        val_sym.push(SymState.Other)
+        val_deps.push(Vec(i64).new())
+    }
+    var env = SymEnv { var_sym, var_deps, val_sym, val_deps }
+    var an = LoopAnalysis {
+        carried: carried.clone(),
+        needs_primal: Vec(bool).filled(carried.len(), false),
+        call_mutated: Vec(bool).filled(carried.len(), false)
+    }
+    let _ = analyze_block(lp.body, &env, &an)
+    match build_perm_inverse(carried, env, an) {
+        Some((perm_vids, inv)) => return Ok(LoopPlan.ZeroTape(perm_vids, inv))
+        None => {}
+    }
+    match f.sig.budget {
+        Some(c) => Ok(LoopPlan.Revolve(carried, c))
+        None => Err(Diag.new(
+            lp.span,
+            "this loop overwrites floating-point state needed by its reverse pass; add a checkpoint budget such as `#[adjoint(name, 4)]`"
+        ))
+    }
+}
+
+pub fn needs_revolve(f: AdFn, outer_limits: Vec(i64)) -> Result(bool, Diag) {
+    var count = 0
+    var li = 0
+    for item in f.items {
+        match item {
+            Loop(lp) => {
+                let plan = classify_loop(f, lp, outer_limits[li])?
+                match plan {
+                    Revolve(_, _) => {
+                        count += 1
+                        if count > 1 {
+                            return Err(Diag.new(
+                                lp.span,
+                                "at most one checkpointed loop is supported per `#[adjoint]` function"
+                            ))
+                        }
+                    }
+                    ZeroTape(_, _) => {}
+                }
+                li += 1
+            }
+            Op(_) => {}
+        }
+    }
+    Ok(count > 0)
+}
+
+// ---- Backward activity analysis ----
+// Marks which SSA float values can contribute to the return value or any final
+// `inout` float parameter so reverse emission skips dead pullbacks (preventing
+// e.g. `let dead = sqrt(0.0)` from injecting `0 / 0 = NaN` into live inputs).
+
+// Returns true only when `live_val` gains a new live entry, so fixed-point
+// iteration over loops is strictly monotone and always terminates.
+fn mark_live_ops(
+    ops: Vec(AdOp),
+    inout live_var: Vec(bool),
+    inout live_val: Vec(bool)
+) -> bool {
+    var val_grew = false
+    var i = ops.len()
+    while i > 0 {
+        i -= 1
+        match ops[i] {
+            PureLet(_, _, _) | FloatConst(_, _, _, _) => {}
+            Read(id, vid, _, _) => if live_val[id] { live_var[vid] = true }
+            Add(id, a, b, _, _) | Sub(id, a, b, _, _) | Mul(id, a, b, _, _) | Div(id, a, b, _, _) =>
+                if live_val[id] {
+                if !live_val[a] { live_val[a] = true; val_grew = true }
+                if !live_val[b] { live_val[b] = true; val_grew = true }
+            }
+            Neg(id, a, _, _) | Sqrt(id, a, _, _) | Abs(id, a, _, _) => if live_val[id] {
+                if !live_val[a] { live_val[a] = true; val_grew = true }
+            }
+            Assign(vid, src, _, _) => if live_var[vid] {
+                if !live_val[src] { live_val[src] = true; val_grew = true }
+                live_var[vid] = false
+            }
+            Call(_, _, args, ret_id, _, _) => {
+                var active = match ret_id {
+                    Some(id) => live_val[id]
+                    None => false
+                }
+                for a in args {
+                    match a {
+                        FloatInout(v, _, _) => if live_var[v] { active = true }
+                        _ => {}
+                    }
+                }
+                if active {
+                    for a in args {
+                        match a {
+                            FloatIn(id, _) => if !live_val[id] {
+                                live_val[id] = true
+                                val_grew = true
+                            }
+                            FloatInout(v, pre_id, _) => {
+                                if !live_val[pre_id] {
+                                    live_val[pre_id] = true
+                                    val_grew = true
+                                }
+                                live_var[v] = true
+                            }
+                            Pure(_) => {}
+                        }
+                    }
+                }
+            }
+            If(_, th, el, _) => {
+                var lt = live_var.clone()
+                var le = live_var.clone()
+                if mark_live_ops(th, &lt, &live_val) { val_grew = true }
+                if mark_live_ops(el, &le, &live_val) { val_grew = true }
+                for v in 0..live_var.len() {
+                    live_var[v] = lt[v] || le[v]
+                }
+            }
+        }
+    }
+    val_grew
+}
+
+fn compute_live_vals(f: AdFn) -> Vec(bool) {
+    var live_val = Vec(bool).filled(f.val_tys.len(), false)
+    var live_var = Vec(bool).filled(f.vars.len(), false)
+    match f.ret_val {
+        Some(rv) => live_val[rv] = true
+        None => {}
+    }
+    for i in 0..f.sig.param_tys.len() {
+        if f.sig.param_float[i] && f.sig.param_inout[i] { live_var[i] = true }
+    }
+    var ridx = f.items.len()
+    while ridx > 0 {
+        ridx -= 1
+        match f.items[ridx] {
+            Op(o) => {
+                var one = Vec(AdOp).new()
+                one.push(o.clone())
+                let _ = mark_live_ops(one, &live_var, &live_val)
+            }
+            Loop(lp) => {
+                loop {
+                    var step_var = live_var.clone()
+                    let c = mark_live_ops(lp.body, &step_var, &live_val)
+                    var grew = c
+                    for v in 0..live_var.len() {
+                        if step_var[v] && !live_var[v] {
+                            live_var[v] = true
+                            grew = true
+                        }
+                    }
+                    if !grew { break }
+                }
+            }
+        }
+    }
+    live_val
+}
+
+// ---- MIR Synthesizer ----
+
+struct Synth {
+    cur: u32
+    var_local: Vec(u32)
+    var_bar: Vec(u32)
+    val_local: Vec(u32)
+    val_bar: Vec(u32)
+    live_val: Vec(bool)
+    span: Span
+}
+
+impl Synth {
+    fn new_local(
+        inout self,
+        inout body: mir.Body,
+        ty: u32,
+        span: Span
+    ) -> u32 {
+        let l = body.locals.len() as u32
+        body.locals.push(mir.LocalDecl {
+            ty: ty,
+            name: None,
+            span: span,
+            mutable: true,
+            kind: LocalKind.Temp,
+            scope_end: 0
+        })
+        self.push(&body, Stmt.StorageLive(l))
+        l
+    }
+
+    fn new_block(inout self, inout body: mir.Body) -> u32 {
+        let b = body.blocks.len() as u32
+        body.blocks.push(mir.Block { stmts: Vec(Stmt).new(), term: Term.Pending })
+        b
+    }
+
+    fn push(self, inout body: mir.Body, sink s: Stmt) {
+        body.blocks[self.cur as i64].stmts.push(s)
+    }
+
+    fn assign(self, inout body: mir.Body, sink p: Place, sink rv: Rvalue, span: Span) {
+        self.push(&body, Stmt.Assign(p, rv, span))
+    }
+
+    fn term(self, inout body: mir.Body, sink t: Term) {
+        body.blocks[self.cur as i64].term = t
+    }
+
+    fn goto(inout self, inout body: mir.Body, b: u32) {
+        self.term(&body, Term.Goto(b))
+        self.cur = b
+    }
+
+    fn switch_to(inout self, b: u32) {
+        self.cur = b
+    }
+
+    fn zero_float(ty: u32) -> Operand {
+        Operand.Const(Const.Float(0.0, ty))
+    }
+
+    fn add_to(self, inout body: mir.Body, dst: u32, sink rhs: Operand, span: Span) {
+        self.assign(
+            &body,
+            Place.local(dst),
+            Rvalue.Bin(Op.Add, Operand.Copy(Place.local(dst)), rhs),
+            span
+        )
+    }
+
+    fn sub_from(self, inout body: mir.Body, dst: u32, sink rhs: Operand, span: Span) {
+        self.assign(
+            &body,
+            Place.local(dst),
+            Rvalue.Bin(Op.Sub, Operand.Copy(Place.local(dst)), rhs),
+            span
+        )
+    }
+
+    fn call_fn(
+        inout self,
+        inout body: mir.Body,
+        callee: u32,
+        sink args: Vec(Operand),
+        ret_ty: u32,
+        span: Span
+    ) -> u32 {
+        let dst = self.new_local(&body, ret_ty, span)
+        let next = self.new_block(&body)
+        self.term(&body, Term.Call(mir.Callee.Fn(callee), args, Place.local(dst), next, span))
+        self.cur = next
+        dst
+    }
+
+    fn call_intrinsic(
+        inout self,
+        inout body: mir.Body,
+        sink intr: mir.Intrinsic,
+        sink args: Vec(Operand),
+        ret_ty: u32,
+        span: Span
+    ) -> u32 {
+        let dst = self.new_local(&body, ret_ty, span)
+        let next = self.new_block(&body)
+        self.term(&body, Term.Call(mir.Callee.Intrinsic(intr), args, Place.local(dst), next, span))
+        self.cur = next
+        dst
+    }
+
+    fn eval_pure(inout self, inout body: mir.Body, e: AdPure, span: Span) -> Operand {
+        match e {
+            Int(v, t) => Operand.Const(Const.Int(v, t))
+            Bool(b) => Operand.Const(Const.Bool(b))
+            Var(vid, _) => Operand.Copy(Place.local(self.var_local[vid]))
+            Unary(op, x, t) => {
+                let xo = self.eval_pure(&body, x.deref(), span)
+                let dst = self.new_local(&body, t, span)
+                self.assign(&body, Place.local(dst), Rvalue.Un(op, xo), span)
+                Operand.Copy(Place.local(dst))
+            }
+            Binary(op, a, b, t) => match op {
+                LogAnd | LogOr => {
+                    let is_and = op == Op.LogAnd
+                    let ao = self.eval_pure(&body, a.deref(), span)
+                    let dst = self.new_local(&body, types.BOOL, span)
+                    let rhs_b = self.new_block(&body)
+                    let short_b = self.new_block(&body)
+                    let join_b = self.new_block(&body)
+                    var sw = Vec(mir.SwitchTarget).new()
+                    sw.push(mir.SwitchTarget {
+                        value: 0,
+                        block: if is_and { short_b } else { rhs_b }
+                    })
+                    self.term(&body, Term.Switch(ao, sw, if is_and { rhs_b } else { short_b }))
+                    self.cur = short_b
+                    self.assign(
+                        &body,
+                        Place.local(dst),
+                        Rvalue.Use(Operand.Const(Const.Bool(!is_and))),
+                        span
+                    )
+                    self.term(&body, Term.Goto(join_b))
+                    self.cur = rhs_b
+                    let bo = self.eval_pure(&body, b.deref(), span)
+                    self.assign(&body, Place.local(dst), Rvalue.Use(bo), span)
+                    self.term(&body, Term.Goto(join_b))
+                    self.cur = join_b
+                    Operand.Copy(Place.local(dst))
+                }
+                _ => {
+                    let ao = self.eval_pure(&body, a.deref(), span)
+                    let bo = self.eval_pure(&body, b.deref(), span)
+                    let dst = self.new_local(&body, t, span)
+                    self.assign(&body, Place.local(dst), Rvalue.Bin(op, ao, bo), span)
+                    Operand.Copy(Place.local(dst))
+                }
+            }
+        }
+    }
+
+    fn emit_forward_ops(
+        inout self,
+        inout body: mir.Body,
+        inout t: types.Types,
+        ops: Vec(AdOp)
+    ) {
+        for op in ops {
+            self.emit_forward_op(&body, &t, op)
+        }
+    }
+
+    fn emit_forward_op(
+        inout self,
+        inout body: mir.Body,
+        inout t: types.Types,
+        op: AdOp
+    ) {
+        match op {
+            PureLet(vid, e, sp) => {
+                let o = self.eval_pure(&body, e, sp)
+                self.assign(&body, Place.local(self.var_local[vid]), Rvalue.Use(o), sp)
+            }
+            FloatConst(id, x, ty, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.val_local[id]),
+                    Rvalue.Use(Operand.Const(Const.Float(x, ty))),
+                    sp
+                )
+            }
+            Read(id, vid, _, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.val_local[id]),
+                    Rvalue.Use(Operand.Copy(Place.local(self.var_local[vid]))),
+                    sp
+                )
+            }
+            Add(id, a, b, _, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.val_local[id]),
+                    Rvalue.Bin(
+                        Op.Add,
+                        Operand.Copy(Place.local(self.val_local[a])),
+                        Operand.Copy(Place.local(self.val_local[b]))
+                    ),
+                    sp
+                )
+            }
+            Sub(id, a, b, _, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.val_local[id]),
+                    Rvalue.Bin(
+                        Op.Sub,
+                        Operand.Copy(Place.local(self.val_local[a])),
+                        Operand.Copy(Place.local(self.val_local[b]))
+                    ),
+                    sp
+                )
+            }
+            Mul(id, a, b, _, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.val_local[id]),
+                    Rvalue.Bin(
+                        Op.Mul,
+                        Operand.Copy(Place.local(self.val_local[a])),
+                        Operand.Copy(Place.local(self.val_local[b]))
+                    ),
+                    sp
+                )
+            }
+            Div(id, a, b, _, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.val_local[id]),
+                    Rvalue.Bin(
+                        Op.Div,
+                        Operand.Copy(Place.local(self.val_local[a])),
+                        Operand.Copy(Place.local(self.val_local[b]))
+                    ),
+                    sp
+                )
+            }
+            Neg(id, a, _, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.val_local[id]),
+                    Rvalue.Un(mir.UnOp.Neg, Operand.Copy(Place.local(self.val_local[a]))),
+                    sp
+                )
+            }
+            Sqrt(id, a, ty, sp) => {
+                var args = Vec(Operand).new()
+                args.push(Operand.Copy(Place.local(self.val_local[a])))
+                let next = self.new_block(&body)
+                self.term(&body, Term.Call(
+                    mir.Callee.Intrinsic(mir.Intrinsic.Sqrt(ty)),
+                    args,
+                    Place.local(self.val_local[id]),
+                    next,
+                    sp
+                ))
+                self.cur = next
+            }
+            Abs(id, a, ty, sp) => {
+                var args = Vec(Operand).new()
+                args.push(Operand.Copy(Place.local(self.val_local[a])))
+                let next = self.new_block(&body)
+                self.term(&body, Term.Call(
+                    mir.Callee.Intrinsic(mir.Intrinsic.Abs(ty)),
+                    args,
+                    Place.local(self.val_local[id]),
+                    next,
+                    sp
+                ))
+                self.cur = next
+            }
+            Assign(vid, src, _, sp) => {
+                self.assign(
+                    &body,
+                    Place.local(self.var_local[vid]),
+                    Rvalue.Use(Operand.Copy(Place.local(self.val_local[src]))),
+                    sp
+                )
+            }
+            Call(fwd, _, args, ret_id, ret_ty, sp) => {
+                var ops = Vec(Operand).new()
+                var tmp_refs = Vec(u32).new()
+                for a in args {
+                    match a {
+                        FloatIn(id, _) => ops.push(Operand.Copy(Place.local(self.val_local[id])))
+                        FloatInout(vid, pre_id, ty) => {
+                            // Snapshot pre-call value before callee mutates `var_local[vid]`.
+                            self.assign(
+                                &body,
+                                Place.local(self.val_local[pre_id]),
+                                Rvalue.Use(Operand.Copy(Place.local(self.var_local[vid]))),
+                                sp
+                            )
+                            let rty = t.refmut(ty)
+                            let rloc = self.new_local(&body, rty, sp)
+                            self.assign(
+                                &body,
+                                Place.local(rloc),
+                                Rvalue.RefMut(Place.local(self.var_local[vid])),
+                                sp
+                            )
+                            tmp_refs.push(rloc)
+                            ops.push(Operand.Copy(Place.local(rloc)))
+                        }
+                        Pure(e) => ops.push(self.eval_pure(&body, e, sp))
+                    }
+                }
+                let dst = match ret_id {
+                    Some(id) => self.val_local[id]
+                    None => self.new_local(&body, ret_ty, sp)
+                }
+                let next = self.new_block(&body)
+                self.term(&body, Term.Call(mir.Callee.Fn(fwd), ops, Place.local(dst), next, sp))
+                self.cur = next
+                for rloc in tmp_refs { self.push(&body, Stmt.StorageDead(rloc)) }
+            }
+            If(cond, th, el, sp) => {
+                let co = self.eval_pure(&body, cond, sp)
+                let tb = self.new_block(&body)
+                let eb = self.new_block(&body)
+                let jb = self.new_block(&body)
+                var sw = Vec(mir.SwitchTarget).new()
+                sw.push(mir.SwitchTarget { value: 0, block: eb })
+                self.term(&body, Term.Switch(co, sw, tb))
+                self.cur = tb
+                self.emit_forward_ops(&body, &t, th)
+                self.term(&body, Term.Goto(jb))
+                self.cur = eb
+                self.emit_forward_ops(&body, &t, el)
+                self.term(&body, Term.Goto(jb))
+                self.cur = jb
+            }
+        }
+    }
+
+    fn zero_op_bars(self, inout body: mir.Body, ops: Vec(AdOp), val_tys: Vec(u32)) {
+        for op in ops {
+            match op {
+                FloatConst(id, _, ty, sp) | Read(id, _, ty, sp) | Add(id, _, _, ty, sp) |
+                    Sub(id, _, _, ty, sp) | Mul(id, _, _, ty, sp) | Div(id, _, _, ty, sp) |
+                    Neg(id, _, ty, sp) | Sqrt(id, _, ty, sp) | Abs(id, _, ty, sp) => {
+                    self.assign(
+                        &body,
+                        Place.local(self.val_bar[id]),
+                        Rvalue.Use(Synth.zero_float(ty)),
+                        sp
+                    )
+                }
+                Call(_, _, args, ret_id, ret_ty, sp) => {
+                    for a in args {
+                        match a {
+                            FloatInout(_, pre_id, ty) => {
+                                self.assign(
+                                    &body,
+                                    Place.local(self.val_bar[pre_id]),
+                                    Rvalue.Use(Synth.zero_float(ty)),
+                                    sp
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                    match ret_id {
+                        Some(id) => self.assign(
+                            &body,
+                            Place.local(self.val_bar[id]),
+                            Rvalue.Use(Synth.zero_float(ret_ty)),
+                            sp
+                        )
+                        None => {}
+                    }
+                }
+                If(_, th, el, _) => {
+                    self.zero_op_bars(&body, th, val_tys)
+                    self.zero_op_bars(&body, el, val_tys)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn emit_reverse_ops(
+        inout self,
+        inout body: mir.Body,
+        inout t: types.Types,
+        ops: Vec(AdOp),
+        val_tys: Vec(u32)
+    ) {
+        // Replay pure lets in forward order first so conditions/calls inside
+        // this block see their exact pure values.
+        for op in ops {
+            match op {
+                PureLet(vid, e, sp) => {
+                    let o = self.eval_pure(&body, e, sp)
+                    self.assign(&body, Place.local(self.var_local[vid]), Rvalue.Use(o), sp)
+                }
+                _ => {}
+            }
+        }
+        var i = ops.len()
+        while i > 0 {
+            i -= 1
+            self.emit_reverse_op(&body, &t, ops[i], val_tys)
+        }
+    }
+
+    fn emit_reverse_op(
+        inout self,
+        inout body: mir.Body,
+        inout t: types.Types,
+        op: AdOp,
+        val_tys: Vec(u32)
+    ) {
+        match op {
+            PureLet(_, _, _) | FloatConst(_, _, _, _) => {}
+            Read(id, vid, _, sp) => {
+                if !self.live_val[id] { return }
+                self.add_to(
+                    &body,
+                    self.var_bar[vid],
+                    Operand.Copy(Place.local(self.val_bar[id])),
+                    sp
+                )
+            }
+            Add(id, a, b, _, sp) => {
+                if !self.live_val[id] { return }
+                let bz = Operand.Copy(Place.local(self.val_bar[id]))
+                self.add_to(&body, self.val_bar[a], bz.clone(), sp)
+                self.add_to(&body, self.val_bar[b], bz, sp)
+            }
+            Sub(id, a, b, _, sp) => {
+                if !self.live_val[id] { return }
+                let bz = Operand.Copy(Place.local(self.val_bar[id]))
+                self.add_to(&body, self.val_bar[a], bz.clone(), sp)
+                self.sub_from(&body, self.val_bar[b], bz, sp)
+            }
+            Mul(id, a, b, ty, sp) => {
+                if !self.live_val[id] { return }
+                let bz = Operand.Copy(Place.local(self.val_bar[id]))
+                let da = self.new_local(&body, ty, sp)
+                self.assign(
+                    &body,
+                    Place.local(da),
+                    Rvalue.Bin(Op.Mul, bz.clone(), Operand.Copy(Place.local(self.val_local[b]))),
+                    sp
+                )
+                self.add_to(&body, self.val_bar[a], Operand.Copy(Place.local(da)), sp)
+                let db = self.new_local(&body, ty, sp)
+                self.assign(
+                    &body,
+                    Place.local(db),
+                    Rvalue.Bin(Op.Mul, bz, Operand.Copy(Place.local(self.val_local[a]))),
+                    sp
+                )
+                self.add_to(&body, self.val_bar[b], Operand.Copy(Place.local(db)), sp)
+            }
+            Div(id, a, b, ty, sp) => {
+                if !self.live_val[id] { return }
+                // q = bar_z / b; bar_a += q; bar_b -= q * z
+                let q = self.new_local(&body, ty, sp)
+                self.assign(
+                    &body,
+                    Place.local(q),
+                    Rvalue.Bin(
+                        Op.Div,
+                        Operand.Copy(Place.local(self.val_bar[id])),
+                        Operand.Copy(Place.local(self.val_local[b]))
+                    ),
+                    sp
+                )
+                self.add_to(&body, self.val_bar[a], Operand.Copy(Place.local(q)), sp)
+                let qz = self.new_local(&body, ty, sp)
+                self.assign(
+                    &body,
+                    Place.local(qz),
+                    Rvalue.Bin(
+                        Op.Mul,
+                        Operand.Copy(Place.local(q)),
+                        Operand.Copy(Place.local(self.val_local[id]))
+                    ),
+                    sp
+                )
+                self.sub_from(&body, self.val_bar[b], Operand.Copy(Place.local(qz)), sp)
+            }
+            Neg(id, a, _, sp) => {
+                if !self.live_val[id] { return }
+                self.sub_from(
+                    &body,
+                    self.val_bar[a],
+                    Operand.Copy(Place.local(self.val_bar[id])),
+                    sp
+                )
+            }
+            Sqrt(id, a, ty, sp) => {
+                if !self.live_val[id] { return }
+                // bar_a += bar_z / (2.0 * z)
+                let two_z = self.new_local(&body, ty, sp)
+                self.assign(
+                    &body,
+                    Place.local(two_z),
+                    Rvalue.Bin(
+                        Op.Mul,
+                        Operand.Const(Const.Float(2.0, ty)),
+                        Operand.Copy(Place.local(self.val_local[id]))
+                    ),
+                    sp
+                )
+                let da = self.new_local(&body, ty, sp)
+                self.assign(
+                    &body,
+                    Place.local(da),
+                    Rvalue.Bin(
+                        Op.Div,
+                        Operand.Copy(Place.local(self.val_bar[id])),
+                        Operand.Copy(Place.local(two_z))
+                    ),
+                    sp
+                )
+                self.add_to(&body, self.val_bar[a], Operand.Copy(Place.local(da)), sp)
+            }
+            Abs(id, a, ty, sp) => {
+                if !self.live_val[id] { return }
+                // +bar_z if a > 0; -bar_z if a < 0; 0 at +/-0.0; NaN if a != a.
+                let av = Operand.Copy(Place.local(self.val_local[a]))
+                let zero = Synth.zero_float(ty)
+                let is_pos = self.new_local(&body, types.BOOL, sp)
+                self.assign(
+                    &body,
+                    Place.local(is_pos),
+                    Rvalue.Bin(Op.Gt, av.clone(), zero.clone()),
+                    sp
+                )
+                let pos_b = self.new_block(&body)
+                let not_pos_b = self.new_block(&body)
+                let neg_b = self.new_block(&body)
+                let not_neg_b = self.new_block(&body)
+                let nan_b = self.new_block(&body)
+                let done_b = self.new_block(&body)
+                var sw1 = Vec(mir.SwitchTarget).new()
+                sw1.push(mir.SwitchTarget { value: 0, block: not_pos_b })
+                self.term(&body, Term.Switch(Operand.Copy(Place.local(is_pos)), sw1, pos_b))
+
+                self.cur = pos_b
+                self.add_to(&body, self.val_bar[a], Operand.Copy(Place.local(self.val_bar[id])), sp)
+                self.term(&body, Term.Goto(done_b))
+
+                self.cur = not_pos_b
+                let is_neg = self.new_local(&body, types.BOOL, sp)
+                self.assign(&body, Place.local(is_neg), Rvalue.Bin(Op.Lt, av.clone(), zero), sp)
+                var sw2 = Vec(mir.SwitchTarget).new()
+                sw2.push(mir.SwitchTarget { value: 0, block: not_neg_b })
+                self.term(&body, Term.Switch(Operand.Copy(Place.local(is_neg)), sw2, neg_b))
+
+                self.cur = neg_b
+                self.sub_from(
+                    &body,
+                    self.val_bar[a],
+                    Operand.Copy(Place.local(self.val_bar[id])),
+                    sp
+                )
+                self.term(&body, Term.Goto(done_b))
+
+                self.cur = not_neg_b
+                let is_nan = self.new_local(&body, types.BOOL, sp)
+                self.assign(
+                    &body,
+                    Place.local(is_nan),
+                    Rvalue.Bin(Op.Ne, av.clone(), av.clone()),
+                    sp
+                )
+                var sw3 = Vec(mir.SwitchTarget).new()
+                sw3.push(mir.SwitchTarget { value: 0, block: done_b })
+                self.term(&body, Term.Switch(Operand.Copy(Place.local(is_nan)), sw3, nan_b))
+
+                self.cur = nan_b
+                self.add_to(&body, self.val_bar[a], av, sp)
+                self.term(&body, Term.Goto(done_b))
+
+                self.cur = done_b
+            }
+            Assign(vid, src, ty, sp) => {
+                self.add_to(
+                    &body,
+                    self.val_bar[src],
+                    Operand.Copy(Place.local(self.var_bar[vid])),
+                    sp
+                )
+                self.assign(
+                    &body,
+                    Place.local(self.var_bar[vid]),
+                    Rvalue.Use(Synth.zero_float(ty)),
+                    sp
+                )
+            }
+            Call(_, comp, args, ret_id, ret_ty, sp) => {
+                var active = match ret_id {
+                    Some(id) => self.live_val[id]
+                    None => false
+                }
+                for a in args {
+                    match a {
+                        FloatInout(_, pre_id, _) => if self.live_val[pre_id] { active = true }
+                        _ => {}
+                    }
+                }
+                if !active { return }
+                // Build arguments to companion:
+                // 1) original inputs (mutable inputs copied into scratch locals)
+                // 2) return seed (if float return)
+                // 3) final-state seed per `inout` float (consuming var_bar[vid])
+                // 4) fresh zero-initialized `inout` accumulators per float arg
+                var ops = Vec(Operand).new()
+                var tmp_refs = Vec(u32).new()
+                var seeds = Vec(Operand).new()
+                var acc_locs = Vec(u32).new()
+                var acc_targets = Vec((bool, i64)).new() // (is_val_bar, idx)
+                for a in args {
+                    match a {
+                        FloatIn(id, ty) => {
+                            ops.push(Operand.Copy(Place.local(self.val_local[id])))
+                            let acc = self.new_local(&body, ty, sp)
+                            self.assign(
+                                &body,
+                                Place.local(acc),
+                                Rvalue.Use(Synth.zero_float(ty)),
+                                sp
+                            )
+                            acc_locs.push(acc)
+                            acc_targets.push((true, id))
+                        }
+                        FloatInout(vid, pre_id, ty) => {
+                            let scratch = self.new_local(&body, ty, sp)
+                            self.assign(
+                                &body,
+                                Place.local(scratch),
+                                Rvalue.Use(Operand.Copy(Place.local(self.val_local[pre_id]))),
+                                sp
+                            )
+                            let rty = t.refmut(ty)
+                            let rloc = self.new_local(&body, rty, sp)
+                            self.assign(
+                                &body,
+                                Place.local(rloc),
+                                Rvalue.RefMut(Place.local(scratch)),
+                                sp
+                            )
+                            tmp_refs.push(rloc)
+                            ops.push(Operand.Copy(Place.local(rloc)))
+                            // Consume post-call cotangent of `vid` as final-state seed.
+                            let s = self.new_local(&body, ty, sp)
+                            self.assign(
+                                &body,
+                                Place.local(s),
+                                Rvalue.Use(Operand.Copy(Place.local(self.var_bar[vid]))),
+                                sp
+                            )
+                            self.assign(
+                                &body,
+                                Place.local(self.var_bar[vid]),
+                                Rvalue.Use(Synth.zero_float(ty)),
+                                sp
+                            )
+                            seeds.push(Operand.Copy(Place.local(s)))
+                            let acc = self.new_local(&body, ty, sp)
+                            self.assign(
+                                &body,
+                                Place.local(acc),
+                                Rvalue.Use(Synth.zero_float(ty)),
+                                sp
+                            )
+                            acc_locs.push(acc)
+                            acc_targets.push((false, vid))
+                        }
+                        Pure(e) => ops.push(self.eval_pure(&body, e, sp))
+                    }
+                }
+                match ret_id {
+                    Some(id) => ops.push(Operand.Copy(Place.local(self.val_bar[id])))
+                    None => {}
+                }
+                for s in seeds { ops.push(s.clone()) }
+                for acc in acc_locs {
+                    let ty = body.locals[acc as i64].ty
+                    let rty = t.refmut(ty)
+                    let rloc = self.new_local(&body, rty, sp)
+                    self.assign(&body, Place.local(rloc), Rvalue.RefMut(Place.local(acc)), sp)
+                    tmp_refs.push(rloc)
+                    ops.push(Operand.Copy(Place.local(rloc)))
+                }
+                let _ = self.call_fn(&body, comp, ops, ret_ty, sp)
+                for rloc in tmp_refs { self.push(&body, Stmt.StorageDead(rloc)) }
+                for i, acc in acc_locs {
+                    let (is_val, target) = acc_targets[i]
+                    if is_val {
+                        self.add_to(&body, self.val_bar[target], Operand.Copy(Place.local(acc)), sp)
+                    } else {
+                        self.add_to(&body, self.var_bar[target], Operand.Copy(Place.local(acc)), sp)
+                    }
+                }
+            }
+            If(cond, th, el, sp) => {
+                let co = self.eval_pure(&body, cond, sp)
+                let tb = self.new_block(&body)
+                let eb = self.new_block(&body)
+                let jb = self.new_block(&body)
+                var sw = Vec(mir.SwitchTarget).new()
+                sw.push(mir.SwitchTarget { value: 0, block: eb })
+                self.term(&body, Term.Switch(co, sw, tb))
+                self.cur = tb
+                self.emit_reverse_ops(&body, &t, th, val_tys)
+                self.term(&body, Term.Goto(jb))
+                self.cur = eb
+                self.emit_reverse_ops(&body, &t, el, val_tys)
+                self.term(&body, Term.Goto(jb))
+                self.cur = jb
+            }
+        }
+    }
+
+    fn apply_inv_plan(
+        inout self,
+        inout body: mir.Body,
+        f: AdFn,
+        plan: InvPlan,
+        span: Span
+    ) {
+        match plan {
+            Perm(steps) => {
+                // Compute all inverse RHS values into temporaries first so
+                // swaps/cycles (e.g. a, b = -b, a) do not clobber each other.
+                var temps = Vec(u32).new()
+                for st in steps {
+                    let ty = f.vars[st.dst].ty
+                    let tmp = self.new_local(&body, ty, span)
+                    let src = Operand.Copy(Place.local(self.var_local[st.src]))
+                    if st.neg {
+                        self.assign(&body, Place.local(tmp), Rvalue.Un(mir.UnOp.Neg, src), span)
+                    } else {
+                        self.assign(&body, Place.local(tmp), Rvalue.Use(src), span)
+                    }
+                    temps.push(tmp)
+                }
+                for i, st in steps {
+                    self.assign(
+                        &body,
+                        Place.local(self.var_local[st.dst]),
+                        Rvalue.Use(Operand.Copy(Place.local(temps[i]))),
+                        span
+                    )
+                }
+            }
+            Branch(cond, th, el) => {
+                let co = self.eval_pure(&body, cond, span)
+                let tb = self.new_block(&body)
+                let eb = self.new_block(&body)
+                let jb = self.new_block(&body)
+                var sw = Vec(mir.SwitchTarget).new()
+                sw.push(mir.SwitchTarget { value: 0, block: eb })
+                self.term(&body, Term.Switch(co, sw, tb))
+                self.cur = tb
+                self.apply_inv_plan(&body, f, th.deref(), span)
+                self.term(&body, Term.Goto(jb))
+                self.cur = eb
+                self.apply_inv_plan(&body, f, el.deref(), span)
+                self.term(&body, Term.Goto(jb))
+                self.cur = jb
+            }
+        }
+    }
+
+    fn emit_zero_tape_forward(
+        inout self,
+        inout body: mir.Body,
+        inout t: types.Types,
+        lp: AdLoop,
+        lo_loc: u32,
+        hi_loc: u32
+    ) {
+        let sp = lp.span
+        let empty = self.new_local(&body, types.BOOL, sp)
+        let cmp_op = if lp.inclusive { Op.Gt } else { Op.Ge }
+        self.assign(
+            &body,
+            Place.local(empty),
+            Rvalue.Bin(cmp_op, Operand.Copy(Place.local(lo_loc)), Operand.Copy(Place.local(hi_loc))),
+            sp
+        )
+        let enter_b = self.new_block(&body)
+        let head_b = self.new_block(&body)
+        let done_b = self.new_block(&body)
+        var sw = Vec(mir.SwitchTarget).new()
+        sw.push(mir.SwitchTarget { value: 0, block: enter_b })
+        self.term(&body, Term.Switch(Operand.Copy(Place.local(empty)), sw, done_b))
+
+        self.cur = enter_b
+        let idx_loc = match lp.index_var {
+            Some(v) => self.var_local[v]
+            None => self.new_local(&body, types.I64, sp)
+        }
+        let last_loc = self.new_local(&body, types.I64, sp)
+        if lp.inclusive {
+            self.assign(
+                &body,
+                Place.local(last_loc),
+                Rvalue.Use(Operand.Copy(Place.local(hi_loc))),
+                sp
+            )
+        } else {
+            self.assign(
+                &body,
+                Place.local(last_loc),
+                Rvalue.Bin(
+                    Op.SubWrap,
+                    Operand.Copy(Place.local(hi_loc)),
+                    Operand.Const(Const.Int(1, types.I64))
+                ),
+                sp
+            )
+        }
+        self.assign(&body, Place.local(idx_loc), Rvalue.Use(Operand.Copy(Place.local(lo_loc))), sp)
+        self.goto(&body, head_b)
+
+        self.emit_forward_ops(&body, &t, lp.body)
+        let at_end = self.new_local(&body, types.BOOL, sp)
+        self.assign(
+            &body,
+            Place.local(at_end),
+            Rvalue.Bin(
+                Op.Eq,
+                Operand.Copy(Place.local(idx_loc)),
+                Operand.Copy(Place.local(last_loc))
+            ),
+            sp
+        )
+        let step_b = self.new_block(&body)
+        var sw_end = Vec(mir.SwitchTarget).new()
+        sw_end.push(mir.SwitchTarget { value: 0, block: step_b })
+        self.term(&body, Term.Switch(Operand.Copy(Place.local(at_end)), sw_end, done_b))
+
+        self.cur = step_b
+        self.assign(
+            &body,
+            Place.local(idx_loc),
+            Rvalue.Bin(
+                Op.AddWrap,
+                Operand.Copy(Place.local(idx_loc)),
+                Operand.Const(Const.Int(1, types.I64))
+            ),
+            sp
+        )
+        self.term(&body, Term.Goto(head_b))
+        self.cur = done_b
+    }
+
+    fn emit_zero_tape_reverse(
+        inout self,
+        inout body: mir.Body,
+        inout t: types.Types,
+        f: AdFn,
+        lp: AdLoop,
+        lo_loc: u32,
+        hi_loc: u32,
+        perm_vids: Vec(i64),
+        inv: InvPlan
+    ) {
+        let sp = lp.span
+        let empty = self.new_local(&body, types.BOOL, sp)
+        let cmp_op = if lp.inclusive { Op.Gt } else { Op.Ge }
+        self.assign(
+            &body,
+            Place.local(empty),
+            Rvalue.Bin(cmp_op, Operand.Copy(Place.local(lo_loc)), Operand.Copy(Place.local(hi_loc))),
+            sp
+        )
+        let enter_b = self.new_block(&body)
+        let head_b = self.new_block(&body)
+        let done_b = self.new_block(&body)
+        var sw = Vec(mir.SwitchTarget).new()
+        sw.push(mir.SwitchTarget { value: 0, block: enter_b })
+        self.term(&body, Term.Switch(Operand.Copy(Place.local(empty)), sw, done_b))
+
+        self.cur = enter_b
+        let idx_loc = match lp.index_var {
+            Some(v) => self.var_local[v]
+            None => self.new_local(&body, types.I64, sp)
+        }
+        if lp.inclusive {
+            self.assign(
+                &body,
+                Place.local(idx_loc),
+                Rvalue.Use(Operand.Copy(Place.local(hi_loc))),
+                sp
+            )
+        } else {
+            self.assign(
+                &body,
+                Place.local(idx_loc),
+                Rvalue.Bin(
+                    Op.SubWrap,
+                    Operand.Copy(Place.local(hi_loc)),
+                    Operand.Const(Const.Int(1, types.I64))
+                ),
+                sp
+            )
+        }
+        self.goto(&body, head_b)
+
+        // 1) Invert signed permutation to recover exact pre-iteration state.
+        self.apply_inv_plan(&body, f, inv, sp)
+        // Save recovered pre-iteration state of permuted vars so we can restore
+        // them cleanly after recomputing step-local intermediates.
+        var saved_pre = Vec(u32).new()
+        for v in perm_vids {
+            let tmp = self.new_local(&body, f.vars[v].ty, sp)
+            self.assign(
+                &body,
+                Place.local(tmp),
+                Rvalue.Use(Operand.Copy(Place.local(self.var_local[v]))),
+                sp
+            )
+            saved_pre.push(tmp)
+        }
+        // 2) Recompute step-local intermediates and run reverse step.
+        self.emit_forward_ops(&body, &t, lp.body)
+        self.zero_op_bars(&body, lp.body, f.val_tys)
+        self.emit_reverse_ops(&body, &t, lp.body, f.val_tys)
+        // 3) Restore pre-iteration state of permuted vars for iteration k - 1.
+        for i, v in perm_vids {
+            self.assign(
+                &body,
+                Place.local(self.var_local[v]),
+                Rvalue.Use(Operand.Copy(Place.local(saved_pre[i]))),
+                sp
+            )
+        }
+
+        let at_lo = self.new_local(&body, types.BOOL, sp)
+        self.assign(
+            &body,
+            Place.local(at_lo),
+            Rvalue.Bin(Op.Eq, Operand.Copy(Place.local(idx_loc)), Operand.Copy(Place.local(lo_loc))),
+            sp
+        )
+        let step_b = self.new_block(&body)
+        var sw_lo = Vec(mir.SwitchTarget).new()
+        sw_lo.push(mir.SwitchTarget { value: 0, block: step_b })
+        self.term(&body, Term.Switch(Operand.Copy(Place.local(at_lo)), sw_lo, done_b))
+
+        self.cur = step_b
+        self.assign(
+            &body,
+            Place.local(idx_loc),
+            Rvalue.Bin(
+                Op.SubWrap,
+                Operand.Copy(Place.local(idx_loc)),
+                Operand.Const(Const.Int(1, types.I64))
+            ),
+            sp
+        )
+        self.term(&body, Term.Goto(head_b))
+        self.cur = done_b
+    }
+
+    fn store_checkpoint(
+        self,
+        inout body: mir.Body,
+        ckpts: u32,
+        slot_loc: u32,
+        carried: Vec(i64),
+        state_ty: u32,
+        sp: Span
+    ) {
+        var elems = Vec(Operand).new()
+        for v in carried {
+            elems.push(Operand.Copy(Place.local(self.var_local[v])))
+        }
+        let place = Place.local(ckpts).with(Proj.Index(slot_loc))
+        self.assign(&body, place, Rvalue.Aggregate(mir.Agg.Struct(state_ty), elems), sp)
+    }
+
+    fn load_checkpoint(
+        self,
+        inout body: mir.Body,
+        ckpts: u32,
+        slot_loc: u32,
+        carried: Vec(i64),
+        sp: Span
+    ) {
+        let base = Place.local(ckpts).with(Proj.Index(slot_loc))
+        for i, v in carried {
+            self.assign(
+                &body,
+                Place.local(self.var_local[v]),
+                Rvalue.Use(Operand.Copy(base.with(Proj.Field(i as u32)))),
+                sp
+            )
+        }
+    }
+
+    fn emit_revolve_advance(
+        inout self,
+        inout body: mir.Body,
+        inout t: types.Types,
+        lp: AdLoop,
+        lo_loc: u32,
+        pos_loc: u32,
+        to_loc: u32,
+        idx_loc: u32
+    ) {
+        let sp = lp.span
+        let head = self.new_block(&body)
+        let step_b = self.new_block(&body)
+        let done_b = self.new_block(&body)
+        self.goto(&body, head)
+        let cont = self.new_local(&body, types.BOOL, sp)
+        self.assign(
+            &body,
+            Place.local(cont),
+            Rvalue.Bin(Op.Lt, Operand.Copy(Place.local(pos_loc)), Operand.Copy(Place.local(to_loc))),
+            sp
+        )
+        var sw = Vec(mir.SwitchTarget).new()
+        sw.push(mir.SwitchTarget { value: 0, block: done_b })
+        self.term(&body, Term.Switch(Operand.Copy(Place.local(cont)), sw, step_b))
+
+        self.cur = step_b
+        self.assign(
+            &body,
+            Place.local(idx_loc),
+            Rvalue.Bin(
+                Op.AddWrap,
+                Operand.Copy(Place.local(lo_loc)),
+                Operand.Copy(Place.local(pos_loc))
+            ),
+            sp
+        )
+        self.emit_forward_ops(&body, &t, lp.body)
+        self.assign(
+            &body,
+            Place.local(pos_loc),
+            Rvalue.Bin(
+                Op.AddWrap,
+                Operand.Copy(Place.local(pos_loc)),
+                Operand.Const(Const.Int(1, types.I64))
+            ),
+            sp
+        )
+        self.term(&body, Term.Goto(head))
+        self.cur = done_b
+    }
+
+    // Compute trip count for a Revolve loop in widened `i128` arithmetic,
+    // trapping if it exceeds `i64::MAX` in both checked and release builds.
+    fn compute_trip_count(
+        inout self,
+        inout body: mir.Body,
+        lo_loc: u32,
+        hi_loc: u32,
+        inclusive: bool,
+        sp: Span
+    ) -> u32 {
+        let trip = self.new_local(&body, types.I64, sp)
+        let empty = self.new_local(&body, types.BOOL, sp)
+        let cmp_op = if inclusive { Op.Gt } else { Op.Ge }
+        self.assign(
+            &body,
+            Place.local(empty),
+            Rvalue.Bin(cmp_op, Operand.Copy(Place.local(lo_loc)), Operand.Copy(Place.local(hi_loc))),
+            sp
+        )
+        let zero_b = self.new_block(&body)
+        let calc_b = self.new_block(&body)
+        let join_b = self.new_block(&body)
+        var sw = Vec(mir.SwitchTarget).new()
+        sw.push(mir.SwitchTarget { value: 0, block: calc_b })
+        self.term(&body, Term.Switch(Operand.Copy(Place.local(empty)), sw, zero_b))
+
+        self.cur = zero_b
+        self.assign(
+            &body,
+            Place.local(trip),
+            Rvalue.Use(Operand.Const(Const.Int(0, types.I64))),
+            sp
+        )
+        self.term(&body, Term.Goto(join_b))
+
+        self.cur = calc_b
+        let lo128 = self.new_local(&body, types.I128, sp)
+        let hi128 = self.new_local(&body, types.I128, sp)
+        self.assign(
+            &body,
+            Place.local(lo128),
+            Rvalue.Cast(Operand.Copy(Place.local(lo_loc)), types.I128, mir.CastKind.Numeric),
+            sp
+        )
+        self.assign(
+            &body,
+            Place.local(hi128),
+            Rvalue.Cast(Operand.Copy(Place.local(hi_loc)), types.I128, mir.CastKind.Numeric),
+            sp
+        )
+        let diff = self.new_local(&body, types.I128, sp)
+        self.assign(
+            &body,
+            Place.local(diff),
+            Rvalue.Bin(
+                Op.SubWrap,
+                Operand.Copy(Place.local(hi128)),
+                Operand.Copy(Place.local(lo128))
+            ),
+            sp
+        )
+        let count128 = if inclusive {
+            let c = self.new_local(&body, types.I128, sp)
+            self.assign(
+                &body,
+                Place.local(c),
+                Rvalue.Bin(
+                    Op.AddWrap,
+                    Operand.Copy(Place.local(diff)),
+                    Operand.Const(Const.Int(1, types.I128))
+                ),
+                sp
+            )
+            c
+        } else { diff }
+        let fits = self.new_local(&body, types.BOOL, sp)
+        self.assign(
+            &body,
+            Place.local(fits),
+            Rvalue.Bin(
+                Op.Le,
+                Operand.Copy(Place.local(count128)),
+                Operand.Const(Const.Int(0x7fff_ffff_ffff_ffff, types.I128))
+            ),
+            sp
+        )
+        let ok_b = self.new_block(&body)
+        self.term(&body, Term.Assert(
+            Operand.Copy(Place.local(fits)),
+            String.from("adjoint checkpointed loop trip count exceeds i64::MAX"),
+            ok_b,
+            sp
+        ))
+        self.cur = ok_b
+        self.assign(
+            &body,
+            Place.local(trip),
+            Rvalue.Cast(Operand.Copy(Place.local(count128)), types.I64, mir.CastKind.Numeric),
+            sp
+        )
+        self.term(&body, Term.Goto(join_b))
+
+        self.cur = join_b
+        trip
+    }
+}
+
+struct RevolveState {
+    active: bool
+    lp: AdLoop
+    carried: Vec(i64)
+    state_ty: u32
+    ckpts: u32
+    stream: u32
+    lo_loc: u32
+    trip_loc: u32
+    pos_loc: u32
+    idx_loc: u32
+}
+
+impl Clone for RevolveState {
+    fn clone(self) -> RevolveState {
+        RevolveState {
+            active: self.active,
+            lp: self.lp.clone(),
+            carried: self.carried.clone(),
+            state_ty: self.state_ty,
+            ckpts: self.ckpts,
+            stream: self.stream,
+            lo_loc: self.lo_loc,
+            trip_loc: self.trip_loc,
+            pos_loc: self.pos_loc,
+            idx_loc: self.idx_loc
+        }
+    }
+}
+
+// Synthesize the full companion MIR body for `f` directly into `body`.
+pub fn synthesize(
+    inout body: mir.Body,
+    inout t: types.Types,
+    f: AdFn,
+    outer_limits: Vec(i64),
+    hooks: Option(StreamHooks),
+    span: Span
+) -> Result((), Diag) {
+    // Classify all top-level loops upfront and check stack frame size.
+    var plans = Vec(LoopPlan).new()
+    var li = 0
+    for item in f.items {
+        match item {
+            Loop(lp) => {
+                let plan = classify_loop(f, lp, outer_limits[li])?
+                match plan.clone() {
+                    Revolve(carried, c) => {
+                        var ftys = Vec(u32).new()
+                        for v in carried { ftys.push(f.vars[v].ty) }
+                        let sty = t.tuple(ftys)
+                        let bytes = t.layout(sty).size * c as u64
+                        if bytes > MAX_CHECKPOINT_BYTES {
+                            return Err(Diag.new(
+                                lp.span,
+                                "adjoint checkpoint stack frame exceeds 64 KiB limit"
+                            ))
+                        }
+                    }
+                    ZeroTape(_, _) => {}
+                }
+                plans.push(plan)
+                li += 1
+            }
+            Op(_) => {}
+        }
+    }
+
+    let live_val = compute_live_vals(f)
+    var s = Synth {
+        cur: 0,
+        var_local: Vec(u32).new(),
+        var_bar: Vec(u32).new(),
+        val_local: Vec(u32).new(),
+        val_bar: Vec(u32).new(),
+        live_val: live_val,
+        span: span
+    }
+
+    // Allocate fixed MIR locals for every AD variable and SSA value,
+    // zero-initializing them so `elab` sees every fixed local as definitely
+    // initialized across correlated forward/reverse branches and loops.
+    for v in f.vars {
+        let vl = s.new_local(&body, v.ty, v.span)
+        s.assign(&body, Place.local(vl), Rvalue.Use(Operand.Const(Const.Zeroed(v.ty))), v.span)
+        s.var_local.push(vl)
+        if v.is_float {
+            let bl = s.new_local(&body, v.ty, v.span)
+            s.assign(&body, Place.local(bl), Rvalue.Use(Synth.zero_float(v.ty)), v.span)
+            s.var_bar.push(bl)
+        } else {
+            s.var_bar.push(0)
+        }
+    }
+    for ty in f.val_tys {
+        let vl = s.new_local(&body, ty, span)
+        let bl = s.new_local(&body, ty, span)
+        s.assign(&body, Place.local(vl), Rvalue.Use(Synth.zero_float(ty)), span)
+        s.assign(&body, Place.local(bl), Rvalue.Use(Synth.zero_float(ty)), span)
+        s.val_local.push(vl)
+        s.val_bar.push(bl)
+    }
+
+    // Load initial parameter values into `var_local`.
+    // Companion param locals are 1..=arg_count in `body`:
+    // - 1..=n_orig: original params (inout params are RefMut, read via Deref)
+    // - optional return seed
+    // - inout final-state seeds
+    // - inout bar accumulators
+    let n_orig = f.sig.param_tys.len()
+    for i in 0..n_orig {
+        let arg_local = (i + 1) as u32
+        let src = if f.sig.param_inout[i] {
+            Operand.Copy(Place.deref(arg_local))
+        } else {
+            Operand.Copy(Place.local(arg_local))
+        }
+        s.assign(&body, Place.local(s.var_local[i]), Rvalue.Use(src), f.vars[i].span)
+    }
+
+    // Compute companion seed/bar argument indices.
+    var next_arg = (n_orig + 1) as u32
+    var ret_seed_arg: Option(u32) = None
+    if f.sig.has_float_ret {
+        ret_seed_arg = Some(next_arg)
+        next_arg += 1
+    }
+    var inout_seed_args = Vec((i64, u32)).new()
+    for i in 0..n_orig {
+        if f.sig.param_float[i] && f.sig.param_inout[i] {
+            inout_seed_args.push((i, next_arg))
+            next_arg += 1
+        }
+    }
+    var bar_args = Vec((i64, u32)).new()
+    for i in 0..n_orig {
+        if f.sig.param_float[i] {
+            bar_args.push((i, next_arg))
+            next_arg += 1
+        }
+    }
+
+    // ---- Forward pass ----
+    // Record evaluated bounds and loop-exit outer float snapshots for every
+    // loop so reverse replay sees exact loop-boundary primals even if later
+    // statements overwrite those variables.
+    var loop_bounds = Vec((u32, u32)).new()
+    var loop_exit_primals = Vec(Vec((i64, u32))).new()
+    var rev_state: Option(RevolveState) = None
+    var rev_item_idx: i64 = -1
+    var lidx = 0
+    for item_idx, item in f.items {
+        match item {
+            Op(o) => s.emit_forward_op(&body, &t, o)
+            Loop(lp) => {
+                let lo_loc = s.new_local(&body, types.I64, lp.span)
+                let hi_loc = s.new_local(&body, types.I64, lp.span)
+                let lo_o = s.eval_pure(&body, lp.lo, lp.span)
+                let hi_o = s.eval_pure(&body, lp.hi, lp.span)
+                s.assign(&body, Place.local(lo_loc), Rvalue.Use(lo_o), lp.span)
+                s.assign(&body, Place.local(hi_loc), Rvalue.Use(hi_o), lp.span)
+                loop_bounds.push((lo_loc, hi_loc))
+                match plans[lidx] {
+                    ZeroTape(_, _) => s.emit_zero_tape_forward(&body, &t, lp, lo_loc, hi_loc)
+                    Revolve(carried, c) => {
+                        let hk = hooks.unwrap()
+                        let trip_loc = s.compute_trip_count(
+                            &body,
+                            lo_loc,
+                            hi_loc,
+                            lp.inclusive,
+                            lp.span
+                        )
+                        var ftys = Vec(u32).new()
+                        for v in carried { ftys.push(f.vars[v].ty) }
+                        let state_ty = t.tuple(ftys)
+                        let arr_ty = t.intern(types.TyKind.Array(state_ty, c as u64))
+                        let ckpts = s.new_local(&body, arr_ty, lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(ckpts),
+                            Rvalue.Use(Operand.Const(Const.Zeroed(arr_ty))),
+                            lp.span
+                        )
+                        let stream = s.new_local(&body, hk.stream_ty, lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(stream),
+                            Rvalue.Use(Operand.Const(Const.Zeroed(hk.stream_ty))),
+                            lp.span
+                        )
+                        let pos_loc = s.new_local(&body, types.I64, lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(pos_loc),
+                            Rvalue.Use(Operand.Const(Const.Int(0, types.I64))),
+                            lp.span
+                        )
+                        let idx_loc = match lp.index_var {
+                            Some(v) => s.var_local[v]
+                            None => s.new_local(&body, types.I64, lp.span)
+                        }
+
+                        // Skip Revolve if trip_loc == 0.
+                        let is_empty = s.new_local(&body, types.BOOL, lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(is_empty),
+                            Rvalue.Bin(
+                                Op.Eq,
+                                Operand.Copy(Place.local(trip_loc)),
+                                Operand.Const(Const.Int(0, types.I64))
+                            ),
+                            lp.span
+                        )
+                        let run_b = s.new_block(&body)
+                        let after_b = s.new_block(&body)
+                        var sw_empty = Vec(mir.SwitchTarget).new()
+                        sw_empty.push(mir.SwitchTarget { value: 0, block: run_b })
+                        s.term(
+                            &body,
+                            Term.Switch(Operand.Copy(Place.local(is_empty)), sw_empty, after_b)
+                        )
+
+                        // Nonempty: initialize RevolveStream and drive until FirstTurn.
+                        s.cur = run_b
+                        var new_args = Vec(Operand).new()
+                        new_args.push(Operand.Copy(Place.local(trip_loc)))
+                        new_args.push(Operand.Const(Const.Int(c as i128, types.I64)))
+                        let next_after_new = s.new_block(&body)
+                        s.term(&body, Term.Call(
+                            mir.Callee.Fn(hk.new_fn),
+                            new_args,
+                            Place.local(stream),
+                            next_after_new,
+                            lp.span
+                        ))
+                        s.cur = next_after_new
+
+                        let fwd_head = s.new_block(&body)
+                        s.goto(&body, fwd_head)
+                        let srty = t.refmut(hk.stream_ty)
+                        let sref = s.new_local(&body, srty, lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(sref),
+                            Rvalue.RefMut(Place.local(stream)),
+                            lp.span
+                        )
+                        var nt_args = Vec(Operand).new()
+                        nt_args.push(Operand.Copy(Place.local(sref)))
+                        let tag = s.call_fn(&body, hk.next_tag_fn, nt_args, types.I64, lp.span)
+                        s.push(&body, Stmt.StorageDead(sref))
+                        let sref_im = s.new_local(&body, t.refty(hk.stream_ty), lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(sref_im),
+                            Rvalue.Ref(Place.local(stream)),
+                            lp.span
+                        )
+                        var arg_args = Vec(Operand).new()
+                        arg_args.push(Operand.Copy(Place.local(sref_im)))
+                        let arg_loc = s.call_fn(&body, hk.arg_fn, arg_args, types.I64, lp.span)
+                        s.push(&body, Stmt.StorageDead(sref_im))
+
+                        let adv_b = s.new_block(&body)
+                        let save_b = s.new_block(&body)
+                        let fturn_b = s.new_block(&body)
+                        var sw_fwd = Vec(mir.SwitchTarget).new()
+                        sw_fwd.push(mir.SwitchTarget { value: 1, block: adv_b })
+                        sw_fwd.push(mir.SwitchTarget { value: 2, block: save_b })
+                        sw_fwd.push(mir.SwitchTarget { value: 4, block: fturn_b })
+                        s.term(&body, Term.Switch(Operand.Copy(Place.local(tag)), sw_fwd, after_b))
+
+                        s.cur = adv_b
+                        s.emit_revolve_advance(&body, &t, lp, lo_loc, pos_loc, arg_loc, idx_loc)
+                        s.term(&body, Term.Goto(fwd_head))
+
+                        s.cur = save_b
+                        s.store_checkpoint(&body, ckpts, arg_loc, carried, state_ty, lp.span)
+                        s.term(&body, Term.Goto(fwd_head))
+
+                        // FirstTurn(N): evaluate final step N once into step val_locals,
+                        // leaving var_local at loop-exit state, then pause for post-loop!
+                        s.cur = fturn_b
+                        let step_idx = s.new_local(&body, types.I64, lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(step_idx),
+                            Rvalue.Bin(
+                                Op.SubWrap,
+                                Operand.Copy(Place.local(arg_loc)),
+                                Operand.Const(Const.Int(1, types.I64))
+                            ),
+                            lp.span
+                        )
+                        s.assign(
+                            &body,
+                            Place.local(idx_loc),
+                            Rvalue.Bin(
+                                Op.AddWrap,
+                                Operand.Copy(Place.local(lo_loc)),
+                                Operand.Copy(Place.local(step_idx))
+                            ),
+                            lp.span
+                        )
+                        s.emit_forward_ops(&body, &t, lp.body)
+                        s.assign(
+                            &body,
+                            Place.local(pos_loc),
+                            Rvalue.Use(Operand.Copy(Place.local(arg_loc))),
+                            lp.span
+                        )
+                        s.term(&body, Term.Goto(after_b))
+
+                        s.cur = after_b
+                        rev_state = Some(RevolveState {
+                            active: true,
+                            lp: lp.clone(),
+                            carried: carried.clone(),
+                            state_ty: state_ty,
+                            ckpts: ckpts,
+                            stream: stream,
+                            lo_loc: lo_loc,
+                            trip_loc: trip_loc,
+                            pos_loc: pos_loc,
+                            idx_loc: idx_loc
+                        })
+                        rev_item_idx = item_idx
+                    }
+                }
+                var snap = Vec((i64, u32)).new()
+                for v in 0..outer_limits[lidx] {
+                    if f.vars[v].is_float {
+                        let tmp = s.new_local(&body, f.vars[v].ty, lp.span)
+                        s.assign(
+                            &body,
+                            Place.local(tmp),
+                            Rvalue.Use(Operand.Copy(Place.local(s.var_local[v]))),
+                            lp.span
+                        )
+                        snap.push((v, tmp))
+                    }
+                }
+                loop_exit_primals.push(snap)
+                lidx += 1
+            }
+        }
+    }
+
+    // Save final primal state of every `inout` float parameter and primal return.
+    var final_inouts = Vec((i64, u32)).new()
+    for i in 0..n_orig {
+        if f.sig.param_float[i] && f.sig.param_inout[i] {
+            let saved = s.new_local(&body, f.sig.param_tys[i], f.vars[i].span)
+            s.assign(
+                &body,
+                Place.local(saved),
+                Rvalue.Use(Operand.Copy(Place.local(s.var_local[i]))),
+                f.vars[i].span
+            )
+            final_inouts.push((i, saved))
+        }
+    }
+    var final_ret: Option(u32) = None
+    match f.ret_val {
+        Some(rv) => {
+            let saved = s.new_local(&body, f.sig.ret_ty, span)
+            s.assign(
+                &body,
+                Place.local(saved),
+                Rvalue.Use(Operand.Copy(Place.local(s.val_local[rv]))),
+                span
+            )
+            final_ret = Some(saved)
+        }
+        None => {}
+    }
+
+    // ---- Initialize cotangents ----
+    for i, v in f.vars {
+        if v.is_float {
+            s.assign(&body, Place.local(s.var_bar[i]), Rvalue.Use(Synth.zero_float(v.ty)), v.span)
+        }
+    }
+    for i, ty in f.val_tys {
+        s.assign(&body, Place.local(s.val_bar[i]), Rvalue.Use(Synth.zero_float(ty)), span)
+    }
+    match f.ret_val {
+        Some(rv) => {
+            let sa = ret_seed_arg.unwrap()
+            s.assign(
+                &body,
+                Place.local(s.val_bar[rv]),
+                Rvalue.Use(Operand.Copy(Place.local(sa))),
+                span
+            )
+        }
+        None => {}
+    }
+    for (pi, sa) in inout_seed_args {
+        s.add_to(&body, s.var_bar[pi], Operand.Copy(Place.local(sa)), f.vars[pi].span)
+    }
+
+    // ---- Reverse pass over top-level items in reverse order ----
+    var ridx = f.items.len()
+    var rev_lidx = plans.len()
+    while ridx > 0 {
+        ridx -= 1
+        match f.items[ridx] {
+            Op(o) => s.emit_reverse_op(&body, &t, o, f.val_tys)
+            Loop(lp) => {
+                rev_lidx -= 1
+                let (lo_loc, hi_loc) = loop_bounds[rev_lidx]
+                for (v, saved_loc) in loop_exit_primals[rev_lidx] {
+                    s.assign(
+                        &body,
+                        Place.local(s.var_local[v]),
+                        Rvalue.Use(Operand.Copy(Place.local(saved_loc))),
+                        lp.span
+                    )
+                }
+                match plans[rev_lidx] {
+                    ZeroTape(perm_vids, inv) => {
+                        s.emit_zero_tape_reverse(&body, &t, f, lp, lo_loc, hi_loc, perm_vids, inv)
+                    }
+                    Revolve(_, _) => {
+                        let rs = rev_state.clone().unwrap()
+                        let hk = hooks.unwrap()
+                        let sp = rs.lp.span
+                        // Skip reverse Revolve if trip_loc == 0.
+                        let is_empty = s.new_local(&body, types.BOOL, sp)
+                        s.assign(
+                            &body,
+                            Place.local(is_empty),
+                            Rvalue.Bin(
+                                Op.Eq,
+                                Operand.Copy(Place.local(rs.trip_loc)),
+                                Operand.Const(Const.Int(0, types.I64))
+                            ),
+                            sp
+                        )
+                        let resume_b = s.new_block(&body)
+                        let rev_done_b = s.new_block(&body)
+                        var sw_e = Vec(mir.SwitchTarget).new()
+                        sw_e.push(mir.SwitchTarget { value: 0, block: resume_b })
+                        s.term(
+                            &body,
+                            Term.Switch(Operand.Copy(Place.local(is_empty)), sw_e, rev_done_b)
+                        )
+
+                        // 1) Finish paused FirstTurn(N) using the step val_locals
+                        // already computed during the forward pass!
+                        s.cur = resume_b
+                        s.zero_op_bars(&body, rs.lp.body, f.val_tys)
+                        s.emit_reverse_ops(&body, &t, rs.lp.body, f.val_tys)
+
+                        // 2) Resume RevolveStream through Turn(N-1)..Turn(1) to Done.
+                        let rev_head = s.new_block(&body)
+                        s.goto(&body, rev_head)
+                        let srty = t.refmut(hk.stream_ty)
+                        let sref = s.new_local(&body, srty, sp)
+                        s.assign(
+                            &body,
+                            Place.local(sref),
+                            Rvalue.RefMut(Place.local(rs.stream)),
+                            sp
+                        )
+                        var nt_args = Vec(Operand).new()
+                        nt_args.push(Operand.Copy(Place.local(sref)))
+                        let tag = s.call_fn(&body, hk.next_tag_fn, nt_args, types.I64, sp)
+                        s.push(&body, Stmt.StorageDead(sref))
+                        let sref_im = s.new_local(&body, t.refty(hk.stream_ty), sp)
+                        s.assign(
+                            &body,
+                            Place.local(sref_im),
+                            Rvalue.Ref(Place.local(rs.stream)),
+                            sp
+                        )
+                        var arg_args = Vec(Operand).new()
+                        arg_args.push(Operand.Copy(Place.local(sref_im)))
+                        let arg_loc = s.call_fn(&body, hk.arg_fn, arg_args, types.I64, sp)
+                        s.push(&body, Stmt.StorageDead(sref_im))
+
+                        let adv_b = s.new_block(&body)
+                        let save_b = s.new_block(&body)
+                        let rest_b = s.new_block(&body)
+                        let turn_b = s.new_block(&body)
+                        let rel_b = s.new_block(&body)
+                        var sw_rev = Vec(mir.SwitchTarget).new()
+                        sw_rev.push(mir.SwitchTarget { value: 1, block: adv_b })
+                        sw_rev.push(mir.SwitchTarget { value: 2, block: save_b })
+                        sw_rev.push(mir.SwitchTarget { value: 3, block: rest_b })
+                        sw_rev.push(mir.SwitchTarget { value: 5, block: turn_b })
+                        sw_rev.push(mir.SwitchTarget { value: 6, block: rel_b })
+                        s.term(
+                            &body,
+                            Term.Switch(Operand.Copy(Place.local(tag)), sw_rev, rev_done_b)
+                        )
+
+                        s.cur = adv_b
+                        s.emit_revolve_advance(
+                            &body,
+                            &t,
+                            rs.lp,
+                            rs.lo_loc,
+                            rs.pos_loc,
+                            arg_loc,
+                            rs.idx_loc
+                        )
+                        s.term(&body, Term.Goto(rev_head))
+
+                        s.cur = save_b
+                        s.store_checkpoint(&body, rs.ckpts, arg_loc, rs.carried, rs.state_ty, sp)
+                        s.term(&body, Term.Goto(rev_head))
+
+                        s.cur = rest_b
+                        s.load_checkpoint(&body, rs.ckpts, arg_loc, rs.carried, sp)
+                        let pref = s.new_local(&body, t.refty(hk.stream_ty), sp)
+                        s.assign(&body, Place.local(pref), Rvalue.Ref(Place.local(rs.stream)), sp)
+                        var pos_args = Vec(Operand).new()
+                        pos_args.push(Operand.Copy(Place.local(pref)))
+                        let restored_pos = s.call_fn(&body, hk.pos_fn, pos_args, types.I64, sp)
+                        s.push(&body, Stmt.StorageDead(pref))
+                        s.assign(
+                            &body,
+                            Place.local(rs.pos_loc),
+                            Rvalue.Use(Operand.Copy(Place.local(restored_pos))),
+                            sp
+                        )
+                        s.term(&body, Term.Goto(rev_head))
+
+                        s.cur = turn_b
+                        let step_idx = s.new_local(&body, types.I64, sp)
+                        s.assign(
+                            &body,
+                            Place.local(step_idx),
+                            Rvalue.Bin(
+                                Op.SubWrap,
+                                Operand.Copy(Place.local(arg_loc)),
+                                Operand.Const(Const.Int(1, types.I64))
+                            ),
+                            sp
+                        )
+                        s.assign(
+                            &body,
+                            Place.local(rs.idx_loc),
+                            Rvalue.Bin(
+                                Op.AddWrap,
+                                Operand.Copy(Place.local(rs.lo_loc)),
+                                Operand.Copy(Place.local(step_idx))
+                            ),
+                            sp
+                        )
+                        s.emit_forward_ops(&body, &t, rs.lp.body)
+                        s.zero_op_bars(&body, rs.lp.body, f.val_tys)
+                        s.emit_reverse_ops(&body, &t, rs.lp.body, f.val_tys)
+                        s.assign(
+                            &body,
+                            Place.local(rs.pos_loc),
+                            Rvalue.Use(Operand.Copy(Place.local(arg_loc))),
+                            sp
+                        )
+                        s.term(&body, Term.Goto(rev_head))
+
+                        s.cur = rel_b
+                        s.term(&body, Term.Goto(rev_head))
+
+                        s.cur = rev_done_b
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Accumulate into caller's `inout bar_*` parameters ----
+    for (pi, bar_arg) in bar_args {
+        let p = Place.deref(bar_arg)
+        s.assign(
+            &body,
+            p.clone(),
+            Rvalue.Bin(Op.Add, Operand.Copy(p), Operand.Copy(Place.local(s.var_bar[pi]))),
+            f.vars[pi].span
+        )
+    }
+
+    // ---- Restore final primal state into caller's `inout` parameters ----
+    for (pi, saved) in final_inouts {
+        let arg_local = (pi + 1) as u32
+        s.assign(
+            &body,
+            Place.deref(arg_local),
+            Rvalue.Use(Operand.Copy(Place.local(saved))),
+            f.vars[pi].span
+        )
+    }
+
+    // ---- Write return value and finish ----
+    match final_ret {
+        Some(rv) => s.assign(
+            &body,
+            Place.local(mir.RET),
+            Rvalue.Use(Operand.Copy(Place.local(rv))),
+            span
+        )
+        None => s.assign(
+            &body,
+            Place.local(mir.RET),
+            Rvalue.Use(Operand.Const(Const.Zst(types.UNIT))),
+            span
+        )
+    }
+    s.term(&body, Term.Return)
+    Ok(())
+}

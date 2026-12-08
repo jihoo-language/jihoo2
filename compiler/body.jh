@@ -3,6 +3,7 @@
 
 import std.mem
 import fmt
+import adjoint
 import check
 import elab
 import erasure
@@ -961,6 +962,18 @@ impl sema.Sema {
             }
             None => {}
         }
+        let adj_fwd: Option(u32) = match self.adjoint_companions.get(decl) {
+            Some(f) => Some(f)
+            None => None
+        }
+        match adj_fwd {
+            Some(forward) => {
+                self.lower_adjoint(&fb, forward, d.name_span)?
+                match fb { Fb { body, .. } => self.out[id as i64].body = Some(body) }
+                return Ok(())
+            }
+            None => {}
+        }
         match self.fns[decl as i64].reversible {
             Some((partner, inverse)) => {
                 let forward = if inverse { partner } else { decl }
@@ -1088,6 +1101,13 @@ impl sema.Sema {
                 _ => {}
             }
             self.prepare_const_fn(id, span)?
+            match self.inst_info[id as i64] {
+                Some(info) if self.adjoint_companions.contains(info.decl) => return Err(err(
+                    span,
+                    "generated `#[adjoint]` companions cannot be called at compile time"
+                ))
+                _ => {}
+            }
             var f = self.out[id as i64].clone()
             match elab.run(&f, self.types) {
                 Err(elab.Failure { diagnostic, .. }) => return Err(diagnostic)
@@ -8560,6 +8580,13 @@ impl sema.Sema {
             if seen.contains(id) { continue }
             seen.insert(id, true)
             self.prepare_const_fn(id, span)?
+            match self.inst_info[id as i64] {
+                Some(info) if self.adjoint_companions.contains(info.decl) => return Err(err(
+                    span,
+                    "generated `#[adjoint]` companions cannot be called at compile time"
+                ))
+                _ => {}
+            }
             // Include the forward declaration when a snapshot reaches
             // its inverse, so erasure errors can be attributed to the pair.
             match self.out[id as i64].reversible.clone() {
@@ -10248,5 +10275,989 @@ impl sema.Sema {
             span
         )
         copy_of(temp)
+    }
+
+    // ---- adjoint automatic differentiation ----
+
+    fn lower_adjoint(inout self, inout fb: Fb, forward: u32, span: Span) -> Result((), Diag) {
+        let ptr = self.adjoint_body(forward, span)?
+        let ad_fn = sema.at(ptr)
+        let outer_limits = self.adjoint_outer_limits.get(forward).unwrap().clone()
+        let need_pebble = adjoint.needs_revolve(ad_fn, outer_limits)?
+        let hooks = if need_pebble {
+            let module = self.fns[forward as i64].module
+            Some(self.pebble_stream_hooks(module, span)?)
+        } else { None }
+        adjoint.synthesize(&fb.body, &self.types, ad_fn, outer_limits, hooks, span)
+    }
+
+    fn adjoint_body(inout self, forward: u32, span: Span) -> Result(*adjoint.AdFn, Diag) {
+        match self.adjoint_bodies.get(forward) {
+            Some(p) => return Ok(&p.deref())
+            None => {}
+        }
+        if self.adjoint_stack.contains(forward) {
+            let decl = sema.at(self.fns[forward as i64].decl)
+            return Err(err(span, "recursive calls are not allowed in `#[adjoint]` functions")
+                .note(Some(decl.name_span), "cycle reaches this `#[adjoint]` function"))
+        }
+        self.adjoint_stack.push(forward)
+        let built = self.build_adjoint_fn(forward)
+        self.adjoint_stack.pop()
+        let (ad_fn, outer_limits) = built?
+        let boxed = Box.new(ad_fn)
+        let ptr = &boxed.deref()
+        self.adjoint_bodies.insert(forward, boxed)
+        self.adjoint_outer_limits.insert(forward, outer_limits)
+        Ok(ptr)
+    }
+
+    fn build_adjoint_fn(inout self, forward: u32) -> Result((adjoint.AdFn, Vec(i64)), Diag) {
+        let decl = sema.at(self.fns[forward as i64].decl)
+        let module = self.fns[forward as i64].module
+        let sig = self.adjoint_sigs.get(forward).unwrap().clone()
+        let body_blk = decl.body.clone().unwrap()
+        var b = AdBuilder {
+            module: module,
+            vars: Vec(adjoint.AdVar).new(),
+            val_tys: Vec(u32).new(),
+            scopes: Vec(Vec((String, i64))).new(),
+            outer_limits: Vec(i64).new(),
+            has_loop: false
+        }
+        b.push_scope()
+        for i, p in decl.params {
+            let vid = b.add_var(
+                p.name.as_str(),
+                sig.param_tys[i],
+                sig.param_float[i],
+                sig.param_inout[i],
+                true,
+                i,
+                sig.param_inout[i],
+                p.span
+            )
+            b.bind(p.name.as_str(), vid)
+        }
+        var items = Vec(adjoint.TopItem).new()
+        for st in body_blk.stmts {
+            self.ad_top_stmt(&b, st, &items)?
+        }
+        var ret_val: Option(i64) = None
+        if sig.has_float_ret {
+            let Some(tail) = body_blk.tail else {
+                return Err(err(
+                    decl.name_span,
+                    "`#[adjoint]` function with a float result must end with a tail expression"
+                ))
+            }
+            var ops = Vec(adjoint.AdOp).new()
+            let (vid, ty) = self.ad_float_expr(&b, tail, Some(sig.ret_ty), false, &ops)?
+            if ty != sig.ret_ty {
+                return Err(err(tail.span, self.expected_found(sig.ret_ty, ty).as_str()))
+            }
+            for o in ops { items.push(adjoint.TopItem.Op(o.clone())) }
+            ret_val = Some(vid)
+        } else {
+            match body_blk.tail {
+                Some(tail) => {
+                    match tail.kind {
+                        Unit => {}
+                        _ => self.ad_top_expr_stmt(&b, tail, &items)?
+                    }
+                }
+                None => {}
+            }
+        }
+        let AdBuilder { vars, val_tys, outer_limits, has_loop, .. } = move b
+        let ad_fn = adjoint.AdFn {
+            name: decl.name.clone(),
+            sig: sig,
+            vars: vars,
+            val_tys: val_tys,
+            items: items,
+            ret_val: ret_val,
+            has_loop: has_loop,
+            span: decl.name_span
+        }
+        Ok((ad_fn, outer_limits))
+    }
+
+    fn ad_top_stmt(
+        inout self,
+        inout b: AdBuilder,
+        st: ast.Stmt,
+        inout items: Vec(adjoint.TopItem)
+    ) -> Result((), Diag) {
+        match st.kind {
+            Expr(e) => self.ad_top_expr_stmt(&b, e, &items)
+            _ => {
+                var ops = Vec(adjoint.AdOp).new()
+                self.ad_stmt(&b, st, false, &ops)?
+                for o in ops { items.push(adjoint.TopItem.Op(o.clone())) }
+                Ok(())
+            }
+        }
+    }
+
+    fn ad_top_expr_stmt(
+        inout self,
+        inout b: AdBuilder,
+        e: ast.Expr,
+        inout items: Vec(adjoint.TopItem)
+    ) -> Result((), Diag) {
+        match e.kind {
+            For(idx, pat, it, blk) => {
+                if idx.is_some() {
+                    return Err(err(e.span, "`for i, x in ...` is not supported in `#[adjoint]`"))
+                }
+                let index_name: Option((String, Span)) = match pat.kind {
+                    Wild => None
+                    Name(n, _) => Some((n.clone(), pat.span))
+                    _ => return Err(err(
+                        pat.span,
+                        "`#[adjoint]` `for` loop needs an identifier or `_`"
+                    ))
+                }
+                let ast.ExprKind.Range(lo_opt, hi_opt, inclusive) = it.kind else {
+                    return Err(err(
+                        it.span,
+                        "`#[adjoint]` `for` loop requires an integer range `lo..hi` or `lo..=hi`"
+                    ))
+                }
+                let Some(lo_e) = lo_opt else {
+                    return Err(err(it.span, "`#[adjoint]` `for` loop needs a lower bound"))
+                }
+                let Some(hi_e) = hi_opt else {
+                    return Err(err(it.span, "`#[adjoint]` `for` loop needs an upper bound"))
+                }
+                let lo = self.ad_pure_expr(b, lo_e.deref(), Some(types.I64))?
+                let hi = self.ad_pure_expr(b, hi_e.deref(), Some(types.I64))?
+                if adjoint.pure_ty(lo) != types.I64 || adjoint.pure_ty(hi) != types.I64 {
+                    return Err(err(it.span, "`#[adjoint]` `for` loop bounds must have type `i64`"))
+                }
+                let outer_limit = b.vars.len()
+                b.push_scope()
+                let index_var = match index_name {
+                    Some((n, sp)) => {
+                        let vid = b.add_var(
+                            n.as_str(),
+                            types.I64,
+                            false,
+                            false,
+                            false,
+                            -1,
+                            false,
+                            sp
+                        )
+                        b.bind(n.as_str(), vid)
+                        Some(vid)
+                    }
+                    None => None
+                }
+                var body_ops = Vec(adjoint.AdOp).new()
+                self.ad_block_unit(&b, blk, true, &body_ops)?
+                b.pop_scope()
+                b.has_loop = true
+                b.outer_limits.push(outer_limit)
+                items.push(adjoint.TopItem.Loop(adjoint.AdLoop {
+                    index_var: index_var,
+                    lo: lo,
+                    hi: hi,
+                    inclusive: inclusive,
+                    body: body_ops,
+                    span: e.span
+                }))
+                Ok(())
+            }
+            _ => {
+                var ops = Vec(adjoint.AdOp).new()
+                self.ad_expr_stmt(&b, e, false, &ops)?
+                for o in ops { items.push(adjoint.TopItem.Op(o.clone())) }
+                Ok(())
+            }
+        }
+    }
+
+    fn ad_block_unit(
+        inout self,
+        inout b: AdBuilder,
+        blk: ast.Block,
+        in_loop: bool,
+        inout ops: Vec(adjoint.AdOp)
+    ) -> Result((), Diag) {
+        b.push_scope()
+        for st in blk.stmts {
+            self.ad_stmt(&b, st, in_loop, &ops)?
+        }
+        match blk.tail {
+            Some(tail) => match tail.kind {
+                Unit => {}
+                _ => self.ad_expr_stmt(&b, tail, in_loop, &ops)?
+            }
+            None => {}
+        }
+        b.pop_scope()
+        Ok(())
+    }
+
+    fn ad_stmt(
+        inout self,
+        inout b: AdBuilder,
+        st: ast.Stmt,
+        in_loop: bool,
+        inout ops: Vec(adjoint.AdOp)
+    ) -> Result((), Diag) {
+        match st.kind {
+            Let(l) => {
+                if l.els.is_some() {
+                    return Err(err(st.span, "`let ... else` is not supported in `#[adjoint]`"))
+                }
+                let is_mut = match l.kind {
+                    Let => false
+                    Var => true
+                    Inout => return Err(err(
+                        st.span,
+                        "`inout` locals are not supported in `#[adjoint]`"
+                    ))
+                }
+                let ast.PatKind.Name(name, _) = l.pat.kind else {
+                    return Err(err(
+                        l.pat.span,
+                        "`#[adjoint]` `let`/`var` must bind a single identifier"
+                    ))
+                }
+                let exp_ty = match l.ty {
+                    Some(t) => Some(self.resolve_ty(t, Env.new(b.module))?)
+                    None => None
+                }
+                let want_pure = match exp_ty {
+                    Some(t) => !adjoint.is_float_ty(t)
+                    None => self.ad_looks_pure(b, l.value)?
+                }
+                if want_pure {
+                    if is_mut {
+                        return Err(err(
+                            st.span,
+                            "mutable non-float locals are not supported in `#[adjoint]`"
+                        ))
+                    }
+                    let pe = self.ad_pure_expr(b, l.value, exp_ty)?
+                    let ty = adjoint.pure_ty(pe)
+                    if !adjoint.is_readonly_scalar_ty(self.types, ty) {
+                        return Err(err(st.span, "unsupported local type in `#[adjoint]`"))
+                    }
+                    let vid = b.add_var(
+                        name.as_str(),
+                        ty,
+                        false,
+                        false,
+                        false,
+                        -1,
+                        false,
+                        l.pat.span
+                    )
+                    b.bind(name.as_str(), vid)
+                    ops.push(adjoint.AdOp.PureLet(vid, pe, st.span))
+                    return Ok(())
+                }
+                let (val_id, ty) = self.ad_float_expr(&b, l.value, exp_ty, in_loop, &ops)?
+                match exp_ty {
+                    Some(t) if t != ty => return Err(err(
+                        l.value.span,
+                        self.expected_found(t, ty).as_str()
+                    ))
+                    _ => {}
+                }
+                let vid = b.add_var(name.as_str(), ty, true, is_mut, false, -1, false, l.pat.span)
+                b.bind(name.as_str(), vid)
+                ops.push(adjoint.AdOp.Assign(vid, val_id, ty, st.span))
+                Ok(())
+            }
+            Assign(lhs, rhs) => self.ad_assign(&b, lhs, None, rhs, in_loop, st.span, &ops)
+            OpAssign(op, lhs, rhs) => self.ad_assign(&b, lhs, Some(op), rhs, in_loop, st.span, &ops)
+            Expr(e) => self.ad_expr_stmt(&b, e, in_loop, &ops)
+        }
+    }
+
+    fn ad_assign(
+        inout self,
+        inout b: AdBuilder,
+        lhs: ast.Expr,
+        op: Option(Op),
+        rhs: ast.Expr,
+        in_loop: bool,
+        span: Span,
+        inout ops: Vec(adjoint.AdOp)
+    ) -> Result((), Diag) {
+        let ast.ExprKind.Name(name) = lhs.kind else {
+            return Err(err(
+                lhs.span,
+                "`#[adjoint]` assignment target must be a bare float variable"
+            ))
+        }
+        let Some(vid) = b.lookup(name.as_str()) else {
+            return Err(err(lhs.span, ("unknown variable `" + name.as_str() + "`").as_str()))
+        }
+        let v_ty = b.vars[vid].ty
+        let v_float = b.vars[vid].is_float
+        let v_mut = b.vars[vid].is_mut
+        if !v_float {
+            return Err(err(lhs.span, "`#[adjoint]` can only assign to float variables"))
+        }
+        if !v_mut {
+            return Err(err(lhs.span, ("`" + name.as_str() + "` is immutable").as_str()))
+        }
+        match op {
+            None => {
+                let (rid, rty) = self.ad_float_expr(&b, rhs, Some(v_ty), in_loop, &ops)?
+                if rty != v_ty {
+                    return Err(err(rhs.span, self.expected_found(v_ty, rty).as_str()))
+                }
+                ops.push(adjoint.AdOp.Assign(vid, rid, v_ty, span))
+                Ok(())
+            }
+            Some(bin) => {
+                // Match ordinary lowering: evaluate `rhs` before reading the
+                // target place so `x += bump(&x)` reads the post-call `x`.
+                let (rid, rty) = self.ad_float_expr(&b, rhs, Some(v_ty), in_loop, &ops)?
+                if rty != v_ty {
+                    return Err(err(rhs.span, self.expected_found(v_ty, rty).as_str()))
+                }
+                let pre = b.new_val(v_ty)
+                ops.push(adjoint.AdOp.Read(pre, vid, v_ty, lhs.span))
+                let out = b.new_val(v_ty)
+                match bin {
+                    Add => ops.push(adjoint.AdOp.Add(out, pre, rid, v_ty, span))
+                    Sub => ops.push(adjoint.AdOp.Sub(out, pre, rid, v_ty, span))
+                    Mul => ops.push(adjoint.AdOp.Mul(out, pre, rid, v_ty, span))
+                    Div => ops.push(adjoint.AdOp.Div(out, pre, rid, v_ty, span))
+                    _ => return Err(err(span, "unsupported compound assignment in `#[adjoint]`"))
+                }
+                ops.push(adjoint.AdOp.Assign(vid, out, v_ty, span))
+                Ok(())
+            }
+        }
+    }
+
+    fn ad_expr_stmt(
+        inout self,
+        inout b: AdBuilder,
+        e: ast.Expr,
+        in_loop: bool,
+        inout ops: Vec(adjoint.AdOp)
+    ) -> Result((), Diag) {
+        match e.kind {
+            If(cond, th, el) => {
+                let pe = self.ad_pure_expr(b, cond.deref(), Some(types.BOOL))?
+                if adjoint.pure_ty(pe) != types.BOOL {
+                    return Err(err(cond.span, "`#[adjoint]` `if` condition must be a pure `bool`"))
+                }
+                var th_ops = Vec(adjoint.AdOp).new()
+                self.ad_block_unit(&b, th, in_loop, &th_ops)?
+                var el_ops = Vec(adjoint.AdOp).new()
+                match el {
+                    Some(el_e) => match el_e.kind {
+                        Block(eb) => self.ad_block_unit(&b, eb, in_loop, &el_ops)?
+                        If(_, _, _) => self.ad_expr_stmt(&b, el_e.deref(), in_loop, &el_ops)?
+                        _ => return Err(err(el_e.span, "unsupported `else` branch in `#[adjoint]`"))
+                    }
+                    None => {}
+                }
+                ops.push(adjoint.AdOp.If(pe, th_ops, el_ops, e.span))
+                Ok(())
+            }
+            Call(callee, args) => {
+                let _ = self.ad_call(&b, callee.deref(), args, false, in_loop, e.span, &ops)?
+                Ok(())
+            }
+            Block(blk) => self.ad_block_unit(&b, blk, in_loop, &ops)
+            For(_, _, _, _) => Err(err(e.span, "nested loops are not supported in `#[adjoint]`"))
+            Return(_) => Err(err(e.span, "early `return` is not supported in `#[adjoint]`"))
+            While(_, _) | Loop(_) => Err(err(
+                e.span,
+                "`while` and `loop` are not supported in `#[adjoint]`; use a bounded `for` loop"
+            ))
+            _ => Err(err(e.span, "unsupported statement in `#[adjoint]`"))
+        }
+    }
+
+    fn ad_looks_pure(inout self, b: AdBuilder, e: ast.Expr) -> Result(bool, Diag) {
+        match e.kind {
+            Bool(_) | Int(_) => Ok(true)
+            Float(_) => Ok(false)
+            Name(n) => match b.lookup(n.as_str()) {
+                Some(vid) => Ok(!b.vars[vid].is_float)
+                None => match self.ad_resolve_const(b.module, e)? {
+                    Some(cv) => Ok(match cv.c {
+                        Int(_, _) | Bool(_) => true
+                        _ => false
+                    })
+                    None => Ok(false)
+                }
+            }
+            Field(_, _) => match self.ad_resolve_const(b.module, e)? {
+                Some(cv) => Ok(match cv.c {
+                    Int(_, _) | Bool(_) => true
+                    _ => false
+                })
+                None => Ok(false)
+            }
+            Unary(op, inner) => match op {
+                Not => Ok(true)
+                Neg => self.ad_looks_pure(b, inner.deref())
+                _ => Ok(false)
+            }
+            Binary(op, a, c) => match op {
+                Eq | Ne | Lt | Le | Gt | Ge | LogAnd | LogOr | And | Or | Xor | Shl | Shr | Rem |
+                    AddWrap | SubWrap | MulWrap => Ok(true)
+                _ => Ok(self.ad_looks_pure(b, a.deref())? && self.ad_looks_pure(b, c.deref())?)
+            }
+            _ => Ok(false)
+        }
+    }
+
+    fn ad_peek_pure_ty(inout self, b: AdBuilder, e: ast.Expr) -> Option(u32) {
+        match e.kind {
+            Bool(_) => Some(types.BOOL)
+            Name(n) => match b.lookup(n.as_str()) {
+                Some(vid) if !b.vars[vid].is_float => Some(b.vars[vid].ty)
+                _ => match self.ad_resolve_const(b.module, e).ok() {
+                    Some(Some(cv)) => match cv.c {
+                        Int(_, t) => Some(t)
+                        Bool(_) => Some(types.BOOL)
+                        _ => None
+                    }
+                    _ => None
+                }
+            }
+            Field(_, _) => match self.ad_resolve_const(b.module, e).ok() {
+                Some(Some(cv)) => match cv.c {
+                    Int(_, t) => Some(t)
+                    Bool(_) => Some(types.BOOL)
+                    _ => None
+                }
+                _ => None
+            }
+            Unary(Neg, inner) => self.ad_peek_pure_ty(b, inner.deref())
+            Unary(Not, _) => Some(types.BOOL)
+            _ => None
+        }
+    }
+
+    fn ad_resolve_const(
+        inout self,
+        module: u32,
+        e: ast.Expr
+    ) -> Result(Option(sema.TypedConst), Diag) {
+        match e.kind {
+            Name(n) => match self.lookup(module, n.as_str()) {
+                Some(Const(cid)) => Ok(Some(self.const_value(cid)?))
+                _ => Ok(None)
+            }
+            Field(base, n) => match base.kind {
+                Name(mname) => match self.lookup(module, mname.as_str()) {
+                    Some(Module(m)) => match self.lookup(m, n.as_str()) {
+                        Some(Const(cid)) => Ok(Some(self.const_value(cid)?))
+                        _ => Ok(None)
+                    }
+                    _ => Ok(None)
+                }
+                _ => Ok(None)
+            }
+            _ => Ok(None)
+        }
+    }
+
+    fn ad_pure_expr(
+        inout self,
+        b: AdBuilder,
+        e: ast.Expr,
+        exp: Option(u32)
+    ) -> Result(adjoint.AdPure, Diag) {
+        match e.kind {
+            Bool(v) => Ok(adjoint.AdPure.Bool(v))
+            Int(v) => {
+                let ty = match exp {
+                    Some(t) if self.types.is_int(t) => t
+                    _ => types.I64
+                }
+                if !self.lit_fits(v, ty) {
+                    return Err(err(e.span, "integer literal does not fit target type"))
+                }
+                Ok(adjoint.AdPure.Int(v as i128, ty))
+            }
+            Name(n) => match b.lookup(n.as_str()) {
+                Some(vid) => {
+                    let v = b.vars[vid]
+                    if v.is_float || v.is_mut {
+                        return Err(err(
+                            e.span,
+                            "conditions and loop bounds in `#[adjoint]` must depend only on read-only integers and bools"
+                        ))
+                    }
+                    Ok(adjoint.AdPure.Var(vid, v.ty))
+                }
+                None => match self.ad_resolve_const(b.module, e)? {
+                    Some(cv) => match cv.c {
+                        Int(v, t) => Ok(adjoint.AdPure.Int(v, t))
+                        Bool(v) => Ok(adjoint.AdPure.Bool(v))
+                        _ => Err(err(e.span, "expected an integer or bool constant"))
+                    }
+                    None => Err(err(e.span, ("unknown name `" + n.as_str() + "`").as_str()))
+                }
+            }
+            Field(_, _) => match self.ad_resolve_const(b.module, e)? {
+                Some(cv) => match cv.c {
+                    Int(v, t) => Ok(adjoint.AdPure.Int(v, t))
+                    Bool(v) => Ok(adjoint.AdPure.Bool(v))
+                    _ => Err(err(e.span, "expected an integer or bool constant"))
+                }
+                None => Err(err(e.span, "unsupported pure expression in `#[adjoint]`"))
+            }
+            Unary(op, inner) => {
+                let x = self.ad_pure_expr(b, inner.deref(), exp)?
+                let xt = adjoint.pure_ty(x)
+                match op {
+                    Not => Ok(adjoint.AdPure.Unary(mir.UnOp.Not, Box.new(x), xt))
+                    Neg => Ok(adjoint.AdPure.Unary(mir.UnOp.Neg, Box.new(x), xt))
+                    _ => Err(err(
+                        e.span,
+                        "unsupported unary operator in `#[adjoint]` pure expression"
+                    ))
+                }
+            }
+            Binary(op, lhs, rhs) => match op {
+                LogAnd | LogOr => {
+                    let a = self.ad_pure_expr(b, lhs.deref(), Some(types.BOOL))?
+                    let c = self.ad_pure_expr(b, rhs.deref(), Some(types.BOOL))?
+                    if adjoint.pure_ty(a) != types.BOOL || adjoint.pure_ty(c) != types.BOOL {
+                        return Err(err(e.span, "logical operator needs `bool` operands"))
+                    }
+                    Ok(adjoint.AdPure.Binary(op, Box.new(a), Box.new(c), types.BOOL))
+                }
+                Eq | Ne | Lt | Le | Gt | Ge => {
+                    let lhs_exp = match lhs.kind {
+                        Int(_) => self.ad_peek_pure_ty(b, rhs.deref())
+                        _ => None
+                    }
+                    let a = self.ad_pure_expr(b, lhs.deref(), lhs_exp)?
+                    let at = adjoint.pure_ty(a)
+                    let c = self.ad_pure_expr(b, rhs.deref(), Some(at))?
+                    if adjoint.pure_ty(c) != at {
+                        return Err(err(
+                            rhs.span,
+                            self.expected_found(at, adjoint.pure_ty(c)).as_str()
+                        ))
+                    }
+                    Ok(adjoint.AdPure.Binary(op, Box.new(a), Box.new(c), types.BOOL))
+                }
+                Add | Sub | Mul | AddWrap | SubWrap | MulWrap | And | Or | Xor => {
+                    let lhs_exp = match exp {
+                        Some(t) => Some(t)
+                        None => match lhs.kind {
+                            Int(_) => self.ad_peek_pure_ty(b, rhs.deref())
+                            _ => None
+                        }
+                    }
+                    let a = self.ad_pure_expr(b, lhs.deref(), lhs_exp)?
+                    let at = adjoint.pure_ty(a)
+                    let c = self.ad_pure_expr(b, rhs.deref(), Some(at))?
+                    if adjoint.pure_ty(c) != at {
+                        return Err(err(
+                            rhs.span,
+                            self.expected_found(at, adjoint.pure_ty(c)).as_str()
+                        ))
+                    }
+                    Ok(adjoint.AdPure.Binary(op, Box.new(a), Box.new(c), at))
+                }
+                _ => Err(err(e.span, "unsupported operator in `#[adjoint]` pure expression"))
+            }
+            _ => Err(err(
+                e.span,
+                "conditions and loop bounds in `#[adjoint]` must be pure integer or boolean expressions"
+            ))
+        }
+    }
+
+    fn ad_float_expr(
+        inout self,
+        inout b: AdBuilder,
+        e: ast.Expr,
+        exp: Option(u32),
+        in_loop: bool,
+        inout ops: Vec(adjoint.AdOp)
+    ) -> Result((i64, u32), Diag) {
+        match e.kind {
+            Float(x) => {
+                let ty = match exp {
+                    Some(t) if adjoint.is_float_ty(t) => t
+                    _ => types.F64
+                }
+                let val = if ty == types.F32 { x as f32 as f64 } else { x }
+                let id = b.new_val(ty)
+                ops.push(adjoint.AdOp.FloatConst(id, val, ty, e.span))
+                Ok((id, ty))
+            }
+            Int(v) => {
+                let Some(ty) = exp else {
+                    return Err(err(e.span, "expected a float expression in `#[adjoint]`"))
+                }
+                if !adjoint.is_float_ty(ty) {
+                    return Err(err(e.span, "expected a float expression in `#[adjoint]`"))
+                }
+                let f = v as f64
+                let two_128 = 18446744073709551616.0 * 18446744073709551616.0
+                if f >= two_128 || f as u128 != v {
+                    return Err(err(e.span, "this integer is not exact as a float"))
+                }
+                let val = if ty == types.F32 { f as f32 as f64 } else { f }
+                let id = b.new_val(ty)
+                ops.push(adjoint.AdOp.FloatConst(id, val, ty, e.span))
+                Ok((id, ty))
+            }
+            Name(n) => match b.lookup(n.as_str()) {
+                Some(vid) => {
+                    let v_float = b.vars[vid].is_float
+                    let v_ty = b.vars[vid].ty
+                    if !v_float {
+                        return Err(err(
+                            e.span,
+                            ("`" + n.as_str() + "` is not a float variable").as_str()
+                        ))
+                    }
+                    let id = b.new_val(v_ty)
+                    ops.push(adjoint.AdOp.Read(id, vid, v_ty, e.span))
+                    Ok((id, v_ty))
+                }
+                None => match self.ad_resolve_const(b.module, e)? {
+                    Some(cv) => match cv.c {
+                        Float(x, ty) => {
+                            let id = b.new_val(ty)
+                            ops.push(adjoint.AdOp.FloatConst(id, x, ty, e.span))
+                            Ok((id, ty))
+                        }
+                        _ => Err(err(e.span, "expected a float constant"))
+                    }
+                    None => Err(err(e.span, ("unknown name `" + n.as_str() + "`").as_str()))
+                }
+            }
+            Field(_, _) => match self.ad_resolve_const(b.module, e)? {
+                Some(cv) => match cv.c {
+                    Float(x, ty) => {
+                        let id = b.new_val(ty)
+                        ops.push(adjoint.AdOp.FloatConst(id, x, ty, e.span))
+                        Ok((id, ty))
+                    }
+                    _ => Err(err(e.span, "expected a float constant"))
+                }
+                None => Err(err(e.span, "unsupported expression in `#[adjoint]`"))
+            }
+            Unary(op, inner) => match op {
+                Neg => {
+                    let (aid, ty) = self.ad_float_expr(&b, inner.deref(), exp, in_loop, &ops)?
+                    let id = b.new_val(ty)
+                    ops.push(adjoint.AdOp.Neg(id, aid, ty, e.span))
+                    Ok((id, ty))
+                }
+                _ => Err(err(e.span, "unsupported unary operator in `#[adjoint]`"))
+            }
+            Binary(op, lhs, rhs) => {
+                // Allow `2.0 * x` or `2 * x` where `x` is float by peeking the non-literal side.
+                let mut_exp = match exp {
+                    Some(t) => Some(t)
+                    None => match lhs.kind {
+                        Float(_) | Int(_) => self.ad_peek_float_ty(b, rhs.deref())
+                        _ => None
+                    }
+                }
+                // Match ordinary lowering: when `lhs` is a bare float variable
+                // (`Place`), ordinary lowering lowers `rhs` before reading `lhs`.
+                let bare_lhs: Option((i64, u32)) = match lhs.kind {
+                    Name(n) => match b.lookup(n.as_str()) {
+                        Some(vid) if b.vars[vid].is_float => Some((vid, b.vars[vid].ty))
+                        _ => None
+                    }
+                    _ => None
+                }
+                let (aid, at, bid, bt) = match bare_lhs {
+                    Some((vid, vty)) => {
+                        let (bid, bt) = self.ad_float_expr(
+                            &b,
+                            rhs.deref(),
+                            Some(vty),
+                            in_loop,
+                            &ops
+                        )?
+                        let aid = b.new_val(vty)
+                        ops.push(adjoint.AdOp.Read(aid, vid, vty, lhs.span))
+                        (aid, vty, bid, bt)
+                    }
+                    None => {
+                        let (aid, at) = self.ad_float_expr(&b, lhs.deref(), mut_exp, in_loop, &ops)?
+                        let (bid, bt) = self.ad_float_expr(
+                            &b,
+                            rhs.deref(),
+                            Some(at),
+                            in_loop,
+                            &ops
+                        )?
+                        (aid, at, bid, bt)
+                    }
+                }
+                if at != bt { return Err(err(rhs.span, self.expected_found(at, bt).as_str())) }
+                let id = b.new_val(at)
+                match op {
+                    Add => ops.push(adjoint.AdOp.Add(id, aid, bid, at, e.span))
+                    Sub => ops.push(adjoint.AdOp.Sub(id, aid, bid, at, e.span))
+                    Mul => ops.push(adjoint.AdOp.Mul(id, aid, bid, at, e.span))
+                    Div => ops.push(adjoint.AdOp.Div(id, aid, bid, at, e.span))
+                    _ => return Err(err(e.span, "unsupported binary operator in `#[adjoint]`"))
+                }
+                Ok((id, at))
+            }
+            Call(callee, args) => {
+                // Resolve module/user functions first so a user-defined `abs` or
+                // `sqrt` is never shadowed by the float intrinsic.
+                if self.ad_resolve_callee(b.module, callee.deref()).is_none() {
+                    match callee.kind {
+                        Name(n) if n == "sqrt" || n == "abs" => {
+                            if args.len() != 1 {
+                                return Err(err(
+                                    e.span,
+                                    ("`" + n.as_str() + "` takes 1 argument").as_str()
+                                ))
+                            }
+                            let (aid, ty) = self.ad_float_expr(&b, args[0], exp, in_loop, &ops)?
+                            let id = b.new_val(ty)
+                            if n == "sqrt" {
+                                ops.push(adjoint.AdOp.Sqrt(id, aid, ty, e.span))
+                            } else {
+                                ops.push(adjoint.AdOp.Abs(id, aid, ty, e.span))
+                            }
+                            return Ok((id, ty))
+                        }
+                        _ => {}
+                    }
+                }
+                let Some((id, ty)) = self.ad_call(
+                    &b,
+                    callee.deref(),
+                    args,
+                    true,
+                    in_loop,
+                    e.span,
+                    &ops
+                )? else {
+                    return Err(err(e.span, "expected a float-returning `#[adjoint]` call"))
+                }
+                Ok((id, ty))
+            }
+            _ => Err(err(e.span, "unsupported float expression in `#[adjoint]`"))
+        }
+    }
+
+    fn ad_peek_float_ty(self, b: AdBuilder, e: ast.Expr) -> Option(u32) {
+        match e.kind {
+            Name(n) => match b.lookup(n.as_str()) {
+                Some(vid) if b.vars[vid].is_float => Some(b.vars[vid].ty)
+                _ => None
+            }
+            Unary(_, inner) => self.ad_peek_float_ty(b, inner.deref())
+            _ => None
+        }
+    }
+
+    fn ad_resolve_callee(self, module: u32, callee: ast.Expr) -> Option(u32) {
+        match callee.kind {
+            Name(n) => match self.lookup(module, n.as_str()) {
+                Some(Fn(fid)) => Some(fid)
+                _ => None
+            }
+            Field(base, n) => match base.kind {
+                Name(mname) => match self.lookup(module, mname.as_str()) {
+                    Some(Module(m)) => match self.lookup(m, n.as_str()) {
+                        Some(Fn(fid)) => Some(fid)
+                        _ => None
+                    }
+                    _ => None
+                }
+                _ => None
+            }
+            _ => None
+        }
+    }
+
+    fn ad_call(
+        inout self,
+        inout b: AdBuilder,
+        callee: ast.Expr,
+        args: Vec(ast.Expr),
+        want_value: bool,
+        in_loop: bool,
+        span: Span,
+        inout ops: Vec(adjoint.AdOp)
+    ) -> Result(Option((i64, u32)), Diag) {
+        let Some(callee_fid) = self.ad_resolve_callee(b.module, callee) else {
+            return Err(err(
+                callee.span,
+                "`#[adjoint]` bodies can only call `sqrt`, `abs`, or another `#[adjoint]` function"
+            ))
+        }
+        let comp_fid: u32 = match self.adjoint_of.get(callee_fid) {
+            Some(c) => c
+            None => return Err(err(callee.span, "called function must also be marked `#[adjoint]`"))
+        }
+        let callee_mod = self.fns[callee_fid as i64].module
+        if !self.fns[callee_fid as i64].public && !self.same_package(callee_mod, b.module) {
+            let d = sema.at(self.fns[callee_fid as i64].decl)
+            return Err(err(callee.span, ("`" + d.name.as_str() + "` is private").as_str()))
+        }
+        let callee_ptr = self.adjoint_body(callee_fid, callee.span)?
+        let callee_ad = sema.at(callee_ptr)
+        if in_loop && callee_ad.has_loop {
+            return Err(err(
+                callee.span,
+                "cannot call an `#[adjoint]` function containing a loop from inside a loop"
+            ))
+        }
+        if callee_ad.has_loop { b.has_loop = true }
+        let csig = callee_ad.sig
+        if args.len() != csig.param_tys.len() {
+            return Err(err(span, "wrong number of arguments in `#[adjoint]` call"))
+        }
+        if want_value && !csig.has_float_ret {
+            return Err(err(span, "called `#[adjoint]` function returns `()`, not a float"))
+        }
+        if !want_value && csig.has_float_ret {
+            return Err(err(span, "discarded float result of `#[adjoint]` call"))
+        }
+        var call_args = Vec(adjoint.CallArg).new()
+        var seen_mut = Vec(i64).new()
+        for i, a in args {
+            let pty = csig.param_tys[i]
+            if csig.param_inout[i] {
+                let target = match a.kind {
+                    Unary(Addr, inner) => inner.deref()
+                    _ => return Err(err(a.span, "an `inout` argument must be written `&name`"))
+                }
+                let ast.ExprKind.Name(vname) = target.kind else {
+                    return Err(err(
+                        a.span,
+                        "an `inout` argument in `#[adjoint]` must name a local variable"
+                    ))
+                }
+                let Some(vid) = b.lookup(vname.as_str()) else {
+                    return Err(err(
+                        target.span,
+                        ("unknown variable `" + vname.as_str() + "`").as_str()
+                    ))
+                }
+                let v = b.vars[vid]
+                if !v.is_mut {
+                    return Err(err(target.span, ("`" + vname.as_str() + "` is immutable").as_str()))
+                }
+                if v.ty != pty {
+                    return Err(err(target.span, self.expected_found(pty, v.ty).as_str()))
+                }
+                for prev in seen_mut {
+                    if prev == vid {
+                        return Err(err(
+                            a.span,
+                            "cannot pass the same `inout` variable twice in one `#[adjoint]` call"
+                        ))
+                    }
+                }
+                seen_mut.push(vid)
+                let pre_id = b.new_val(pty)
+                call_args.push(adjoint.CallArg.FloatInout(vid, pre_id, pty))
+            } else if csig.param_float[i] {
+                let (val_id, ty) = self.ad_float_expr(&b, a, Some(pty), in_loop, &ops)?
+                if ty != pty { return Err(err(a.span, self.expected_found(pty, ty).as_str())) }
+                call_args.push(adjoint.CallArg.FloatIn(val_id, pty))
+            } else {
+                let pe = self.ad_pure_expr(b, a, Some(pty))?
+                if adjoint.pure_ty(pe) != pty {
+                    return Err(err(a.span, self.expected_found(pty, adjoint.pure_ty(pe)).as_str()))
+                }
+                call_args.push(adjoint.CallArg.Pure(pe))
+            }
+        }
+        let fwd_inst = self.instance(callee_fid, Vec(CVal).new(), span)?
+        let comp_inst = self.instance(comp_fid, Vec(CVal).new(), span)?
+        let ret_id = if csig.has_float_ret { Some(b.new_val(csig.ret_ty)) } else { None }
+        ops.push(adjoint.AdOp.Call(fwd_inst, comp_inst, call_args, ret_id, csig.ret_ty, span))
+        match ret_id {
+            Some(id) => Ok(Some((id, csig.ret_ty)))
+            None => Ok(None)
+        }
+    }
+}
+
+struct AdBuilder {
+    module: u32
+    vars: Vec(adjoint.AdVar)
+    val_tys: Vec(u32)
+    scopes: Vec(Vec((String, i64)))
+    outer_limits: Vec(i64)
+    has_loop: bool
+}
+
+impl AdBuilder {
+    fn push_scope(inout self) {
+        self.scopes.push(Vec((String, i64)).new())
+    }
+
+    fn pop_scope(inout self) {
+        let _ = self.scopes.pop()
+    }
+
+    fn bind(inout self, name: str, vid: i64) {
+        let idx = self.scopes.len() - 1
+        self.scopes[idx].push((name.to_string(), vid))
+    }
+
+    fn lookup(self, name: str) -> Option(i64) {
+        var i = self.scopes.len()
+        while i > 0 {
+            i -= 1
+            var j = self.scopes[i].len()
+            while j > 0 {
+                j -= 1
+                if self.scopes[i][j].0 == name { return Some(self.scopes[i][j].1) }
+            }
+        }
+        None
+    }
+
+    fn add_var(
+        inout self,
+        name: str,
+        ty: u32,
+        is_float: bool,
+        is_mut: bool,
+        is_param: bool,
+        param_idx: i64,
+        is_inout: bool,
+        span: Span
+    ) -> i64 {
+        let vid = self.vars.len()
+        self.vars.push(adjoint.AdVar {
+            name: name.to_string(),
+            ty,
+            is_float,
+            is_mut,
+            is_param,
+            param_idx,
+            is_inout,
+            span
+        })
+        vid
+    }
+
+    fn new_val(inout self, ty: u32) -> i64 {
+        let id = self.val_tys.len()
+        self.val_tys.push(ty)
+        id
     }
 }

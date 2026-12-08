@@ -1,0 +1,19 @@
+// Writing a carried variable into a loop-local variable inside a branch and
+// squaring it afterwards requires `y`'s pre-step value, so zero checkpoints must fail.
+// error: this loop overwrites floating-point state needed by its reverse pass
+#[adjoint(bad_vjp)]
+fn bad(y0: f64, flag: bool) -> f64 {
+    var y = y0
+    var acc = 0.0
+    for _ in 0..2 {
+        var q = 0.0
+        if flag {
+            q = y
+        }
+        acc += q * q
+        y += 1.0
+    }
+    acc
+}
+
+fn main() {}

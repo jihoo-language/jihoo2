@@ -1,0 +1,12 @@
+// A loop that overwrites float state needed in reverse requires a checkpoint budget.
+// error: this loop overwrites floating-point state needed by its reverse pass
+#[adjoint(bad_vjp)]
+fn bad(x0: f64, r: f64, n: i64) -> f64 {
+    var x = x0
+    for _ in 0..n {
+        x = r * x * (1.0 - x)
+    }
+    x
+}
+
+fn main() {}

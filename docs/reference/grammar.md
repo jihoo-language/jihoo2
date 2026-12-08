@@ -91,6 +91,13 @@ type_pat = "_" | "let" name | path [ "(" [ type_pat { "," type_pat } [ "," ] ] "
   parameter and a `bool`, `u8`, or `u16` value result. Its module imports
   `std.erasure`. Both companions inherit the function's visibility.
   [Exact erasure budgets](../language/erasure.md)
+- `#[adjoint(vjp_name)]` and `#[adjoint(vjp_name, budget)]` take a companion
+  function name and an optional checkpoint budget (`1` to `64`, an integer
+  literal or integer constant's identifier). They mark a safe nongeneric free
+  function with at least one `f32` or `f64` parameter and a by-value `()`,
+  `f32`, or `f64` result, synthesizing a `#[no_alloc]` reverse-mode VJP
+  companion with the same visibility.
+  [Reverse-mode automatic differentiation](../language/adjoint.md)
 - A parameter's type may be left out only for `self`. A function without a
   block is a declaration: an `extern fn`, or a trait function without a
   default body. Items do not nest inside function bodies.

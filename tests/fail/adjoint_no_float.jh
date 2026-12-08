@@ -1,0 +1,8 @@
+// #[adjoint] requires at least one differentiable float parameter.
+// error: `#[adjoint]` requires at least one `f32` or `f64` parameter
+#[adjoint(bad_vjp)]
+fn bad(n: i64) -> f64 {
+    1.0
+}
+
+fn main() {}

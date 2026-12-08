@@ -1,0 +1,8 @@
+// A checkpoint budget must be between 1 and 64.
+// error: adjoint checkpoint budget must be an integer from 1 to 64
+#[adjoint(bad_vjp, 0)]
+fn bad(x: f64) -> f64 {
+    x * x
+}
+
+fn main() {}

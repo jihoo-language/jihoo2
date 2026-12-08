@@ -1,0 +1,77 @@
+// Zero-tape and Revolve-checkpointed reverse-mode automatic differentiation.
+//
+// `#[adjoint(name)]` synthesizes a `#[no_alloc]` vector-Jacobian product (VJP)
+// directly in MIR. Loops whose reverse pass only depends on bit-exact signed
+// permutations need zero checkpoints; nonlinear stateful loops use `std.pebble`
+// Revolve binomial checkpointing with a fixed stack buffer `[State; C]`.
+import std.fmt
+import std.pebble
+
+// Zero-checkpoint loop: bit-exact 90-degree phase rotation + linear sum.
+#[adjoint(phase_sum_vjp)]
+fn phase_sum(inout a: f64, inout b: f64, weight: f64, steps: i64) -> f64 {
+    var acc = 0.0
+    for i in 0..steps {
+        let t = a
+        a = -b
+        b = t
+        if (i & 1) == 0 {
+            acc += a * weight
+        } else {
+            acc -= b * weight
+        }
+    }
+    acc
+}
+
+// Symplectic leapfrog oscillator with a 4-checkpoint stack Revolve schedule.
+#[adjoint(oscillator_vjp, 4)]
+fn oscillator(inout q: f64, inout p: f64, k: f64, dt: f64, steps: i64) -> f64 {
+    for _ in 0..steps {
+        p -= k * q * dt
+        q += p * dt
+    }
+    q
+}
+
+// Squared error to a target final position after 60 leapfrog steps, certified
+// zero-allocation (`#[no_alloc]`) end-to-end.
+#[no_alloc]
+fn fit_step(k: f64, target: f64, dt: f64, steps: i64) -> (f64, f64) {
+    var q = 1.0
+    var p = 0.0
+    var bq = 0.0
+    var bp = 0.0
+    var bk = 0.0
+    var bdt = 0.0
+    let q_end = oscillator_vjp(&q, &p, k, dt, steps, 1.0, 0.0, 0.0, &bq, &bp, &bk, &bdt)
+    let err = q_end - target
+    let loss = 0.5 * err * err
+    let dloss_dk = err * bk
+    (loss, dloss_dk)
+}
+
+fn main() {
+    var a = 1.5
+    var b = -0.25
+    var ba = 0.0
+    var bb = 0.0
+    var bw = 0.0
+    let total = phase_sum_vjp(&a, &b, 2.0, 9, 1.0, 0.0, 0.0, &ba, &bb, &bw)
+    fmt.println("zero-tape phase_sum = {}, d/d(a, b, w) = ({}, {}, {})", (total, ba, bb, bw))
+
+    // Fit the spring constant `k` of a 40-step oscillator to reach target position.
+    let target = 0.2
+    let dt = 0.05
+    let steps = 40
+    var k = 1.0
+    var initial_loss = 0.0
+    for it in 0..30 {
+        let (loss, grad) = fit_step(k, target, dt, steps)
+        if it == 0 { initial_loss = loss }
+        k -= 0.5 * grad
+    }
+    let (final_loss, final_grad) = fit_step(k, target, dt, steps)
+    assert(final_loss < initial_loss * 1e-10 && abs(final_grad) < 1e-6, "gradient descent converged")
+    fmt.println("revolve (C=4, #[no_alloc]) fit: k = {}, loss = {}", (k, final_loss))
+}

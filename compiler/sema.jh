@@ -13,6 +13,7 @@ import interp
 import ast
 import body
 import diag
+import adjoint
 import erasure
 import divisor
 import history
@@ -441,6 +442,14 @@ pub struct Sema {
     pub erasure_companions: Map(u32, (u32, bool))
     pub erasure_plans: Map(u32, Box(erasure.Plan))
     pub erasure_stack: Vec(u32)
+    pub adjoint_annotations: Map(u32, adjoint.Attribute)
+    pub adjoint_order: Vec(u32)
+    pub adjoint_companions: Map(u32, u32)
+    pub adjoint_of: Map(u32, u32)
+    pub adjoint_sigs: Map(u32, adjoint.SigInfo)
+    pub adjoint_bodies: Map(u32, Box(adjoint.AdFn))
+    pub adjoint_outer_limits: Map(u32, Vec(i64))
+    pub adjoint_stack: Vec(u32)
     pub reversible_bodies: Map(u32, Box(body.RevBlock))
     pub reversible_stack: Vec(u32)
     pub quantum_reversible: Set(u32)
@@ -550,6 +559,14 @@ impl Sema {
             erasure_companions: Map(u32, (u32, bool)).new()
             erasure_plans: Map(u32, Box(erasure.Plan)).new()
             erasure_stack: Vec(u32).new()
+            adjoint_annotations: Map(u32, adjoint.Attribute).new()
+            adjoint_order: Vec(u32).new()
+            adjoint_companions: Map(u32, u32).new()
+            adjoint_of: Map(u32, u32).new()
+            adjoint_sigs: Map(u32, adjoint.SigInfo).new()
+            adjoint_bodies: Map(u32, Box(adjoint.AdFn)).new()
+            adjoint_outer_limits: Map(u32, Vec(i64)).new()
+            adjoint_stack: Vec(u32).new()
             reversible_bodies: Map(u32, Box(body.RevBlock)).new()
             reversible_stack: Vec(u32).new()
             quantum_reversible: Set(u32).new()
@@ -679,8 +696,14 @@ impl Sema {
                     )?
                     None => {}
                 }
-                let Some(a) = erasure.attribute(item, true)? else { continue }
-                self.reserve_erasure(mi as u32, item, a)?
+                match erasure.attribute(item, true)? {
+                    Some(a) => self.reserve_erasure(mi as u32, item, a)?
+                    None => {}
+                }
+                match adjoint.attribute(item, true)? {
+                    Some(a) => self.reserve_adjoint(mi as u32, item, a)?
+                    None => {}
+                }
             }
         }
         // The prelude's `pub import`s put those modules' names in every scope.
@@ -765,6 +788,7 @@ impl Sema {
             }
         }
         self.check_family_patterns()?
+        self.prepare_adjoints()?
         Ok(())
     }
 
@@ -1055,6 +1079,181 @@ impl Sema {
         Ok(())
     }
 
+    fn reserve_adjoint(
+        inout self,
+        module: u32,
+        item: ast.Item,
+        a: adjoint.Attribute
+    ) -> Result((), Diag) {
+        let ast.ItemKind.Fn(f) = item.kind else { panic("expected an adjoint function") }
+        let Sym.Fn(forward) = self.lookup(module, f.name.as_str()).unwrap() else {
+            panic("expected an adjoint function")
+        }
+        if self.fns[forward as i64].reversible.is_some() {
+            return Err(ty_err(a.span, "`#[adjoint]` cannot be combined with `#[reversible]`"))
+        }
+        if self.erasure_annotations.contains(forward) {
+            return Err(ty_err(a.span, "`#[adjoint]` cannot be combined with `#[erasure]`"))
+        }
+        let d = adjoint.placeholder_companion(f, a)
+        let name = d.name.clone()
+        let span = d.name_span
+        match self.mods[module as i64].names.get(name) {
+            Some(e) => return Err(ty_err(span,
+                ("adjoint companion name `" + name.as_str() + "` is already defined").as_str()
+            ).note(Some(e.span), "conflicting declaration is here"))
+            None => {}
+        }
+        let id = self.fns.len() as u32
+        let boxed = Box.new(d)
+        let ptr = &boxed.deref()
+        self.generated_decls.push(boxed)
+        self.fns.push(FnDeclInfo {
+            module, decl: ptr, span, public: item.public, owner: Owner.Free,
+            literal_check: None, reversible: None
+        })
+        self.effect_decls.push((id, 0))
+        self.adjoint_companions.insert(id, forward)
+        self.adjoint_of.insert(forward, id)
+        self.adjoint_annotations.insert(forward, a.clone())
+        self.adjoint_order.push(forward)
+        self.define(module, name.as_str(), Sym.Fn(id), item.public, span)
+    }
+
+    fn adjoint_budget(inout self, f: u32, a: adjoint.Attribute) -> Result(Option(i64), Diag) {
+        if !a.has_budget { return Ok(None) }
+        let invalid = "adjoint checkpoint budget must be an integer from 1 to 64"
+        match a.literal {
+            Some(n) => {
+                if n < 1 || n > adjoint.MAX_CHECKPOINTS as u128 {
+                    return Err(ty_err(a.budget_span, invalid))
+                }
+                Ok(Some(n as i64))
+            }
+            None => {
+                let module = self.fns[f as i64].module
+                let Some(Sym.Const(id)) = self.lookup(module, a.budget.as_str()) else {
+                    return Err(ty_err(
+                        a.budget_span,
+                        "adjoint checkpoint budget must be an integer literal or integer const"
+                    ))
+                }
+                let val = self.const_value(id)?
+                match val.c {
+                    Int(n, _) if n >= 1 && n <= adjoint.MAX_CHECKPOINTS as i128 => Ok(Some(
+                        n as i64
+                    ))
+                    _ => Err(ty_err(a.budget_span, invalid))
+                }
+            }
+        }
+    }
+
+    fn prepare_adjoints(inout self) -> Result((), Diag) {
+        let forwards = self.adjoint_order.clone()
+        for fwd in forwards {
+            let a = self.adjoint_annotations.get(fwd).unwrap().clone()
+            let comp: u32 = match self.adjoint_of.get(fwd) {
+                Some(x) => x
+                None => panic("missing adjoint companion")
+            }
+            let module = self.fns[fwd as i64].module
+            let f = at(self.fns[fwd as i64].decl)
+            let env = Env.new(module)
+            let budget = self.adjoint_budget(fwd, a)?
+            var param_tys = Vec(u32).new()
+            var param_inout = Vec(bool).new()
+            var param_float = Vec(bool).new()
+            var float_count = 0
+            for p in f.params {
+                let Some(pt) = p.ty else {
+                    return Err(ty_err(p.span, "`#[adjoint]` parameters need explicit types"))
+                }
+                let ty = self.resolve_ty(pt, env)?
+                let is_inout = p.mode == ast.Mode.Inout
+                let is_f = adjoint.is_float_ty(ty)
+                if is_f {
+                    float_count += 1
+                } else if is_inout || !adjoint.is_readonly_scalar_ty(self.types, ty) {
+                    return Err(ty_err(
+                        p.span,
+                        "`#[adjoint]` parameters must be `f32`/`f64` (by value or `inout`) or read-only integers/bools"
+                    ))
+                }
+                param_tys.push(ty)
+                param_inout.push(is_inout)
+                param_float.push(is_f)
+            }
+            if float_count == 0 {
+                return Err(ty_err(
+                    a.span,
+                    "`#[adjoint]` requires at least one `f32` or `f64` parameter"
+                ))
+            }
+            let ret_ty = match f.ret {
+                Some(rt) => self.resolve_ty(rt, env)?
+                None => types.UNIT
+            }
+            let has_float_ret = adjoint.is_float_ty(ret_ty)
+            if ret_ty != types.UNIT && !has_float_ret {
+                return Err(ty_err(
+                    a.span,
+                    "`#[adjoint]` result type must be `()`, `f32` or `f64`"
+                ))
+            }
+            let sig = adjoint.SigInfo {
+                param_tys, param_inout, param_float, ret_ty, has_float_ret, budget
+            }
+            let decl = adjoint.companion(f, a, sig.clone(), self.types)
+            let boxed = Box.new(decl)
+            let ptr = &boxed.deref()
+            self.generated_decls.push(boxed)
+            self.fns[comp as i64].decl = ptr
+            self.adjoint_sigs.insert(fwd, sig)
+        }
+        Ok(())
+    }
+
+    pub fn pebble_stream_hooks(
+        inout self,
+        module: u32,
+        span: Span
+    ) -> Result(adjoint.StreamHooks, Diag) {
+        let tree = at(self.ast)
+        var imported = Some(module) == tree.pebble
+        for im in tree.modules[module as i64].imports {
+            if Some(im.module) == tree.pebble { imported = true }
+        }
+        if !imported {
+            return Err(ty_err(
+                span,
+                "`#[adjoint]` checkpointed loops require `import std.pebble`"
+            ))
+        }
+        let peb = tree.pebble.unwrap()
+        let Some(adt_decl) = self.lang_adt(peb, "RevolveStream") else {
+            return Err(ty_err(span, "std.pebble must define RevolveStream"))
+        }
+        let stream_ty = self.adt_instance(adt_decl, Vec(CVal).new(), span)?
+        let Some(h_new) = self.find_method(stream_ty, "new")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `new`"))
+        }
+        let Some(h_next) = self.find_method(stream_ty, "next_tag")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `next_tag`"))
+        }
+        let Some(h_arg) = self.find_method(stream_ty, "arg")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `arg`"))
+        }
+        let Some(h_pos) = self.find_method(stream_ty, "pos")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `pos`"))
+        }
+        let new_fn = self.instance(h_new.imp, h_new.args, span)?
+        let next_tag_fn = self.instance(h_next.imp, h_next.args, span)?
+        let arg_fn = self.instance(h_arg.imp, h_arg.args, span)?
+        let pos_fn = self.instance(h_pos.imp, h_pos.args, span)?
+        Ok(adjoint.StreamHooks { stream_ty, new_fn, next_tag_fn, arg_fn, pos_fn })
+    }
+
     fn erasure_signature(
         inout self,
         forward: u32,
@@ -1224,6 +1423,7 @@ impl Sema {
                 for sub in t.items {
                     reversible_attr(sub, false)?
                     erasure.attribute(sub, false)?
+                    adjoint.attribute(sub, false)?
                     linear_attr(sub)?
                     match sub.kind {
                         Fn(f) => {
@@ -1265,6 +1465,7 @@ impl Sema {
                 for sub in im.items {
                     reversible_attr(sub, false)?
                     erasure.attribute(sub, false)?
+                    adjoint.attribute(sub, false)?
                     linear_attr(sub)?
                     match sub.kind {
                         Fn(f) => {

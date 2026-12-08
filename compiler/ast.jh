@@ -21,7 +21,8 @@ pub struct Attr {
     pub parenthesized: bool
     pub args: Vec(String)
     pub arg_spans: Vec(Span)
-    // Only the first argument of `erasure` may be an integer token.
+    // The first argument of `erasure` or the second argument of `adjoint` may
+    // be an integer token.
     pub integer_arg: Option(u128)
     pub span: Span
 }

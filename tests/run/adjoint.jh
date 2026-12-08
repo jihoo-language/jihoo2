@@ -1,0 +1,315 @@
+//> adjoint ok
+import std.pebble
+
+type Real = f64
+
+const CHECKPOINTS: i64 = 4
+const SCALE: f64 = 0.5
+
+// 1) Companion ABI with both return value and `inout` float state.
+#[adjoint(step_vjp)]
+fn step(inout x: Real, a: Real) -> Real {
+    x *= a
+    x * x
+}
+
+// 2) Scalar primitives: +, -, *, /, unary -, sqrt, abs, and f32 width.
+#[adjoint(ops_vjp)]
+fn ops(x: f64, y: f64, z: f64) -> f64 {
+    let a = -x + y * z
+    let b = a / (y + 1.0)
+    sqrt(b * b + 1.0) + abs(x - 2.0) * SCALE
+}
+
+#[adjoint(abs_only_vjp)]
+fn abs_only(x: f64) -> f64 {
+    abs(x)
+}
+
+#[adjoint(f32_poly_vjp)]
+fn f32_poly(x: f32, y: f32) -> f32 {
+    (x * x + 2.0 * x * y) / (y + 3.0)
+}
+
+// 3) Composition: repeated args, overwrites, and nested calls.
+#[adjoint(bump_vjp)]
+fn bump(inout x: f64, k: f64) -> f64 {
+    x += k * x
+    x * k
+}
+
+#[adjoint(compose_vjp)]
+fn compose(x: f64) -> f64 {
+    var a = x
+    let r1 = bump(&a, a)
+    a = bump(&a, x)
+    r1 + a * x
+}
+
+// 4) Pure integer/bool `if`/`else` branching.
+#[adjoint(branched_vjp)]
+fn branched(x: f64, y: f64, flag: bool, mode: i64) -> f64 {
+    var acc = x
+    if flag && mode > 0 {
+        acc = acc * y + y * y
+    } else if mode < 0 {
+        acc = acc - y * 3.0
+    } else {
+        acc = acc / (y + 2.0)
+    }
+    acc
+}
+
+// 5) Zero-checkpoint loop: bit-exact signed permutation + linear accumulator.
+#[adjoint(rotate_sum_vjp)]
+fn rotate_sum(inout a: f64, inout b: f64, k: f64, n: i64) -> f64 {
+    var acc = 0.0
+    for i in 0..n {
+        let t = a
+        a = -b
+        b = t
+        if (i & 1) == 0 {
+            acc += a * k
+        } else {
+            acc -= b * k
+        }
+    }
+    acc
+}
+
+// Zero-checkpoint inclusive range ending at `i64::MAX`.
+#[adjoint(edge_inclusive_vjp)]
+fn edge_inclusive(inout x: f64, lo: i64, hi: i64) -> f64 {
+    var sum = 0.0
+    for _ in lo..=hi {
+        x = -x
+        sum += x
+    }
+    sum
+}
+
+// 6) Revolve-checkpointed nonlinear loops at C = 1, C = 2, and const C = 4.
+#[adjoint(logistic_vjp_c1, 1)]
+fn logistic_c1(x0: f64, r: f64, steps: i64) -> f64 {
+    var x = x0
+    for _ in 0..steps {
+        x = r * x * (1.0 - x)
+    }
+    x * x
+}
+
+#[adjoint(logistic_vjp_c2, 2)]
+fn logistic_c2(x0: f64, r: f64, steps: i64) -> f64 {
+    var x = x0
+    for _ in 0..steps {
+        x = r * x * (1.0 - x)
+    }
+    x * x
+}
+
+#[adjoint(logistic_vjp_c4, CHECKPOINTS)]
+fn logistic_c4(x0: f64, r: f64, steps: i64) -> f64 {
+    var x = x0
+    for _ in 0..steps {
+        x = r * x * (1.0 - x)
+    }
+    x * x
+}
+
+// Symplectic leapfrog oscillator with `inout` state + post-loop energy + Revolve.
+#[adjoint(leapfrog_vjp, 4)]
+fn leapfrog(inout q: f64, inout p: f64, k: f64, dt: f64, steps: i64) -> f64 {
+    for _ in 0..steps {
+        p -= k * q * dt
+        q += p * dt
+    }
+    0.5 * (p * p + k * q * q)
+}
+
+// Certify at compile time that calling generated companions allocates zero heap memory.
+#[no_alloc]
+fn no_alloc_driver(x0: f64, r: f64, steps: i64) -> (f64, f64, f64) {
+    var bx = 0.0
+    var br = 0.0
+    let y = logistic_vjp_c4(x0, r, steps, 1.0, &bx, &br)
+    (y, bx, br)
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+fn logistic_tape_ref(x0: f64, r: f64, steps: i64) -> (f64, f64, f64) {
+    var xs = Vec(f64).filled(steps + 1, 0.0)
+    xs[0] = x0
+    for i in 0..steps {
+        let x = xs[i]
+        xs[i + 1] = r * x * (1.0 - x)
+    }
+    let y = xs[steps] * xs[steps]
+    var bx = 2.0 * xs[steps]
+    var br = 0.0
+    var i = steps
+    while i > 0 {
+        i -= 1
+        let x = xs[i]
+        br += bx * x * (1.0 - x)
+        bx = bx * r * (1.0 - 2.0 * x)
+    }
+    (y, bx, br)
+}
+
+fn main() {
+    // 1) Exact ABI test + non-zero incoming accumulators.
+    var x = 2.0
+    var bx = 10.0
+    var ba = 20.0
+    let y = step_vjp(&x, 3.0, 2.0, 5.0, &bx, &ba)
+    assert(y == 36.0 && x == 6.0, "step primal and final inout state")
+    assert(bx == 97.0 && ba == 78.0, "step VJP adds into existing accumulators")
+
+    // 2) Scalar ops checked against central finite differences.
+    let h = 1e-6
+    var dx = 0.0
+    var dy = 0.0
+    var dz = 0.0
+    let ov = ops_vjp(1.3, 2.5, 0.7, 1.0, &dx, &dy, &dz)
+    assert(near(ov, ops(1.3, 2.5, 0.7), 1e-12), "ops primal")
+    let fdx = (ops(1.3 + h, 2.5, 0.7) - ops(1.3 - h, 2.5, 0.7)) / (2.0 * h)
+    let fdy = (ops(1.3, 2.5 + h, 0.7) - ops(1.3, 2.5 - h, 0.7)) / (2.0 * h)
+    let fdz = (ops(1.3, 2.5, 0.7 + h) - ops(1.3, 2.5, 0.7 - h)) / (2.0 * h)
+    assert(near(dx, fdx, 1e-7) && near(dy, fdy, 1e-7) && near(dz, fdz, 1e-7), "ops gradient")
+
+    // abs at +, -, +0.0, -0.0, NaN.
+    var b0 = 0.0
+    let _ = abs_only_vjp(3.0, 2.5, &b0)
+    assert(b0 == 2.5, "abs positive slope")
+    b0 = 0.0
+    let _ = abs_only_vjp(-3.0, 2.5, &b0)
+    assert(b0 == -2.5, "abs negative slope")
+    b0 = 0.0
+    let _ = abs_only_vjp(0.0, 2.5, &b0)
+    assert(b0 == 0.0, "abs +0.0 slope")
+    b0 = 0.0
+    let _ = abs_only_vjp(-0.0, 2.5, &b0)
+    assert(b0 == 0.0, "abs -0.0 slope")
+    b0 = 0.0
+    let nan = 0.0 / 0.0
+    let _ = abs_only_vjp(nan, 2.5, &b0)
+    assert(b0 != b0, "abs NaN propagates NaN")
+
+    // f32 width.
+    var fx: f32 = 0.0
+    var fy: f32 = 0.0
+    let fv = f32_poly_vjp(1.5 as f32, 2.0 as f32, 1.0 as f32, &fx, &fy)
+    assert(abs(fv - f32_poly(1.5 as f32, 2.0 as f32)) < 1e-6 as f32, "f32 primal")
+    let f32_h: f32 = 1e-3 as f32
+    let ffdx = (f32_poly(1.5 as f32 + f32_h, 2.0 as f32) - f32_poly(1.5 as f32 - f32_h, 2.0 as f32)) /
+        (2.0 as f32 * f32_h)
+    let ffdy = (f32_poly(1.5 as f32, 2.0 as f32 + f32_h) - f32_poly(1.5 as f32, 2.0 as f32 - f32_h)) /
+        (2.0 as f32 * f32_h)
+    assert(abs(fx - ffdx) < 1e-3 as f32 && abs(fy - ffdy) < 1e-3 as f32, "f32 grad")
+
+    // 3) Composition with repeated args and overwrites.
+    var dcx = 0.0
+    let cv = compose_vjp(1.4, 1.0, &dcx)
+    assert(near(cv, compose(1.4), 1e-12), "compose primal")
+    let fdcx = (compose(1.4 + h) - compose(1.4 - h)) / (2.0 * h)
+    assert(near(dcx, fdcx, 1e-6), "compose grad")
+
+    // 4) Branched pure predicate.
+    for mode in -1..2 {
+        var bbx = 0.0
+        var bby = 0.0
+        let bv = branched_vjp(1.7, 2.3, true, mode, 1.0, &bbx, &bby)
+        assert(near(bv, branched(1.7, 2.3, true, mode), 1e-12), "branched primal")
+        let gx = (branched(1.7 + h, 2.3, true, mode) - branched(1.7 - h, 2.3, true, mode)) / (2.0 * h)
+        let gy = (branched(1.7, 2.3 + h, true, mode) - branched(1.7, 2.3 - h, true, mode)) / (2.0 * h)
+        assert(near(bbx, gx, 1e-7) && near(bby, gy, 1e-7), "branched grad")
+    }
+
+    // 5) Zero-checkpoint signed-permutation + linear-accumulator loop (including -0.0 and empty range).
+    var ra = -0.0
+    var rb = 1.5
+    var bra = 0.0
+    var brb = 0.0
+    var brk = 0.0
+    let rv = rotate_sum_vjp(&ra, &rb, 2.0, 5, 1.0, 3.0, -4.0, &bra, &brb, &brk)
+    var ra_p = -0.0
+    var rb_p = 1.5
+    let rv_p = rotate_sum(&ra_p, &rb_p, 2.0, 5)
+    assert(rv == rv_p && ra.to_bits() == ra_p.to_bits() && rb.to_bits() == rb_p.to_bits(),
+        "zero-tape primal and signed-zero bit equality")
+    // Verify weighted objective `1.0 * out + 3.0 * a_final - 4.0 * b_final` via finite diff.
+    var a1 = -0.0 + h
+    var b1 = 1.5
+    let o1 = rotate_sum(&a1, &b1, 2.0, 5) + 3.0 * a1 - 4.0 * b1
+    var a2 = -0.0 - h
+    var b2 = 1.5
+    let o2 = rotate_sum(&a2, &b2, 2.0, 5) + 3.0 * a2 - 4.0 * b2
+    assert(near(bra, (o1 - o2) / (2.0 * h), 1e-7), "zero-tape d/da")
+    // Empty zero-tape range.
+    var ea = 3.0
+    var eb = 4.0
+    var bea = 0.0
+    var beb = 0.0
+    var bek = 0.0
+    let ev = rotate_sum_vjp(&ea, &eb, 2.0, 0, 1.0, 5.0, 7.0, &bea, &beb, &bek)
+    assert(ev == 0.0 && ea == 3.0 && eb == 4.0 && bea == 5.0 && beb == 7.0 && bek == 0.0,
+        "empty zero-tape loop")
+    // Inclusive range ending at i64::MAX (3 iterations: MAX-2, MAX-1, MAX).
+    var ex = 2.0
+    var bex = 0.0
+    let max_i64: i64 = 0x7fff_ffff_ffff_ffff
+    let esum = edge_inclusive_vjp(&ex, max_i64 - 2, max_i64, 1.0, 10.0, &bex)
+    // x flips: -2, +2, -2 -> sum = -2, final x = -2 -> d(sum + 10*x_final)/dx0 = -1 - 10 = -11
+    assert(esum == -2.0 && ex == -2.0 && bex == -11.0, "inclusive i64::MAX edge")
+
+    // 6) Revolve-checkpointed logistic map: exact match across C=1, C=2, C=4 and full tape!
+    let (ref_y, ref_bx, ref_br) = logistic_tape_ref(0.37, 3.7, 15)
+    var lx1 = 0.0
+    var lr1 = 0.0
+    let ly1 = logistic_vjp_c1(0.37, 3.7, 15, 1.0, &lx1, &lr1)
+    var lx2 = 0.0
+    var lr2 = 0.0
+    let ly2 = logistic_vjp_c2(0.37, 3.7, 15, 1.0, &lx2, &lr2)
+    let (ly4, lx4, lr4) = no_alloc_driver(0.37, 3.7, 15)
+    assert(ly1 == ref_y && ly2 == ref_y && ly4 == ref_y, "Revolve primal matches full tape")
+    assert(near(lx1, ref_bx, 1e-12) && near(lr1, ref_br, 1e-12), "Revolve C=1 matches full tape")
+    assert(near(lx2, ref_bx, 1e-12) && near(lr2, ref_br, 1e-12), "Revolve C=2 matches full tape")
+    assert(near(lx4, ref_bx, 1e-12) && near(lr4, ref_br, 1e-12), "Revolve C=4 no_alloc matches full tape")
+    // Empty Revolve range (steps = 0).
+    let (ey, ebx, ebr) = no_alloc_driver(0.37, 3.7, 0)
+    assert(near(ey, 0.37 * 0.37, 1e-15) && near(ebx, 2.0 * 0.37, 1e-15) && ebr == 0.0,
+        "empty Revolve loop")
+
+    // 7) Symplectic leapfrog oscillator (40 steps, C = 4, inout state + energy return).
+    var q = 1.0
+    var p = 0.25
+    var bq = 0.0
+    var bp = 0.0
+    var bk = 0.0
+    var bdt = 0.0
+    let energy = leapfrog_vjp(&q, &p, 1.5, 0.05, 40, 1.0, 2.0, -3.0, &bq, &bp, &bk, &bdt)
+    var qp = 1.0
+    var pp = 0.25
+    let ep = leapfrog(&qp, &pp, 1.5, 0.05, 40)
+    assert(energy == ep && q == qp && p == pp, "leapfrog primal and final state")
+    // Finite-difference check on k and q0 for weighted objective `E + 2*q_f - 3*p_f`.
+    var q1 = 1.0 + h
+    var p1 = 0.25
+    let j1 = leapfrog(&q1, &p1, 1.5, 0.05, 40) + 2.0 * q1 - 3.0 * p1
+    var q2 = 1.0 - h
+    var p2 = 0.25
+    let j2 = leapfrog(&q2, &p2, 1.5, 0.05, 40) + 2.0 * q2 - 3.0 * p2
+    assert(near(bq, (j1 - j2) / (2.0 * h), 1e-6), "leapfrog dJ/dq0")
+    var qk1 = 1.0
+    var pk1 = 0.25
+    let jk1 = leapfrog(&qk1, &pk1, 1.5 + h, 0.05, 40) + 2.0 * qk1 - 3.0 * pk1
+    var qk2 = 1.0
+    var pk2 = 0.25
+    let jk2 = leapfrog(&qk2, &pk2, 1.5 - h, 0.05, 40) + 2.0 * qk2 - 3.0 * pk2
+    assert(near(bk, (jk1 - jk2) / (2.0 * h), 1e-6), "leapfrog dJ/dk")
+
+    println("adjoint ok")
+}

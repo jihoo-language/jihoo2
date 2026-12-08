@@ -52,6 +52,7 @@ pub struct Ast {
     // Loaded only on explicit import or when it is the root.
     pub quantum: Option(u32)
     pub erasure: Option(u32)
+    pub pebble: Option(u32)
     // std.derive, loaded with the prelude: `#[derive(...)]` and tuples'
     // `Eq`, `Ord`, `Hash`, `Show` and `Clone` use its bodies.
     pub derive: Option(u32)
@@ -411,6 +412,7 @@ fn load_all(
     }
     let quantum = l.standard_module("std/quantum", &cache)
     let erasure = l.standard_module("std/erasure", &cache)
+    let pebble = l.standard_module("std/pebble", &cache)
     match l {
         Loader { modules, .. } => Ok(Ast {
             modules: modules,
@@ -424,6 +426,7 @@ fn load_all(
             standard_modules: standard_modules,
             quantum: quantum,
             erasure: erasure,
+            pebble: pebble,
             derive: derive,
             entry: entry,
             tests: names
@@ -788,7 +791,7 @@ fn manifest_text(
         profile_of(sources.files[root_file].text.as_str())
     }
     var implicit = Vec(json.Json).new()
-    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure] {
+    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure, a.pebble] {
         implicit.push(match slot { Some(id) => json.int(id as i64), None => json.Json.Null })
     }
     var tests = Vec(json.Json).new()

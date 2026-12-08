@@ -1,0 +1,22 @@
+// Calling an adjoint helper with `&local` where `local` holds a copy of carried
+// `y` requires `y`'s pre-step value in reverse, so zero checkpoints must fail.
+// error: this loop overwrites floating-point state needed by its reverse pass
+#[adjoint(sq_vjp)]
+fn sq(inout q: f64) {
+    q *= q
+}
+
+#[adjoint(bad_vjp)]
+fn bad(y0: f64) -> f64 {
+    var y = y0
+    var acc = 0.0
+    for _ in 0..2 {
+        var q = y
+        sq(&q)
+        acc += q
+        y += 1.0
+    }
+    acc
+}
+
+fn main() {}

@@ -184,11 +184,22 @@ The tests compare all 65,536 telemetry inputs in checked and release builds
 and pin the 12-bit budget diagnostic.
 [Example](../../examples/erasure.jh) · [Documentation](../language/erasure.md)
 
+### Reverse-mode automatic differentiation (`#[adjoint]`)
+
+Implemented. `#[adjoint(name)]` and `#[adjoint(name, C)]` synthesize a
+`#[no_alloc]` reverse-mode VJP companion in MIR with explicit output seeds and
+`inout` cotangent accumulators. Loops whose reverse pass depends only on
+bit-exact signed permutations (plus reverse-dead linear accumulators) use zero
+checkpoints; nonlinear stateful loops use `std.pebble.RevolveStream` with a
+stack-only `[State; C]` checkpoint buffer. The example fits a 40-step
+symplectic leapfrog oscillator with four stack checkpoints under `#[no_alloc]`.
+[Example](../../examples/adjoint.jh) · [Documentation](../language/adjoint.md)
+
 ### Future directions
 
-Ideas under consideration after `#[erasure]`, each guided by the same rule as
-above — concrete executable artifacts checked by differential runs or exact
-compile-time computation, without bringing back dependent types:
+Ideas under consideration, each guided by the same rule as above — concrete
+executable artifacts checked by differential runs or exact compile-time
+computation, without bringing back dependent types:
 
 - **Cellular sheaf cohomology (`std.sheaf`).** Generalize `std.divisor`'s
   constant-sheaf graph Laplacian to finite cellular sheaves with stalk
@@ -203,12 +214,6 @@ compile-time computation, without bringing back dependent types:
   Dijkstra's Swiss Flag). Compute deadlock corners, unavoidable doom regions,
   and directed homotopy classes of schedules to drive replayable minimal
   schedule testing.
-- **Zero-tape and Revolve reverse-mode automatic differentiation
-  (`#[adjoint]`).** Combine `#[reversible]`, `std.pebble`'s Revolve binomial
-  checkpointing, linear cotangents and the Vulkan/SPIR-V backend to synthesize
-  reverse-mode gradients in MIR, reconstructing reversible segments without
-  tape storage and checkpointing non-reversible loops within a chosen memory
-  budget.
 
 ### 1. Checking and editor tools
 

@@ -1,0 +1,8 @@
+// Recursive #[adjoint] calls are rejected.
+// error: recursive calls are not allowed in `#[adjoint]` functions
+#[adjoint(rec_vjp)]
+fn rec(x: f64) -> f64 {
+    rec(x)
+}
+
+fn main() {}

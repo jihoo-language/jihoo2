@@ -1,0 +1,12 @@
+// Branches in #[adjoint] cannot depend on floating-point values.
+// error: conditions and loop bounds in `#[adjoint]` must depend only on read-only integers and bools
+#[adjoint(bad_vjp)]
+fn bad(x: f64) -> f64 {
+    var y = x
+    if x > 0.0 {
+        y = x * x
+    }
+    y
+}
+
+fn main() {}

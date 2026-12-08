@@ -1,0 +1,27 @@
+// Calling a wrapper that transitively calls a looping #[adjoint] function
+// from inside a loop must be rejected.
+// error: cannot call an `#[adjoint]` function containing a loop from inside a loop
+#[adjoint(inner_loop_vjp)]
+fn inner_loop(x: f64, n: i64) -> f64 {
+    var acc = 0.0
+    for _ in 0..n {
+        acc += x
+    }
+    acc
+}
+
+#[adjoint(wrapper_vjp)]
+fn wrapper(x: f64, n: i64) -> f64 {
+    inner_loop(x, n)
+}
+
+#[adjoint(outer_vjp)]
+fn outer(x: f64, n: i64) -> f64 {
+    var acc = 0.0
+    for _ in 0..n {
+        acc += wrapper(x, n)
+    }
+    acc
+}
+
+fn main() {}

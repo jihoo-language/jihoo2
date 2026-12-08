@@ -1,0 +1,14 @@
+// Passing the same inout variable twice to an #[adjoint] call is rejected.
+// error: cannot pass the same `inout` variable twice in one `#[adjoint]` call
+#[adjoint(pair_vjp)]
+fn pair(inout a: f64, inout b: f64) {
+    a += b
+    b -= a
+}
+
+#[adjoint(caller_vjp)]
+fn caller(inout x: f64) {
+    pair(&x, &x)
+}
+
+fn main() {}

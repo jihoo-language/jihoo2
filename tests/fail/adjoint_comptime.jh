@@ -1,0 +1,18 @@
+// Generated #[adjoint] companions are runtime-only in v1.
+// error: generated `#[adjoint]` companions cannot be called at compile time
+#[adjoint(sq_vjp)]
+fn sq(x: f64) -> f64 {
+    x * x
+}
+
+fn eval_ct() -> f64 {
+    var bx = 0.0
+    let _ = sq_vjp(3.0, 1.0, &bx)
+    bx
+}
+
+const G: f64 = comptime eval_ct()
+
+fn main() {
+    println(G)
+}

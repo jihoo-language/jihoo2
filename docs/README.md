@@ -41,6 +41,7 @@ same on GitHub.
 - [ZX-calculus rewriting and circuit extraction](language/zx.md)
 - [Error correction and the ASL bridge](language/qec.md)
 - [Pebbling and checkpointing](language/pebbling.md)
+- [Reverse-mode automatic differentiation](language/adjoint.md)
 - [Reflection and derive](language/reflection.md)
 - [Closures](language/closures.md)
 - [Dynamic dispatch](language/dyn.md)

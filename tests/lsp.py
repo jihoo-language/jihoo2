@@ -139,6 +139,53 @@ def erasure_symbols(compiler, directory):
     client.close()
 
 
+def adjoint_symbols(compiler, directory):
+    library = directory / "diff_lib.jh"
+    main = directory / "diff_use.jh"
+    declaration = (
+        "type Real = f64\n"
+        "#[adjoint(step_vjp)]\n"
+        "pub fn step(inout x: Real, a: Real) -> Real {\n"
+        "    x *= a\n"
+        "    x * x\n"
+        "}\n"
+    )
+    source = (
+        "import diff_lib as d\n"
+        "fn main() {\n"
+        "    var x = 2.0\n"
+        "    var bx = 0.0\n"
+        "    var ba = 0.0\n"
+        "    let y = d.step_vjp(&x, 3.0, 1.0, 0.0, &bx, &ba)\n"
+        "    println(y)\n"
+        "}\n"
+    )
+    library.write_text(declaration)
+    main.write_text(source)
+    client = Client(compiler, None)
+    for file, code in [(main, source), (library, declaration)]:
+        client.notify("textDocument/didOpen", {"textDocument": {
+            "uri": uri(file), "languageId": "jihoo", "version": 1, "text": code}})
+        assert client.diagnostics(uri(file)) == []
+    symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri(library)}})
+    name = "step_vjp"
+    signature = (
+        "pub fn step_vjp(inout x: f64, a: f64, seed: f64, seed_x: f64, "
+        "inout bar_x: f64, inout bar_a: f64) -> f64"
+    )
+    offset = declaration.encode().index(name.encode())
+    target = {"uri": uri(library), "range": {
+        "start": position(declaration, offset, False),
+        "end": position(declaration, offset + len(name), False),
+    }}
+    use = {"textDocument": {"uri": uri(main)},
+           "position": position(source, source.encode().index(name.encode()) + 1, False)}
+    assert client.request("textDocument/definition", use) == target
+    assert signature in client.request("textDocument/hover", use)["contents"]["value"]
+    assert next(s for s in symbols if s["name"] == name)["selectionRange"] == target["range"]
+    client.close()
+
+
 def reversible_symbols(compiler, directory):
     helper = directory / "steps.jh"
     main = directory / "reversal.jh"
@@ -716,6 +763,7 @@ def main():
 
         reversible_symbols(compiler, directory)
         erasure_symbols(compiler, directory)
+        adjoint_symbols(compiler, directory)
         effect_diagnostics(compiler, directory)
 
         # Requests before initialization fail; exit without shutdown is status 1.
