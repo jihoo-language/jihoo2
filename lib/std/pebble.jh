@@ -449,12 +449,12 @@ pub struct RevolveStream {
 }
 
 impl RevolveStream {
+    // Invalid dimensions trap without invoking the profile's panic handler.
     #[no_alloc]
     pub fn new(length: i64, checkpoints: i64) -> RevolveStream {
-        assert(
-            length >= 0 && checkpoints >= 1 && checkpoints <= STREAM_MAX_CHECKPOINTS,
-            "invalid RevolveStream dimensions"
-        )
+        if length < 0 || checkpoints < 1 || checkpoints > STREAM_MAX_CHECKPOINTS {
+            trap()
+        }
         var s = RevolveStream {
             checkpoints: checkpoints,
             cursor: 0,
@@ -547,9 +547,11 @@ impl RevolveStream {
                 self.push_seg(SEG_TAIL, start, n, slot, n)
             } else {
                 let t = repetition(n, c)
-                let prefix = choose(c, max(0, t - 2), n as u128).unwrap() as i64
+                // Minimal t guarantees the prefix fits. Trap rather than call panic
+                // on an invariant failure: UEFI panic calls into firmware.
+                let Some(prefix) = choose(c, max(0, t - 2), n as u128) else { trap() }
                 let suffix = choose(c - 1, t, n as u128).unwrap_or(n as u128) as i64
-                let split = max(prefix, n - suffix)
+                let split = max(prefix as i64, n - suffix)
                 self.enqueue(STREAM_ADVANCE, start + split)
                 self.enqueue(STREAM_SAVE, slot + 1)
                 self.push_seg(SEG_RESUME, start, split, slot, 0)
