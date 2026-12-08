@@ -123,6 +123,30 @@ impl sema.Sema {
             Some(v) => return Ok(Some(v))
             None => {}
         }
+        match self.builtin_meta(fb, env, n, args, exp, span)? {
+            Some(v) => return Ok(Some(v))
+            None => {}
+        }
+        match self.builtin_mem(&fb, n, args, span)? {
+            Some(v) => return Ok(Some(v))
+            None => {}
+        }
+        match self.builtin_math(&fb, n, args, exp, span)? {
+            Some(v) => return Ok(Some(v))
+            None => {}
+        }
+        self.builtin_sys(&fb, n, args, span)
+    }
+
+    fn builtin_meta(
+        inout self,
+        fb: Fb,
+        env: Env,
+        n: str,
+        args: Vec(ast.Expr),
+        exp: Option(u32),
+        span: Span
+    ) -> Result(Option(Val), Diag) {
         if n == "size_of" || n == "align_of" {
             arity(args, 1, n, span)?
             let t = self.expr_ty(args[0], env)?
@@ -157,53 +181,22 @@ impl sema.Sema {
                 _ => Err(Diag.new(args[0].span, "`compile_error` takes a string literal"))
             }
         }
-        if n == "trap" {
-            arity(args, 0, n, span)?
-            return Ok(Some(self.emit_call(
-                &fb,
-                Callee.Intrinsic(Intrinsic.Trap),
-                no_ops(),
-                types.NEVER,
-                span
-            )?))
-        }
-        if n == "syscall" {
+        if n == "zeroed" {
             need_unsafe(fb, n, span)?
-            if args.len() == 0 || args.len() > 7 {
-                return Err(Diag.new(span, "`syscall` takes the number and up to 6 arguments"))
-            }
-            var ops = Vec(Operand).new()
-            for a in args {
-                let v = self.expr(&fb, a, Some(types.I64))?
-                let ok = match self.types.kind(v.ty) {
-                    Int(_) | Ptr(_) | Bool => true
-                    _ => false
-                }
-                if !ok {
-                    return Err(Diag.new(a.span, "`syscall` arguments are integers and pointers"))
-                }
-                let t = v.ty
-                let o = self.operand(&fb, v, a.span)?
-                if t == types.I64 {
-                    ops.push(o)
-                } else {
-                    let c = self.rvalue(
-                        &fb,
-                        Rvalue.Cast(o, types.I64, mir.CastKind.Numeric),
-                        types.I64,
-                        a.span
-                    )
-                    ops.push(Operand.Copy(self.place_of_val(c)))
-                }
-            }
-            return Ok(Some(self.emit_call(
-                &fb,
-                Callee.Intrinsic(Intrinsic.Syscall),
-                ops,
-                types.I64,
-                span
-            )?))
+            arity(args, 1, n, span)?
+            let t = self.expr_ty(args[0], env)?
+            return Ok(Some(body.val_op(Operand.Const(Const.Zeroed(t)), t)))
         }
+        Ok(None)
+    }
+
+    fn builtin_mem(
+        inout self,
+        inout fb: Fb,
+        n: str,
+        args: Vec(ast.Expr),
+        span: Span
+    ) -> Result(Option(Val), Diag) {
         if n == "mem_copy" {
             // mem_copy(dst: *T, src: *T, n: i64): copies n elements.
             need_unsafe(fb, n, span)?
@@ -369,12 +362,17 @@ impl sema.Sema {
                 span
             )))
         }
-        if n == "zeroed" {
-            need_unsafe(fb, n, span)?
-            arity(args, 1, n, span)?
-            let t = self.expr_ty(args[0], env)?
-            return Ok(Some(body.val_op(Operand.Const(Const.Zeroed(t)), t)))
-        }
+        Ok(None)
+    }
+
+    fn builtin_math(
+        inout self,
+        inout fb: Fb,
+        n: str,
+        args: Vec(ast.Expr),
+        exp: Option(u32),
+        span: Span
+    ) -> Result(Option(Val), Diag) {
         if n == "sqrt" || n == "floor" || n == "ceil" || n == "trunc" || n == "round" ||
             n == "abs" {
             arity(args, 1, n, span)?
@@ -458,6 +456,63 @@ impl sema.Sema {
                 Callee.Intrinsic(Intrinsic.Overflowing(op, t)),
                 ops2(o1, o2),
                 pair,
+                span
+            )?))
+        }
+        Ok(None)
+    }
+
+    fn builtin_sys(
+        inout self,
+        inout fb: Fb,
+        n: str,
+        args: Vec(ast.Expr),
+        span: Span
+    ) -> Result(Option(Val), Diag) {
+        if n == "trap" {
+            arity(args, 0, n, span)?
+            return Ok(Some(self.emit_call(
+                &fb,
+                Callee.Intrinsic(Intrinsic.Trap),
+                no_ops(),
+                types.NEVER,
+                span
+            )?))
+        }
+        if n == "syscall" {
+            need_unsafe(fb, n, span)?
+            if args.len() == 0 || args.len() > 7 {
+                return Err(Diag.new(span, "`syscall` takes the number and up to 6 arguments"))
+            }
+            var ops = Vec(Operand).new()
+            for a in args {
+                let v = self.expr(&fb, a, Some(types.I64))?
+                let ok = match self.types.kind(v.ty) {
+                    Int(_) | Ptr(_) | Bool => true
+                    _ => false
+                }
+                if !ok {
+                    return Err(Diag.new(a.span, "`syscall` arguments are integers and pointers"))
+                }
+                let t = v.ty
+                let o = self.operand(&fb, v, a.span)?
+                if t == types.I64 {
+                    ops.push(o)
+                } else {
+                    let c = self.rvalue(
+                        &fb,
+                        Rvalue.Cast(o, types.I64, mir.CastKind.Numeric),
+                        types.I64,
+                        a.span
+                    )
+                    ops.push(Operand.Copy(self.place_of_val(c)))
+                }
+            }
+            return Ok(Some(self.emit_call(
+                &fb,
+                Callee.Intrinsic(Intrinsic.Syscall),
+                ops,
+                types.I64,
                 span
             )?))
         }

@@ -2599,6 +2599,266 @@ impl sema.Sema {
         })
     }
 
+    fn binary_expr(
+        inout self,
+        inout fb: Fb,
+        op: Op,
+        a: ast.Expr,
+        b: ast.Expr,
+        exp: Option(u32),
+        span: Span,
+        mode: ExtentMode
+    ) -> Result(Val, Diag) {
+        match op {
+            LogAnd | LogOr => return self.logic(&fb, op, a, b, span, mode)
+            _ => {}
+        }
+        // A shift has its left side's type, so `let b: u8 = 1 << 3`
+        // makes the `1` a `u8`.
+        let ea: Option(u32) = if op.is_compare() { None } else { exp }
+        let operand_mode = extent_operand_mode(mode, op)
+        var av = self.extent_expr(&fb, a, ea, operand_mode)?
+        // `1 + x`: let the literal take the other side's type (not for
+        // a shift, whose sides may differ).
+        let shift = match op {
+            Shl | Shr => true
+            _ => false
+        }
+        if is_literal(a) && ea.is_none() && !shift && !is_literal(b) {
+            match self.peek_type(fb, b) {
+                Some(bt) => {
+                    if self.types.is_int(bt) || self.types.is_float(bt) {
+                        av = self.extent_expr(&fb, a, Some(bt), operand_mode)?
+                    }
+                }
+                None => {}
+            }
+        }
+        self.binary_on(&fb, op, av, b, span, mode)
+    }
+
+    fn move_expr(
+        inout self,
+        inout fb: Fb,
+        inner: ast.Expr,
+        exp: Option(u32),
+        span: Span
+    ) -> Result(Val, Diag) {
+        match inner.kind {
+            Lambda(_, _, _) => fb.moving_lambda = true
+            _ => {}
+        }
+        let v = self.expr(&fb, inner, exp)?
+        if self.is_world_owner(v.ty) {
+            return Err(err(span, "a world arena cannot be copied or moved"))
+        }
+        let p = match v.vk.clone() {
+            Place(p) => p
+            Op(_) => return Ok(v)
+        }
+        if !v.temp {
+            match self.place_movable(fb, p) {
+                Some(why) => return Err(err(span, ("cannot move " +
+                    self.describe_place(fb, p).as_str() + ": " + why).as_str()))
+                None => {}
+            }
+        }
+        Ok(Val {
+            vk: VK.Op(Operand.Move(p)),
+            ty: v.ty,
+            temp: false,
+            extent: ExtentValue.None
+        })
+    }
+
+    fn tuple_expr(
+        inout self,
+        inout fb: Fb,
+        items: Vec(ast.Expr),
+        exp: Option(u32),
+        span: Span
+    ) -> Result(Val, Diag) {
+        var exps = Vec(Option(u32)).new()
+        var known = false
+        match exp {
+            Some(t) => match self.types.kind(t) {
+                Tuple(ts) => {
+                    if ts.len() == items.len() {
+                        for x in ts {
+                            exps.push(Some(x))
+                        }
+                        known = true
+                    }
+                }
+                _ => {}
+            }
+            None => {}
+        }
+        if !known {
+            for _ in 0..items.len() {
+                exps.push(None)
+            }
+        }
+        var ops = Vec(Operand).new()
+        var tys = Vec(u32).new()
+        for i, it in items {
+            let ex = exps[i]
+            let v = self.expr(&fb, it, ex)?
+            let v = match ex {
+                Some(t) => self.coerce(&fb, v, t, it.span)?
+                None => v
+            }
+            tys.push(v.ty)
+            ops.push(self.operand(&fb, v, it.span)?)
+        }
+        let t = self.types.tuple(tys)
+        Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.Struct(t), ops), t, span))
+    }
+
+    fn array_expr(
+        inout self,
+        inout fb: Fb,
+        items: Vec(ast.Expr),
+        exp: Option(u32),
+        span: Span
+    ) -> Result(Val, Diag) {
+        var ee: Option(u32) = None
+        var exp_slice: Option(u32) = None
+        match exp {
+            Some(t) => match self.types.kind(t) {
+                Array(x, _) => ee = Some(x)
+                Slice(x) => {
+                    ee = Some(x)
+                    exp_slice = Some(x)
+                }
+                _ => {}
+            }
+            None => {}
+        }
+        // `[]` where a slice is expected: an empty view.
+        match exp_slice {
+            Some(x) => {
+                if items.len() == 0 {
+                    let vt = self.view_ty(TyKind.Slice(x))
+                    let pt = self.types.ptr(x)
+                    var ops = Vec(Operand).new()
+                    ops.push(Operand.Const(Const.Null(pt)))
+                    ops.push(int_const(0, types.I64))
+                    return Ok(self.rvalue(
+                        &fb,
+                        Rvalue.Aggregate(mir.Agg.View(vt), ops),
+                        vt,
+                        span
+                    ))
+                }
+            }
+            None => {}
+        }
+        if items.len() == 0 {
+            let et = match ee {
+                Some(t) => t
+                None => return Err(err(
+                    span,
+                    "the type of an empty array must be known: write `let a: [T; 0] = []`"
+                ))
+            }
+            let t = self.types.intern(TyKind.Array(et, 0))
+            return Ok(val_op(Operand.Const(Const.Zst(t)), t))
+        }
+        var ops = Vec(Operand).new()
+        var et = ee
+        for it in items {
+            let v = self.expr(&fb, it, et)?
+            let v = match et {
+                Some(t) => self.coerce(&fb, v, t, it.span)?
+                None => v
+            }
+            et = Some(v.ty)
+            ops.push(self.operand(&fb, v, it.span)?)
+        }
+        let t = self.types.intern(TyKind.Array(et.unwrap(), items.len() as u64))
+        Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.Array(t), ops), t, span))
+    }
+
+    fn array_repeat_expr(
+        inout self,
+        inout fb: Fb,
+        el: ast.Expr,
+        n: ast.Expr,
+        exp: Option(u32),
+        span: Span
+    ) -> Result(Val, Diag) {
+        var ee: Option(u32) = None
+        match exp {
+            Some(t) => match self.types.kind(t) {
+                Array(x, _) => ee = Some(x)
+                _ => {}
+            }
+            None => {}
+        }
+        let env = fb.env.clone()
+        let n = self.const_int(n, env)?
+        if n < 0 {
+            return Err(err(span, "an array's length cannot be negative"))
+        }
+        let v = self.expr(&fb, el, ee)?
+        let v = match ee {
+            Some(t) => self.coerce(&fb, v, t, el.span)?
+            None => v
+        }
+        if self.types.is_linear(v.ty) {
+            return Err(err(el.span, "an array repeat cannot copy a linear value"))
+        }
+        if !self.types.is_plain(v.ty) {
+            return Err(err(
+                el.span,
+                "`[x; n]` copies `x`, so it must be a plain value; build the array with a loop"
+            ))
+        }
+        let et = v.ty
+        let o = self.operand(&fb, v, el.span)?
+        let t = self.types.intern(TyKind.Array(et, n as u64))
+        Ok(self.rvalue(&fb, Rvalue.Repeat(o, n as u64), t, span))
+    }
+
+    fn return_expr(
+        inout self,
+        inout fb: Fb,
+        v: Option(Box(ast.Expr)),
+        span: Span
+    ) -> Result(Val, Diag) {
+        let ret_ty = if is_ret_value(fb.ret_mode) {
+            fb.ty_of(mir.RET)
+        } else {
+            self.types.pointee(fb.ty_of(mir.RET)).unwrap()
+        }
+        match v {
+            Some(v) => {
+                let val = self.expr(&fb, v.deref(), if fb.inferring {
+                    None
+                } else { Some(ret_ty) })?
+                if val.ty == types.NEVER {
+                    return Ok(val_never())
+                }
+                if fb.inferring {
+                    if fb.returned.is_none() { fb.returned = Some(val.ty) }
+                    self.discard(&fb, val, v.span)?
+                } else {
+                    self.write_return(&fb, val, ret_ty, v.span)?
+                }
+            }
+            None => {
+                if ret_ty != types.UNIT {
+                    return Err(err(span, ("this function returns `" +
+                        self.types.show(ret_ty).as_str() + "`").as_str()))
+                }
+            }
+        }
+        self.exit_to(&fb, 0)
+        fb.term(Term.Return)
+        Ok(val_never())
+    }
+
     fn expr_plain(
         inout self,
         inout fb: Fb,
@@ -2700,34 +2960,7 @@ impl sema.Sema {
             }
             Call(callee, args) => self.call_expr(&fb, callee.deref(), args, exp, span)
             Unary(op, inner) => self.unary_expr(&fb, op, inner.deref(), exp, span)
-            Binary(op, a, b) => {
-                match op {
-                    LogAnd | LogOr => return self.logic(&fb, op, a.deref(), b.deref(), span, mode)
-                    _ => {}
-                }
-                // A shift has its left side's type, so `let b: u8 = 1 << 3`
-                // makes the `1` a `u8`.
-                let ea: Option(u32) = if op.is_compare() { None } else { exp }
-                let operand_mode = extent_operand_mode(mode, op)
-                var av = self.extent_expr(&fb, a.deref(), ea, operand_mode)?
-                // `1 + x`: let the literal take the other side's type (not for
-                // a shift, whose sides may differ).
-                let shift = match op {
-                    Shl | Shr => true
-                    _ => false
-                }
-                if is_literal(a.deref()) && ea.is_none() && !shift && !is_literal(b.deref()) {
-                    match self.peek_type(fb, b.deref()) {
-                        Some(bt) => {
-                            if self.types.is_int(bt) || self.types.is_float(bt) {
-                                av = self.extent_expr(&fb, a.deref(), Some(bt), operand_mode)?
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                self.binary_on(&fb, op, av, b.deref(), span, mode)
-            }
+            Binary(op, a, b) => self.binary_expr(&fb, op, a.deref(), b.deref(), exp, span, mode)
             Cast(inner, t) => {
                 let env = fb.env.clone()
                 let to = self.resolve_ty(t, env)?
@@ -2749,161 +2982,10 @@ impl sema.Sema {
                 }
                 self.cast(&fb, inner.deref(), to, span, mode)
             }
-            Move(inner) => {
-                match inner.kind {
-                    Lambda(_, _, _) => fb.moving_lambda = true
-                    _ => {}
-                }
-                let v = self.expr(&fb, inner.deref(), exp)?
-                if self.is_world_owner(v.ty) {
-                    return Err(err(span, "a world arena cannot be copied or moved"))
-                }
-                let p = match v.vk.clone() {
-                    Place(p) => p
-                    Op(_) => return Ok(v)
-                }
-                if !v.temp {
-                    match self.place_movable(fb, p) {
-                        Some(why) => return Err(err(span, ("cannot move " +
-                            self.describe_place(fb, p).as_str() + ": " + why).as_str()))
-                        None => {}
-                    }
-                }
-                Ok(Val {
-                    vk: VK.Op(Operand.Move(p)),
-                    ty: v.ty,
-                    temp: false,
-                    extent: ExtentValue.None
-                })
-            }
-            Tuple(items) => {
-                var exps = Vec(Option(u32)).new()
-                var known = false
-                match exp {
-                    Some(t) => match self.types.kind(t) {
-                        Tuple(ts) => {
-                            if ts.len() == items.len() {
-                                for x in ts {
-                                    exps.push(Some(x))
-                                }
-                                known = true
-                            }
-                        }
-                        _ => {}
-                    }
-                    None => {}
-                }
-                if !known {
-                    for _ in 0..items.len() {
-                        exps.push(None)
-                    }
-                }
-                var ops = Vec(Operand).new()
-                var tys = Vec(u32).new()
-                for i, it in items {
-                    let ex = exps[i]
-                    let v = self.expr(&fb, it, ex)?
-                    let v = match ex {
-                        Some(t) => self.coerce(&fb, v, t, it.span)?
-                        None => v
-                    }
-                    tys.push(v.ty)
-                    ops.push(self.operand(&fb, v, it.span)?)
-                }
-                let t = self.types.tuple(tys)
-                Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.Struct(t), ops), t, span))
-            }
-            Array(items) => {
-                var ee: Option(u32) = None
-                var exp_slice: Option(u32) = None
-                match exp {
-                    Some(t) => match self.types.kind(t) {
-                        Array(x, _) => ee = Some(x)
-                        Slice(x) => {
-                            ee = Some(x)
-                            exp_slice = Some(x)
-                        }
-                        _ => {}
-                    }
-                    None => {}
-                }
-                // `[]` where a slice is expected: an empty view.
-                match exp_slice {
-                    Some(x) => {
-                        if items.len() == 0 {
-                            let vt = self.view_ty(TyKind.Slice(x))
-                            let pt = self.types.ptr(x)
-                            var ops = Vec(Operand).new()
-                            ops.push(Operand.Const(Const.Null(pt)))
-                            ops.push(int_const(0, types.I64))
-                            return Ok(self.rvalue(
-                                &fb,
-                                Rvalue.Aggregate(mir.Agg.View(vt), ops),
-                                vt,
-                                span
-                            ))
-                        }
-                    }
-                    None => {}
-                }
-                if items.len() == 0 {
-                    let et = match ee {
-                        Some(t) => t
-                        None => return Err(err(
-                            span,
-                            "the type of an empty array must be known: write `let a: [T; 0] = []`"
-                        ))
-                    }
-                    let t = self.types.intern(TyKind.Array(et, 0))
-                    return Ok(val_op(Operand.Const(Const.Zst(t)), t))
-                }
-                var ops = Vec(Operand).new()
-                var et = ee
-                for it in items {
-                    let v = self.expr(&fb, it, et)?
-                    let v = match et {
-                        Some(t) => self.coerce(&fb, v, t, it.span)?
-                        None => v
-                    }
-                    et = Some(v.ty)
-                    ops.push(self.operand(&fb, v, it.span)?)
-                }
-                let t = self.types.intern(TyKind.Array(et.unwrap(), items.len() as u64))
-                Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.Array(t), ops), t, span))
-            }
-            ArrayRepeat(el, n) => {
-                var ee: Option(u32) = None
-                match exp {
-                    Some(t) => match self.types.kind(t) {
-                        Array(x, _) => ee = Some(x)
-                        _ => {}
-                    }
-                    None => {}
-                }
-                let env = fb.env.clone()
-                let n = self.const_int(n.deref(), env)?
-                if n < 0 {
-                    return Err(err(span, "an array's length cannot be negative"))
-                }
-                let v = self.expr(&fb, el.deref(), ee)?
-                let v = match ee {
-                    Some(t) => self.coerce(&fb, v, t, el.span)?
-                    None => v
-                }
-                if self.types.is_linear(v.ty) {
-                    return Err(err(el.span, "an array repeat cannot copy a linear value"))
-                }
-                if !self.types.is_plain(v.ty) {
-                    return Err(err(
-                        el.span,
-                        "`[x; n]` copies `x`, so it must be a plain value; build the array with a loop"
-                    ))
-                }
-                let et = v.ty
-                let o = self.operand(&fb, v, el.span)?
-                let t = self.types.intern(TyKind.Array(et, n as u64))
-                Ok(self.rvalue(&fb, Rvalue.Repeat(o, n as u64), t, span))
-            }
+            Move(inner) => self.move_expr(&fb, inner.deref(), exp, span)
+            Tuple(items) => self.tuple_expr(&fb, items, exp, span)
+            Array(items) => self.array_expr(&fb, items, exp, span)
+            ArrayRepeat(el, n) => self.array_repeat_expr(&fb, el.deref(), n.deref(), exp, span)
             Block(b) => self.block(&fb, b, exp, true)
             World(_, _, _, _, _) => Err(err(
                 span,
@@ -2953,38 +3035,7 @@ impl sema.Sema {
                 // A loop without `break` never ends.
                 Ok(if block_reached(fb, exit) { val_unit() } else { val_never() })
             }
-            Return(v) => {
-                let ret_ty = if is_ret_value(fb.ret_mode) {
-                    fb.ty_of(mir.RET)
-                } else {
-                    self.types.pointee(fb.ty_of(mir.RET)).unwrap()
-                }
-                match v {
-                    Some(v) => {
-                        let val = self.expr(&fb, v.deref(), if fb.inferring {
-                            None
-                        } else { Some(ret_ty) })?
-                        if val.ty == types.NEVER {
-                            return Ok(val_never())
-                        }
-                        if fb.inferring {
-                            if fb.returned.is_none() { fb.returned = Some(val.ty) }
-                            self.discard(&fb, val, v.span)?
-                        } else {
-                            self.write_return(&fb, val, ret_ty, v.span)?
-                        }
-                    }
-                    None => {
-                        if ret_ty != types.UNIT {
-                            return Err(err(span, ("this function returns `" +
-                                self.types.show(ret_ty).as_str() + "`").as_str()))
-                        }
-                    }
-                }
-                self.exit_to(&fb, 0)
-                fb.term(Term.Return)
-                Ok(val_never())
-            }
+            Return(v) => self.return_expr(&fb, v, span)
             Break | Continue => {
                 let n = fb.loops.len()
                 if n == 0 {
@@ -6729,9 +6780,7 @@ impl sema.Sema {
         }
     }
 
-    // Rust's `Args` (expressions or values already lowered) is the pair
-    // `args`, `vargs`: one of them is empty.
-    fn call_decl_inner(
+    fn call_world_id_runtime(
         inout self,
         inout fb: Fb,
         fid: u32,
@@ -6739,51 +6788,49 @@ impl sema.Sema {
         sink recv: Option(Val),
         args: Vec(ast.Expr),
         sink vargs: Vec(Val),
-        span: Span,
-        exp: Option(u32),
-        visible: bool
+        span: Span
     ) -> Result(Val, Diag) {
-        if self.world_helper(fid) && fb.env.world.is_none() {
-            return Err(err(span, "a world-local helper requires an active world"))
+        let Some(CVal.Type(ty)) = iargs.first() else {
+            return Err(err(span, "this runtime function requires a branded ID receiver"))
         }
-        if fb.env.world.is_some() { self.world_call_declaration(fid, span)? }
-        let internal_id = self.world_runtime("id_eq") == Some(fid) ||
-            self.world_runtime("id_hash") == Some(fid)
-        if internal_id {
-            let Some(CVal.Type(ty)) = iargs.first() else {
-                return Err(err(span, "this runtime function requires a branded ID receiver"))
-            }
-            let id = self.instance(fid, iargs, span)?
-            let arity = self.out[id as i64].sig.params.len()
-            var ops = Vec(Operand).new()
-            match recv {
-                Some(v) => {
-                    let v = self.coerce(&fb, v.clone(), ty, span)?
-                    ops.push(self.operand(&fb, v, span)?)
-                }
-                None => {}
-            }
-            for arg in args {
-                let v = self.expr(&fb, arg, Some(ty))?
-                let v = self.coerce(&fb, v, ty, arg.span)?
-                ops.push(self.operand(&fb, v, arg.span)?)
-            }
-            for v in vargs {
+        let id = self.instance(fid, iargs, span)?
+        let arity = self.out[id as i64].sig.params.len()
+        var ops = Vec(Operand).new()
+        match recv {
+            Some(v) => {
                 let v = self.coerce(&fb, v.clone(), ty, span)?
                 ops.push(self.operand(&fb, v, span)?)
             }
-            if ops.len() != arity {
-                return Err(err(span, "wrong number of branded ID method arguments"))
-            }
-            let ret = self.out[id as i64].sig.ret
-            return self.emit_call(&fb, mir.Callee.Fn(id), ops, ret, span)
+            None => {}
         }
-        let info_module = self.fns[fid as i64].module
-        let decl = sema.at(self.fns[fid as i64].decl)
-        let module = info_module
-        if self.module_name(module) == "std.thread" && decl.name == "spawn" {
-            return self.scoped_spawn(&fb, recv, args, span, exp)
+        for arg in args {
+            let v = self.expr(&fb, arg, Some(ty))?
+            let v = self.coerce(&fb, v, ty, arg.span)?
+            ops.push(self.operand(&fb, v, arg.span)?)
         }
+        for v in vargs {
+            let v = self.coerce(&fb, v.clone(), ty, span)?
+            ops.push(self.operand(&fb, v, span)?)
+        }
+        if ops.len() != arity {
+            return Err(err(span, "wrong number of branded ID method arguments"))
+        }
+        let ret = self.out[id as i64].sig.ret
+        self.emit_call(&fb, mir.Callee.Fn(id), ops, ret, span)
+    }
+
+    fn check_call_access_and_arity(
+        self,
+        fb: Fb,
+        fid: u32,
+        decl: ast.FnDecl,
+        module: u32,
+        has_recv: bool,
+        nargs0: i64,
+        vargs_len: i64,
+        span: Span,
+        visible: bool
+    ) -> Result((i64, i64, bool, i64), Diag) {
         if !visible && !self.fns[fid as i64].public && !self.same_package(module, fb.env.module) &&
             !self.same_owner_module(fid, fb.env.module) {
             return Err(err(span, ("`" + decl.name.as_str() + "` is private").as_str()))
@@ -6802,9 +6849,7 @@ impl sema.Sema {
         }
         let params = decl.params
         let has_self = params.len() > 0 && params[0].name == "self"
-        let has_recv = recv.is_some()
         let nrecv = if has_recv { 1 } else { 0 }
-        let nargs0 = args.len() + vargs.len() + nrecv
         if has_recv && !has_self {
             return Err(err(span, ("`" + decl.name.as_str() +
                 "` is not a method (it has no `self`); call it as `Type." + decl.name.as_str() +
@@ -6829,7 +6874,7 @@ impl sema.Sema {
         let explicit_ct = nargs0 == nwritten && ncomptime > 0
         // The variable arguments of a C function.
         var nextra = 0
-        if decl.variadic && nargs0 > params.len() && vargs.len() == 0 {
+        if decl.variadic && nargs0 > params.len() && vargs_len == 0 {
             nextra = nargs0 - params.len()
         }
         let nargs = nargs0 - nextra
@@ -6842,271 +6887,142 @@ impl sema.Sema {
             m.push_str(" given")
             return Err(err(span, m.as_str()))
         }
-        // A function of a generic type named without its arguments
-        // (`Vec.new()`, `Box.new(x)`): the impl's parameters are inferred
-        // with the function's own.
-        let owner = self.fns[fid as i64].owner
-        var impl_params = Vec(ast.Param).new()
-        var impl_self: Option(ast.Ty) = None
-        match owner {
-            Impl(imp) => {
-                if iargs.len() == 0 {
-                    impl_params = sema.at(self.impls[imp as i64].decl).params.clone()
-                    if impl_params.len() > 0 {
-                        impl_self = Some(sema.at(self.impls[imp as i64].decl).self_ty.clone())
-                    }
+        Ok((ncomptime, nct_all, explicit_ct, nextra))
+    }
+
+    fn lower_comptime_closure_arg(
+        inout self,
+        inout fb: Fb,
+        p: ast.Param,
+        a: ast.Expr,
+        inout env: Env,
+        ct_names: Vec(String),
+        ct_params: Vec(ast.Param),
+        nimpl: i64,
+        impl_self: Option(ast.Ty),
+        inout cargs: Vec(Option(CVal)),
+        ci: i64,
+        inout vals: Vec(Option(Val)),
+        inout spans: Vec(Span)
+    ) -> Result((), Diag) {
+        let known = self.partial_env_self(env, ct_names, cargs, nimpl, impl_self)
+        let pty = self.resolve_ty(p.ty.clone().unwrap(), known).ok()
+        match self.named_callable(fb, a)? {
+            Some(f) => {
+                let id = self.instance(f, Vec(CVal).new(), a.span)?
+                let sig = self.out[id as i64].sig.clone()
+                let want = p.ty.clone().unwrap()
+                let ast.TyKind.Fn(ps, r) = want.kind else {
+                    panic("expected a function type")
                 }
-            }
-            _ => {}
-        }
-        let nimpl = impl_params.len()
-        var env = Env.new(module)
-        if nimpl == 0 {
-            let (var e, _) = self.fn_env(fid, iargs)
-            self.fn_self_ty(fid, &e)?
-            env = e
-        }
-        var cargs = Vec(Option(CVal)).new()
-        for _ in 0..nimpl + nct_all {
-            cargs.push(None)
-        }
-        var ct_names = Vec(String).new()
-        var ct_params = Vec(ast.Param).new()
-        for p in impl_params {
-            ct_names.push(p.name.clone())
-            ct_params.push(p.clone())
-        }
-        for p in params {
-            if p.mode == ast.Mode.Comptime {
-                ct_names.push(p.name.clone())
-                ct_params.push(p.clone())
-            }
-        }
-        // The expected result can decide the impl's parameters first.
-        if nimpl > 0 {
-            match exp {
-                Some(e) => match decl.ret {
-                    Some(rt) => {
-                        var pat = rt.clone()
-                        if is_self_path(rt) {
-                            pat = impl_self.clone().unwrap()
-                        }
-                        var binds = cargs.clone()
-                        if self.match_ty_env(pat, e, ct_params, env, &binds)? {
-                            cargs = binds
-                        }
-                    }
-                    None => {}
+                if !self.match_fn_ty(ps, r, sig, ct_params, known, &cargs)? {
+                    return Err(err(
+                        a.span,
+                        "this named function does not fit the compile-time parameter's type"
+                    ))
                 }
-                None => {}
+                let cv = CVal.Function(f)
+                env.push(p.name.as_str(), cv.clone())
+                cargs[ci] = Some(cv)
+                vals.push(None)
+                spans.push(a.span)
+                return Ok(())
             }
+            None => {}
         }
-        // Lower the runtime arguments, in order, binding compile-time
-        // parameters as their types are seen.
-        var vals = Vec(Option(Val)).new()
-        var spans = Vec(Span).new()
-        // The argument written for each runtime parameter, by index.
-        var arg_of = Map(i64, i64).new()
-        var ai = 0
-        var vi = 0
-        var ci = nimpl
-        var recv = recv
-        for p in params {
-            if p.mode == ast.Mode.Comptime && self.is_closure_param(p) {
-                // A closure for a compile-time closure parameter: one instance
-                // per closure.
-                if ai >= args.len() {
-                    return Err(err(span, "a closure argument is missing"))
-                }
-                let a = args[ai]
-                ai += 1
-                let known = self.partial_env_self(env, ct_names, cargs, nimpl, impl_self)
-                let pty = self.resolve_ty(p.ty.clone().unwrap(), known).ok()
-                match self.named_callable(fb, a)? {
-                    Some(f) => {
-                        let id = self.instance(f, Vec(CVal).new(), a.span)?
-                        let sig = self.out[id as i64].sig.clone()
-                        let want = p.ty.clone().unwrap()
-                        let ast.TyKind.Fn(ps, r) = want.kind else {
-                            panic("expected a function type")
-                        }
-                        if !self.match_fn_ty(ps, r, sig, ct_params, known, &cargs)? {
-                            return Err(err(
+        var cv = CVal.Bool(false)
+        var given = false
+        match a.kind {
+            Name(n) => {
+                match fb.lookup(n.as_str()) {
+                    Some(v) => {
+                        let pl = self.var_place(fb, v)
+                        let lf = match self.known_closure(fb, pl) {
+                            Some((lf, _)) => lf
+                            None => return Err(err(
                                 a.span,
-                                "this named function does not fit the compile-time parameter's type"
+                                "a compile-time closure argument must have a statically known function"
                             ))
                         }
-                        let cv = CVal.Function(f)
-                        env.push(p.name.as_str(), cv.clone())
-                        cargs[ci] = Some(cv)
-                        vals.push(None)
-                        spans.push(a.span)
-                        ci += 1
-                        continue
-                    }
-                    None => {}
-                }
-                var cv = CVal.Bool(false)
-                var given = false
-                match a.kind {
-                    Name(n) => {
-                        match fb.lookup(n.as_str()) {
-                            Some(v) => {
-                                let p = self.var_place(fb, v)
-                                let lf = match self.known_closure(fb, p) {
-                                    Some((lf, _)) => lf
-                                    None => return Err(err(
-                                        a.span,
-                                        "a compile-time closure argument must have a statically known function"
-                                    ))
-                                }
-                                let lt = self.place_ty(fb, p)
-                                let envt = self.out[lf as i64].sig.params[0]
-                                vals.push(Some(val_place(p, lt)))
-                                spans.push(a.span)
-                                cv = CVal.Lambda(lf, envt)
-                                given = true
-                            }
-                            None => {}
-                        }
-                    }
-                    Lambda(_, _, _) => {
-                        self.last_lambda = None
-                        let v = self.callback_arg(&fb, a, pty, p.ty.clone(), known)?
-                        let (lf, envt) = match self.last_lambda {
-                            Some(x) => x
-                            None => return Err(err(a.span, "expected a closure"))
-                        }
-                        self.last_lambda = None
-                        vals.push(Some(v))
+                        let lt = self.place_ty(fb, pl)
+                        let envt = self.out[lf as i64].sig.params[0]
+                        vals.push(Some(val_place(pl, lt)))
                         spans.push(a.span)
                         cv = CVal.Lambda(lf, envt)
                         given = true
                     }
-                    _ => {}
-                }
-                if !given {
-                    return Err(err(
-                        a.span,
-                        "a compile-time closure parameter takes a closure written here (`fn(x) { ... }`)"
-                    ))
-                }
-                if pty.is_none() {
-                    let v = vals[vals.len() - 1].clone().unwrap()
-                    var binds = cargs.clone()
-                    if !self.match_ty_env(p.ty.clone().unwrap(), v.ty, ct_params, env, &binds)? {
-                        return Err(err(
-                            a.span,
-                            "this closure does not fit the compile-time parameter's type"
-                        ))
-                    }
-                    cargs = binds
-                }
-                env.push(p.name.as_str(), cv.clone())
-                cargs[ci] = Some(cv)
-                ci += 1
-                continue
-            }
-            if p.mode == ast.Mode.Comptime {
-                if worlds.parameter(p) && self.world_helper(fid) {
-                    let slot = if explicit_ct {
-                        let a = args[ai]
-                        ai += 1
-                        self.world_argument(a, fb.env)?
-                    } else {
-                        let Some(pair) = fb.env.world else {
-                            return Err(err(span, "a world-local helper requires an active world"))
-                        }
-                        pair.1
-                    }
-                    let cv = CVal.World(slot)
-                    env.push(p.name.as_str(), cv.clone())
-                    cargs[ci] = Some(cv)
-                } else if explicit_ct && !is_implied_param(p) {
-                    if ai >= args.len() {
-                        return Err(err(span, "compile-time arguments must be written"))
-                    }
-                    let fenv = fb.env.clone()
-                    let cv = self.comptime_arg(p, module, args[ai], fenv)?
-                    ai += 1
-                    env.push(p.name.as_str(), cv.clone())
-                    cargs[ci] = Some(cv)
-                }
-                ci += 1
-                vals.push(None)
-                spans.push(span)
-                continue
-            }
-            if p.name == "self" && recv.is_some() {
-                match recv {
-                    Some(r) => vals.push(Some(r.clone()))
                     None => {}
                 }
-                recv = None
-                spans.push(span)
-                continue
             }
-            // The parameter's type, if the compile-time arguments so far
-            // decide it.
-            let known = self.partial_env_self(env, ct_names, cargs, nimpl, impl_self)
-            var pty: Option(u32) = None
-            match p.ty {
-                Some(t) => pty = self.resolve_ty(t, known).ok()
-                None => pty = known.self_ty
-            }
-            if ai >= args.len() {
-                var v = vargs[vi].clone()
-                vi += 1
-                match pty {
-                    Some(t) => v = self.coerce(&fb, v, t, span)?
-                    None => {}
+            Lambda(_, _, _) => {
+                self.last_lambda = None
+                let v = self.callback_arg(&fb, a, pty, p.ty.clone(), known)?
+                let (lf, envt) = match self.last_lambda {
+                    Some(x) => x
+                    None => return Err(err(a.span, "expected a closure"))
                 }
-                if pty.is_none() {
-                    match p.ty {
-                        Some(t) => {
-                            var binds = cargs.clone()
-                            var pat = t.clone()
-                            if is_self_path(t) && impl_self.is_some() {
-                                pat = impl_self.clone().unwrap()
-                            }
-                            if !self.match_ty_env(pat, v.ty, ct_params, env, &binds)? {
-                                return Err(err(span, ("this argument has type `" +
-                                    self.types.show(v.ty).as_str() +
-                                    "`, which does not fit the parameter's type").as_str()))
-                            }
-                            cargs = binds
-                        }
-                        None => {}
-                    }
-                }
+                self.last_lambda = None
                 vals.push(Some(v))
-                spans.push(span)
-                continue
+                spans.push(a.span)
+                cv = CVal.Lambda(lf, envt)
+                given = true
             }
-            let a = args[ai]
-            arg_of.insert(vals.len(), ai)
-            ai += 1
-            let sp = a.span
-            var v = val_unit()
-            if p.mode == ast.Mode.Inout {
-                let (pl, t) = self.mut_place(&fb, a)?
-                v = val_place(pl, t)
-            } else {
-                var pattern = callable_bound(p.ty.clone(), ct_params)
-                if pattern.is_none() { pattern = p.ty.clone() }
-                v = self.callback_arg(&fb, a, pty, pattern, known)?
-                var lent_str = false
-                if p.mode == ast.Mode.Let && v.ty == types.STR && pty.is_some() {
-                    lent_str = pty == self.string_ty()
-                }
-                match pty {
-                    Some(t) => {
-                        if !lent_str {
-                            v = self.coerce(&fb, v, t, sp)?
-                        }
-                    }
-                    None => {}
-                }
+            _ => {}
+        }
+        if !given {
+            return Err(err(
+                a.span,
+                "a compile-time closure parameter takes a closure written here (`fn(x) { ... }`)"
+            ))
+        }
+        if pty.is_none() {
+            let v = vals[vals.len() - 1].clone().unwrap()
+            var binds = cargs.clone()
+            if !self.match_ty_env(p.ty.clone().unwrap(), v.ty, ct_params, env, &binds)? {
+                return Err(err(
+                    a.span,
+                    "this closure does not fit the compile-time parameter's type"
+                ))
+            }
+            cargs = binds
+        }
+        env.push(p.name.as_str(), cv.clone())
+        cargs[ci] = Some(cv)
+        Ok(())
+    }
+
+    fn lower_runtime_call_arg(
+        inout self,
+        inout fb: Fb,
+        p: ast.Param,
+        args: Vec(ast.Expr),
+        vargs: Vec(Val),
+        inout ai: i64,
+        inout vi: i64,
+        env: Env,
+        ct_names: Vec(String),
+        ct_params: Vec(ast.Param),
+        nimpl: i64,
+        impl_self: Option(ast.Ty),
+        inout cargs: Vec(Option(CVal)),
+        inout vals: Vec(Option(Val)),
+        inout spans: Vec(Span),
+        inout arg_of: Map(i64, i64),
+        span: Span
+    ) -> Result((), Diag) {
+        // The parameter's type, if the compile-time arguments so far decide it.
+        let known = self.partial_env_self(env, ct_names, cargs, nimpl, impl_self)
+        var pty: Option(u32) = None
+        match p.ty {
+            Some(t) => pty = self.resolve_ty(t, known).ok()
+            None => pty = known.self_ty
+        }
+        if ai >= args.len() {
+            var v = vargs[vi].clone()
+            vi += 1
+            match pty {
+                Some(t) => v = self.coerce(&fb, v, t, span)?
+                None => {}
             }
             if pty.is_none() {
                 match p.ty {
@@ -7117,21 +7033,9 @@ impl sema.Sema {
                             pat = impl_self.clone().unwrap()
                         }
                         if !self.match_ty_env(pat, v.ty, ct_params, env, &binds)? {
-                            return Err(err(sp, ("this argument has type `" +
+                            return Err(err(span, ("this argument has type `" +
                                 self.types.show(v.ty).as_str() +
                                 "`, which does not fit the parameter's type").as_str()))
-                        }
-                        // `comptime F: impl fn(A) -> R`: the closure's
-                        // signature decides what its bound names.
-                        match callable_bound(p.ty.clone(), ct_params) {
-                            Some(b) => {
-                                if !self.match_ty_env(b, v.ty, ct_params, env, &binds)? {
-                                    return Err(err(sp, ("this argument has type `" +
-                                        self.types.show(v.ty).as_str() +
-                                        "`, which does not fit the parameter's type").as_str()))
-                                }
-                            }
-                            None => {}
                         }
                         cargs = binds
                     }
@@ -7139,8 +7043,86 @@ impl sema.Sema {
                 }
             }
             vals.push(Some(v))
-            spans.push(sp)
+            spans.push(span)
+            return Ok(())
         }
+        let a = args[ai]
+        arg_of.insert(vals.len(), ai)
+        ai += 1
+        let sp = a.span
+        var v = val_unit()
+        if p.mode == ast.Mode.Inout {
+            let (pl, t) = self.mut_place(&fb, a)?
+            v = val_place(pl, t)
+        } else {
+            var pattern = callable_bound(p.ty.clone(), ct_params)
+            if pattern.is_none() { pattern = p.ty.clone() }
+            v = self.callback_arg(&fb, a, pty, pattern, known)?
+            var lent_str = false
+            if p.mode == ast.Mode.Let && v.ty == types.STR && pty.is_some() {
+                lent_str = pty == self.string_ty()
+            }
+            match pty {
+                Some(t) => {
+                    if !lent_str {
+                        v = self.coerce(&fb, v, t, sp)?
+                    }
+                }
+                None => {}
+            }
+        }
+        if pty.is_none() {
+            match p.ty {
+                Some(t) => {
+                    var binds = cargs.clone()
+                    var pat = t.clone()
+                    if is_self_path(t) && impl_self.is_some() {
+                        pat = impl_self.clone().unwrap()
+                    }
+                    if !self.match_ty_env(pat, v.ty, ct_params, env, &binds)? {
+                        return Err(err(sp, ("this argument has type `" +
+                            self.types.show(v.ty).as_str() +
+                            "`, which does not fit the parameter's type").as_str()))
+                    }
+                    // `comptime F: impl fn(A) -> R`: the closure's
+                    // signature decides what its bound names.
+                    match callable_bound(p.ty.clone(), ct_params) {
+                        Some(b) => {
+                            if !self.match_ty_env(b, v.ty, ct_params, env, &binds)? {
+                                return Err(err(sp, ("this argument has type `" +
+                                    self.types.show(v.ty).as_str() +
+                                    "`, which does not fit the parameter's type").as_str()))
+                            }
+                        }
+                        None => {}
+                    }
+                    cargs = binds
+                }
+                None => {}
+            }
+        }
+        vals.push(Some(v))
+        spans.push(sp)
+        Ok(())
+    }
+
+    fn resolve_call_comptime_args(
+        inout self,
+        decl: ast.FnDecl,
+        module: u32,
+        owner: sema.Owner,
+        iargs: Vec(CVal),
+        impl_params: Vec(ast.Param),
+        impl_self: Option(ast.Ty),
+        params: Vec(ast.Param),
+        exp: Option(u32),
+        env: Env,
+        ct_names: Vec(String),
+        ct_params: Vec(ast.Param),
+        inout cargs: Vec(Option(CVal)),
+        span: Span
+    ) -> Result(Vec(CVal), Diag) {
+        let nimpl = impl_params.len()
         for i, p in impl_params {
             if cargs[i].is_none() {
                 return Err(err(span, ("cannot infer `" + p.name.as_str() + "` of `" +
@@ -7257,11 +7239,23 @@ impl sema.Sema {
             all.push(cv)
             ci += 1
         }
-        let id = self.instance(fid, all, span)?
-        match fb.env.world {
-            Some(pair) => self.world_call(id, pair.1, span)?
-            None => {}
-        }
+        Ok(all)
+    }
+
+    fn emit_decl_call(
+        inout self,
+        inout fb: Fb,
+        fid: u32,
+        id: u32,
+        params: Vec(ast.Param),
+        args: Vec(ast.Expr),
+        arg_of: Map(i64, i64),
+        all: Vec(CVal),
+        vals: Vec(Option(Val)),
+        spans: Vec(Span),
+        nextra: i64,
+        span: Span
+    ) -> Result(Val, Diag) {
         let lc = match self.fns[fid as i64].literal_check {
             Some((pname, check)) => Some((pname.clone(), check.clone()))
             None => None
@@ -7385,6 +7379,226 @@ impl sema.Sema {
         // The variable arguments use the same promotions as fnptr calls.
         for i in args.len() - nextra..args.len() { ops.push(self.c_vararg(&fb, args[i])?) }
         self.emit_call(&fb, mir.Callee.Fn(id), ops, fsig.ret, span)
+    }
+
+    // Rust's `Args` (expressions or values already lowered) is the pair
+    // `args`, `vargs`: one of them is empty.
+    fn call_decl_inner(
+        inout self,
+        inout fb: Fb,
+        fid: u32,
+        iargs: Vec(CVal),
+        sink recv: Option(Val),
+        args: Vec(ast.Expr),
+        sink vargs: Vec(Val),
+        span: Span,
+        exp: Option(u32),
+        visible: bool
+    ) -> Result(Val, Diag) {
+        if self.world_helper(fid) && fb.env.world.is_none() {
+            return Err(err(span, "a world-local helper requires an active world"))
+        }
+        if fb.env.world.is_some() { self.world_call_declaration(fid, span)? }
+        let internal_id = self.world_runtime("id_eq") == Some(fid) ||
+            self.world_runtime("id_hash") == Some(fid)
+        if internal_id {
+            return self.call_world_id_runtime(&fb, fid, iargs, move recv, args, move vargs, span)
+        }
+        let info_module = self.fns[fid as i64].module
+        let decl = sema.at(self.fns[fid as i64].decl)
+        let module = info_module
+        if self.module_name(module) == "std.thread" && decl.name == "spawn" {
+            return self.scoped_spawn(&fb, recv, args, span, exp)
+        }
+        let has_recv = recv.is_some()
+        let nrecv = if has_recv { 1 } else { 0 }
+        let nargs0 = args.len() + vargs.len() + nrecv
+        let (_, nct_all, explicit_ct, nextra) = self.check_call_access_and_arity(
+            fb,
+            fid,
+            decl,
+            module,
+            has_recv,
+            nargs0,
+            vargs.len(),
+            span,
+            visible
+        )?
+        let params = decl.params
+        // A function of a generic type named without its arguments
+        // (`Vec.new()`, `Box.new(x)`): the impl's parameters are inferred
+        // with the function's own.
+        let owner = self.fns[fid as i64].owner
+        var impl_params = Vec(ast.Param).new()
+        var impl_self: Option(ast.Ty) = None
+        match owner {
+            Impl(imp) => {
+                if iargs.len() == 0 {
+                    impl_params = sema.at(self.impls[imp as i64].decl).params.clone()
+                    if impl_params.len() > 0 {
+                        impl_self = Some(sema.at(self.impls[imp as i64].decl).self_ty.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+        let nimpl = impl_params.len()
+        var env = Env.new(module)
+        if nimpl == 0 {
+            let (var e, _) = self.fn_env(fid, iargs)
+            self.fn_self_ty(fid, &e)?
+            env = e
+        }
+        var cargs = Vec(Option(CVal)).new()
+        for _ in 0..nimpl + nct_all {
+            cargs.push(None)
+        }
+        var ct_names = Vec(String).new()
+        var ct_params = Vec(ast.Param).new()
+        for p in impl_params {
+            ct_names.push(p.name.clone())
+            ct_params.push(p.clone())
+        }
+        for p in params {
+            if p.mode == ast.Mode.Comptime {
+                ct_names.push(p.name.clone())
+                ct_params.push(p.clone())
+            }
+        }
+        // The expected result can decide the impl's parameters first.
+        if nimpl > 0 {
+            match exp {
+                Some(e) => match decl.ret {
+                    Some(rt) => {
+                        var pat = rt.clone()
+                        if is_self_path(rt) {
+                            pat = impl_self.clone().unwrap()
+                        }
+                        var binds = cargs.clone()
+                        if self.match_ty_env(pat, e, ct_params, env, &binds)? {
+                            cargs = binds
+                        }
+                    }
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        // Lower the runtime arguments, in order, binding compile-time
+        // parameters as their types are seen.
+        var vals = Vec(Option(Val)).new()
+        var spans = Vec(Span).new()
+        // The argument written for each runtime parameter, by index.
+        var arg_of = Map(i64, i64).new()
+        var ai = 0
+        var vi = 0
+        var ci = nimpl
+        var recv = recv
+        for p in params {
+            if p.mode == ast.Mode.Comptime && self.is_closure_param(p) {
+                // A closure for a compile-time closure parameter: one instance
+                // per closure.
+                if ai >= args.len() {
+                    return Err(err(span, "a closure argument is missing"))
+                }
+                let a = args[ai]
+                ai += 1
+                self.lower_comptime_closure_arg(
+                    &fb,
+                    p,
+                    a,
+                    &env,
+                    ct_names,
+                    ct_params,
+                    nimpl,
+                    impl_self,
+                    &cargs,
+                    ci,
+                    &vals,
+                    &spans
+                )?
+                ci += 1
+                continue
+            }
+            if p.mode == ast.Mode.Comptime {
+                if worlds.parameter(p) && self.world_helper(fid) {
+                    let slot = if explicit_ct {
+                        let a = args[ai]
+                        ai += 1
+                        self.world_argument(a, fb.env)?
+                    } else {
+                        let Some(pair) = fb.env.world else {
+                            return Err(err(span, "a world-local helper requires an active world"))
+                        }
+                        pair.1
+                    }
+                    let cv = CVal.World(slot)
+                    env.push(p.name.as_str(), cv.clone())
+                    cargs[ci] = Some(cv)
+                } else if explicit_ct && !is_implied_param(p) {
+                    if ai >= args.len() {
+                        return Err(err(span, "compile-time arguments must be written"))
+                    }
+                    let fenv = fb.env.clone()
+                    let cv = self.comptime_arg(p, module, args[ai], fenv)?
+                    ai += 1
+                    env.push(p.name.as_str(), cv.clone())
+                    cargs[ci] = Some(cv)
+                }
+                ci += 1
+                vals.push(None)
+                spans.push(span)
+                continue
+            }
+            if p.name == "self" && recv.is_some() {
+                match recv {
+                    Some(r) => vals.push(Some(r.clone()))
+                    None => {}
+                }
+                recv = None
+                spans.push(span)
+                continue
+            }
+            self.lower_runtime_call_arg(
+                &fb,
+                p,
+                args,
+                vargs,
+                &ai,
+                &vi,
+                env,
+                ct_names,
+                ct_params,
+                nimpl,
+                impl_self,
+                &cargs,
+                &vals,
+                &spans,
+                &arg_of,
+                span
+            )?
+        }
+        let all = self.resolve_call_comptime_args(
+            decl,
+            module,
+            owner,
+            iargs,
+            impl_params,
+            impl_self,
+            params,
+            exp,
+            env,
+            ct_names,
+            ct_params,
+            &cargs,
+            span
+        )?
+        let id = self.instance(fid, all, span)?
+        match fb.env.world {
+            Some(pair) => self.world_call(id, pair.1, span)?
+            None => {}
+        }
+        self.emit_decl_call(&fb, fid, id, params, args, arg_of, all, vals, spans, nextra, span)
     }
 
     fn inst_env_get(self, id: u32, name: str) -> Option(CVal) {

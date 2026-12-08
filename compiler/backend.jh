@@ -56,69 +56,120 @@ struct Api {
     LLVMContextSetDiscardValueNames: fnptr(*u8, i32)
 }
 
+unsafe fn load_sym(comptime T: type, lib: ffi.Library, name: str) -> Result(T, String) {
+    Ok(lib.symbol(name)? as T)
+}
+
+unsafe fn load_core_api(lib: ffi.Library, inout api: Api) -> Result((), String) {
+    api.LLVMContextCreate = load_sym(fnptr() -> *u8, lib, "LLVMContextCreate")?
+    api.LLVMContextDispose = load_sym(fnptr(*u8), lib, "LLVMContextDispose")?
+    api.LLVMCreateMemoryBufferWithMemoryRangeCopy = load_sym(
+        fnptr(*u8, u64, *u8) -> *u8,
+        lib,
+        "LLVMCreateMemoryBufferWithMemoryRangeCopy"
+    )?
+    api.LLVMParseIRInContext2 = load_sym(
+        fnptr(*u8, *u8, **u8, **u8) -> i32,
+        lib,
+        "LLVMParseIRInContext2"
+    )?
+    api.LLVMDisposeModule = load_sym(fnptr(*u8), lib, "LLVMDisposeModule")?
+    api.LLVMDisposeMessage = load_sym(fnptr(*u8), lib, "LLVMDisposeMessage")?
+    api.LLVMVerifyModule = load_sym(fnptr(*u8, i32, **u8) -> i32, lib, "LLVMVerifyModule")?
+    api.LLVMGetTargetFromTriple = load_sym(
+        fnptr(*u8, **u8, **u8) -> i32,
+        lib,
+        "LLVMGetTargetFromTriple"
+    )?
+    api.LLVMCreateTargetMachine = load_sym(
+        fnptr(*u8, *u8, *u8, *u8, i32, i32, i32) -> *u8,
+        lib,
+        "LLVMCreateTargetMachine"
+    )?
+    api.LLVMDisposeTargetMachine = load_sym(fnptr(*u8), lib, "LLVMDisposeTargetMachine")?
+    api.LLVMCreateTargetDataLayout = load_sym(fnptr(*u8) -> *u8, lib, "LLVMCreateTargetDataLayout")?
+    api.LLVMSetModuleDataLayout = load_sym(fnptr(*u8, *u8), lib, "LLVMSetModuleDataLayout")?
+    api.LLVMDisposeTargetData = load_sym(fnptr(*u8), lib, "LLVMDisposeTargetData")?
+    api.LLVMCreatePassBuilderOptions = load_sym(
+        fnptr() -> *u8,
+        lib,
+        "LLVMCreatePassBuilderOptions"
+    )?
+    api.LLVMDisposePassBuilderOptions = load_sym(fnptr(*u8), lib, "LLVMDisposePassBuilderOptions")?
+    Ok(())
+}
+
+unsafe fn load_emit_api(lib: ffi.Library, inout api: Api) -> Result((), String) {
+    api.LLVMPassBuilderOptionsSetLoopVectorization = load_sym(
+        fnptr(*u8, i32),
+        lib,
+        "LLVMPassBuilderOptionsSetLoopVectorization"
+    )?
+    api.LLVMPassBuilderOptionsSetSLPVectorization = load_sym(
+        fnptr(*u8, i32),
+        lib,
+        "LLVMPassBuilderOptionsSetSLPVectorization"
+    )?
+    api.LLVMRunPasses = load_sym(fnptr(*u8, *u8, *u8, *u8) -> *u8, lib, "LLVMRunPasses")?
+    api.LLVMGetErrorMessage = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetErrorMessage")?
+    api.LLVMDisposeErrorMessage = load_sym(fnptr(*u8), lib, "LLVMDisposeErrorMessage")?
+    api.LLVMTargetMachineEmitToFile = load_sym(
+        fnptr(*u8, *u8, *u8, i32, **u8) -> i32,
+        lib,
+        "LLVMTargetMachineEmitToFile"
+    )?
+    api.LLVMGetFirstFunction = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetFirstFunction")?
+    api.LLVMGetNextFunction = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetNextFunction")?
+    api.LLVMSetSection = load_sym(fnptr(*u8, *u8), lib, "LLVMSetSection")?
+    api.LLVMWriteBitcodeToMemoryBuffer = load_sym(
+        fnptr(*u8) -> *u8,
+        lib,
+        "LLVMWriteBitcodeToMemoryBuffer"
+    )?
+    api.LLVMGetBufferStart = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetBufferStart")?
+    api.LLVMGetBufferSize = load_sym(fnptr(*u8) -> u64, lib, "LLVMGetBufferSize")?
+    api.LLVMDisposeMemoryBuffer = load_sym(fnptr(*u8), lib, "LLVMDisposeMemoryBuffer")?
+    api.LLVMCreateMemoryBufferWithMemoryRange = load_sym(
+        fnptr(*u8, u64, *u8, i32) -> *u8,
+        lib,
+        "LLVMCreateMemoryBufferWithMemoryRange"
+    )?
+    api.LLVMParseBitcodeInContext2 = load_sym(
+        fnptr(*u8, *u8, **u8) -> i32,
+        lib,
+        "LLVMParseBitcodeInContext2"
+    )?
+    Ok(())
+}
+
+unsafe fn load_inspect_api(lib: ffi.Library, inout api: Api) -> Result((), String) {
+    api.LLVMIsDeclaration = load_sym(fnptr(*u8) -> i32, lib, "LLVMIsDeclaration")?
+    api.LLVMGetLinkage = load_sym(fnptr(*u8) -> i32, lib, "LLVMGetLinkage")?
+    api.LLVMSetLinkage = load_sym(fnptr(*u8, i32), lib, "LLVMSetLinkage")?
+    api.LLVMSetVisibility = load_sym(fnptr(*u8, i32), lib, "LLVMSetVisibility")?
+    api.LLVMIsGlobalConstant = load_sym(fnptr(*u8) -> i32, lib, "LLVMIsGlobalConstant")?
+    api.LLVMGetUnnamedAddress = load_sym(fnptr(*u8) -> i32, lib, "LLVMGetUnnamedAddress")?
+    api.LLVMGetFirstGlobal = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetFirstGlobal")?
+    api.LLVMGetNextGlobal = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetNextGlobal")?
+    api.LLVMGetFirstBasicBlock = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetFirstBasicBlock")?
+    api.LLVMGetNextBasicBlock = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetNextBasicBlock")?
+    api.LLVMGetFirstInstruction = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetFirstInstruction")?
+    api.LLVMGetNextInstruction = load_sym(fnptr(*u8) -> *u8, lib, "LLVMGetNextInstruction")?
+    api.LLVMSetModuleInlineAsm2 = load_sym(fnptr(*u8, *u8, u64), lib, "LLVMSetModuleInlineAsm2")?
+    api.LLVMContextSetDiscardValueNames = load_sym(
+        fnptr(*u8, i32),
+        lib,
+        "LLVMContextSetDiscardValueNames"
+    )?
+    Ok(())
+}
+
 unsafe fn load_api(lib: ffi.Library) -> Result(Api, String) {
-    Ok(Api {
-        LLVMContextCreate: lib.symbol("LLVMContextCreate")? as fnptr() -> *u8
-        LLVMContextDispose: lib.symbol("LLVMContextDispose")? as fnptr(*u8)
-        LLVMCreateMemoryBufferWithMemoryRangeCopy:
-            lib.symbol("LLVMCreateMemoryBufferWithMemoryRangeCopy")? as fnptr(*u8, u64, *u8) -> *u8
-        LLVMParseIRInContext2:
-            lib.symbol("LLVMParseIRInContext2")? as fnptr(*u8, *u8, **u8, **u8) -> i32
-        LLVMDisposeModule: lib.symbol("LLVMDisposeModule")? as fnptr(*u8)
-        LLVMDisposeMessage: lib.symbol("LLVMDisposeMessage")? as fnptr(*u8)
-        LLVMVerifyModule: lib.symbol("LLVMVerifyModule")? as fnptr(*u8, i32, **u8) -> i32
-        LLVMGetTargetFromTriple:
-            lib.symbol("LLVMGetTargetFromTriple")? as fnptr(*u8, **u8, **u8) -> i32
-        LLVMCreateTargetMachine: lib.symbol("LLVMCreateTargetMachine")? as
-            fnptr(*u8, *u8, *u8, *u8, i32, i32, i32) -> *u8
-        LLVMDisposeTargetMachine: lib.symbol("LLVMDisposeTargetMachine")? as fnptr(*u8)
-        LLVMCreateTargetDataLayout: lib.symbol("LLVMCreateTargetDataLayout")? as fnptr(*u8) -> *u8
-        LLVMSetModuleDataLayout: lib.symbol("LLVMSetModuleDataLayout")? as fnptr(*u8, *u8)
-        LLVMDisposeTargetData: lib.symbol("LLVMDisposeTargetData")? as fnptr(*u8)
-        LLVMCreatePassBuilderOptions: lib.symbol("LLVMCreatePassBuilderOptions")? as fnptr() -> *u8
-        LLVMDisposePassBuilderOptions: lib.symbol("LLVMDisposePassBuilderOptions")? as fnptr(*u8)
-        LLVMPassBuilderOptionsSetLoopVectorization:
-            lib.symbol("LLVMPassBuilderOptionsSetLoopVectorization")? as fnptr(*u8, i32)
-        LLVMPassBuilderOptionsSetSLPVectorization:
-            lib.symbol("LLVMPassBuilderOptionsSetSLPVectorization")? as fnptr(*u8, i32)
-        LLVMRunPasses: lib.symbol("LLVMRunPasses")? as fnptr(*u8, *u8, *u8, *u8) -> *u8
-        LLVMGetErrorMessage: lib.symbol("LLVMGetErrorMessage")? as fnptr(*u8) -> *u8
-        LLVMDisposeErrorMessage: lib.symbol("LLVMDisposeErrorMessage")? as fnptr(*u8)
-        LLVMTargetMachineEmitToFile: lib.symbol("LLVMTargetMachineEmitToFile")? as fnptr(
-            *u8,
-            *u8,
-            *u8,
-            i32,
-            **u8
-        ) -> i32
-        LLVMGetFirstFunction: lib.symbol("LLVMGetFirstFunction")? as fnptr(*u8) -> *u8
-        LLVMGetNextFunction: lib.symbol("LLVMGetNextFunction")? as fnptr(*u8) -> *u8
-        LLVMSetSection: lib.symbol("LLVMSetSection")? as fnptr(*u8, *u8)
-        LLVMWriteBitcodeToMemoryBuffer:
-            lib.symbol("LLVMWriteBitcodeToMemoryBuffer")? as fnptr(*u8) -> *u8
-        LLVMGetBufferStart: lib.symbol("LLVMGetBufferStart")? as fnptr(*u8) -> *u8
-        LLVMGetBufferSize: lib.symbol("LLVMGetBufferSize")? as fnptr(*u8) -> u64
-        LLVMDisposeMemoryBuffer: lib.symbol("LLVMDisposeMemoryBuffer")? as fnptr(*u8)
-        LLVMCreateMemoryBufferWithMemoryRange:
-            lib.symbol("LLVMCreateMemoryBufferWithMemoryRange")? as fnptr(*u8, u64, *u8, i32) -> *u8
-        LLVMParseBitcodeInContext2:
-            lib.symbol("LLVMParseBitcodeInContext2")? as fnptr(*u8, *u8, **u8) -> i32
-        LLVMIsDeclaration: lib.symbol("LLVMIsDeclaration")? as fnptr(*u8) -> i32
-        LLVMGetLinkage: lib.symbol("LLVMGetLinkage")? as fnptr(*u8) -> i32
-        LLVMSetLinkage: lib.symbol("LLVMSetLinkage")? as fnptr(*u8, i32)
-        LLVMSetVisibility: lib.symbol("LLVMSetVisibility")? as fnptr(*u8, i32)
-        LLVMIsGlobalConstant: lib.symbol("LLVMIsGlobalConstant")? as fnptr(*u8) -> i32
-        LLVMGetUnnamedAddress: lib.symbol("LLVMGetUnnamedAddress")? as fnptr(*u8) -> i32
-        LLVMGetFirstGlobal: lib.symbol("LLVMGetFirstGlobal")? as fnptr(*u8) -> *u8
-        LLVMGetNextGlobal: lib.symbol("LLVMGetNextGlobal")? as fnptr(*u8) -> *u8
-        LLVMGetFirstBasicBlock: lib.symbol("LLVMGetFirstBasicBlock")? as fnptr(*u8) -> *u8
-        LLVMGetNextBasicBlock: lib.symbol("LLVMGetNextBasicBlock")? as fnptr(*u8) -> *u8
-        LLVMGetFirstInstruction: lib.symbol("LLVMGetFirstInstruction")? as fnptr(*u8) -> *u8
-        LLVMGetNextInstruction: lib.symbol("LLVMGetNextInstruction")? as fnptr(*u8) -> *u8
-        LLVMSetModuleInlineAsm2: lib.symbol("LLVMSetModuleInlineAsm2")? as fnptr(*u8, *u8, u64)
-        LLVMContextSetDiscardValueNames:
-            lib.symbol("LLVMContextSetDiscardValueNames")? as fnptr(*u8, i32)
-    })
+    var api = zeroed(Api)
+    load_core_api(lib, &api)?
+    load_emit_api(lib, &api)?
+    load_inspect_api(lib, &api)?
+    Ok(api)
 }
 
 unsafe fn open_llvm() -> Result(ffi.Library, String) {
