@@ -173,9 +173,13 @@ closure and destroys it when the closure returns. Only `with_job` is
 `unsafe`, because the GPU runs the shader unchecked. The job's methods
 are safe: `write`, `begin_gates`, `dispatch`, `submit` and `download` check
 the job's state and return `GpuError.InvalidUse` when they are called out
-of order. `view(T)` shows the staging memory as a `[T]`. `T` must be a
-`Scalar` (`f32`, `f64`, `i32` or `u32`), so every bit pattern is a valid
-value. The view borrows the job. The borrow checker therefore rejects using
+of order. `push_size` must be a multiple of 4 bytes (`0` omits the push
+constant range), and `dispatch` takes an explicit `[u32]` push payload whose
+byte length must match `push_size`, so no host pointers or struct padding
+bytes can reach the shader. `write(T, ...)` and `view(T)` require the
+compiler-owned `Number` marker trait (integer and floating-point primitives),
+so every bit pattern is a valid value and user code cannot opt arbitrary
+types in. The view borrows the job. The borrow checker therefore rejects using
 it after a later call that runs GPU work, and the job cannot leave the
 closure:
 

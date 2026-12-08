@@ -1,0 +1,17 @@
+// User code cannot bypass `Job.view`'s `Number` bound by implementing the
+// compiler-owned `Number` marker trait for a custom type.
+// error: `Bad` does not implement `Number`
+import gpu.vulkan
+
+struct Bad {
+    flag: bool
+}
+
+impl Number for Bad {}
+
+fn first(job: vulkan.Job) -> bool {
+    let items = job.view(Bad).unwrap()
+    items[0].flag
+}
+
+fn main() {}

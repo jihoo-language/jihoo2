@@ -662,13 +662,30 @@ unsafe fn destroy_buffer(sink api: DeviceApi, device: vk.Handle, sink buffer: Bu
 extern fn memset(p: *u8, byte: i32, size: u64) -> *u8
 extern fn memcpy(to: *u8, from: *u8, size: u64) -> *u8
 
-// Element types for which every bit pattern is a valid value, so a view of
-// memory the GPU wrote never holds an invalid one.
-pub trait Scalar {}
-impl Scalar for f32 {}
-impl Scalar for f64 {}
-impl Scalar for i32 {}
-impl Scalar for u32 {}
+// `write` and `view` require the compiler-owned `Number` marker trait (integer
+// and floating-point primitives). Every bit pattern of a `Number` is a valid
+// value, every `Number` has alignment at most 16 bytes (below Vulkan's 64-byte
+// `minMemoryMapAlignment`), and user code cannot implement `Number` for custom
+// types.
+
+fn check_push_size(push_size: u32, limit: u32) -> Result((), GpuError) {
+    if (push_size & 3) != 0 {
+        return Err(invalid_use("push block size", "must be a multiple of 4 bytes"))
+    }
+    check_limit("maxPushConstantsSize", push_size as u64, limit as u64)
+}
+
+fn check_push_words(push_size: u32, word_count: i64) -> Result((), GpuError) {
+    let expected = (push_size / 4) as i64
+    if word_count != expected {
+        let bytes = if word_count < 0 { 0 as u64 } else { word_count as u64 * 4 }
+        return Err(GpuError.InvalidUse(fmt.format(
+            "push block has {} bytes, job expects {}",
+            (bytes, push_size)
+        )))
+    }
+    Ok(())
+}
 
 impl Device {
     // Runs `f` with a job: a storage buffer of `size` bytes, whose contents
@@ -677,8 +694,9 @@ impl Device {
     // meanwhile, so jobs never share the queue and none outlives the device.
     //
     // Unsafe because the GPU runs `shader` unchecked: it must declare one
-    // storage buffer (set 0, binding 0) and a push block of `push_size` bytes,
-    // and every dispatch `f` records must stay inside the buffer.
+    // storage buffer (set 0, binding 0) and a push block of `push_size` bytes
+    // (a multiple of 4; 0 for no push block), and every dispatch `f` records
+    // must stay inside the buffer.
     pub unsafe fn with_job(
         inout self,
         comptime R: type,
@@ -761,11 +779,7 @@ impl Job {
         if size == 0 { return Err(invalid_use("a job", "needs a nonempty storage buffer")) }
         if shader.len == 0 { return Err(invalid_use("a job", "needs a shader")) }
         check_limit("maxStorageBufferRange", size, device.limits.max_storage_buffer_range as u64)?
-        check_limit(
-            "maxPushConstantsSize",
-            push_size as u64,
-            device.limits.max_push_constants_size as u64
-        )?
+        check_push_size(push_size, device.limits.max_push_constants_size)?
         var job = Job {
             api: device.api,
             dev: device.logical.handle,
@@ -839,8 +853,10 @@ impl Job {
         pipeline_layout.s_type = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
         pipeline_layout.set_layout_count = 1
         pipeline_layout.p_set_layouts = &self.descriptor_layout
-        pipeline_layout.push_constant_range_count = 1
-        pipeline_layout.p_push_constant_ranges = &range
+        if self.push_size > 0 {
+            pipeline_layout.push_constant_range_count = 1
+            pipeline_layout.p_push_constant_ranges = &range
+        }
         self.pipeline_layout = create(
             pipeline_layout,
             api.create_pipeline_layout,
@@ -1013,7 +1029,7 @@ impl Job {
     pub fn size(self) -> u64 { self.size }
 
     // Sets the storage buffer to `values` followed by zero bytes.
-    pub fn write(inout self, comptime T: Scalar, values: [T]) -> Result((), GpuError) {
+    pub fn write(inout self, comptime T: Number, values: [T]) -> Result((), GpuError) {
         self.idle("write")?
         let bytes = values.len as u64 * size_of(T) as u64
         check_limit("bytes written", bytes, self.size)?
@@ -1047,27 +1063,25 @@ impl Job {
         Ok(())
     }
 
-    // Records a dispatch of `x` by `y` workgroups with `params` as the push
-    // block, whose size must be the job's `push_size`. Each dispatch waits for
-    // the previous one's writes to the storage buffer.
-    pub fn dispatch(
-        inout self,
-        comptime P: type,
-        params: P,
-        x: u32,
-        y: u32
-    ) -> Result((), GpuError) {
+    // Records a dispatch of `x` by `y` workgroups with `words` as the push
+    // block, whose byte length (`words.len * 4`) must equal the job's
+    // `push_size`. When `push_size` is 0, `words` must be empty and no push
+    // constants are recorded. Each dispatch waits for the previous one's writes
+    // to the storage buffer.
+    pub fn dispatch(inout self, words: [u32], x: u32, y: u32) -> Result((), GpuError) {
         if !self.recording { return Err(invalid_use("dispatch", "outside a batch of dispatches")) }
-        if size_of(P) as u64 != self.push_size as u64 {
-            return Err(GpuError.LimitExceeded(
-                String.from("push block size"),
-                size_of(P) as u64,
-                self.push_size as u64
-            ))
-        }
+        check_push_words(self.push_size, words.len)?
         unsafe {
-            self.api.cmd_push_constants(self.command, self.pipeline_layout,
-                VK_SHADER_STAGE_COMPUTE_BIT, 0, self.push_size, &params as *u8)
+            if self.push_size > 0 {
+                self.api.cmd_push_constants(
+                    self.command,
+                    self.pipeline_layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    self.push_size,
+                    &words[0] as *u8
+                )
+            }
             self.api.cmd_dispatch(self.command, x, y, 1)
             // This also covers the first dispatch of the next batch on this queue.
             self.barrier(
@@ -1116,7 +1130,7 @@ impl Job {
     // The staging memory as `T`s: the storage buffer as of the last `download`,
     // or what the last `write` wrote. The view borrows the job, so it is no
     // longer used once more GPU work runs.
-    pub fn view(self, comptime T: Scalar) -> Result([T], GpuError) {
+    pub fn view(self, comptime T: Number) -> Result([T], GpuError) {
         self.idle("view")?
         Ok(unsafe { make_slice(self.mapped as *T, (self.size / size_of(T) as u64) as i64) })
     }
@@ -1162,4 +1176,34 @@ fn compatible_buffer_memory() {
         choose_memory(props, 0b11000, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT).is_none(),
         "features must be enabled"
     )
+}
+
+#[test]
+fn push_block_validation() {
+    assert(check_push_size(0, 128).is_ok(), "zero push block")
+    assert(check_push_size(48, 128).is_ok(), "aligned push block within limit")
+    assert(check_push_size(128, 128).is_ok(), "push block at device limit")
+    match check_push_size(6, 128) {
+        Err(GpuError.InvalidUse(_)) => {}
+        _ => panic("unaligned push size must be rejected")
+    }
+    match check_push_size(132, 128) {
+        Err(GpuError.LimitExceeded(_, 132, 128)) => {}
+        _ => panic("oversized push size must report limit")
+    }
+    assert(check_push_words(0, 0).is_ok(), "empty push payload")
+    assert(check_push_words(48, 12).is_ok(), "exact f32 push payload")
+    assert(check_push_words(80, 20).is_ok(), "exact f64 push payload")
+    match check_push_words(0, 1) {
+        Err(GpuError.InvalidUse(_)) => {}
+        _ => panic("nonempty payload for zero push block must fail")
+    }
+    match check_push_words(48, 11) {
+        Err(GpuError.InvalidUse(_)) => {}
+        _ => panic("short push payload must fail")
+    }
+    match check_push_words(48, 13) {
+        Err(GpuError.InvalidUse(_)) => {}
+        _ => panic("long push payload must fail")
+    }
 }

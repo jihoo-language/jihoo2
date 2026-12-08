@@ -9,7 +9,7 @@ that would come next, roughly in order.
 
 ## 1. Verify on hardware
 
-The safe job API (`with_job`, `write`, `view`, typed `dispatch`) passed the
+The safe job API (`with_job`, `write`, `view`, `[u32]` `dispatch`) passed the
 unit, fail and example suites on a machine without Vulkan. It has not yet
 run on a GPU. Run `scripts/gpu_check.sh` on a discrete or integrated GPU,
 and compare its results and timings with the ones recorded for step 3b of
@@ -51,7 +51,7 @@ readback took the rest.
 A `Job` has one storage buffer and one push block, which fits the pair
 shader and little else. Before more shaders use it:
 
-- Several bindings per job, with typed buffers (`Buffer(T: Scalar)`) and
+- Several bindings per job, with typed buffers (`Buffer(T: Number)`) and
   views for each.
 - Writes and downloads of a range instead of the whole buffer.
 - A small SPIR-V builder in place of the fixed module in `spirv.jh`, so
@@ -62,9 +62,11 @@ shader and little else. Before more shaders use it:
 
 ## 5. Safety follow-ups
 
-- Constrain `dispatch`'s push block to plain data. It copies `size_of(P)`
-  bytes and checks only the size, so a pointer or a padding byte reaches
-  the shader unnoticed.
+- Done: `write` and `view` now use the compiler-owned `Number` marker trait
+  (blocking user-defined trait impls), and `dispatch` takes an explicit
+  `[u32]` push payload checked against a 4-byte-aligned `push_size` (with `0`
+  omitting the Vulkan push constant range and call), so no pointers or padding
+  bytes can reach the shader.
 - Diagnostics: a view returned from the `with_job` closure is reported
   inside `with_job` ("`job` goes away here while it is still borrowed"),
   not at the closure. The error should point at the user's code.
