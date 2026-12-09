@@ -128,6 +128,11 @@ Invalid UTF-8 yields one error and ends iteration.
 buffer and returns `Some(byte_width)`, leaving the remaining bytes intact.
 Surrogates and values above `U+10FFFF` return `None` and leave the buffer
 intact. Encoding allocates no memory.
+
+`String.push_char(scalar)` from the same module appends the UTF-8 bytes of a
+`u32` scalar and returns `Some(byte_width)`. Invalid scalars return `None`
+and leave the string's contents and capacity intact.
+
 `utf8.validate(s)` checks the whole string. `utf8.is_whitespace(scalar)`
 recognizes Unicode White_Space; byte-oriented `is_space` keeps its meaning.
 

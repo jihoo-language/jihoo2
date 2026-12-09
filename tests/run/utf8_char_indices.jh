@@ -21,6 +21,12 @@ fn main() {
     for (_, cp) in expected { assert(chars.next() == Some(Ok(cp)), "owned scalar") }
     assert(chars.next().is_none() && chars.next().is_none(), "exhausted scalars")
 
+    var rebuilt = String.new()
+    for scalar in owned.chars() {
+        assert(rebuilt.push_char(scalar.unwrap()).is_some(), "append a decoded scalar")
+    }
+    assert(rebuilt.as_str() == text, "round trip through owned scalars")
+
     let invalid = String.from("한\xf0\x9f\xffx")
     var indices = invalid.char_indices()
     assert(indices.next() == Some(Ok((0, 0xd55c as u32))), "scalar before error")
