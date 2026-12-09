@@ -101,6 +101,10 @@ It treats `\n` and `\r\n` as line terminators and keeps standalone `\r`
 bytes and empty lines. Empty input returns an empty vector, and a final
 terminator simply closes the current line.
 
+`repeat(n)` returns a `String` with `n` copies of the original bytes. Zero
+and negative counts return an empty string. It panics if the output byte
+length does not fit in `i64`.
+
 `import std.utf8` adds `s.chars()`, an iterator of `Result(u32, String)`
 Unicode scalar values. Invalid UTF-8 yields one error, then ends iteration.
 `utf8.decode(s, byte_offset)` returns `(scalar, byte_width)` or an error.

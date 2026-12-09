@@ -504,11 +504,25 @@ impl str {
     }
 
     // `n` copies, one after another (none when `n` is not positive).
+    // Panics if the resulting byte length does not fit in `i64`.
     pub fn repeat(self, n: i64) -> String {
-        var out = String.with_capacity(if n > 0 { self.len * n } else { 0 })
-        for _ in 0..n {
-            out.push_str(self)
+        if n <= 0 || self.len == 0 { return String.new() }
+        let (total, overflow) = overflowing_mul(self.len, n)
+        if overflow { panic("capacity overflow") }
+
+        var out = String.with_capacity(total)
+        unsafe {
+            let dst = out.bytes.ptr
+            mem_copy(dst, self.ptr, self.len)
+            var written = self.len
+            while written < total {
+                // Copy at most the initialized prefix so the two ranges are disjoint.
+                let count = min(written, total - written)
+                mem_copy(dst + written, dst, count)
+                written += count
+            }
         }
+        out.bytes.len = total
         out
     }
 

@@ -1,0 +1,33 @@
+// run-release
+// exit: 5
+import std.sys
+
+const MAX_COUNT: i64 = 9223372036854775807
+const MAX_EMPTY_REPEAT: str = comptime (String.new().repeat(MAX_COUNT))
+
+#[panic_handler]
+fn on_panic(msg: str) -> never {
+    println(msg)
+    sys.exit(5)
+}
+
+fn check_repeats() {
+    assert(MAX_EMPTY_REPEAT.is_empty(), "empty String at maximum count")
+    let empty = String.new()
+    assert(empty.as_str().repeat(5).is_empty(), "repeat empty str")
+    assert(empty.repeat(5).is_empty(), "repeat empty String")
+    assert("ab".repeat(0).is_empty(), "zero count")
+    assert("ab".repeat(-MAX_COUNT - 1).is_empty(), "minimum count")
+
+    let word = String.from("쌀🌾")
+    assert(word.repeat(1) == "쌀🌾", "one copy")
+    assert(word.repeat(3) == "쌀🌾쌀🌾쌀🌾", "repeat UTF-8")
+    assert("\xff\0".repeat(5) == "\xff\0\xff\0\xff\0\xff\0\xff\0", "repeat arbitrary bytes")
+}
+
+fn main() {
+    check_repeats()
+    // The exact length is 2^64 + 4, which wraps to a small positive value.
+    let _ = "abcd".repeat((1 << 62) + 1)
+    //> capacity overflow
+}
