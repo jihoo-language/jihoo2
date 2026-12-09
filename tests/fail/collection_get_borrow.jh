@@ -1,0 +1,23 @@
+fn escape() -> Option(ref String) {
+    let local = [String.from("local")]
+    local[..].get(0)
+}
+
+fn change_while_shared() {
+    var v = [String.from("first")].to_vec()
+    let Some(item) = v.get(0) else { return }
+    v.push(String.from("second"))
+    println(item)
+}
+
+fn read_while_exclusive() {
+    var v = [String.from("first")].to_vec()
+    let Some(item) = v.get_mut(0) else { return }
+    println(v.len())
+    item.push('!')
+}
+
+fn main() {}
+// error: collection_get_borrow.jh:2:9: `local` goes away here while it is still borrowed
+// error: collection_get_borrow.jh:9:5: `v` is changed here while it is borrowed
+// error: collection_get_borrow.jh:16:13: `v` is used here while it is borrowed mutably

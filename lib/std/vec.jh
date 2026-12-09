@@ -92,6 +92,19 @@ impl(T: type) Vec(T) {
         forget(move self)
     }
 
+    #[no_alloc]
+    pub fn get(self, i: i64) -> Option(ref T) {
+        self.as_slice().get(i)
+    }
+
+    #[no_alloc]
+    pub fn get_mut(inout self, i: i64) -> Option(inout T) {
+        if (i as u64) >= (self.len as u64) {
+            return None
+        }
+        unsafe { Some(*(self.ptr + i)) }
+    }
+
     pub fn index(self, i: i64) -> ref T {
         // One unsigned comparison checks both ends.
         if (i as u64) >= (self.len as u64) {
@@ -108,11 +121,11 @@ impl(T: type) Vec(T) {
     }
 
     pub fn first(self) -> Option(ref T) {
-        if self.len == 0 { None } else { Some(self.index(0)) }
+        self.get(0)
     }
 
     pub fn last(self) -> Option(ref T) {
-        if self.len == 0 { None } else { Some(self.index(self.len - 1)) }
+        self.get(self.len - 1)
     }
 
     pub fn as_slice(self) -> [T] {
@@ -381,6 +394,14 @@ impl(T: Eq) Vec(T) {
 }
 
 impl(T: type) [T] {
+    #[no_alloc]
+    pub fn get(self, i: i64) -> Option(ref T) {
+        if (i as u64) >= (self.len as u64) {
+            return None
+        }
+        Some(self[i])
+    }
+
     // The parts of `n` values that start at each position, overlapping:
     // `[1, 2, 3].windows(2)` gives `[1, 2]`, `[2, 3]`. Panics if `n` is not
     // positive.

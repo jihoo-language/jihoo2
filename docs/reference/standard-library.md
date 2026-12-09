@@ -42,6 +42,11 @@ its consecutive parts of `n` (the last one shorter). `Clone` and `Eq` when
 owns each one (`into_iter` takes the `Vec`; the values a loop that stops
 early does not reach are dropped with it).
 
+Vectors, slices, and fixed-size arrays offer `get(i: i64) -> Option(ref T)`.
+Vectors also offer `get_mut(i: i64) -> Option(inout T)` for changing the
+element in place. An index outside `0..len` returns `None`. The returned
+borrow refers to the existing element, and these methods allocate no memory.
+
 ## Iterators
 
 `import std.iter` enables `IteratorExt` for every `Iterator`: the
