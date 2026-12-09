@@ -484,17 +484,18 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   for the new name.
 - **Completion** of the word before the cursor, also on typing `.`.
   After an expression and `.`, the server uses the receiver type inferred
-  by the compiler. Receivers can include field accesses, calls, indexes
-  and parenthesized expressions. The edited program must parse and the
-  compiler must be able to lower the receiver. For structs, enums, arrays,
+  by the compiler. Receivers can include constants, field accesses, calls,
+  indexes and parenthesized expressions. The edited program must parse and
+  the compiler must be able to lower the receiver. For structs, enums, arrays,
   slices and `str`, completion offers visible fields and checks method
   impls against the receiver type and its arguments. It includes the
   `len` field on arrays, slices and `str`.
   It follows built-in borrows and array-to-slice conversion and stops at
-  calls to a user-defined `deref`. After `module.`: the module's public
-  items; after `Type.`: its variants and functions. Elsewhere: the locals
-  in scope, the module's items, the modules it imports, the prelude's
-  items, and keywords. Each comes with its kind and declaration.
+  calls to a user-defined `deref`. For module and type names in scope,
+  completion offers the module's public items or the type's variants and
+  functions. Elsewhere it offers locals in scope, the module's items,
+  imported modules, the prelude's items, and keywords. Each comes with its
+  kind and declaration.
 - **Signature help** inside a call's arguments, also on typing `(` and
   `,`: the declaration of the function the innermost open `(` calls
   (`f(`, `x.method(`, `module.f(`), found as go to definition finds it,

@@ -6688,7 +6688,7 @@ impl sema.Sema {
     // associated functions, whose arguments can be inferred at a call.
     pub fn completion_associated(
         inout self,
-        adt: u32,
+        generic: Option(u32),
         concrete: Option(u32),
         module: u32,
         prefix: str
@@ -6702,14 +6702,17 @@ impl sema.Sema {
                 }
                 out.push((name.clone(), signature))
             }
-            None => for imp in self.adts[adt as i64].impls {
-                for (key, fid) in self.impls[imp as i64].fns {
-                    let name = key.as_str()
-                    if !name.starts_with(prefix) { continue }
-                    let Some(signature) = self.completion_signature(fid, module, false) else {
-                        continue
+            None => {
+                let Some(adt) = generic else { return out }
+                for imp in self.adts[adt as i64].impls {
+                    for (key, fid) in self.impls[imp as i64].fns {
+                        let name = key.as_str()
+                        if !name.starts_with(prefix) { continue }
+                        let Some(signature) = self.completion_signature(fid, module, false) else {
+                            continue
+                        }
+                        out.push((name.to_string(), signature))
                     }
-                    out.push((name.to_string(), signature))
                 }
             }
         }

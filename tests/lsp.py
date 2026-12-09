@@ -1139,15 +1139,23 @@ def main():
                 "}\n"
                 "impl Mode(bool) { pub fn from_bool(x: bool) -> Mode(bool) { Mode(bool).Active(x) } }\n"
                 "pub type IntegerMode = Mode(i64)\n"
+                "pub const REMOTE = [3, 4]\n"
+                "pub enum QualifiedOnly { Remote }\n"
                 "enum HiddenMode { Secret }\n"
             )
             nominal = (
                 "import std.sort\nimport completion_nominal as decls\n"
                 "struct Plain { value: i64 }\n"
+                "impl Plain { fn score(self) -> i64 { self.value } }\n"
+                "const GREETING: str = \"가😀\"\n"
+                "const TABLE = [1, 3, 5]\n"
+                "const SAMPLE = Plain { value: 8 }\n"
+                "static STORED: [i64; 2] = [1, 2]\n"
                 "struct Parcel(T: type) { wrong_field: T }\n"
                 "impl(T: type) Parcel(T) { fn wrong_method(self) -> i64 { 8 } }\n"
                 "enum Mode { Wrong }\n"
                 "impl Mode { fn wrong() -> Mode { Mode.Wrong } }\n"
+                "type LocalMode = Mode\n"
                 "trait Summary { fn report(self) -> i64 { 99 } }\n"
                 "impl(T: Eq) Summary for decls.Parcel(T) {}\n"
                 "fn examine(borrowed: ref decls.Parcel(i64)) {\n"
@@ -1183,6 +1191,26 @@ def main():
             assert {name: c["kind"] for name, c in aliased.items()} == {
                 "Active": 20, "Idle": 20, "from_int": 3}, aliased
             assert complete("decls.HiddenMode.", nominal) == {}
+            for receiver in ("Mode", "LocalMode"):
+                root_type = complete(receiver + ".", nominal)
+                assert {name: c["kind"] for name, c in root_type.items()} == {
+                    "Wrong": 20, "wrong": 3}, root_type
+            for receiver in ("QualifiedOnly", "HiddenMode", "Unknown"):
+                assert complete(receiver + ".", nominal) == {}
+            for typed in ('println("가😀"); GREETING.le', "TABLE.le", "decls.REMOTE.le"):
+                assert complete(typed, nominal) == {"len": length}
+            assert complete("SAMPLE.sco", nominal) == {
+                "score": {"label": "score", "kind": 2, "detail": "fn score(self) -> i64"}}
+            shadowed = nominal.replace("    println(0)", "    let Mode = SAMPLE\n    let decls = GREETING\n    println(0)")
+            assert complete("Mode.sco", shadowed) == complete("SAMPLE.sco", nominal)
+            assert complete("Mode.wr", shadowed) == {}
+            assert complete("decls.le", shadowed) == {"len": length}
+            assert complete("STORED.le", nominal) == {}
+            assert completion_items("unsafe { STORED.le", nominal, " }") == [length]
+            incomplete_scope = "const SAME = 1\nconst SAME = 2\n" + nominal
+            imported = complete("decls.RE", incomplete_scope)
+            assert sorted(imported) == ["REMOTE"] and imported["REMOTE"]["kind"] == 21, imported
+            assert complete("Unknown.", incomplete_scope) == {}
             compound = (
                 "struct Leaf {\n    amount: i64\n}\n"
                 "impl Leaf { fn score(self) -> i64 { self.amount } }\n"
@@ -1225,6 +1253,7 @@ def main():
             assert sorted(complete("helper.")) == ["twice"]
             found = complete("Vec.")
             assert "new" in found and "push" not in found, sorted(found)
+            assert {c["label"] for c in completion_items("Option.", fixed) if c["kind"] == 20} == {"None", "Some"}
             # Locals, items, the prelude's and keywords.
             assert sorted(complete("val")) == ["value"]
             assert complete("val")["value"]["kind"] == 6

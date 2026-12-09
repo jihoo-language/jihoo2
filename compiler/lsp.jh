@@ -2317,7 +2317,6 @@ impl Server {
             }
         }
         if receiver.path.len() == 1 {
-            let q = receiver.path[0].as_str()
             match &binding {
                 Some(b) => if b.world_owner {
                     for name in ["add", "get", "get_mut", "len"] {
@@ -2329,15 +2328,13 @@ impl Server {
                     }
                     return
                 }
-                None => {
-                    for imp in root.imports {
-                        if imp.alias == q {
-                            module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
-                            return
-                        }
+                None => for imp in root.imports {
+                    // An explicit import stays usable even if semantic
+                    // collection stops at an unrelated definition error.
+                    if imp.alias == receiver.path[0] {
+                        module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
+                        return
                     }
-                    type_name_candidates(a, sources, q, &out)
-                    return
                 }
             }
         }
@@ -2353,52 +2350,15 @@ impl Server {
             resolved_member_candidates(&lowered, sources, t, base, a.root, prefix, &out)
         }
 
-        if receiver.path.len() != 1 {
-            if receivers.is_empty() && receiver.path.len() > 1 && binding.is_none() {
-                match lowered.lookup_path(a.root, receiver.path) {
-                    Some((Module(m), _)) => module_candidates(
-                        a,
-                        a.modules[m as i64],
-                        sources,
-                        true,
-                        &out
-                    )
-                    Some((Adt(d), _)) => {
-                        let t = if lowered.adts[d as i64].params().is_empty() {
-                            let Ok(t) = lowered.resolve_path_ty_pub(
-                                receiver.path, sema.Env.new(a.root), site
-                            ) else { return }
-                            Some(t)
-                        } else { None }
-                        qualified_type_candidates(&lowered, sources, d, t, a.root, prefix, &out)
-                    }
-                    Some((Alias(_), _)) => {
-                        let Ok(t) = lowered.resolve_path_ty_pub(
-                            receiver.path,
-                            sema.Env.new(a.root),
-                            site
-                        ) else { return }
-                        let Some(adt) = lowered.types.adt_index(t) else { return }
-                        let d = lowered.types.adts[adt as i64].decl
-                        qualified_type_candidates(
-                            &lowered,
-                            sources,
-                            d,
-                            Some(t),
-                            a.root,
-                            prefix,
-                            &out
-                        )
-                    }
-                    _ => {}
-                }
+        // A simple binding can still have a lowered declaration when its
+        // use was unreachable. A compound expression has no such fallback.
+        let Some(b) = binding else {
+            if receivers.is_empty() && !receiver.path.is_empty() {
+                namespace_candidates(a, &lowered, sources, receiver.path, site, prefix, &out)
             }
             return
         }
-
-        // A simple binding can still have a lowered declaration when its
-        // use was unreachable. A compound expression has no such fallback.
-        let Some(b) = binding else { return }
+        if receiver.path.len() != 1 { return }
         let q = receiver.path[0].as_str()
         let sp = narrow(sources, b.span, q)
         for t in lowered_local_type_ids(lowered.out, sp, q).into_iter() {
@@ -2422,11 +2382,10 @@ impl Server {
                     let ty = bare_type(lowered.types.show(t).as_str())
                     for k, m in a.modules {
                         for it in m.ast.items {
-                            type_candidates(
+                            local_type_candidates(
                                 sources,
                                 it,
                                 ty.as_str(),
-                                true,
                                 k == a.root as i64,
                                 &out
                             )
@@ -2438,37 +2397,71 @@ impl Server {
     }
 }
 
-fn type_name_candidates(a: load.Ast, sources: diag.Sources, name: str, inout out: Vec(Candidate)) {
-    for k, m in a.modules {
-        for it in m.ast.items {
-            type_candidates(sources, it, name, false, k == a.root as i64, &out)
+fn namespace_candidates(
+    a: load.Ast,
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    path: Vec(String),
+    site: Span,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    // A definition error can stop collection before imports and the prelude
+    // have entries in the semantic scopes.
+    if lowered.mods.len() < a.modules.len() { return }
+    let module = a.root
+    match lowered.lookup_path(module, path) {
+        Some((Module(m), _)) => module_candidates(a, a.modules[m as i64], sources, true, &out)
+        Some((Adt(d), _)) if !lowered.adts[d as i64].params().is_empty() => {
+            type_namespace_candidates(&lowered, sources, Some(d), None, module, prefix, &out)
         }
+        Some((Adt(_), _)) | Some((Alias(_), _)) => {
+            let Ok(t) = lowered.resolve_path_ty_pub(path, sema.Env.new(module), site) else {
+                return
+            }
+            type_namespace_candidates(&lowered, sources, None, Some(t), module, prefix, &out)
+        }
+        None if path.len() == 1 => {
+            let Some(t) = sema.Sema.builtin_ty(path[0].as_str()) else { return }
+            type_namespace_candidates(&lowered, sources, None, Some(t), module, prefix, &out)
+        }
+        _ => {}
     }
 }
 
-fn qualified_type_candidates(
+fn type_namespace_candidates(
     inout lowered: sema.Sema,
     sources: diag.Sources,
-    decl: u32,
+    generic: Option(u32),
     concrete: Option(u32),
     module: u32,
     prefix: str,
     inout out: Vec(Candidate)
 ) {
-    match lowered.adts[decl as i64].kind {
-        Enum(e) => for v in sema.at(e).variants {
-            if v.name.as_str().starts_with(prefix) {
-                out.push(Candidate {
-                    name: v.name.clone(),
-                    kind: 20,
-                    detail: decl_line(sources, v.span)
-                })
-            }
+    let decl = match concrete {
+        Some(t) => match lowered.types.adt_index(t) {
+            Some(i) => Some(lowered.types.adts[i as i64].decl)
+            None => None
         }
-        _ => {}
+        None => generic
+    }
+    match decl {
+        Some(d) => match lowered.adts[d as i64].kind {
+            Enum(e) => for v in sema.at(e).variants {
+                if v.name.as_str().starts_with(prefix) {
+                    out.push(Candidate {
+                        name: v.name.clone(),
+                        kind: 20,
+                        detail: decl_line(sources, v.span)
+                    })
+                }
+            }
+            _ => {}
+        }
+        None => {}
     }
     for (name, signature) in lowered.completion_associated(
-        decl,
+        generic,
         concrete,
         module,
         prefix
@@ -2583,29 +2576,16 @@ fn lowered_local_types(
     out
 }
 
-// The members of type `ty` that `it` declares: with `value`, a value's
-// fields and methods (functions taking `self`); otherwise the type's
-// variants and its other functions. Outside the document's own module,
-// only public fields and functions.
-fn type_candidates(
+// Fallback fields and methods for locals outside the supported receiver types.
+fn local_type_candidates(
     sources: diag.Sources,
     it: ast.Item,
     ty: str,
-    value: bool,
     own: bool,
     inout out: Vec(Candidate)
 ) {
     match it.kind {
-        Enum(e) => if e.name == ty && !value {
-            for v in e.variants {
-                out.push(Candidate {
-                    name: v.name.clone(),
-                    kind: 20,
-                    detail: decl_line(sources, v.span)
-                })
-            }
-        }
-        Struct(s) => if s.name == ty && value {
+        Struct(s) => if s.name == ty {
             for f in s.fields {
                 if !own && !f.public { continue }
                 out.push(Candidate {
@@ -2623,10 +2603,10 @@ fn type_candidates(
                             let method = f.params.len() > 0 && f.params[0].name == "self"
                             // A trait's methods are as public as the trait.
                             let public = x.public || im.trait_.is_some()
-                            if method == value && (own || public) {
+                            if method && (own || public) {
                                 out.push(Candidate {
                                     name: f.name.clone(),
-                                    kind: if method { 2 } else { 3 },
+                                    kind: 2,
                                     detail: decl_line(sources, x.span)
                                 })
                             }
