@@ -1798,6 +1798,7 @@ fn runs_on_uefi(path: str) -> bool {
         "freestanding",
         "files_args",
         "gridsynth",
+        "nonblocking_lines",
         "os_io",
         "process",
         "qec",
