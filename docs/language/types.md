@@ -82,6 +82,9 @@ pointers, and pointers to and from `i64`/`u64`.
 
 ## Arrays
 
+In `[T; N]` and `[value; N]`, `N` is a compile-time integer in the range
+`0..=9223372036854775807`, the nonnegative values representable as `i64`.
+
 An array `a` of type `[T; N]` has a read-only field `a.len` of type `i64`
 whose value is `N`. Reading it evaluates `a` and follows the borrowing
 rules of `a[..].len`.

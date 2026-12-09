@@ -2833,10 +2833,7 @@ impl sema.Sema {
             None => {}
         }
         let env = fb.env.clone()
-        let n = self.const_int(n, env)?
-        if n < 0 {
-            return Err(err(span, "an array's length cannot be negative"))
-        }
+        let n = self.array_length(n, env)?
         let v = self.expr(&fb, el, ee)?
         let v = match ee {
             Some(t) => self.coerce(&fb, v, t, el.span)?
@@ -2853,8 +2850,8 @@ impl sema.Sema {
         }
         let et = v.ty
         let o = self.operand(&fb, v, el.span)?
-        let t = self.types.intern(TyKind.Array(et, n as u64))
-        Ok(self.rvalue(&fb, Rvalue.Repeat(o, n as u64), t, span))
+        let t = self.types.intern(TyKind.Array(et, n))
+        Ok(self.rvalue(&fb, Rvalue.Repeat(o, n), t, span))
     }
 
     fn return_expr(

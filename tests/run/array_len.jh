@@ -10,6 +10,23 @@ fn borrow(a: [i64; LIMIT]) -> ref [i64; LIMIT] { a }
 
 struct Record { len: i64 }
 
+struct NoBytes {}
+
+const TWO_U64: u64 = 2
+const THREE_I128: i128 = 3
+const MAX_COUNT: u128 = ((1 as u128) << 63) - 1
+type LargestEmpty = [NoBytes; MAX_COUNT]
+
+fn repeated_length(comptime N: u128) -> i64 { [0; N].len }
+
+fn typed_counts() {
+    let a: [i64; TWO_U64] = [0; TWO_U64]
+    assert(a.len == 2 && [0; THREE_I128].len == 3, "u64 and i128 counts")
+    assert(repeated_length(4 as u128) == 4 && repeated_length(0 as u128) == 0, "u128 counts")
+    assert(size_of([NoBytes; MAX_COUNT]) == 0, "maximum count with zero-sized elements")
+    assert(type_name(LargestEmpty).ends_with("; 9223372036854775807]"), "maximum count in type")
+}
+
 static DROPS: i64 = 0
 
 struct Counted { text: String }
@@ -32,6 +49,7 @@ fn empty(inout calls: i64) -> [String; 0] {
 }
 
 fn main() {
+    typed_counts()
     assert(TABLE_LEN == 3 && GENERIC_LEN == 3 && length(TABLE) == 3, "const and generic lengths")
     let explicit = comptime {
         let a = [1, 2]
