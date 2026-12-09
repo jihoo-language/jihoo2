@@ -2517,7 +2517,7 @@ fn resolved_member_type(types: types.Types, t: u32) -> Option(u32) {
         _ => t
     }
     match types.kind(receiver) {
-        Adt(_) | Array(_, _) | Slice(_) | Str => Some(receiver)
+        Adt(_) | Array(_, _) | Slice(_) | Str | Int(_) | Float(_) | Bool => Some(receiver)
         _ => None
     }
 }

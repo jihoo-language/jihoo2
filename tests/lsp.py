@@ -1299,6 +1299,46 @@ def main():
             items = completion_items("identity(value).", generic_receivers)
             assert sum(c["label"] == "score" and c["kind"] == 2 for c in items) == 1, items
             assert sum(c["label"] == "leaf" and c["kind"] == 5 for c in items) == 1, items
+            (directory / "completion_scalars.jh").write_text(
+                "impl u8 {\n"
+                "    pub fn visible_scalar(self) -> bool { true }\n"
+                "    fn hidden_scalar(self) -> bool { false }\n"
+                "}\n"
+            )
+            scalars = (
+                "import std.float\nimport completion_scalars\n"
+                "struct Measure { value: f32 }\n"
+                "trait ScalarTrait { fn trait_mark(self) -> bool { true } }\n"
+                "impl ScalarTrait for bool {}\n"
+                "impl bool { fn mark(self) -> bool { !self }; fn create() -> bool { false } }\n"
+                "impl i64 { fn count_mark(self) -> i64 { self + 1 } }\n"
+                "fn letter() -> u8 { 'A' }\n"
+                "fn borrowed(a: [u8]) -> ref u8 { a[0] }\n"
+                "fn mutable(inout a: u8) -> inout u8 { a }\n"
+                "fn f32value() -> f32 { 1.0 }\n"
+                "fn truth() -> bool { true }\n"
+                "fn main() {\n    var byte = 'A'\n    let bytes = ['A', 'B']\n"
+                "    let sample = Measure { value: 1.0 }\n"
+                "    println(0)\n}\n"
+            )
+            for receiver in ('print("가😀"); letter()', "bytes[0]", "borrowed(bytes)", "mutable(&byte)"):
+                items = completion_items(receiver + ".to_ascii_l", scalars)
+                assert items == [{"label": "to_ascii_lowercase", "kind": 2,
+                                  "detail": "pub fn to_ascii_lowercase(self) -> u8"}], items
+            for query, name, result in [
+                (r"'\u{41}'.is_ascii_alphabeti", "is_ascii_alphabetic", "bool"),
+                ("f32value().to_b", "to_bits", "u32"), ("sample.value.to_b", "to_bits", "u32"),
+                ("truth().mar", "mark", "bool"), ("truth().trait_ma", "trait_mark", "bool"),
+                ("(2 as i64).count_ma", "count_mark", "i64"),
+                ("letter().visible_s", "visible_scalar", "bool"),
+            ]:
+                found = complete(query, scalars)
+                assert set(found) == {name} and found[name]["kind"] == 2, found
+                assert found[name]["detail"].endswith("-> " + result), found
+            for query in ("letter().hidden_s", "letter().trait_ma", "(2 as i64).to_ascii_l",
+                          "f32value().from_b", "truth().cre"):
+                assert complete(query, scalars) == {}, query
+            assert complete("bool.cre", scalars)["create"]["kind"] == 3
             # A module's items; a type's functions, not its methods.
             assert sorted(complete("helper.")) == ["twice"]
             found = complete("Vec.")
