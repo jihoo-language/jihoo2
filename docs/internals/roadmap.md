@@ -17,12 +17,11 @@ Versions start again at 0.1.0. jihoo2 0.1.0, released as
 jihoo's development line after 0.5.0 without the dependent core, built
 from the jihoo 0.5.0 seed, and it was jihoo2's first seed. jihoo2 0.2.0,
 released as [v0.2.0](https://github.com/jihoo-language/jihoo2/releases/tag/v0.2.0),
-adds library and diagnostic improvements and the drop fix for `sink`
-parameters; 0.2.1 fixes two holes in
-borrow checking of slices, and 0.3.0, which builds with LLVM 23 instead of
-LLVM 21, is now the seed. The versions in the headings below (0.1
-to 0.5) are jihoo's releases, whose work jihoo2 inherits; jihoo2's own
-releases are named as such.
+added library and diagnostic improvements and the drop fix for `sink`
+parameters. 0.2.1 fixed two holes in borrow checking of slices, and 0.3.0
+moved the build from LLVM 21 to LLVM 23. The seed for this checkout is
+pinned in [`bootstrap/VERSION`](../../bootstrap/VERSION). The versions in
+the headings below record jihoo releases whose work jihoo2 inherits.
 
 Keep ownership and parameter conventions stable. Borrowing views remain
 tracked by the compiler; long-lived owned data refers to other data by
@@ -445,10 +444,9 @@ the default selfhost comparison remain the baseline.
 [Compiler caches](../reference/command-line.md#compiler-caches) ·
 [Incremental tests](testing.md#incremental-local-runs)
 
-Remaining for 0.3.0, in this order. Each step keeps the full test suite,
-the self-hosting comparison and the recorded baseline
-(`benchmarks/compile/baseline-x86_64.json`) green, and states its measured
-effect in the commit and here.
+The plan for jihoo 0.3.0 used the full test suite, the self-hosting
+comparison and the recorded baseline (`benchmarks/compile/baseline-x86_64.json`)
+to check each step.
 
 1. Done: phase timings. `--time-passes` writes each phase's elapsed time,
    CPU time and peak memory on standard error
@@ -496,9 +494,7 @@ effect in the commit and here.
    changing what is inlined where, and it would still see module-wide
    analyses (GlobalsAA) differently. Neither is done for 0.3.0; a full
    build stays about 2.4 times faster than at 0.2.1.
-5. The release: README's Status describes 0.3, and this section records
-   the final numbers. The seed need not move first: `std.thread` is already
-   in 0.2.1.
+5. jihoo 0.3.0 kept the 0.2.1 seed, which already provided `std.thread`.
 
 Sema's instance queue stays sequential unless measurements show it
 dominates: it shares the type interner.
@@ -578,20 +574,18 @@ memory, not with any one feature.
    (each checking instance keeps its prepared functions while the checks
    run); the compiler workload, which does not use `std.fmt`, is
    unchanged.
-4. Done: the release. 0.4.0 is tagged and the seed is 0.4.0, so the
-   compiler now uses these features: `let ... else` replaces 39
-   `match`es that only unwrapped an `Option` or left. `Map.get` results with
-   a `str` key stay `match`es until the next seed: in 0.4.0 the `String`
-   such a key is lent as ends with the statement, while `let ... else`
-   keeps it borrowed; it now lives to the end of the block
-   ([from Rust](../language/from-rust.md)). The
-   editor work in section 1 (sema-resolved definitions, hover) continues
-   alongside.
+4. Done in jihoo 0.4.0. After that release became jihoo's seed,
+   `let ... else` replaced 39 `match`es that only unwrapped an `Option`
+   or left. At the time, `Map.get` results with a `str` key still used
+   `match` because the temporary `String` borrowed by `let ... else`
+   lived only to the end of the statement. The temporary now lives to
+   the end of the block ([from Rust](../language/from-rust.md)). The editor
+   work in section 1 (sema-resolved definitions, hover) continued alongside.
 
-Completion: the three reproducers compile and run, or fail while
-compiling with a diagnostic, on both targets in both profiles; the
-fusion benchmark and the compile-time baseline show no regression;
-README's Status and the language pages describe 0.4.
+The three reproducers compile and run, or fail while compiling with a
+diagnostic, on both targets in both profiles. The fusion benchmark and
+the compile-time baseline show no regression, and the language pages
+describe the supported forms.
 
 ### 6. Structural effect checks and certified extents
 

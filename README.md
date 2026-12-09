@@ -108,10 +108,12 @@ both stages must write the same IR.
 
 ## Status
 
-jihoo2 version 0.3, released as
-[v0.3.0](https://github.com/jihoo-language/jihoo2/releases/tag/v0.3.0):
-jihoo's development line after 0.5.0 without the dependent core, with
-versions starting again at 0.1.0 ([roadmap](docs/internals/roadmap.md#direction)).
+The current jihoo2 release is
+[v0.4.1](https://github.com/jihoo-language/jihoo2/releases/tag/v0.4.1).
+
+jihoo2 continues jihoo's development line after 0.5.0 without the dependent
+core, with versions starting again at 0.1.0
+([roadmap](docs/internals/roadmap.md#direction)).
 0.2 adds to 0.1 the library ordinary programs reach for first (`Map`
 iteration, `Set`, iterator adapters, `Option` and `Result` combinators,
 string methods, correctly rounded `parse_float`), "did you mean" notes and
@@ -222,8 +224,8 @@ The result uses the layout and move rules of the type it reduces to.
 The compiler uses its own threads: it elaborates, infers borrow effects and
 checks borrows one function per thread, the costliest first, and emits
 large programs in parallel code generation units, with the same output as
-one thread. On 8 CPUs, `jihoo check` of the compiler takes 0.53 s and a
-full `-O2` build 15.2 s, against 17.0 s and 36.8 s at jihoo 0.2.1
+one thread. With 8 CPUs, jihoo 0.3.0 took 0.53 s to check itself and 15.2 s
+for a full `-O2` build, down from 17.0 s and 36.8 s in jihoo 0.2.1
 ([phase timings](docs/reference/command-line.md#phase-timings),
 [roadmap](docs/internals/roadmap.md#4-parallel-compilation-03)).
 
@@ -362,6 +364,6 @@ check), completion of names and members, signature help, highlights,
 inferred types as inlay hints, a quick fix for `let` bindings that are
 changed, document outlines and formatting.
 
-Next ([roadmap](docs/internals/roadmap.md)): application-driven library work,
-and using in the compiler what came after 0.1.0, now that 0.3.0 is the
-seed.
+The next work is application-driven library development and using newer
+language features in the compiler as the seed gains them.
+[Roadmap](docs/internals/roadmap.md) · [Bootstrap seed](bootstrap/README.md)
