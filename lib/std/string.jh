@@ -98,6 +98,16 @@ impl String {
     pub fn split_whitespace(self) -> Vec(str) { self.as_str().split_whitespace() }
     pub fn lines(self) -> Vec(str) { self.as_str().lines() }
     pub fn parse_int(self) -> Option(i64) { self.as_str().parse_int() }
+
+    #[no_alloc]
+    pub fn parse_u64(self) -> Option(u64) { self.as_str().parse_u64() }
+
+    #[no_alloc]
+    pub fn parse_i128(self) -> Option(i128) { self.as_str().parse_i128() }
+
+    #[no_alloc]
+    pub fn parse_u128(self) -> Option(u128) { self.as_str().parse_u128() }
+
     pub fn parse_float(self) -> Option(f64) { self.as_str().parse_float() }
     pub fn parse_f32(self) -> Option(f32) { self.as_str().parse_f32() }
     pub fn replace(self, from: str, to: str) -> String { self.as_str().replace(from, to) }
@@ -222,6 +232,23 @@ fn show_128(neg: bool, bits: u128, inout out: String) {
         }
         out.push_str(s.as_str())
     }
+}
+
+// A nonempty sequence of decimal digits, within the range of U.
+#[no_alloc]
+fn parse_unsigned_decimal(comptime U: Unsigned, digits: str) -> Option(U) {
+    if digits.len == 0 { return None }
+    let max = 0 -% (1 as U)
+    let cutoff = max / 10
+    let last_digit = (max % 10) as u8
+    var n: U = 0
+    for b in digits {
+        if !is_digit(b) { return None }
+        let digit = b - '0'
+        if n > cutoff || (n == cutoff && digit > last_digit) { return None }
+        n = n *% 10 +% digit as U
+    }
+    Some(n)
 }
 
 impl str {
@@ -356,6 +383,32 @@ impl str {
         if neg { return Some(n) }
         if n == least { return None }
         Some(0 - n)
+    }
+
+    #[no_alloc]
+    pub fn parse_u64(self) -> Option(u64) {
+        parse_unsigned_decimal(u64, self.strip_prefix("+").unwrap_or(self))
+    }
+
+    #[no_alloc]
+    pub fn parse_i128(self) -> Option(i128) {
+        if self.len == 0 { return None }
+        let neg = self[0] == '-'
+        let digits = if neg || self[0] == '+' { self[1..] } else { self }
+        let n = parse_unsigned_decimal(u128, digits)?
+        let min_magnitude = (1 as u128) << 127
+        if neg {
+            if n > min_magnitude { return None }
+            // Negate in u128 so this also produces the bits of i128's minimum.
+            return Some((0 -% n) as i128)
+        }
+        if n >= min_magnitude { return None }
+        Some(n as i128)
+    }
+
+    #[no_alloc]
+    pub fn parse_u128(self) -> Option(u128) {
+        parse_unsigned_decimal(u128, self.strip_prefix("+").unwrap_or(self))
     }
 
     pub fn is_empty(self) -> bool {

@@ -1,0 +1,88 @@
+#![freestanding]
+// run-release
+// Full-width decimal conversion uses the same parser without libc.
+
+const U64_MAX: u64 = 0 -% 1
+const U128_MAX: u128 = 0 -% 1
+const I128_MAX: i128 = (U128_MAX >> 1) as i128
+const I128_MIN: i128 = 0 - I128_MAX - 1
+
+fn limits() {
+    assert("+18446744073709551615".parse_u64() == Some(U64_MAX), "u64 maximum")
+    assert("18446744073709551616".parse_u64().is_none(), "u64 maximum plus one")
+    assert(
+        "+340282366920938463463374607431768211455".parse_u128() == Some(U128_MAX),
+        "u128 maximum"
+    )
+    assert(
+        "340282366920938463463374607431768211456".parse_u128().is_none(),
+        "u128 maximum plus one"
+    )
+    assert(
+        "+170141183460469231731687303715884105727".parse_i128() == Some(I128_MAX),
+        "i128 maximum"
+    )
+    assert(
+        "170141183460469231731687303715884105728".parse_i128().is_none(),
+        "i128 maximum plus one"
+    )
+    assert(
+        "-170141183460469231731687303715884105728".parse_i128() == Some(I128_MIN),
+        "i128 minimum"
+    )
+    assert(
+        "-170141183460469231731687303715884105729".parse_i128().is_none(),
+        "i128 minimum minus one"
+    )
+}
+
+fn syntax() {
+    let zeros = "+0000000000000000000000000000000000000000000042"
+    assert(zeros.parse_u64() == Some(42), "u64 leading zeros")
+    assert(zeros.parse_u128() == Some(42), "u128 leading zeros")
+    assert(
+        zeros.parse_i128() == Some(42) && "-00042".parse_i128() == Some(-42),
+        "signed leading zeros"
+    )
+    assert("-0".parse_u64().is_none() && "-0".parse_u128().is_none(), "unsigned minus")
+    assert("-0".parse_i128() == Some(0), "signed zero")
+
+    for text in [
+        "",
+        "+",
+        "-",
+        " 42",
+        "42 ",
+        "1_000",
+        "0x2a",
+        "12a",
+        "1\n",
+        "１２",
+        "0\x00",
+        "+-1",
+        "++1",
+        "9999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+    ] {
+        assert(text.parse_u64().is_none(), "invalid u64 input")
+        assert(text.parse_u128().is_none(), "invalid u128 input")
+        assert(text.parse_i128().is_none(), "invalid i128 input")
+    }
+}
+
+fn round_trip() {
+    for x in [0 as u64, 42, U64_MAX / 2 + 1, U64_MAX] {
+        assert(x.to_string().parse_u64() == Some(x), "u64 String round trip")
+    }
+    for x in [0 as u128, 42, U128_MAX / 2 + 1, U128_MAX] {
+        assert(x.to_string().parse_u128() == Some(x), "u128 String round trip")
+    }
+    for x in [I128_MIN, I128_MIN / 2, -1, 0, 1, I128_MAX / 2, I128_MAX] {
+        assert(x.to_string().parse_i128() == Some(x), "i128 String round trip")
+    }
+}
+
+fn main() {
+    limits()
+    syntax()
+    round_trip()
+}

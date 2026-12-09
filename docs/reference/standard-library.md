@@ -76,10 +76,18 @@ read-only `len` field ([Types](../language/types.md#arrays)).
 of the rest), `find`, `rfind`, `contains`, `trim`, `trim_start`,
 `trim_end`, `split`, `split_once`, `rsplit_once`, `split_whitespace`, `lines`,
 `replace(from, to)`, `to_upper`, `to_lower` (ASCII letters), `repeat(n)`,
-`parse_int` (`None` for text that is not a decimal `i64`, or does not fit
-one), `parse_float` and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`,
+`parse_int`, `parse_u64`, `parse_i128`, `parse_u128`,
+`parse_float` and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`,
 rounded to the nearest float, half to even, from the exact decimal value),
 `+`; `for b in s` gives bytes. A slice of `str` or of `String` has `join(sep)`.
+
+On `str` and `String`, `parse_int()`, `parse_u64()`, `parse_i128()` and
+`parse_u128()` return `Option` of `i64`, `u64`, `i128` and `u128`,
+respectively. They parse one or more ASCII decimal digits, allowing leading
+zeros and an optional leading `+`. The signed methods also accept a leading `-`
+and the type's minimum value. The unsigned methods return `None` for
+`-0` or any other input starting with `-`. Malformed or out-of-range text
+returns `None`. These methods allocate no memory.
 
 `split_once(sep)` and `rsplit_once(sep)` return `Some((before, after))`
 around the first or last occurrence of the separator's bytes, respectively,
