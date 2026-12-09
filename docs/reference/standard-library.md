@@ -94,7 +94,11 @@ terminator simply closes the current line.
 
 `import std.utf8` adds `s.chars()`, an iterator of `Result(u32, String)`
 Unicode scalar values. Invalid UTF-8 yields one error, then ends iteration.
-`utf8.decode(s, byte_offset)` returns `(scalar, byte_width)` or an error;
+`utf8.decode(s, byte_offset)` returns `(scalar, byte_width)` or an error.
+`utf8.encode(scalar, &bytes)` writes a scalar into the start of a `[u8; 4]`
+buffer and returns `Some(byte_width)`, leaving the remaining bytes intact.
+Surrogates and values above `U+10FFFF` return `None` and leave the buffer
+intact. Encoding allocates no memory.
 `utf8.validate(s)` checks the whole string. `utf8.is_whitespace(scalar)`
 recognizes Unicode White_Space; byte-oriented `is_space` keeps its meaning.
 
@@ -242,10 +246,12 @@ value at index `N`; `{{` and `}}` are braces. After `:` comes
 Values format through the `Format` trait (`fn format(self, inout out:
 String, spec: fmt.Spec)`). Integers, floats, `bool`, `str` and `String`
 implement it; any other type with `Show` uses its `show` text, padded. A
-type can implement `Format` itself, using `fmt.pad` for the width. A
-pattern written as a literal is checked while compiling: a malformed one, a
-placeholder without a value, or a `kind` for a value that is not an integer
-(`x`, `X`, `o`, `b`) or a float (`e`) is a compile error at the literal.
+type can implement `Format` itself, using `fmt.pad` for the width. When
+padding is needed, an invalid Unicode scalar in `spec.fill` makes `fmt.pad`
+panic before writing. The compiler reports malformed literal patterns,
+placeholders without values, and `kind` options incompatible with a value's
+type at the literal. The kinds `x`, `X`, `o` and `b` require an integer,
+and `e` requires a float.
 `fmt.check_pattern(T, pattern)` makes that check. A pattern made while the
 program runs is read then, and the same mistakes panic. Formatting works in
 compile-time code, so
@@ -298,7 +304,7 @@ nodes.
 | `std.io` | printing and `BufRead`, `StrReader`, `BufReader` for buffered UTF-8 lines |
 | `std.fmt` | `format`, `write`, `print`, `println`, `eprintln` with patterns, and the `Format` trait ([formatting](#formatting)) |
 | `std.float` | exact decimal digits of floats: shortest, fixed and exponent forms |
-| `std.utf8` | strict UTF-8 decoding, validation, scalar iteration and Unicode whitespace |
+| `std.utf8` | strict UTF-8 encoding, decoding, validation, scalar iteration and Unicode whitespace |
 | `std.thread` | `join(a, b)`, `each(lo, hi, f)`, `map(xs, f)`, `each_mut(&v, f)`, their `_uneven` forms, `cpu_count()`: work on several threads that borrows from the caller ([threads](../language/threads.md)) |
 | `std.arena` | `Arena(T)` and `Id(T)`, `Pool(T)` and `Handle(T)`, `Soa(T)`: data that refers to data by index ([data by index](../language/data-oriented.md)) |
 | `std.history` | `Put`, `Read` and `Take` describe resource updates. `Observe` computes a slot's final state type and `Separation` computes its minimum distinguishing record length. [Observer-indexed history types](../language/observed-histories.md) |

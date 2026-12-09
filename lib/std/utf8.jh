@@ -1,4 +1,35 @@
-// Strict UTF-8 decoding. Offsets and widths are measured in bytes.
+// Strict UTF-8 encoding and decoding. Offsets and widths are measured in bytes.
+
+fn is_scalar(cp: u32) -> bool {
+    cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+}
+
+// Write the UTF-8 bytes of a scalar, leaving the rest of the buffer intact.
+// Invalid scalars return None and leave the buffer intact.
+#[no_alloc]
+pub fn encode(cp: u32, inout bytes: [u8; 4]) -> Option(i64) {
+    if cp < 0x80 {
+        bytes[0] = cp as u8
+        return Some(1)
+    }
+    if !is_scalar(cp) { return None }
+    if cp < 0x800 {
+        bytes[0] = (0xc0 | cp >> 6) as u8
+        bytes[1] = (0x80 | cp & 63) as u8
+        return Some(2)
+    }
+    if cp < 0x10000 {
+        bytes[0] = (0xe0 | cp >> 12) as u8
+        bytes[1] = (0x80 | cp >> 6 & 63) as u8
+        bytes[2] = (0x80 | cp & 63) as u8
+        return Some(3)
+    }
+    bytes[0] = (0xf0 | cp >> 18) as u8
+    bytes[1] = (0x80 | cp >> 12 & 63) as u8
+    bytes[2] = (0x80 | cp >> 6 & 63) as u8
+    bytes[3] = (0x80 | cp & 63) as u8
+    Some(4)
+}
 
 pub fn decode(s: str, at: i64) -> Result((u32, i64), String) {
     if at < 0 || at >= s.len {
@@ -16,8 +47,7 @@ pub fn decode(s: str, at: i64) -> Result((u32, i64), String) {
         cp = (cp << 6) | (c & 0x3f) as u32
     }
     if (width == 2 && cp < 0x80) || (width == 3 && cp < 0x800) ||
-        (width == 4 && cp < 0x10000) || cp > 0x10ffff ||
-        (cp >= 0xd800 && cp <= 0xdfff) {
+        (width == 4 && cp < 0x10000) || !is_scalar(cp) {
         return Err("invalid UTF-8")
     }
     Ok((cp, width))
@@ -92,4 +122,39 @@ fn decodes_and_validates() {
     }
     assert(n == 4, "four scalars")
     assert(is_whitespace(0x20) && is_whitespace(0x3000) && !is_whitespace(0x61), "whitespace")
+}
+
+#[test]
+fn encodes_scalars() {
+    let original = [0x11 as u8, 0x22, 0x33, 0x44]
+    let cases = [
+        (0 as u32, "\0"),
+        (0x7f, "\x7f"),
+        (0x80, "\xc2\x80"),
+        (0x7ff, "\xdf\xbf"),
+        (0x800, "\xe0\xa0\x80"),
+        (0xd7ff, "\xed\x9f\xbf"),
+        (0xe000, "\xee\x80\x80"),
+        (0xffff, "\xef\xbf\xbf"),
+        (0x10000, "\xf0\x90\x80\x80"),
+        (0x10ffff, "\xf4\x8f\xbf\xbf")
+    ]
+    for (cp, expected) in cases {
+        var bytes = original
+        let width = encode(cp, &bytes).unwrap()
+        assert(bytes[..width] == expected.as_bytes(), "encoded bytes and width")
+        assert(bytes[width..] == original[width..], "preserved buffer suffix")
+        let text = unsafe { make_str(&bytes[0], width) }
+        assert(decoded(text, 0, cp, width), "round trip")
+    }
+}
+
+#[test]
+fn rejects_invalid_scalars() {
+    let original = [0x11 as u8, 0x22, 0x33, 0x44]
+    var bytes = original
+    for cp in [0xd800 as u32, 0xdfff, 0x110000, 0xffffffff] {
+        assert(encode(cp, &bytes).is_none(), "invalid scalar")
+        assert(bytes == original, "preserved buffer")
+    }
 }

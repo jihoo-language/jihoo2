@@ -68,30 +68,44 @@ pub fn pad(inout out: String, body: str, spec: Spec, right: bool) {
         out.push_str(body)
         return
     }
+    var bytes = [0 as u8; 4]
+    let Some(width) = utf8.encode(spec.fill, &bytes) else {
+        panic("format fill must be a Unicode scalar")
+    }
     let gap = spec.width - n
     let align = if spec.align != 0 { spec.align } else if right { '>' } else { '<' }
     let before = if align == '>' { gap } else if align == '^' { gap / 2 } else { 0 }
-    for _ in 0..before { push_char(&out, spec.fill) }
-    out.push_str(body)
-    for _ in 0..gap - before { push_char(&out, spec.fill) }
+    let (padding, padding_overflow) = overflowing_mul(gap, width)
+    let (extra, extra_overflow) = overflowing_add(padding, body.len)
+    if padding_overflow || extra_overflow { panic("capacity overflow") }
+    out.bytes.reserve(extra)
+    unsafe {
+        let dst = out.bytes.ptr + out.bytes.len
+        let middle = dst + before *% width
+        repeat_fill(dst, bytes, width, before)
+        mem_copy(middle, body.ptr, body.len)
+        repeat_fill(middle + body.len, bytes, width, gap - before)
+    }
+    out.bytes.len += extra
 }
 
-// A scalar value as UTF-8.
-fn push_char(inout out: String, c: u32) {
-    if c < 0x80 {
-        out.push(c as u8)
-    } else if c < 0x800 {
-        out.push((0xc0 | c >> 6) as u8)
-        out.push((0x80 | c & 63) as u8)
-    } else if c < 0x10000 {
-        out.push((0xe0 | c >> 12) as u8)
-        out.push((0x80 | c >> 6 & 63) as u8)
-        out.push((0x80 | c & 63) as u8)
-    } else {
-        out.push((0xf0 | c >> 18) as u8)
-        out.push((0x80 | c >> 12 & 63) as u8)
-        out.push((0x80 | c >> 6 & 63) as u8)
-        out.push((0x80 | c & 63) as u8)
+// The caller has reserved room for `count` copies of the encoded scalar.
+unsafe fn repeat_fill(dst: *u8, bytes: [u8; 4], width: i64, count: i64) {
+    if count == 0 { return }
+    if width == 1 {
+        mem_fill(dst, bytes[0], count)
+        return
+    }
+    // With a constant width, the compiler can turn each copy into stores.
+    inline for w in 2..5 {
+        if width == w {
+            var p = dst
+            for _ in 0..count {
+                mem_copy(p, &bytes[0], w)
+                p = p + w
+            }
+            return
+        }
     }
 }
 
@@ -574,6 +588,7 @@ fn strings_and_other_values() {
     assert(format("{:6}|{:>6}|{:^6}", ("ab", "ab", "ab")) == "ab    |    ab|  ab  ", "aligned")
     assert(format("{:.2}|{:5.1}", ("héllo", "xyz")) == "hé|x    ", "precision counts characters")
     assert(format("{:é^5}", "ab") == "éabéé", "multibyte fill")
+    assert(format("{:😀^4}", "한") == "😀한😀😀", "four-byte fill")
     assert(
         format("{:3}", "日本語") == "日本語" && format("{:4}|", "日本") == "日本  |",
         "width counts characters"
@@ -588,6 +603,14 @@ fn strings_and_other_values() {
         format("{:>7}|{:<6}|", (Point { x: 1, y: 2 }, Point { x: 3, y: 4 })) == "  (1 2)|(3 4) |",
         "Show padded"
     )
+
+    var out = String.from_static(">")
+    let empty = String.new()
+    var spec = Spec.default()
+    spec.fill = 0x1f600
+    spec.width = 2
+    pad(&out, empty.as_str(), spec, false)
+    assert(out == ">😀😀", "padded empty body in borrowed storage")
 }
 
 #[test]
