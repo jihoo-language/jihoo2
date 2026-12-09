@@ -465,7 +465,7 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
         } else {
             let len = punct(c, at(src, i + 1), at(src, i + 2), &t)
             if len == 0 {
-                return Err(Diag.new(Span.new(file, i, i + 1), unexpected(src, i).as_str()))
+                return Err(unexpected(file, src, i))
             }
             i += len
         }
@@ -654,32 +654,19 @@ fn arith(
     }
 }
 
-// "unexpected character `c`", or the byte in hex when the next four bytes
-// (as many as there are) are not valid UTF-8.
-fn unexpected(src: str, i: i64) -> String {
+// Point at a whole scalar, or at the first byte of an invalid sequence.
+fn unexpected(file: u32, src: str, i: i64) -> Diag {
     var s = String.from("unexpected character `")
-    let window = src[i..min(i + 4, src.len)]
-    if valid_utf8(window) {
-        s.push_str(window[0..diag.utf8_at(window, 0)])
+    let n = diag.utf8_at(src, i)
+    if n > 0 {
+        s.push_str(src[i..i + n])
     } else {
         s.push_str("byte 0x")
         s.push(hex_digit(src[i] >> 4))
         s.push(hex_digit(src[i] & 15))
     }
-    s.push_str("`")
-    s
-}
-
-fn valid_utf8(s: str) -> bool {
-    var i = 0
-    while i < s.len {
-        let n = diag.utf8_at(s, i)
-        if n < 0 {
-            return false
-        }
-        i += n
-    }
-    true
+    s.push('`')
+    Diag.new(Span.new(file, i, i + max(n, 1)), s.as_str())
 }
 
 fn hex_digit(d: u8) -> u8 {

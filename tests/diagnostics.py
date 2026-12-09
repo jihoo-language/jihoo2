@@ -107,6 +107,38 @@ def malformed_number_spans(compiler, path):
         }, (source, diagnostic)
 
 
+def unexpected_character_spans(compiler, path):
+    before = 'fn main() {\n    let text = "가"; '.encode("utf-8")
+    cases = [
+        ("한".encode("utf-8"), "글 }".encode("utf-8"), "한"),
+        ("é".encode("utf-8"), b"\xff }", "é"),
+        ("🙂".encode("utf-8"), "한글 }".encode("utf-8"), "🙂"),
+        (b"@", b"\xff }", "@"),
+        (b"\xe2", b"\x82", "byte 0xe2"),  # Truncated after two bytes.
+        (b"\xed", b"\xa0\x80 }", "byte 0xed"),  # Surrogate code point.
+        (b"\xf4", b"\x90\x80\x80 }", "byte 0xf4"),  # Beyond U+10FFFF.
+        (b"\x80", b" }", "byte 0x80"),  # Lone continuation byte.
+    ]
+    for offending, after, label in cases:
+        source = before + offending + after
+        path.write_bytes(source)
+        text = run(compiler, "check", path)
+        result = run(compiler, "check", path, "--error-format=json")
+        assert text.returncode == result.returncode == 1, (source, text, result)
+        assert not text.stdout and not result.stdout, (source, text, result)
+        value = document(result.stderr)
+        assert value["error_count"] == 1, (source, value)
+        diagnostic = value["diagnostics"][0]
+        assert diagnostic["kind"] == "source", (source, diagnostic)
+        assert diagnostic["message"] == f"unexpected character `{label}`", (source, diagnostic)
+        start = len(before)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start),
+            "end": position(source, start + len(offending)),
+        }, (source, diagnostic)
+        compare(text.stderr.decode("utf-8"), value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
@@ -221,6 +253,7 @@ def main():
         validate_span(span)
 
         malformed_number_spans(compiler, Path(directory) / "malformed-number.jh")
+        unexpected_character_spans(compiler, Path(directory) / "unexpected-character.jh")
 
     environment = os.environ.copy()
     environment.update(JIHOO_LLVM="/no-library.so", JIHOO_CC="/no-compiler", JIHOO_LD="/no-linker")
