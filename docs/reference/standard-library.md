@@ -218,6 +218,8 @@ the output's previous length; input already consumed is not restored.
 Interrupted reads are retried. Lines may span buffers, and the final line
 needs no newline. Both readers work in native and freestanding code. Only
 the memory reader can be used during compile-time evaluation.
+On a nonblocking file, ordinary `BufReader` discards the partial line
+when it returns `WouldBlock`.
 
 ```jihoo
 import std.io
@@ -230,7 +232,46 @@ fn read() -> Result(i64, os.Error) {
 }
 ```
 
-`lines()` on either reader gives an iterator of its lines as new
+`io.BufReader.nonblocking(file)` takes an `os.File`, sets `O_NONBLOCK` and
+returns `Result(NonblockingLineReader, os.Error)`. The flag is shared with
+any other descriptors for the same open file description and stays set
+when the reader is dropped. The reader owns the `File` value and closes
+owned descriptors on drop.
+
+This reader implements `BufRead` in native and freestanding programs.
+`WouldBlock` leaves the destination untouched and keeps the partial line
+in the reader. A retry can use a different destination. A complete line
+is appended once, returning its total byte count. At EOF, an unterminated
+final line is returned before `Ok(0)`. Invalid UTF-8 consumes the line and
+returns `InvalidData`, leaving the next line available. Other read errors
+discard pending bytes. `wait_readable(ms)` waits for bytes or EOF, including
+bytes already buffered. Readiness may precede a complete line.
+
+```jihoo
+import std.io
+import std.os
+
+fn print_lines(sink file: os.File) -> Result((), os.Error) {
+    var reader = io.BufReader.nonblocking(file)?
+    var line = String.new()
+    loop {
+        match reader.read_line(&line) {
+            Ok(0) => return Ok(())
+            Ok(_) => {
+                print(line)
+                line.clear()
+            }
+            Err(WouldBlock) => {
+                reader.wait_readable(-1)?
+                continue
+            }
+            Err(e) => return Err(e)
+        }
+    }
+}
+```
+
+`lines()` on `StrReader` and `BufReader` gives an iterator of their lines as new
 `String`s, without `\n` or `\r\n`; each is a `Result`, and the first
 error ends it. `io.stdin_lines()` is that of standard input:
 
@@ -336,7 +377,7 @@ nodes.
 |--------|---|
 | `std.iter` | lazy iterator adapters, consumers, slice iteration and `range` |
 | `std.modint` | `Mod(N)`, the integers modulo `N` (`+ - *`, `pow`, `inv`), and `div_euclid`/`rem_euclid`, which round down where `/` and `%` round toward zero |
-| `std.io` | printing and `BufRead`, `StrReader`, `BufReader` for buffered UTF-8 lines |
+| `std.io` | printing and `BufRead`, `StrReader`, `BufReader`, `NonblockingLineReader` for buffered UTF-8 lines |
 | `std.fmt` | `format`, `write`, `print`, `println`, `eprintln` with patterns, and the `Format` trait ([formatting](#formatting)) |
 | `std.float` | exact decimal digits of floats: shortest, fixed and exponent forms |
 | `std.utf8` | strict UTF-8 encoding, decoding, validation, scalar iteration and Unicode whitespace |

@@ -1,0 +1,94 @@
+import std.io
+import std.os
+
+fn resumable_lines() {
+    let (rd, wr) = os.pipe().unwrap()
+    var reader = io.BufReader.nonblocking(rd).unwrap()
+    var writer = wr
+    var first: String = ">"
+    var second: String = "prefix:"
+    let first_ptr = first.as_str().ptr
+    assert(reader.wait_readable(0) == Ok(false), "empty open pipe")
+    assert(reader.read_line(&first) == Err(os.Error.WouldBlock) && first == ">", "empty retry")
+
+    writer.write_all("hel\xf0\x9f".as_bytes()).unwrap()
+    assert(reader.wait_readable(0) == Ok(true), "new bytes are readable")
+    assert(reader.read_line(&first) == Err(os.Error.WouldBlock) && first == ">", "partial scalar")
+    assert(first.as_str().ptr == first_ptr, "retry leaves destination storage intact")
+    for _ in 0..3 {
+        assert(reader.wait_readable(0) == Ok(false), "pending bytes alone cannot make progress")
+        assert(
+            reader.read_line(&second) == Err(os.Error.WouldBlock) && second == "prefix:",
+            "idle retry"
+        )
+    }
+
+    writer.write_all("\x99\x82lo\r".as_bytes()).unwrap()
+    assert(
+        reader.read_line(&second) == Err(os.Error.WouldBlock) && second == "prefix:",
+        "split CRLF"
+    )
+    writer.write_all("\n\n\xf0\x9f".as_bytes()).unwrap()
+    assert(reader.read_line(&second) == Ok(11) && second == "prefix:hel🙂lo\r\n", "complete line")
+    assert(reader.wait_readable(0) == Ok(true), "prefetched bytes are readable")
+    assert(
+        reader.read_line(&first) == Ok(1) && first == ">\n",
+        "empty line and original destination"
+    )
+    assert(
+        reader.read_line(&first) == Err(os.Error.WouldBlock) && first == ">\n",
+        "incomplete invalid line"
+    )
+
+    writer.write_all("x\nok\ntrail".as_bytes()).unwrap()
+    assert(
+        reader.read_line(&first) == Err(os.Error.InvalidData) && first == ">\n",
+        "invalid whole line"
+    )
+    assert(reader.read_line(&first) == Ok(3) && first == ">\nok\n", "next line after invalid data")
+    assert(
+        reader.read_line(&first) == Err(os.Error.WouldBlock) && first == ">\nok\n",
+        "unterminated tail"
+    )
+    drop(writer)
+    assert(reader.wait_readable(0) == Ok(true), "EOF is readable")
+    assert(reader.read_line(&first) == Ok(5) && first == ">\nok\ntrail", "final line at EOF")
+    assert(reader.read_line(&first) == Ok(0) && first == ">\nok\ntrail", "no duplicate tail")
+    assert(reader.read_line(&second) == Ok(0) && second == "prefix:hel🙂lo\r\n", "repeated EOF")
+}
+
+fn legacy_lines() {
+    let (rd, wr) = os.pipe().unwrap()
+    var file = rd
+    file.set_nonblocking(true).unwrap()
+    var reader = io.BufReader.new(file)
+    var writer = wr
+    var out: String = ">"
+    writer.write_all("hel".as_bytes()).unwrap()
+    assert(
+        reader.read_line(&out) == Err(os.Error.WouldBlock) && out == ">",
+        "legacy restores output"
+    )
+    writer.write_all("lo\n".as_bytes()).unwrap()
+    assert(reader.read_line(&out) == Ok(3) && out == ">lo\n", "legacy partial bytes were consumed")
+    writer.write_all("\xf0\x9f".as_bytes()).unwrap()
+    assert(
+        reader.read_line(&out) == Err(os.Error.WouldBlock) && out == ">lo\n",
+        "legacy partial scalar"
+    )
+    writer.write_all("\x99\x82\n".as_bytes()).unwrap()
+    assert(
+        reader.read_line(&out) == Err(os.Error.InvalidData) && out == ">lo\n",
+        "legacy invalid suffix"
+    )
+}
+
+pub fn exercise() {
+    resumable_lines()
+    legacy_lines()
+    var reader = io.BufReader.nonblocking(os.File.open("/").unwrap()).unwrap()
+    var out: String = ">"
+    assert(reader.read_line(&out) == Err(os.Error.IsADirectory) && out == ">", "hard read error")
+}
+
+fn main() { exercise() }

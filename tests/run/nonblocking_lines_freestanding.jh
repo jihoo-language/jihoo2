@@ -1,0 +1,4 @@
+#![freestanding]
+import nonblocking_lines
+
+fn main() { nonblocking_lines.exercise() }
