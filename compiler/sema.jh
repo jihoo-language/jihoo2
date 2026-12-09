@@ -523,6 +523,9 @@ pub struct Sema {
     pub record_uses: bool
     pub uses: Vec((Span, Span))
     pub use_at: Option(Span)
+    // The named receiver under completion and its types in the lowered instances.
+    pub editor_receiver: Option(Span)
+    pub editor_receiver_types: Vec(u32)
 }
 
 pub fn ty_err(span: Span, msg: str) -> Diag {
@@ -648,6 +651,8 @@ impl Sema {
             record_uses: false
             uses: Vec((Span, Span)).new()
             use_at: None
+            editor_receiver: None
+            editor_receiver_types: Vec(u32).new()
         }
     }
 
@@ -4817,14 +4822,31 @@ pub fn member_uses(a: load.Ast, tgt: target.Target, workers: i64) -> Vec((Span, 
 // The functions lowered from the program, and their types, as far as it
 // could be lowered (a function with an error has no body): for editors.
 pub fn lowered(a: load.Ast, tgt: target.Target, workers: i64) -> (Vec(mir.Function), Types) {
+    let Sema { out, types, .. } = lower_for_editor(a, tgt, workers, None)
+    (out, types)
+}
+
+// Retain the semantic tables so an editor can resolve methods on the
+// types inferred by the same lowering pass.
+pub fn lower_for_editor(
+    a: load.Ast,
+    tgt: target.Target,
+    workers: i64,
+    receiver: Option(Span)
+) -> Sema {
     var s = Sema.new(a, tgt, true, workers)
+    s.editor_receiver = receiver
     match compile_inner(&s, a, tgt, true, true, target.Codegen.default()) {
         // The program took them.
         Ok(p) => match p {
-            mir.Program { fns, types, .. } => (fns, types)
+            mir.Program { fns, types, .. } => {
+                s.out = fns
+                s.types = types
+            }
         }
-        Err(_) => (mem.replace(&s.out, Vec(mir.Function).new()), mem.replace(&s.types, Types.new()))
+        Err(_) => {}
     }
+    s
 }
 
 fn compile_inner(

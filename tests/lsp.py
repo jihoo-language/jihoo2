@@ -765,6 +765,67 @@ def main():
                 found = completion_items("value.le", example)
                 assert sorted((c["label"], c["kind"]) for c in found) == [("len", 2), ("len", 5)], found
                 assert [c["detail"] for c in found if c["kind"] == 5] == [field], found
+            (directory / "sequence_methods.jh").write_text(
+                "impl [i64; 3] {\n"
+                "    pub fn imported_array(self) -> i64 { 1 }\n"
+                "    fn hidden_array(self) -> i64 { 2 }\n"
+                "    fn chunks(self) -> i64 { 3 }\n"
+                "}\n"
+                "impl [i64] {\n"
+                "    pub fn imported_slice(self) -> i64 { 4 }\n"
+                "    fn hidden_slice(self) -> i64 { 5 }\n"
+                "}\n"
+            )
+            sequences = (
+                "import std.iter\nimport sequence_methods\n"
+                "impl [i64; 3] {\n"
+                "    fn total(self) -> i64 { self[0] + self[1] + self[2] }\n"
+                "    fn len(self) -> i64 { 42 }\n"
+                "    fn windows(self) -> i64 { 6 }\n"
+                "    fn associated() -> i64 { 7 }\n"
+                "}\n"
+                "impl [i64; 2] { fn short_only(self) -> i64 { 8 } }\n"
+                "impl [u8; 3] { fn bytes_only(self) -> i64 { 9 } }\n"
+                "impl(T: Eq, comptime N: i64) [T; N] { fn bounded(self) -> i64 { 10 } }\n"
+                "impl ref [i64; 3] { fn ref_only(self) -> i64 { 11 } }\n"
+                "struct NoEq { value: i64 }\n"
+                "impl [i64; 4] { fn deref(self) -> NoEq { NoEq { value: self[0] } } }\n"
+                "fn examine(param: [i64; 3], explicit: ref [i64; 3]) {\n"
+                "    let xs = [4, 5, 6]\n"
+                "    let xs_ref = xs\n"
+                "    let ys = [4, 5]\n"
+                "    let bytes = [4 as u8, 5, 6]\n"
+                "    let no_eq = [NoEq { value: 1 }]\n"
+                "    let redirected = [4, 5, 6, 7]\n"
+                "    let slice = xs[..]\n"
+                "    println(0)\n"
+                "}\n"
+            )
+            array_items = completion_items("xs.", sequences)
+            assert sorted(c["kind"] for c in array_items if c["label"] == "len") == [2, 5], array_items
+            methods = {c["label"]: c["detail"] for c in array_items if c["kind"] == 2}
+            assert {"total", "iter", "windows", "bounded", "contains", "imported_array",
+                    "imported_slice"} <= methods.keys(), methods
+            assert not {"short_only", "bytes_only", "associated", "hidden_array", "hidden_slice",
+                        "chunks"} & methods.keys(), methods
+            assert methods["windows"] == "fn windows(self) -> i64", methods
+            assert methods["total"] == "fn total(self) -> i64", methods
+            assert complete("xs_ref.to", sequences)["total"]["kind"] == 2
+            param_members = complete("param.", sequences)
+            assert "total" in param_members and "ref_only" not in param_members, param_members
+            assert complete("explicit.re", sequences)["ref_only"]["kind"] == 2
+            ys = complete("ys.", sequences)
+            assert {"short_only", "bounded", "chunks"} <= ys.keys() and "total" not in ys, ys
+            bytes_members = complete("bytes.", sequences)
+            assert {"bytes_only", "bounded"} <= bytes_members.keys() and "total" not in bytes_members, bytes_members
+            no_eq = complete("no_eq.", sequences)
+            assert "iter" in no_eq and not {"bounded", "contains"} & no_eq.keys(), no_eq
+            redirected = complete("redirected.", sequences)
+            assert "deref" in redirected and not {"iter", "windows"} & redirected.keys(), redirected
+            slice_members = complete("slice.", sequences)
+            assert {"imported_slice", "windows", "chunks", "contains"} <= slice_members.keys(), slice_members
+            assert not {"total", "bounded", "imported_array", "hidden_slice"} & slice_members.keys(), slice_members
+            assert slice_members["windows"]["detail"] == "pub fn windows(self, n: i64) -> Windows(T)", slice_members
             # A module's items; a type's functions, not its methods.
             assert sorted(complete("helper.")) == ["twice"]
             found = complete("Vec.")

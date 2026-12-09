@@ -36,6 +36,14 @@ type Term = mir.Term
 type LocalKind = mir.LocalKind
 type BindMode = pat.BindMode
 
+enum ReceiverMethod {
+    Call(sema.ImplHit)
+    AutoDeref
+    UserDeref
+    Slice(u32)
+    Missing
+}
+
 pub enum VarKind {
     // The local holds the value.
     Owned
@@ -3240,6 +3248,13 @@ impl sema.Sema {
             Some(v) => {
                 let p = self.var_place(fb, v)
                 let t = self.place_ty(fb, p)
+                match self.editor_receiver {
+                    Some(sp) if sp.file == span.file && sp.lo == span.lo &&
+                        !self.editor_receiver_types.contains(t) => self.editor_receiver_types.push(
+                        t
+                    )
+                    _ => {}
+                }
                 return Ok(val_place(p, t))
             }
             None => {}
@@ -6484,6 +6499,32 @@ impl sema.Sema {
         Ok(self.rvalue(&fb, Rvalue.Cast(o, id_ty, mir.CastKind.MintWorldId), id_ty, span))
     }
 
+    // One step of method lookup after handling raw pointers and dyn values.
+    fn receiver_method(inout self, t: u32, name: str) -> Result(ReceiverMethod, Diag) {
+        // Methods on the borrowed value take priority over methods on the borrow.
+        if self.types.is_ref(t) &&
+            self.find_method(self.types.pointee(t).unwrap(), name)?.is_some() {
+            return Ok(ReceiverMethod.AutoDeref)
+        }
+        match self.find_method(t, name)? {
+            Some(h) => return Ok(ReceiverMethod.Call(h))
+            None => {}
+        }
+        if self.types.is_ref(t) { return Ok(ReceiverMethod.AutoDeref) }
+        if name != "deref" && self.find_method(t, "deref")?.is_some() {
+            return Ok(ReceiverMethod.UserDeref)
+        }
+        // An array can use methods of its slice, such as `[1, 2].iter()`.
+        match self.types.kind(t).clone() {
+            Array(e, _) => {
+                let st = self.view_ty(TyKind.Slice(e))
+                if self.find_method(st, name)?.is_some() { return Ok(ReceiverMethod.Slice(st)) }
+            }
+            _ => {}
+        }
+        Ok(ReceiverMethod.Missing)
+    }
+
     // A method call `recv.name(args)`.
     pub fn method_call(
         inout self,
@@ -6507,16 +6548,8 @@ impl sema.Sema {
                 Dyn(tr) => return self.dyn_method_call(&fb, recv, tr, name, args, span)
                 _ => {}
             }
-            // A borrow held as a value (`map.get(k).unwrap()`): the method
-            // of what it points to, which takes it borrowed anyway, before
-            // the borrow's own (`clone` would copy the borrow).
-            if self.types.is_ref(recv.ty) &&
-                self.find_method(self.types.pointee(recv.ty).unwrap(), name)?.is_some() {
-                recv = self.auto_deref(&fb, recv, span)?
-                continue
-            }
-            match self.find_method(recv.ty, name)? {
-                Some(h) => {
+            match self.receiver_method(recv.ty, name)? {
+                Call(h) => {
                     if self.use_at.is_some() {
                         self.found_use(sema.at(self.fns[h.imp as i64].decl).name_span)
                     }
@@ -6530,28 +6563,18 @@ impl sema.Sema {
                         exp
                     )
                 }
-                None => {}
+                AutoDeref => recv = self.auto_deref(&fb, recv, span)?
+                UserDeref => recv = self.method_call_val(
+                    &fb,
+                    recv,
+                    "deref",
+                    Vec(Val).new(),
+                    span,
+                    None
+                )?
+                Slice(st) => recv = self.coerce(&fb, recv, st, span)?
+                Missing => break
             }
-            if self.types.is_ref(recv.ty) {
-                recv = self.auto_deref(&fb, recv, span)?
-                continue
-            }
-            if name != "deref" && self.find_method(recv.ty, "deref")?.is_some() {
-                recv = self.method_call_val(&fb, recv, "deref", Vec(Val).new(), span, None)?
-                continue
-            }
-            // An array has the methods of its slice: `[1, 2].iter()`.
-            match self.types.kind(recv.ty).clone() {
-                Array(e, _) => {
-                    let st = self.view_ty(TyKind.Slice(e))
-                    if self.find_method(st, name)?.is_some() {
-                        recv = self.coerce(&fb, recv, st, span)?
-                        continue
-                    }
-                }
-                _ => {}
-            }
-            break
         }
         let d = err(span, ("`" + self.types.show(recv.ty).as_str() + "` has no method `" +
             name + "`").as_str())
@@ -6571,6 +6594,57 @@ impl sema.Sema {
                 Err(suggest.with_note(d, name, names))
             }
         }
+    }
+
+    // The methods a named array or slice receiver can resolve without
+    // evaluating arguments or calling a user-defined deref method.
+    pub fn sequence_completion_methods(
+        inout self,
+        t: u32,
+        module: u32,
+        prefix: str
+    ) -> Vec((String, Span)) {
+        var names = Vec(String).new()
+        for imp in self.impl_candidates(t) {
+            for name in self.impls[imp as i64].fns.keys() {
+                if name.as_str().starts_with(prefix) && !names.contains(name) {
+                    names.push(name.clone())
+                }
+            }
+        }
+        for trait_ in self.traits {
+            for name in trait_.fns.keys() {
+                if name.as_str().starts_with(prefix) && !names.contains(name) {
+                    names.push(name.clone())
+                }
+            }
+        }
+        var out = Vec((String, Span)).new()
+        for name in names {
+            var recv = t
+            for _ in 0..8 {
+                match self.receiver_method(recv, name.as_str()) {
+                    Ok(Call(h)) => {
+                        let f = self.fns[h.imp as i64]
+                        let decl = sema.at(f.decl)
+                        if self.fn_visible(h.imp, module) && decl.params.len() > 0 &&
+                            decl.params[0].name == "self" {
+                            var signature = f.span
+                            match decl.body {
+                                Some(b) => signature.hi = b.span.lo
+                                None => {}
+                            }
+                            out.push((name.clone(), signature))
+                        }
+                        break
+                    }
+                    Ok(AutoDeref) => recv = self.types.pointee(recv).unwrap()
+                    Ok(Slice(st)) => recv = st
+                    _ => break
+                }
+            }
+        }
+        out
     }
 
     // The names a function body sees: its locals, its module's items and
@@ -6878,15 +6952,13 @@ impl sema.Sema {
         fb: Fb,
         fid: u32,
         decl: ast.FnDecl,
-        module: u32,
         has_recv: bool,
         nargs0: i64,
         vargs_len: i64,
         span: Span,
         visible: bool
     ) -> Result((i64, i64, bool, i64), Diag) {
-        if !visible && !self.fns[fid as i64].public && !self.same_package(module, fb.env.module) &&
-            !self.same_owner_module(fid, fb.env.module) {
+        if !visible && !self.fn_visible(fid, fb.env.module) {
             return Err(err(span, ("`" + decl.name.as_str() + "` is private").as_str()))
         }
         if decl.is_unsafe && fb.unsafe_depth == 0 {
@@ -7471,7 +7543,6 @@ impl sema.Sema {
             fb,
             fid,
             decl,
-            module,
             has_recv,
             nargs0,
             vargs.len(),
@@ -7668,9 +7739,10 @@ impl sema.Sema {
         }
     }
 
-    fn same_owner_module(self, fid: u32, module: u32) -> bool {
-        // Impl functions are visible where the type is.
-        match self.fns[fid as i64].owner {
+    fn fn_visible(self, fid: u32, module: u32) -> bool {
+        let f = self.fns[fid as i64]
+        if f.public || self.same_package(f.module, module) { return true }
+        match f.owner {
             Impl(i) => self.impls[i as i64].module == module
             _ => false
         }

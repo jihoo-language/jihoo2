@@ -2063,7 +2063,7 @@ impl Server {
         ) {
             Ok(a) => {
                 if member {
-                    if q.len > 0 { self.member_candidates(a, sources, q, q_start, &out) }
+                    if q.len > 0 { self.member_candidates(a, sources, q, q_start, prefix, &out) }
                 } else {
                     scope_candidates(a, sources, start, &out)
                 }
@@ -2107,6 +2107,7 @@ impl Server {
         sources: diag.Sources,
         q: str,
         at: i64,
+        prefix: str,
         inout out: Vec(Candidate)
     ) {
         let root = a.modules[a.root as i64]
@@ -2128,21 +2129,47 @@ impl Server {
                 }
                 // A value: its type's fields and methods taking `self`.
                 let sp = narrow(sources, b.span, q)
-                let (fns, types) = sema.lowered(a, self.tgt, self.workers)
-                for t in lowered_local_type_ids(fns, sp, q) {
-                    let receiver = match types.kind(t) {
+                let site = Span.new(root.ast.file, at, at + q.len)
+                var lowered = sema.lower_for_editor(a, self.tgt, self.workers, Some(site))
+                let receivers = lowered.editor_receiver_types.clone()
+                var has_sequence_type = false
+                for t in receivers {
+                    if sequence_type(lowered.types, t).is_some() {
+                        has_sequence_type = true
+                        sequence_candidates(&lowered, sources, t, a.root, prefix, &out)
+                    }
+                }
+                for t in lowered_local_type_ids(lowered.out, sp, q).into_iter() {
+                    match sequence_type(lowered.types, t) {
+                        Some(receiver) => {
+                            // A stored reference can just be the storage for a borrow.
+                            if !has_sequence_type {
+                                sequence_candidates(
+                                    &lowered,
+                                    sources,
+                                    receiver,
+                                    a.root,
+                                    prefix,
+                                    &out
+                                )
+                            }
+                            continue
+                        }
+                        None => {}
+                    }
+                    let receiver = match lowered.types.kind(t) {
                         Ref(inner) | RefMut(inner) => inner
                         _ => t
                     }
-                    match types.kind(receiver) {
-                        Array(_, _) | Slice(_) | Str => out.push(Candidate {
+                    match lowered.types.kind(receiver) {
+                        Str => out.push(Candidate {
                             name: String.from("len"),
                             kind: 5,
                             detail: String.from("len: i64")
                         })
                         _ => {}
                     }
-                    let ty = bare_type(types.show(t).as_str())
+                    let ty = bare_type(lowered.types.show(t).as_str())
                     for k, m in a.modules {
                         for it in m.ast.items {
                             type_candidates(
@@ -2172,6 +2199,32 @@ impl Server {
                 type_candidates(sources, it, q, false, k == a.root as i64, &out)
             }
         }
+    }
+}
+
+fn sequence_type(types: types.Types, t: u32) -> Option(u32) {
+    let receiver = match types.kind(t) {
+        Ref(inner) | RefMut(inner) => inner
+        _ => t
+    }
+    match types.kind(receiver) {
+        Array(_, _) | Slice(_) => Some(receiver)
+        _ => None
+    }
+}
+
+fn sequence_candidates(
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    t: u32,
+    module: u32,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    out.push(Candidate { name: String.from("len"), kind: 5, detail: String.from("len: i64") })
+    for (name, signature) in lowered.sequence_completion_methods(t, module, prefix).into_iter() {
+        let text = sources.files[signature.file as i64].text.as_str()
+        out.push(Candidate { name, kind: 2, detail: one_line(source_text(text, signature)) })
     }
 }
 
@@ -2516,10 +2569,13 @@ fn decl_line(sources: diag.Sources, sp: Span) -> String {
     let rest = md.as_str()[code.len..]
     var end = 0
     while end + 3 <= rest.len && rest[end..end + 3] != "\n``" { end += 1 }
+    one_line(rest[0..end])
+}
+
+fn one_line(text: str) -> String {
     var s = String.new()
     var space = false
-    for j in 0..end {
-        let c = rest[j]
+    for c in text {
         if is_line_break(c) || c == ' ' {
             space = true
         } else {
