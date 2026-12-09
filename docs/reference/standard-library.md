@@ -80,6 +80,11 @@ and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`, rounded to the
 nearest float, half to even, from the exact decimal value), `+`; `for b in
 s` gives bytes. A slice of `str` or of `String` has `join(sep)`.
 
+On `str` and `String`, `lines()` returns a `Vec(str)` of borrowed slices.
+It treats `\n` and `\r\n` as line terminators and keeps standalone `\r`
+bytes and empty lines. Empty input returns an empty vector, and a final
+terminator simply closes the current line.
+
 `import std.utf8` adds `s.chars()`, an iterator of `Result(u32, String)`
 Unicode scalar values. Invalid UTF-8 yields one error, then ends iteration.
 `utf8.decode(s, byte_offset)` returns `(scalar, byte_width)` or an error;

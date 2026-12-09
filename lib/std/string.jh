@@ -285,11 +285,19 @@ impl str {
         out
     }
 
-    // The lines, without their newlines.
+    // Split into lines at `\n` and `\r\n` terminators.
     pub fn lines(self) -> Vec(str) {
-        var out = self.split("\n")
-        if out.len() > 0 && out[out.len() - 1].len == 0 {
-            out.pop()
+        var out = Vec(str).new()
+        var start = 0
+        for i, b in self {
+            if b == '\n' {
+                let end = if i > start && self[i - 1] == '\r' { i - 1 } else { i }
+                out.push(self[start..end])
+                start = i + 1
+            }
+        }
+        if start < self.len {
+            out.push(self[start..])
         }
         out
     }
