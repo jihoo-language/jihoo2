@@ -721,6 +721,14 @@ fn escape(file: u32, src: str, inout i: i64) -> Result(u8, Diag) {
     Ok(b)
 }
 
+fn malformed_number(file: u32, src: str, start: i64, suffix: i64) -> Diag {
+    var end = suffix
+    while is_alnum(at(src, end)) {
+        end += 1
+    }
+    Diag.new(Span.new(file, start, end), "malformed number")
+}
+
 fn number(
     file: u32,
     src: str,
@@ -765,20 +773,20 @@ fn number(
         if at(src, j) == '+' || at(src, j) == '-' {
             j += 1
         }
-        if is_digit(at(src, j)) {
-            is_float = true
-            digits.push('e')
-            digits.push_str(src[i + 1..j])
-            i = j
-            while is_digit(at(src, i)) {
-                digits.push(at(src, i))
-                i += 1
-            }
+        if !is_digit(at(src, j)) {
+            return Err(malformed_number(file, src, start, j))
+        }
+        is_float = true
+        digits.push('e')
+        digits.push_str(src[i + 1..j])
+        i = j
+        while is_digit(at(src, i)) {
+            digits.push(at(src, i))
+            i += 1
         }
     }
-    let span = Span.new(file, start, i)
-    if is_alnum(at(src, i)) || at(src, i) == '_' {
-        return Err(Diag.new(span, "malformed number"))
+    if is_alnum(at(src, i)) {
+        return Err(malformed_number(file, src, start, i))
     }
     if is_float {
         t.tok = Tok.Float
@@ -802,7 +810,7 @@ fn number(
         v = v * radix as u128 + d
     }
     if !ok {
-        return Err(Diag.new(span, "malformed or too large integer literal"))
+        return Err(Diag.new(Span.new(file, start, i), "malformed or too large integer literal"))
     }
     t.tok = Tok.Int
     t.int = v

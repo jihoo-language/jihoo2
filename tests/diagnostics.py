@@ -79,6 +79,34 @@ def compare(text, structured):
     assert structured["error_count"] == (int(summary[1]) if summary else 1)
 
 
+def malformed_number_spans(compiler, path):
+    cases = [
+        ("", "1e+", "", "malformed number"),
+        ('\n"가", ', "2.5E-", "; 7", "malformed number"),
+        ("", "123abc_45", "+6", "malformed number"),
+        ("", "1e9suffix", ", 7", "malformed number"),
+        ("-", "1e-", "-2", "malformed number"),
+        ("", "1e", " + 2", "malformed number"),
+        ("", "1e+bad", " + 2", "malformed number"),
+        ("t.", "0e", "+1", "malformed number"),
+        ("", "0b102", "+1", "malformed or too large integer literal"),
+    ]
+    for before, literal, after, message in cases:
+        source = (before + literal + after).encode("utf-8")
+        path.write_bytes(source)
+        result = run(compiler, "emit-tokens", path, "--error-format=json")
+        assert result.returncode == 1 and not result.stdout, (source, result)
+        value = document(result.stderr)
+        assert value["error_count"] == 1, (source, value)
+        diagnostic = value["diagnostics"][0]
+        assert diagnostic["kind"] == "source" and diagnostic["message"] == message, (source, value)
+        start = len(before.encode("utf-8"))
+        end = start + len(literal)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start), "end": position(source, end),
+        }, (source, diagnostic)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
@@ -191,6 +219,8 @@ def main():
         assert span["file"] == str(source), span
         assert span["start"]["byte"] == source.read_bytes().index(b"missing"), span
         validate_span(span)
+
+        malformed_number_spans(compiler, Path(directory) / "malformed-number.jh")
 
     environment = os.environ.copy()
     environment.update(JIHOO_LLVM="/no-library.so", JIHOO_CC="/no-compiler", JIHOO_LD="/no-linker")
