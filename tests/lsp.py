@@ -514,6 +514,73 @@ def diagnostic_versions(compiler, directory):
         client.close()
 
 
+def diagnostic_aliases(compiler, directory):
+    real = directory / "diagnostic_target.jh"
+    symlink = directory / "diagnostic_link.jh"
+    fixed = "pub fn work() {}\n"
+    real.write_text(fixed)
+    symlink.symlink_to(real.name)
+    edit = symlink.as_uri()
+    encoded = real.as_uri().replace("/diagnostic_target.jh", "/%64iagnostic_target.jh")
+    root = uri(directory / "diagnostic_importer.jh")
+    importing = "import diagnostic_target\nfn main() { diagnostic_target.work() }\n"
+
+    client = Client(compiler, None, diagnostic_version_support=True)
+    with client.process:
+        def open_file(document, version, text):
+            client.notify("textDocument/didOpen", {"textDocument": {
+                "uri": document, "version": version, "languageId": "jihoo", "text": text}})
+
+        def change(document, version, text):
+            client.notify("textDocument/didChange", {"textDocument": {"uri": document, "version": version},
+                                                     "contentChanges": [{"text": text}]})
+
+        def report(document, version):
+            message = client.receive()
+            assert message["method"] == "textDocument/publishDiagnostics", message
+            params = message["params"]
+            assert params["uri"] == document and params.get("version") == version, params
+            return params["diagnostics"]
+
+        open_file(edit, 8, 'pub fn work() { println("x".len()) }\n')
+        diagnostic, = report(edit, 8)
+        actions = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": edit}, "range": diagnostic["range"],
+            "context": {"diagnostics": [diagnostic]}})
+        assert len(actions) == 1 and list(actions[0]["edit"]["changes"]) == [edit], actions
+        change(edit, 9, fixed)
+        assert report(edit, 9) == []
+
+        open_file(encoded, 41, "pub fn work() { missing_encoded }\n")
+        assert [d["message"] for d in report(encoded, 41)] == ["unknown name `missing_encoded`"]
+        # Each alias uses its own text when checked. Imports use the last
+        # opened alias, even after an edit to the other one.
+        change(edit, 10, "pub fn work() { missing_link }\n")
+        assert [d["message"] for d in report(edit, 10)] == ["unknown name `missing_link`"]
+        open_file(root, 90, importing)
+        assert [d["message"] for d in report(encoded, 41)] == ["unknown name `missing_encoded`"]
+        assert report(root, 90) == []
+        change(root, 91, "fn main() {}\n")
+        assert report(encoded, 41) == []
+        assert report(root, 91) == []
+
+        # An instantiation diagnostic belongs at the use, with the aliased
+        # source as its related location.
+        change(encoded, 42, "pub fn work(comptime T: type, x: T) { x.missing_generic() }\n")
+        assert report(encoded, 42) == []
+        change(root, 92, importing.replace("work()", "work(7)"))
+        diagnostic, = report(root, 92)
+        assert "missing_generic" in diagnostic["message"], diagnostic
+        assert diagnostic["relatedInformation"][0]["message"] == "the error is here", diagnostic
+        assert diagnostic["relatedInformation"][0]["location"]["uri"] == encoded, diagnostic
+
+        for document, version in ((root, 92), (edit, 10), (encoded, 42)):
+            client.notify("textDocument/didClose", {"textDocument": {"uri": document}})
+            assert report(document, version) == []
+        client.close()
+    assert real.read_text() == fixed
+
+
 def length_quick_fixes(compiler, directory):
     document = {"uri": uri(directory / "length-quick-fixes.jh")}
     source = (
@@ -1307,6 +1374,7 @@ def main():
         effect_diagnostics(compiler, directory)
         queued_diagnostics(compiler, directory)
         diagnostic_versions(compiler, directory)
+        diagnostic_aliases(compiler, directory)
         length_quick_fixes(compiler, directory)
         imported_length_quick_fixes(compiler, directory)
 

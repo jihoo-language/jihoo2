@@ -757,15 +757,27 @@ impl Server {
     // Checks a document: the notifications that publish its diagnostics,
     // grouped by the document each belongs to, and those documents.
     fn check(self, i: i64) -> (Vec(Json), Vec(String)) {
+        // Imports use the last opened document for each overlay key. The
+        // checked document supplies its own text even if it has an alias.
+        var targets = Map(String, i64).new()
+        for j, d in self.docs {
+            if j != i { targets.insert(load.file_key(d.path.as_str()), j); }
+        }
+        let path = self.docs[i].path.as_str()
+        targets.insert(load.file_key(path), i)
+        var overlay = Map(String, String).new()
+        for key in targets.keys() {
+            let j = targets.get(key).unwrap()
+            overlay.insert(key.clone(), self.docs[j].text.clone())
+        }
         var sources = diag.Sources.new()
-        let path = self.docs[i].path.clone()
-        let errors = self.diagnostics(path.as_str(), &sources)
+        let errors = self.diagnostics(path, &sources, overlay)
         var uris = Vec(String).new()
         var lists = Vec(Vec(Json)).new()
         for d in errors {
-            let place = where_shown(d, path.as_str(), sources)
+            let place = where_shown(d, path, sources)
             if place.file as i64 >= sources.files.len() { continue }
-            let uri = path_uri(sources.files[place.file as i64].path.as_str())
+            let uri = self.diagnostic_uri(sources.files[place.file as i64].path.as_str(), targets)
             var at = -1
             for j, u in uris {
                 if u == uri { at = j }
@@ -775,7 +787,7 @@ impl Server {
                 lists.push(Vec(Json).new())
                 at = uris.len() - 1
             }
-            lists[at].push(self.lsp_diagnostic(d, place, sources))
+            lists[at].push(self.lsp_diagnostic(d, place, sources, targets))
         }
         // The document itself is always published, so fixed errors go away.
         let own = self.docs[i].uri.clone()
@@ -805,8 +817,9 @@ impl Server {
     }
 
     // The errors of checking `path` as a library, each on its own.
-    fn diagnostics(self, path: str, inout sources: diag.Sources) -> Vec(Diag) {
-        let overlay = self.overlay()
+    fn diagnostics(
+        self, path: str, inout sources: diag.Sources, sink overlay: Map(String, String)
+    ) -> Vec(Diag) {
         let result = analyze(path, self.search.clone(), self.tgt, self.workers, &sources, overlay)
         var out = Vec(Diag).new()
         match result {
@@ -821,23 +834,59 @@ impl Server {
         out
     }
 
-    fn lsp_diagnostic(self, d: Diag, place: Span, sources: diag.Sources) -> Json {
+    // Use the URI whose text supplied this source, or the disk file's URI.
+    fn diagnostic_uri(self, path: str, targets: Map(String, i64)) -> String {
+        match targets.get(path) {
+            Some(i) => return self.docs[i].uri.clone()
+            None => {}
+        }
+        let key = load.file_key(path)
+        match targets.get(key) {
+            Some(i) => self.docs[i].uri.clone()
+            None => file_uri(key.as_str())
+        }
+    }
+
+    fn diagnostic_location(
+        self,
+        span: Span,
+        sources: diag.Sources,
+        targets: Map(String, i64)
+    ) -> Json {
+        let uri = self.diagnostic_uri(sources.files[span.file as i64].path.as_str(), targets)
+        self.location_at_uri(span, sources, uri.as_str())
+    }
+
+    fn lsp_diagnostic(
+        self,
+        d: Diag,
+        place: Span,
+        sources: diag.Sources,
+        targets: Map(String, i64)
+    ) -> Json {
         var related = Vec(Json).new()
         var msg = d.msg.clone()
         if place.file != d.span.file || place.lo != d.span.lo {
-            related.push(json.obj().with("location", self.location(d.span, sources)).with(
-                "message",
-                json.text("the error is here")
-            ))
+            related.push(
+                json.obj().with("location", self.diagnostic_location(d.span, sources, targets)).with(
+                    "message",
+                    json.text("the error is here")
+                )
+            )
         }
         for n in d.notes {
             match n.span {
                 Some(sp) => {
                     if (sp.file as i64) < sources.files.len() {
-                        related.push(json.obj().with("location", self.location(sp, sources)).with(
-                            "message",
-                            json.text(n.msg.as_str())
-                        ))
+                        related.push(
+                            json.obj().with(
+                                "location",
+                                self.diagnostic_location(sp, sources, targets)
+                            ).with(
+                                "message",
+                                json.text(n.msg.as_str())
+                            )
+                        )
                     }
                 }
                 None => {
@@ -855,13 +904,12 @@ impl Server {
     }
 
     fn location(self, span: Span, sources: diag.Sources) -> Json {
-        json.obj().with(
-            "uri",
-            json.text(path_uri(sources.files[span.file as i64].path.as_str()).as_str())
-        ).with(
-            "range",
-            self.range(span, sources)
-        )
+        let uri = path_uri(sources.files[span.file as i64].path.as_str())
+        self.location_at_uri(span, sources, uri.as_str())
+    }
+
+    fn location_at_uri(self, span: Span, sources: diag.Sources, uri: str) -> Json {
+        json.obj().with("uri", json.text(uri)).with("range", self.range(span, sources))
     }
 
     fn range(self, span: Span, sources: diag.Sources) -> Json {
@@ -2832,13 +2880,13 @@ fn hex_value(b: u8) -> i64 {
 }
 
 fn path_uri(path: str) -> String {
-    let absolute = match os.canonical(path) {
-        Some(c) => c
-        None => path.to_string()
-    }
+    file_uri(load.file_key(path).as_str())
+}
+
+fn file_uri(path: str) -> String {
     let digits = "0123456789ABCDEF"
     var out = String.from("file://")
-    for b in absolute.as_str() {
+    for b in path {
         if is_alpha(b) || is_digit(b) || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' {
             out.push(b)
         } else {

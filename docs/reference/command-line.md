@@ -445,6 +445,9 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   `relatedInformation`, and notes without a location are appended to the
   message. Clients that advertise `textDocument.publishDiagnostics.versionSupport`
   also receive the target document's version when the server knows it.
+  Diagnostics use the URI the client opened for each buffer. Each buffer is
+  checked with its own text. If several open URIs refer to an imported file,
+  the last opened buffer supplies the imported text and URI.
 - **Go to definition**, from the syntax trees the loader builds: a local
   binding in scope (a parameter, `let`/`var`, a `for`, `match` or closure
   binding), then items of the module and of its imports, the prelude and
