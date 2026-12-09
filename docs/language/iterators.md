@@ -17,12 +17,13 @@ fn main() {
 ```
 
 `IteratorExt` provides these methods for every type implementing
-[`Iterator`](generics.md#standard-traits). A `Vec` or slice supplies an
-iterator through `.iter()`; `v.into_iter()` gives ownership of the vector's
-elements to the iterator. `iter.range(start, end)` yields `i64` values from
-`start` up to, but excluding, `end`; reversed ranges are empty. `.rev()`
-on a range or on a `Vec`'s or slice's `.iter()` gives what is left of it
-from the last value down: `for x in v.iter().rev()`.
+[`Iterator`](generics.md#standard-traits). A `Vec`, slice, or array supplies
+a borrowing iterator through `.iter()`. It yields one item per element,
+including zero-sized elements. `v.into_iter()` gives ownership of the
+vector's elements to the iterator. `iter.range(start, end)` yields `i64`
+values from `start` up to, but excluding, `end`. Reversed ranges are empty.
+On a range or one of those `.iter()` results, `.rev()` yields the remaining
+items in reverse order, as in `for x in v.iter().rev()`.
 
 ## Adapters and consumers
 

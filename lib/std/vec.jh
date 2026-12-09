@@ -243,7 +243,7 @@ impl(T: type) Vec(T) {
     }
 
     pub fn iter(self) -> Iter(T) {
-        Iter(T) { ptr: self.ptr, end: unsafe { self.ptr + self.len } }
+        Iter(T) { ptr: self.ptr, remaining: self.len }
     }
 
     // Gives the values away one by one: `for x in v.into_iter()` owns each
@@ -257,16 +257,18 @@ impl(T: type) Vec(T) {
 #[view]
 pub struct Iter(T: type) {
     ptr: *T
-    end: *T
+    // Pointer arithmetic does not advance for zero-sized values.
+    remaining: i64
 }
 
 impl(T: type) Iterator for Iter(T) {
     type Item = ref T
 
     fn next(inout self) -> Option(ref T) {
-        if self.ptr == self.end {
+        if self.remaining <= 0 {
             return None
         }
+        self.remaining -= 1
         unsafe {
             let p = self.ptr
             self.ptr = self.ptr + 1
@@ -278,7 +280,7 @@ impl(T: type) Iterator for Iter(T) {
 impl(T: type) Iter(T) {
     // The values not yet given, from the last down: `for x in v.iter().rev()`.
     pub fn rev(sink self) -> RevIter(T) {
-        RevIter(T) { start: self.ptr, ptr: self.end }
+        RevIter(T) { start: self.ptr, remaining: self.remaining }
     }
 }
 
@@ -286,21 +288,21 @@ impl(T: type) Iter(T) {
 #[view]
 pub struct RevIter(T: type) {
     start: *T
-    ptr: *T
+    remaining: i64
 }
 
 impl(T: type) Iterator for RevIter(T) {
     type Item = ref T
 
     fn next(inout self) -> Option(ref T) {
-        if self.ptr == self.start {
+        if self.remaining <= 0 {
             return None
         }
+        self.remaining -= 1
         // Through a copy of the pointer, as `Iter.next` reads: what it
         // gives borrows what the iterator borrows, not the iterator.
         unsafe {
-            let p = self.ptr - 1
-            self.ptr = p
+            let p = self.start + self.remaining
             Some(*p)
         }
     }

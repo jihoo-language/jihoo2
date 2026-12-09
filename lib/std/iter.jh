@@ -50,7 +50,7 @@ impl Iterator for RevRange {
 
 impl(T: type) [T] {
     pub fn iter(self) -> vec.Iter(T) {
-        unsafe { vec.Iter(T) { ptr: self.ptr, end: self.ptr + self.len } }
+        vec.Iter(T) { ptr: self.ptr, remaining: self.len }
     }
 }
 

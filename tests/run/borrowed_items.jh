@@ -4,7 +4,31 @@
 // `last` can return items from an iterator they used up.
 import std.iter
 
+struct Empty {}
+
+fn zero_sized_elements() {
+    let units = [(); 4]
+    assert(units[..].iter().count() == 4, "unit slice length")
+    assert(units[1..3].iter().rev().count() == 2, "reverse unit subslice length")
+
+    let zs = [Empty {}; 3]
+    assert(zs.iter().count() == 3, "zero-sized array length")
+    var it = zs.iter()
+    assert(it.next().is_some(), "consume first zero-sized element")
+    var rev = it.rev()
+    assert(rev.next().is_some() && rev.next().is_some(), "reverse remaining elements")
+    assert(rev.next().is_none() && rev.next().is_none(), "reverse stays exhausted")
+    assert(zs[..0].iter().count() == 0 && zs[..0].iter().rev().count() == 0, "empty slice")
+
+    var v = Vec(Empty).new()
+    assert(v.iter().count() == 0 && v.iter().rev().count() == 0, "empty vector")
+    for _ in 0..5 { v.push(Empty {}) }
+    assert(v.iter().collect().len() == 5, "collect zero-sized borrows")
+    assert(v.iter().rev().count() == 5, "reverse zero-sized vector length")
+}
+
 fn main() {
+    zero_sized_elements()
     let v = ["pear", "fig", "banana"].to_vec()
     let all = v.iter().collect()
     println(all)
