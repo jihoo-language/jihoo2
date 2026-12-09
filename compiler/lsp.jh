@@ -56,6 +56,8 @@ struct Doc {
     dirty: bool
     // The documents its last check published diagnostics to.
     published: Vec(String)
+    // Byte range and message of each published length-field suggestion.
+    length_fixes: Vec((i64, i64, String))
 }
 
 struct Server {
@@ -284,10 +286,6 @@ fn reply_error(id: Json, code: i64, msg: str) {
     ))
 }
 
-fn notify(method: str, sink params: Json) {
-    send(notification(method, params))
-}
-
 fn notification(method: str, sink params: Json) -> Json {
     json.obj().with("jsonrpc", json.text("2.0")).with("method", json.text(method)).with(
         "params",
@@ -377,13 +375,15 @@ impl Server {
             self.cancel_job()
             let uri = params.at(["textDocument", "uri"]).str_or("")
             let text = params.at(["textDocument", "text"]).str_or("")
+            self.invalidate_length_fixes()
             self.close(uri.as_str())
             self.docs.push(Doc {
                 path: uri_path(uri.as_str()),
                 uri: uri,
                 text: text,
                 dirty: true,
-                published: Vec(String).new()
+                published: Vec(String).new(),
+                length_fixes: Vec((i64, i64, String)).new()
             })
         } else if method == "textDocument/didChange" {
             // A check running now would publish for the old text.
@@ -392,13 +392,11 @@ impl Server {
             // Full synchronization: the last change is the whole text.
             match params.at(["contentChanges"]) {
                 Arr(changes) => if changes.len() > 0 {
+                    let Some(i) = self.doc(uri.as_str()) else { return }
                     let text = changes[changes.len() - 1].at(["text"]).str_or("")
-                    for i in 0..self.docs.len() {
-                        if self.docs[i].uri == uri {
-                            self.docs[i].text = text.clone()
-                            self.docs[i].dirty = true
-                        }
-                    }
+                    self.invalidate_length_fixes()
+                    self.docs[i].text = text
+                    self.docs[i].dirty = true
                 }
                 _ => {}
             }
@@ -406,11 +404,15 @@ impl Server {
             // A check running now would publish for the old text.
             self.cancel_job()
             // Other documents may import the saved one.
-            for i in 0..self.docs.len() { self.docs[i].dirty = true }
+            for i in 0..self.docs.len() {
+                self.docs[i].dirty = true
+                self.docs[i].length_fixes.clear()
+            }
         } else if method == "textDocument/didClose" {
             // A check running now would publish for the old text.
             self.cancel_job()
             let uri = params.at(["textDocument", "uri"]).str_or("")
+            if self.doc(uri.as_str()).is_some() { self.invalidate_length_fixes() }
             self.close(uri.as_str())
         } else if method == "textDocument/definition" {
             let uri = params.at(["textDocument", "uri"]).str_or("")
@@ -456,6 +458,7 @@ impl Server {
                     let actions = self.code_actions(
                         i,
                         uri.as_str(),
+                        params.at(["range"]),
                         params.at(["context", "diagnostics"])
                     )
                     reply(id, actions)
@@ -558,10 +561,14 @@ impl Server {
     fn close(inout self, uri: str) {
         match self.doc(uri) {
             Some(i) => {
-                for u in self.docs[i].published {
-                    notify("textDocument/publishDiagnostics", json.obj().with("uri", json.text(
-                        u.as_str()
-                    )).with("diagnostics", Json.Arr(Vec(Json).new())))
+                let published = self.docs[i].published.clone()
+                for u in published {
+                    self.publish_diagnostics(notification(
+                        "textDocument/publishDiagnostics",
+                        json.obj().with("uri", json.text(u.as_str())).with(
+                            "diagnostics", Json.Arr(Vec(Json).new())
+                        )
+                    ))
                 }
                 let _ = self.docs.remove(i)
             }
@@ -575,6 +582,17 @@ impl Server {
             m.insert(load.file_key(d.path.as_str()), d.text.clone())
         }
         m
+    }
+
+    // An overlay change can add or remove a method in another document.
+    // Recheck the documents whose published fixes depended on that lookup.
+    fn invalidate_length_fixes(inout self) {
+        for i in 0..self.docs.len() {
+            if !self.docs[i].length_fixes.is_empty() {
+                self.docs[i].length_fixes.clear()
+                self.docs[i].dirty = true
+            }
+        }
     }
 
     // Starts a check, or completes one synchronously if the worker could
@@ -681,10 +699,27 @@ impl Server {
     // Sends a check's notifications and records where it published.
     fn publish(inout self, sink result: (Vec(Json), Vec(String)), uri: String) {
         let (messages, published) = result
-        for m in messages { send(m) }
+        for m in messages { self.publish_diagnostics(m) }
         for i in 0..self.docs.len() {
             if self.docs[i].uri == uri { self.docs[i].published = published.clone() }
         }
+    }
+
+    fn publish_diagnostics(inout self, message: Json) {
+        send(message)
+        let uri = message.at(["params", "uri"]).str_or("")
+        let Some(i) = self.doc(uri.as_str()) else { return }
+        let text = self.docs[i].text.as_str()
+        var fixes = Vec((i64, i64, String)).new()
+        match message.at(["params", "diagnostics"]) {
+            Arr(ds) => for d in ds {
+                let Some(message) = length_message(d) else { continue }
+                let Some((lo, hi)) = self.fix_range(text, d.at(["range"])) else { continue }
+                fixes.push((lo, hi, message))
+            }
+            _ => {}
+        }
+        self.docs[i].length_fixes = fixes
     }
 
     // Checks a document: the notifications that publish its diagnostics,
@@ -1468,10 +1503,61 @@ impl Server {
 }
 
 impl Server {
-    // Quick fixes for the diagnostics the client sends: for "`x` cannot be
-    // changed; declare it with `var`", the `let` that binds `x` in scope
-    // there, as `var`. From the document's own syntax tree.
-    fn code_actions(self, i: i64, uri: str, diagnostics: Json) -> Json {
+    fn fix_range(self, text: str, range: Json) -> Option((i64, i64)) {
+        let (lo, start_ok) = self.position_offset(
+            text,
+            range.at(["start", "line"]).int_or(-1),
+            range.at(["start", "character"]).int_or(-1)
+        )
+        let (hi, end_ok) = self.position_offset(
+            text,
+            range.at(["end", "line"]).int_or(-1),
+            range.at(["end", "character"]).int_or(-1)
+        )
+        if start_ok && end_ok && lo <= hi { Some((lo, hi)) } else { None }
+    }
+
+    fn fix_edit(self, text: str, lo: i64, hi: i64, replacement: str) -> Json {
+        json.obj().with("range", json.obj().with("start", self.position(text, lo)).with(
+            "end", self.position(text, hi)
+        )).with("newText", json.text(replacement))
+    }
+
+    // The call ends at the diagnostic's last token. Only its own empty
+    // argument list can be changed, leaving trivia between the tokens.
+    fn length_edits(self, text: str, toks: Vec(lex.Token), lo: i64, hi: i64) -> Option(Vec(Json)) {
+        for k in 3..toks.len() - 1 {
+            let close = toks[k]
+            if close.span.hi as i64 > hi { break }
+            if close.tok != lex.Tok.RParen || close.span.hi as i64 != hi { continue }
+            let open = toks[k - 1]
+            let name = toks[k - 2]
+            let dot = toks[k - 3]
+            if open.tok != lex.Tok.LParen || open.nl_before || name.tok != lex.Tok.Ident ||
+                name.text != "len" || dot.tok != lex.Tok.Dot || dot.span.lo as i64 <= lo { break }
+            var edits = Vec(Json).new()
+            let next = toks[k + 1]
+            let grouped = close.nl_before && !next.nl_before && match next.tok {
+                Dot | Comma | Semi | RParen | RBracket | RBrace => false
+                _ => true
+            }
+            // Keep the closing token as a grouping delimiter when syntax
+            // continues on its line.
+            if grouped { edits.push(self.fix_edit(text, lo, lo, "(")) }
+            edits.push(self.fix_edit(text, open.span.lo as i64, open.span.hi as i64, ""))
+            if !grouped {
+                // `xs.len()as i32` needs a space to keep `as` a token.
+                let joins = name.span.hi == open.span.lo && open.span.hi == close.span.lo &&
+                    hi < text.len && word(text[hi])
+                let replacement = if joins { " " } else { "" }
+                edits.push(self.fix_edit(text, close.span.lo as i64, hi, replacement))
+            }
+            return Some(edits)
+        }
+        None
+    }
+
+    fn code_actions(self, i: i64, uri: str, selection: Json, diagnostics: Json) -> Json {
         let text = self.docs[i].text.as_str()
         var out = Vec(Json).new()
         let ds = match diagnostics {
@@ -1486,7 +1572,20 @@ impl Server {
             Ok(m) => m
             Err(_) => return Json.Arr(out)
         }
+        let selection = self.fix_range(text, selection)
         for d in ds {
+            match length_message(d) {
+                Some(message) => {
+                    let Some((start, end)) = selection else { continue }
+                    let Some((lo, hi)) = self.fix_range(text, d.at(["range"])) else { continue }
+                    if !self.docs[i].length_fixes.contains((lo, hi, message)) || start >= hi ||
+                        end < lo || (start != end && end == lo) { continue }
+                    let Some(edits) = self.length_edits(text, toks, lo, hi) else { continue }
+                    out.push(quick_fix(uri, "Read length with `.len`", d, edits))
+                    continue
+                }
+                None => {}
+            }
             let msg = d.at(["message"]).str_or("")
             let suffix = "` cannot be changed; declare it with `var`"
             if !msg.as_str().starts_with("`") || !msg.as_str().ends_with(suffix) { continue }
@@ -1512,30 +1611,39 @@ impl Server {
             }
             if keyword < 0 { continue }
             let sp = toks[keyword].span
-            var edits = Vec(Json).new()
-            edits.push(json.obj().with(
-                "range",
-                json.obj().with("start", self.position(text, sp.lo as i64)).with(
-                    "end",
-                    self.position(text, sp.hi as i64)
-                )
-            ).with("newText", json.text("var")))
-            out.push(
-                json.obj().with("title", json.text(("Declare `" + name +
-                    "` with `var`").as_str())).with(
-                        "kind",
-                        json.text("quickfix")
-                    ).with("diagnostics", Json.Arr(vec_of(d.clone()))).with(
-                        "isPreferred",
-                        Json.Bool(true)
-                    ).with(
-                        "edit",
-                        json.obj().with("changes", json.obj().with(uri, Json.Arr(edits)))
-                    )
-            )
+            let edit = self.fix_edit(text, sp.lo as i64, sp.hi as i64, "var")
+            let title = "Declare `" + name + "` with `var`"
+            out.push(quick_fix(uri, title.as_str(), d, vec_of(edit)))
         }
         Json.Arr(out)
     }
+}
+
+fn length_message(d: Json) -> Option(String) {
+    let message = d.at(["message"]).str_or("")
+    let text = message.as_str()
+    let Some(first) = text.find("\n") else { return None }
+    if !text[..first].ends_with(" has no method `len`") { return None }
+    // A diagnostic moved to an instantiation site points back to the call
+    // in its related information.
+    match d.at(["relatedInformation"]) {
+        Arr(notes) => for note in notes {
+            if note.at(["message"]).str_or("") == "the error is here" { return None }
+        }
+        _ => {}
+    }
+    if !text[first + 1..].lines().contains("read the length with `.len`, without parentheses") {
+        return None
+    }
+    Some(message)
+}
+
+fn quick_fix(uri: str, title: str, diagnostic: Json, sink edits: Vec(Json)) -> Json {
+    json.obj().with("title", json.text(title)).with("kind", json.text("quickfix")).with(
+        "diagnostics", Json.Arr(vec_of(diagnostic.clone()))
+    ).with("isPreferred", Json.Bool(true)).with(
+        "edit", json.obj().with("changes", json.obj().with(uri, Json.Arr(edits)))
+    )
 }
 
 fn two_texts(a: str, b: str) -> Vec(Json) {

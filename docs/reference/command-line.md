@@ -503,9 +503,9 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   as far as the program could be lowered; a name whose type differs
   between generic instances has none. A hint appears when its insertion
   point is at or after the start of the requested range and before its end.
-- **Quick fixes** (code actions) for the diagnostics the client sends:
-  for "`x` cannot be changed; declare it with `var`", the `let` that binds
-  `x` where the error is, made `var`.
+- **Quick fixes** (code actions) change a reassigned `let` binding to `var`
+  and turn `.len()` into field access when a diagnostic suggests `.len`
+  on an array, slice or `str`.
 - **Document symbols**: the outline of a document from its own syntax
   tree, so also while it does not check: its functions, structs (with
   their fields), enums (with their variants), traits and impls (`impl Show

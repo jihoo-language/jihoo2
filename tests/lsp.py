@@ -442,6 +442,163 @@ def queued_diagnostics(compiler, directory):
                     client.process.kill()
 
 
+def length_quick_fixes(compiler, directory):
+    document = {"uri": uri(directory / "length-quick-fixes.jh")}
+    source = (
+        'fn nested() { let xs = [1, 2]; print("한😀"); println(xs.len()) }\r\n'
+        'fn chained() -> String { "abc".len(/* keep () */).to_string() }\r\n'
+        'fn multiline() -> i64 {\r\n'
+        '    [1, 2].len( // keep )\r\n'
+        '        /* keep ( */\r\n'
+        '    ) + 1\r\n'
+        '}\r\n'
+        'fn cast() -> i32 { "x".len()as i32 }\r\n'
+        'fn main() { nested(); println(chained()); println(multiline()); println(cast()) }\r\n'
+    )
+    lines = source.splitlines(keepends=True)
+    whole = {"start": {"line": 0, "character": 0}, "end": {"line": len(lines), "character": 0}}
+    for encodings, utf8 in ((["utf-8", "utf-16"], True), (None, False)):
+        client = Client(compiler, encodings)
+        with client.process:
+            def actions(diagnostics, selection=whole):
+                return client.request("textDocument/codeAction", {
+                    "textDocument": document, "range": selection, "context": {"diagnostics": diagnostics}})
+
+            def change(version, text):
+                client.notify("textDocument/didChange", {
+                    "textDocument": {**document, "version": version}, "contentChanges": [{"text": text}]})
+
+            def offset(point):
+                line, column = point["line"], point["character"]
+                start = len("".join(lines[:line]).encode())
+                if utf8:
+                    return start + column
+                prefix = lines[line].encode("utf-16-le")[:2 * column].decode("utf-16-le")
+                return start + len(prefix.encode())
+
+            client.notify("textDocument/didOpen", {"textDocument": {
+                **document, "languageId": "jihoo", "version": 1, "text": source}})
+            diagnostics = client.diagnostics(document["uri"])
+            assert len(diagnostics) == 4, diagnostics
+            assert all("read the length with `.len`, without parentheses" in d["message"]
+                       for d in diagnostics), diagnostics
+            fixes = actions(diagnostics)
+            assert len(fixes) == len(diagnostics), fixes
+            assert all(f["kind"] == "quickfix" and f["diagnostics"] == [d]
+                       for f, d in zip(fixes, diagnostics)), fixes
+            nested = diagnostics[0]
+            start, end = nested["range"]["start"], nested["range"]["end"]
+            adjacent = {"start": start, "end": {**end, "character": end["character"] + 1}}
+            assert actions([{**nested, "range": adjacent}]) == []
+            different = nested["message"] + "\nextra note"
+            assert actions([{**nested, "message": different}]) == []
+            assert actions([nested], {"start": end, "end": end}) == []
+            assert actions([nested], nested["range"]) == [fixes[0]]
+
+            edits = []
+            for fix in fixes:
+                for edit in fix["edit"]["changes"][document["uri"]]:
+                    lo, hi = offset(edit["range"]["start"]), offset(edit["range"]["end"])
+                    edits.append((lo, hi, edit["newText"].encode()))
+            corrected = source.encode()
+            for lo, hi, replacement in sorted(edits, reverse=True):
+                corrected = corrected[:lo] + replacement + corrected[hi:]
+            expected = (source.replace("xs.len()", "xs.len")
+                        .replace("len(/* keep () */)", "len/* keep () */")
+                        .replace("[1, 2].len( //", "([1, 2].len //")
+                        .replace("len()as", "len as"))
+            assert corrected.decode() == expected, corrected
+
+            # The old range still encloses the same tokens, but the method
+            # is now valid. Send the change and request before another check.
+            overridden = source + "impl [i64; 2] { fn len(self) -> i64 { 42 } }\r\n"
+            messages = [
+                {"method": "textDocument/didChange", "params": {
+                    "textDocument": {**document, "version": 2}, "contentChanges": [{"text": overridden}]}},
+                {"method": "textDocument/codeAction", "id": client.next_id + 1, "params": {
+                    "textDocument": document, "range": whole, "context": {"diagnostics": [nested]}}},
+            ]
+            batch = bytearray()
+            for message in messages:
+                body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+                batch.extend(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            client.next_id += 1
+            client.process.stdin.write(batch)
+            client.process.stdin.flush()
+            assert client.receive() == {"jsonrpc": "2.0", "id": client.next_id, "result": []}
+            current = client.diagnostics(document["uri"])
+            assert len(current) == 2, current
+            assert actions([nested]) == []
+
+            change(3, source)
+            assert client.diagnostics(document["uri"]) == diagnostics
+            assert actions(diagnostics) == fixes
+            change(4, expected)
+            assert client.diagnostics(document["uri"]) == []
+
+            change(5, 'fn main() { println("abc".len(1)) }\r\n')
+            with_args, = client.diagnostics(document["uri"])
+            assert actions([with_args], with_args["range"]) == []
+            client.close()
+
+
+def imported_length_quick_fixes(compiler, directory):
+    helper = directory / "length_methods.jh"
+    root = directory / "uses_length_methods.jh"
+    original = "pub fn marker() -> i64 { 0 }\n"
+    overriding = original + "impl [i64; 2] { pub fn len(self) -> i64 { 99 } }\n"
+    helper.write_text(original)
+    source = "import length_methods\nfn main() { let xs = [1, 2]; println(xs.len()) }\n"
+    client = Client(compiler, None)
+    with client.process:
+        def open_file(path, text):
+            client.notify("textDocument/didOpen", {"textDocument": {
+                "uri": uri(path), "languageId": "jihoo", "version": 1, "text": text}})
+
+        def change(path, version, text):
+            client.notify("textDocument/didChange", {
+                "textDocument": {"uri": uri(path), "version": version}, "contentChanges": [{"text": text}]})
+
+        def actions(diagnostic):
+            return client.request("textDocument/codeAction", {
+                "textDocument": {"uri": uri(root)}, "range": diagnostic["range"],
+                "context": {"diagnostics": [diagnostic]}})
+
+        open_file(root, source)
+        diagnostic, = client.diagnostics(uri(root))
+        offered = actions(diagnostic)
+        assert len(offered) == 1, offered
+        unrelated = directory / "unrelated_length.jh"
+        open_file(unrelated, "fn other() {}\n")
+        assert client.diagnostics(uri(root)) == [diagnostic]
+        assert actions(diagnostic) == offered
+        assert client.diagnostics(uri(unrelated)) == []
+
+        # The imported overlay can add the method without changing the root text.
+        open_file(helper, overriding)
+        assert actions(diagnostic) == []
+        assert client.diagnostics(uri(root)) == []
+        change(helper, 2, original)
+        change(root, 2, source)
+        diagnostic, = client.diagnostics(uri(root))
+        assert len(actions(diagnostic)) == 1
+        change(helper, 3, overriding)
+        assert actions(diagnostic) == []
+        assert client.diagnostics(uri(root)) == []
+        assert actions(diagnostic) == []
+
+        # Closing the import switches the root back to the on-disk method.
+        change(helper, 4, original)
+        change(root, 3, source)
+        diagnostic, = client.diagnostics(uri(root))
+        assert len(actions(diagnostic)) == 1
+        helper.write_text(overriding)
+        client.notify("textDocument/didClose", {"textDocument": {"uri": uri(helper)}})
+        assert actions(diagnostic) == []
+        assert client.diagnostics(uri(root)) == []
+        client.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
@@ -1077,6 +1234,8 @@ def main():
         adjoint_symbols(compiler, directory)
         effect_diagnostics(compiler, directory)
         queued_diagnostics(compiler, directory)
+        length_quick_fixes(compiler, directory)
+        imported_length_quick_fixes(compiler, directory)
 
         # Requests before initialization fail; exit without shutdown is status 1.
         process = subprocess.Popen([str(compiler), "lsp"], stdin=subprocess.PIPE,
