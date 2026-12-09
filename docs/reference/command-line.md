@@ -495,7 +495,8 @@ takes no files; `-I` and `--target` apply to every document. It provides:
 - **Inlay hints**: after the name of each `let x = ...` and `var x = ...`
   written without a type, the type the compiler inferred (`: Vec(String)`),
   as far as the program could be lowered; a name whose type differs
-  between generic instances has none.
+  between generic instances has none. A hint appears when its insertion
+  point is at or after the start of the requested range and before its end.
 - **Quick fixes** (code actions) for the diagnostics the client sends:
   for "`x` cannot be changed; declare it with `var`", the `let` that binds
   `x` where the error is, made `var`.

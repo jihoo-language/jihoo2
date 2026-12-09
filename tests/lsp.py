@@ -616,23 +616,40 @@ def main():
             # Inlay hints: the inferred types of `let`s and `var`s written
             # without one, after their names.
             assert client.capabilities["inlayHintProvider"] is True
-            hints = client.request("textDocument/inlayHint", {
-                "textDocument": {"uri": uri(main_file)},
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 100, "character": 0}}})
-            shown = sorted((h["position"]["line"], h["position"]["character"], h["label"]) for h in hints)
+
+            def inlay_hints(start, end):
+                hints = client.request("textDocument/inlayHint", {
+                    "textDocument": {"uri": uri(main_file)},
+                    "range": {"start": {"line": start[0], "character": start[1]},
+                              "end": {"line": end[0], "character": end[1]}}})
+                return [(h["position"]["line"], h["position"]["character"], h["label"]) for h in hints]
 
             def after(name):
-                start = position(fixed, src.index(name.encode()) + len(name.encode()), utf8)
-                return (start["line"], start["character"])
-            assert shown == sorted([after("let s") + (": str",), after("let value") + (": i64",),
-                                    after("var v") + (": Vec(String)",), after("let p") + (": Point",),
-                                    after("let old") + (": Vec(String)",), after("let bag") + (": Bag",)]), shown
-            # Only those in the range.
-            line = after("let p")[0]
-            hints = client.request("textDocument/inlayHint", {
-                "textDocument": {"uri": uri(main_file)},
-                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 99}}})
-            assert [h["label"] for h in hints] == [": Point"], hints
+                name = name.encode()
+                pos = position(fixed, src.index(name) + len(name), utf8)
+                return (pos["line"], pos["character"])
+
+            after_s, after_value, after_v = after("let s"), after("let value"), after("var v")
+            string_hint = after_s + (": str",)
+            value_hint = after_value + (": i64",)
+            vector_hint = after_v + (": Vec(String)",)
+            point_hint = after("let p") + (": Point",)
+            shown = inlay_hints((0, 0), (100, 0))
+            assert sorted(shown) == sorted([string_hint, value_hint, vector_hint, point_hint,
+                                            after("let old") + (": Vec(String)",),
+                                            after("let bag") + (": Bag",)]), shown
+            # The multibyte string precedes the second hint on the same line.
+            line, column = after_value
+            assert inlay_hints(after_s, after_value) == [string_hint]
+            assert inlay_hints(after_value, (line, column + 1)) == [value_hint]
+            assert inlay_hints(after_value, after_value) == []
+            # The range can end on the next line, including at a hint there.
+            line, column = after_v
+            assert inlay_hints(after_value, (line, 0)) == [value_hint]
+            assert inlay_hints(after_value, after_v) == [value_hint]
+            assert inlay_hints(after_value, (line, column + 1)) == [value_hint, vector_hint]
+            line = point_hint[0]
+            assert inlay_hints((line, 0), (line, 99)) == [point_hint]
             # Highlights: a name's occurrences in the document.
             assert client.capabilities["documentHighlightProvider"] is True
             found = client.request("textDocument/documentHighlight", {
