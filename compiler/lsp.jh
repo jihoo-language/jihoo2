@@ -2311,22 +2311,23 @@ impl Server {
                 let site = Span.new(root.ast.file, at, at + q.len)
                 var lowered = sema.lower_for_editor(a, self.tgt, self.workers, Some(site))
                 let receivers = lowered.editor_receiver_types.clone()
-                var has_sequence_type = false
+                var known_types = Vec(u32).new()
                 for t in receivers {
-                    if sequence_type(lowered.types, t).is_some() {
-                        has_sequence_type = true
-                        sequence_candidates(&lowered, sources, t, a.root, prefix, &out)
-                    }
+                    let Some(base) = resolved_member_type(lowered.types, t) else { continue }
+                    known_types.push(base)
+                    resolved_member_candidates(&lowered, sources, t, base, a.root, prefix, &out)
                 }
                 for t in lowered_local_type_ids(lowered.out, sp, q).into_iter() {
-                    match sequence_type(lowered.types, t) {
-                        Some(receiver) => {
+                    match resolved_member_type(lowered.types, t) {
+                        Some(base) => {
                             // A stored reference can just be the storage for a borrow.
-                            if !has_sequence_type {
-                                sequence_candidates(
+                            if !known_types.contains(base) {
+                                known_types.push(base)
+                                resolved_member_candidates(
                                     &lowered,
                                     sources,
-                                    receiver,
+                                    base,
+                                    base,
                                     a.root,
                                     prefix,
                                     &out
@@ -2381,27 +2382,54 @@ impl Server {
     }
 }
 
-fn sequence_type(types: types.Types, t: u32) -> Option(u32) {
+fn resolved_member_type(types: types.Types, t: u32) -> Option(u32) {
     let receiver = match types.kind(t) {
         Ref(inner) | RefMut(inner) => inner
         _ => t
     }
     match types.kind(receiver) {
-        Array(_, _) | Slice(_) => Some(receiver)
+        Adt(_) | Array(_, _) | Slice(_) => Some(receiver)
         _ => None
     }
 }
 
-fn sequence_candidates(
+fn resolved_member_candidates(
     inout lowered: sema.Sema,
     sources: diag.Sources,
     t: u32,
+    base: u32,
     module: u32,
     prefix: str,
     inout out: Vec(Candidate)
 ) {
-    out.push(Candidate { name: String.from("len"), kind: 5, detail: String.from("len: i64") })
-    for (name, signature) in lowered.sequence_completion_methods(t, module, prefix).into_iter() {
+    match lowered.types.kind(base) {
+        Adt(adt) => {
+            let decl = lowered.adts[lowered.types.adts[adt as i64].decl as i64]
+            match decl.kind {
+                Struct(s) => for f in sema.at(s).fields {
+                    let name = f.name.as_str()
+                    if !name.starts_with(prefix) { continue }
+                    if lowered.check_field_visibility(
+                        module,
+                        adt,
+                        name,
+                        f.public,
+                        f.span
+                    ).is_ok() {
+                        out.push(Candidate {
+                            name: f.name.clone(), kind: 5, detail: decl_line(sources, f.span)
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+        Array(_, _) | Slice(_) => out.push(Candidate {
+            name: String.from("len"), kind: 5, detail: String.from("len: i64")
+        })
+        _ => {}
+    }
+    for (name, signature) in lowered.completion_methods(t, module, prefix).into_iter() {
         let text = sources.files[signature.file as i64].text.as_str()
         out.push(Candidate { name, kind: 2, detail: one_line(source_text(text, signature)) })
     }

@@ -1031,7 +1031,8 @@ def main():
             assert found["len"]["kind"] == 2, found["len"]
             assert sorted(complete("old.pu")) == ["push"]
             found = complete("p.")
-            assert sorted(found) == ["x"] and found["x"]["kind"] == 5, found
+            assert found["x"] == {"label": "x", "kind": 5, "detail": "x: i64"}, found
+            assert found["clone"]["kind"] == 2, found
             native = (
                 "fn lengths(a: [i64; 3], s: [u8], text: str, inout work: [i64; 3], raw: *[i64; 3]) {\n"
                 "    let local = [1, 2, 3]\n"
@@ -1122,6 +1123,49 @@ def main():
             assert {"imported_slice", "windows", "chunks", "contains"} <= slice_members.keys(), slice_members
             assert not {"total", "bounded", "imported_array", "hidden_slice"} & slice_members.keys(), slice_members
             assert slice_members["windows"]["detail"] == "pub fn windows(self, n: i64) -> Windows(T)", slice_members
+            (directory / "completion_nominal.jh").write_text(
+                "pub struct Parcel(T: type) {\n    pub value: T\n    hidden: bool\n}\n"
+                "impl(T: type) Parcel(T) {\n"
+                "    pub fn make(sink value: T) -> Parcel(T) { Parcel(T) { value: value, hidden: false } }\n"
+                "    pub fn value(self) -> bool { self.hidden }\n"
+                "    fn internal(self) -> bool { self.hidden }\n"
+                "}\n"
+                "impl Parcel(i64) { pub fn numeric(self) -> i64 { self.value } }\n"
+                "pub enum Mode(T: type) { Active(T), Idle }\n"
+                "impl Mode(i64) { pub fn read(self) -> i64 { 2 } }\n"
+            )
+            nominal = (
+                "import std.sort\nimport completion_nominal as decls\n"
+                "struct Plain { value: i64 }\n"
+                "struct Parcel(T: type) { wrong_field: T }\n"
+                "impl(T: type) Parcel(T) { fn wrong_method(self) -> i64 { 8 } }\n"
+                "trait Summary { fn report(self) -> i64 { 99 } }\n"
+                "impl(T: Eq) Summary for decls.Parcel(T) {}\n"
+                "fn examine(borrowed: ref decls.Parcel(i64)) {\n"
+                "    var plain = Vec(Plain).new()\n"
+                "    var ints = Vec(i64).new()\n"
+                "    let parcel = decls.Parcel(Plain).make(Plain { value: 1 })\n"
+                "    let numeric_mode = decls.Mode(i64).Active(1)\n"
+                "    let other_mode = decls.Mode(bool).Active(true)\n"
+                "    println(0)\n"
+                "}\n"
+            )
+            plain_methods = complete("plain.", nominal)
+            assert {"len", "push"} <= plain_methods.keys(), plain_methods
+            assert not {"contains", "sort"} & plain_methods.keys(), plain_methods
+            int_methods = complete("ints.", nominal)
+            assert all(int_methods.get(name, {}).get("kind") == 2 for name in ("contains", "sort")), int_methods
+            borrowed_items = completion_items("borrowed.", nominal)
+            assert sorted(c["kind"] for c in borrowed_items if c["label"] == "value") == [2, 5], borrowed_items
+            assert any(c["label"] == "value" and c.get("detail") == "pub value: T" for c in borrowed_items), borrowed_items
+            matching_items = completion_items("borrowed.va", nominal)
+            assert matching_items == [c for c in borrowed_items if c["label"] == "value"], matching_items
+            borrowed_names = {c["label"] for c in borrowed_items}
+            assert {"numeric", "report"} <= borrowed_names, borrowed_items
+            assert not {"hidden", "internal", "make", "wrong_field", "wrong_method"} & borrowed_names, borrowed_items
+            assert not {"numeric", "report"} & complete("parcel.", nominal).keys()
+            assert complete("numeric_mode.re", nominal)["read"]["detail"] == "pub fn read(self) -> i64"
+            assert complete("other_mode.re", nominal) == {}
             # A module's items; a type's functions, not its methods.
             assert sorted(complete("helper.")) == ["twice"]
             found = complete("Vec.")

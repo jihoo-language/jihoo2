@@ -6596,16 +6596,23 @@ impl sema.Sema {
         }
     }
 
-    // The methods a named array or slice receiver can resolve without
+    // The methods a named receiver can resolve without
     // evaluating arguments or calling a user-defined deref method.
-    pub fn sequence_completion_methods(
+    pub fn completion_methods(
         inout self,
         t: u32,
         module: u32,
         prefix: str
     ) -> Vec((String, Span)) {
+        var impls = self.impl_candidates(t)
+        if self.types.is_ref(t) {
+            let inner = self.types.pointee(t).unwrap()
+            // Nominal types have their own impl list. Arrays and slices
+            // already share the same list as references.
+            if self.types.adt_index(inner).is_some() { impls.extend(self.impl_candidates(inner)) }
+        }
         var names = Vec(String).new()
-        for imp in self.impl_candidates(t) {
+        for imp in impls {
             for name in self.impls[imp as i64].fns.keys() {
                 if name.as_str().starts_with(prefix) && !names.contains(name) {
                     names.push(name.clone())
