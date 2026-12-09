@@ -129,8 +129,8 @@ impl Codegen {
         Codegen { no_red_zone: false, general_regs_only: false, sanitize: Sanitizer.Off }
     }
 
-    // The LLVM function attributes, or "" for the Linux ABI's defaults.
-    pub fn attributes(self, t: Target) -> String {
+    // The LLVM function attributes for the profile and code generation options.
+    pub fn attributes(self, t: Target, profile: Profile) -> String {
         var a = String.new()
         if self.no_red_zone { a.push_str("noredzone") }
         match self.sanitize {
@@ -153,6 +153,11 @@ impl Codegen {
                 X86_64 => "\"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-avx512f,+soft-float\""
                 Aarch64 => "\"target-features\"=\"-neon,-fp-armv8\""
             })
+        }
+        if profile.bare() {
+            if a.len() > 0 { a.push(' ') }
+            // Keep LLVM from introducing libc calls in bare programs.
+            a.push_str("\"no-builtins\"")
         }
         a
     }
