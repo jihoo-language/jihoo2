@@ -491,7 +491,8 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   (`f(`, `x.method(`, `module.f(`), found as go to definition finds it,
   with its parameters and the one being written. A method's `self` and a
   type parameter that calls infer (`comptime T: type`) are not among them.
-  The call is analyzed as `f()` with the rest of its line left out.
+  Punctuation in a literal or comment is ignored. The server can use an
+  empty argument list to resolve a call while its arguments are unfinished.
 - **Highlights**: the occurrences in the document of what the name at the
   cursor stands for, found as references are.
 - **Inlay hints**: after the name of each `let x = ...` and `var x = ...`

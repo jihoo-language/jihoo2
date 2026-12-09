@@ -1545,53 +1545,156 @@ fn two_texts(a: str, b: str) -> Vec(Json) {
     v
 }
 
+fn signature_tokens(text: str, offset: i64) -> Option(Vec(lex.Token)) {
+    // The cursor can be before a lexical error or inside an incomplete
+    // token. An unfinished escape can first point inside its literal.
+    var end = text.len
+    for _ in 0..4 {
+        match lex.lex(0, text[0..end]) {
+            Ok(toks) => return Some(toks)
+            Err(d) => end = min(offset, d.span.lo as i64)
+        }
+    }
+    None
+}
+
+struct SignatureFrame {
+    open: i64
+    separators: i64
+    last_separator: i64
+}
+
+fn signature_close(tok: lex.Tok) -> lex.Tok {
+    match tok {
+        LParen => lex.Tok.RParen
+        LBracket => lex.Tok.RBracket
+        LBrace => lex.Tok.RBrace
+        _ => lex.Tok.Eof
+    }
+}
+
+// The matching closing token, when the argument list is balanced.
+fn signature_end(toks: [lex.Token], open: i64) -> Option(i64) {
+    var closes = Vec(lex.Tok).new()
+    for k in open..toks.len {
+        let tok = toks[k].tok
+        match tok {
+            LParen | LBracket | LBrace => closes.push(signature_close(tok))
+            RParen | RBracket | RBrace => {
+                let Some(close) = closes.pop() else { return None }
+                if tok != close { return None }
+                if closes.len() == 0 { return Some(k) }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// In a multiline argument list the parser distinguishes a newline
+// separator from a continuation of an expression.
+fn signature_parameter(
+    text: str,
+    toks: [lex.Token],
+    end: i64,
+    offset: i64,
+    frame: SignatureFrame
+) -> i64 {
+    let list = toks[frame.open..end]
+    let last = list[list.len - 1].span
+    let from = list[0].span.lo as i64
+    if !text[from..max(last.hi as i64, offset)].contains("\n") { return frame.separators }
+    let close = Span { file: last.file, lo: last.hi, hi: last.hi }
+    let Ok(args) = parse.parse_call_args(list.to_vec(), close) else { return frame.separators }
+    var active = 0
+    var arg_end = -1
+    for k, arg in args {
+        if arg.span.lo as i64 > offset { break }
+        active = k
+        arg_end = arg.span.hi as i64
+    }
+    // A newline starts the next slot only after the entire expression ends.
+    if arg_end >= 0 && arg_end <= offset &&
+        (arg_end <= frame.last_separator || text[arg_end..offset].contains("\n")) {
+        active += 1
+    }
+    active
+}
+
 impl Server {
-    // The signature of the function whose call's arguments the position is
-    // in, with the parameter being written: the innermost `(` still open
-    // before it, after a name (`f(`, `x.f(`, `m.f(`). The call is analyzed
-    // as `f()` with the rest of its line left out, since it is unfinished.
+    // The signature and active parameter of the innermost named call at
+    // the cursor. An unfinished call can be analyzed with an empty argument list.
     fn signature_help(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
         let d = self.docs[i]
         let text = d.text.as_str()
         let offset = min(self.offset(text, line, character), text.len)
-        // The open `(` and the commas after it at its level.
-        var depth = 0
-        var commas = 0
-        var open = -1
-        var j = offset
-        while j > 0 && open < 0 {
-            j -= 1
-            let c = text[j]
-            if c == ')' || c == ']' || c == '}' { depth += 1 }
-            else if c == '(' || c == '[' || c == '{' {
-                if depth == 0 {
-                    if c != '(' { return Json.Null }
-                    open = j
-                } else { depth -= 1 }
-            } else if c == ',' && depth == 0 { commas += 1 }
-            else if c == ';' && depth == 0 { return Json.Null }
+        let Some(toks) = signature_tokens(text, offset) else { return Json.Null }
+        var frames = Vec(SignatureFrame).new()
+        var prefix_end = 0
+        for k, t in toks {
+            if t.tok == lex.Tok.Eof || t.span.hi as i64 > offset { break }
+            prefix_end = k + 1
+            match t.tok {
+                LParen | LBracket | LBrace => frames.push(SignatureFrame {
+                    open: k, separators: 0, last_separator: -1
+                })
+                RParen | RBracket | RBrace => {
+                    let Some(frame) = frames.pop() else { continue }
+                    if signature_close(toks[frame.open].tok) != t.tok { return Json.Null }
+                }
+                Comma | Semi => if frames.len() > 0 {
+                    let top = frames.len() - 1
+                    frames[top].separators += 1
+                    frames[top].last_separator = t.span.lo as i64
+                }
+                _ => {}
+            }
         }
-        if open <= 0 || !word(text[open - 1]) { return Json.Null }
-        var name_start = open
-        while name_start > 0 && word(text[name_start - 1]) { name_start -= 1 }
-        let method = name_start > 0 && text[name_start - 1] == '.'
-        var line_end = offset
-        while line_end < text.len && text[line_end] != '\n' { line_end += 1 }
-        let edited = text[0..open].to_string() + "()" + text[line_end..text.len]
-        var overlay = self.overlay()
-        overlay.insert(load.file_key(d.path.as_str()), edited)
+        var level = frames.len() - 1
+        while level >= 0 {
+            let k = frames[level].open
+            if k > 0 && toks[k].tok == lex.Tok.LParen && !toks[k].nl_before &&
+                toks[k - 1].tok == lex.Tok.Ident && (k < 2 || toks[k - 2].tok != lex.Tok.Fn) {
+                break
+            }
+            level -= 1
+        }
+        if level < 0 { return Json.Null }
+        let frame = frames[level]
+        let open = toks[frame.open].span.lo as i64
+        let name_start = toks[frame.open - 1].span.lo as i64
+        let method = frame.open >= 2 && toks[frame.open - 2].tok == lex.Tok.Dot
+        let close = signature_end(toks.as_slice(), frame.open)
+        let argument = signature_parameter(
+            text,
+            toks.as_slice(),
+            close.unwrap_or(prefix_end),
+            offset,
+            frame
+        )
+
         var sources = diag.Sources.new()
-        let a = match load.load_with(
-            d.path.as_str(),
-            load.default_search(self.search.clone()),
-            self.tgt.name(),
-            &sources,
-            false,
-            overlay
-        ) {
-            Ok(a) => a
-            Err(_) => return Json.Null
+        let path = d.path.as_str()
+        var loaded = if close.is_some() { self.load_signature(path, None, &sources) } else { None }
+        if loaded.is_none() {
+            var line_end = offset
+            while line_end < text.len && text[line_end] != '\n' && text[line_end] != '\r' {
+                line_end += 1
+            }
+            let edited = text[0..open].to_string() + "()" + text[line_end..]
+            loaded = self.load_signature(path, Some(edited), &sources)
         }
+        if loaded.is_none() {
+            // Keep the prefix available when an outer expression is also
+            // unfinished or when later text cannot be parsed.
+            var prefix = text[0..open].to_string() + "()"
+            while level > 0 {
+                level -= 1
+                prefix.push_str(lex.tok_text(signature_close(toks[frames[level].open].tok)))
+            }
+            loaded = self.load_signature(path, Some(prefix), &sources)
+        }
+        let Some(a) = loaded else { return Json.Null }
         let uses = cache.get(a, sources, self.tgt, self.workers)
         var signatures = Vec(Json).new()
         var active = 0
@@ -1622,7 +1725,7 @@ impl Server {
                     decl_line(sources, item_span)
                 }
             }
-            active = min(commas, max(labels.len() - 1, 0))
+            if signatures.len() == 0 { active = min(argument, max(labels.len() - 1, 0)) }
             signatures.push(json.obj().with(
                 "label",
                 json.text(label.as_str())
@@ -1633,6 +1736,21 @@ impl Server {
             "activeParameter",
             json.int(active)
         )
+    }
+
+    fn load_signature(
+        self, path: str, sink edited: Option(String), inout sources: diag.Sources
+    ) -> Option(load.Ast) {
+        var overlay = self.overlay()
+        match edited {
+            Some(text) => { overlay.insert(load.file_key(path), text); }
+            None => {}
+        }
+        sources = diag.Sources.new()
+        load.load_with(
+            path, load.default_search(self.search.clone()), self.tgt.name(),
+            &sources, false, overlay
+        ).ok()
     }
 }
 

@@ -66,13 +66,21 @@ pub fn format_module(file: u32, sink toks: Vec(Token)) -> Result(FormatModule, D
     parse_with_layout(file, toks, true)
 }
 
+// Parses an opening parenthesis and its argument tokens up to `end`.
+pub fn parse_call_args(sink toks: Vec(Token), end: Span) -> Result(Vec(Expr), Diag) {
+    var toks = toks
+    toks.push(Token.new(Tok.RParen, end, false))
+    toks.push(Token.new(Tok.Eof, end, true))
+    var p = Parser.new(toks, false)
+    p.call_args()
+}
+
 fn parse_with_layout(
     file: u32,
     sink toks: Vec(Token),
     collect: bool
 ) -> Result(FormatModule, Diag) {
-    var p = Parser { toks: toks, i: 0, depth: 0, collect_layout: collect,
-        lists: Vec(u32).new(), separators: Vec(u32).new() }
+    var p = Parser.new(toks, collect)
     var attrs = Vec(String).new()
     while p.at(Tok.HashBang) {
         let start = p.bump()
@@ -195,6 +203,11 @@ enum LambdaEntry {
 }
 
 impl Parser {
+    fn new(sink toks: Vec(Token), collect: bool) -> Parser {
+        Parser { toks: toks, i: 0, depth: 0, collect_layout: collect,
+            lists: Vec(u32).new(), separators: Vec(u32).new() }
+    }
+
     fn tok(self) -> Tok {
         self.toks[self.i].tok
     }

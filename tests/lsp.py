@@ -738,8 +738,10 @@ def main():
             # Signature help inside an unfinished call.
             assert client.capabilities["signatureHelpProvider"]["triggerCharacters"] == ["(", ","]
 
-            def signature(typed):
-                text = fixed.replace("    println(", "    let w = " + typed + "\n    println(")
+            def signature(typed, suffix="", tail="", declarations=""):
+                label = "fn label(a: str, b: i64, c: i64) -> i64 { b + c }\n"
+                text = fixed.replace("fn main()", label + declarations + "\nfn main()")
+                text = text.replace("    println(", "    let w = " + typed + suffix + "\n    println(") + tail
                 client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 108},
                                                          "contentChanges": [{"text": text}]})
                 offset = text.encode().index(b"let w = ") + 8 + len(typed.encode())
@@ -757,6 +759,60 @@ def main():
             found = signature("mem.replace(&v, ")
             labels = [p["label"] for p in found["signatures"][0]["parameters"]]
             assert len(labels) == 2 and labels[0].startswith("inout"), found
+            label_signature = "fn label(a: str, b: i64, c: i64) -> i64"
+            for typed, active in [
+                ('label("가😀,rice"', 0),
+                ('label("가😀,rice",', 1),
+                ('label("a)b", ', 1),
+                (r'label("escaped \" and \\; (", ', 1),
+                ('label("a;b";', 1),
+                ("label(\"a\", ')' as i64,", 2),
+                ('label("a" /* ; ( /* ], */ ) */ ,', 1),
+                ('label /* other("(", ; */ ("a",', 1),
+                ('label("a", // ) ; ,\n        ', 1),
+                ('label("a"\n        1 +\n        2,', 2),
+                ('label("a", [1, 2][0]', 1),
+                ('label("unfinished,);', 0),
+                ('label("unfinished\\', 0),
+                ('label("a", /* unfinished ; ) ,', 1),
+            ]:
+                found = signature(typed)
+                assert found and found["signatures"][0]["label"] == label_signature, (typed, found)
+                assert found["activeParameter"] == active, (typed, found)
+            for typed, suffix, active in [
+                ('label("a"  ', '\n        2\n        3)', 0),
+                ('label("a"\n    ', '    2\n        3)', 1),
+                ('label("a"\n    ', '', 1),
+                ('label("a" // separator\n    ', '', 1),
+                ('label("a", 1 +\n    ', '    2, 3)', 1),
+                ('label("a", 1 +\n    ', '', 1),
+                ('label("a", 1 + /* continuation\n    ', ' */ 2, 3)', 1),
+                ('label("a", [1] /* continuation\n    ', ' */ .len, 3)', 1),
+            ]:
+                found = signature(typed, suffix)
+                assert found and found["activeParameter"] == active, (typed, suffix, found)
+            found = signature('label("a", helper.twice(')
+            assert found and found["signatures"][0]["label"] == "pub fn twice(x: i64) -> i64", found
+            found = signature('helper.twice(label("a,b", ', "2, 3))")
+            assert found and found["signatures"][0]["label"] == label_signature, found
+            assert found["activeParameter"] == 1, found
+            found = signature('label("a,)', 'b", 2, 3)')
+            assert found and found["signatures"][0]["label"] == label_signature, found
+            assert found["activeParameter"] == 0, found
+            found = signature('label("a", ', tail='\n"unfinished')
+            assert found and found["signatures"][0]["label"] == label_signature, found
+            assert found["activeParameter"] == 1, found
+            methods = (
+                "struct Three {}\nstruct One {}\n"
+                "impl Three { fn offer(self, a: i64, b: i64, c: i64) {} }\n"
+                "impl One { fn offer(self, a: i64) {} }\n"
+            )
+            found = signature("missing_receiver.offer(1, 2,", declarations=methods)
+            assert [len(s["parameters"]) for s in found["signatures"]] == [3, 1], found
+            assert (found["activeSignature"], found["activeParameter"]) == (0, 2), found
+            found = signature("Three {}.offer(1, ", "2, 3)", declarations=methods)
+            assert [len(s["parameters"]) for s in found["signatures"]] == [3], found
+            assert found["activeParameter"] == 1, found
             assert signature("1 + 2") is None
             client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 109},
                                                      "contentChanges": [{"text": fixed}]})
