@@ -88,6 +88,13 @@ impl String {
     pub fn strip_prefix(self, p: str) -> Option(str) { self.as_str().strip_prefix(p) }
     pub fn strip_suffix(self, p: str) -> Option(str) { self.as_str().strip_suffix(p) }
     pub fn split(self, sep: str) -> Vec(str) { self.as_str().split(sep) }
+
+    #[no_alloc]
+    pub fn split_once(self, sep: str) -> Option((str, str)) { self.as_str().split_once(sep) }
+
+    #[no_alloc]
+    pub fn rsplit_once(self, sep: str) -> Option((str, str)) { self.as_str().rsplit_once(sep) }
+
     pub fn split_whitespace(self) -> Vec(str) { self.as_str().split_whitespace() }
     pub fn lines(self) -> Vec(str) { self.as_str().lines() }
     pub fn parse_int(self) -> Option(i64) { self.as_str().parse_int() }
@@ -283,6 +290,20 @@ impl str {
         }
         out.push(self[start..])
         out
+    }
+
+    // The parts before and after the first occurrence of `sep`.
+    #[no_alloc]
+    pub fn split_once(self, sep: str) -> Option((str, str)) {
+        let i = self.find(sep)?
+        Some((self[..i], self[i + sep.len..]))
+    }
+
+    // The parts before and after the last occurrence of `sep`.
+    #[no_alloc]
+    pub fn rsplit_once(self, sep: str) -> Option((str, str)) {
+        let i = self.rfind(sep)?
+        Some((self[..i], self[i + sep.len..]))
     }
 
     // Split into lines at `\n` and `\r\n` terminators.

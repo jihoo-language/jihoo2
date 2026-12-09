@@ -73,12 +73,19 @@ text, on its `as_str()`.
 `str`: `s[i]` (a byte), `s[a..b]` (a part), `to_string`, `is_empty`,
 `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix` (an `Option`
 of the rest), `find`, `rfind`, `contains`, `trim`, `trim_start`,
-`trim_end`, `split`, `split_whitespace`, `lines`, `replace(from, to)`,
-`to_upper`, `to_lower` (ASCII letters), `repeat(n)`, `parse_int` (`None`
-for text that is not a decimal `i64`, or does not fit one), `parse_float`
-and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`, rounded to the
-nearest float, half to even, from the exact decimal value), `+`; `for b in
-s` gives bytes. A slice of `str` or of `String` has `join(sep)`.
+`trim_end`, `split`, `split_once`, `rsplit_once`, `split_whitespace`, `lines`,
+`replace(from, to)`, `to_upper`, `to_lower` (ASCII letters), `repeat(n)`,
+`parse_int` (`None` for text that is not a decimal `i64`, or does not fit
+one), `parse_float` and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`,
+rounded to the nearest float, half to even, from the exact decimal value),
+`+`; `for b in s` gives bytes. A slice of `str` or of `String` has `join(sep)`.
+
+`split_once(sep)` and `rsplit_once(sep)` return `Some((before, after))`
+around the first or last occurrence of the separator's bytes, respectively,
+or `None` if it is absent. Both slices borrow the receiver. In a direct call,
+the borrow of the separator ends when the call returns. The methods allocate
+no memory. An empty separator splits at the start with `split_once` and at
+the end with `rsplit_once`.
 
 On `str` and `String`, `lines()` returns a `Vec(str)` of borrowed slices.
 It treats `\n` and `\r\n` as line terminators and keeps standalone `\r`

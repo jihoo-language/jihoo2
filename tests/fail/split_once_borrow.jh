@@ -1,0 +1,13 @@
+fn escape() -> Option((str, str)) {
+    let source = String.from("name=rice")
+    source.rsplit_once("=")
+}
+
+fn main() {
+    var source = String.from("name=rice")
+    let Some((key, _)) = source.as_str().split_once("=") else { return }
+    source.clear()
+    println(key)
+}
+// error: `source` goes away here while it is still borrowed
+// error: `source` is changed here while it is borrowed
