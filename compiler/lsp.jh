@@ -1559,6 +1559,10 @@ impl Server {
         var out = Vec(Json).new()
         if start >= end { return Json.Arr(out) }
         let (fns, types) = sema.lowered(a, self.tgt, self.workers)
+        // Identifier ends are in order and never split a scalar or line break.
+        var previous = 0
+        var line = 0
+        var character = 0
         for k in 2..toks.len() {
             let kw = toks[k - 2].tok
             if (kw != lex.Tok.Let && kw != lex.Tok.Var) || toks[k - 1].tok != lex.Tok.Ident ||
@@ -1568,10 +1572,18 @@ impl Server {
             if at < start || at >= end { continue }
             let tys = lowered_local_types(fns, types, name.span, name.text.as_str())
             if tys.len() != 1 { continue }
-            out.push(json.obj().with("position", self.position(text, at)).with(
-                "label",
-                json.text((": " + tys[0].as_str()).as_str())
-            ).with("kind", json.int(1)))
+            let (lines, prefix) = line_prefix(text[previous..], at - previous)
+            let units = self.units(prefix)
+            line += lines
+            character = if lines == 0 { character + units } else { units }
+            previous = at
+            let position = json.obj().with("line", json.int(line)).with(
+                "character",
+                json.int(character)
+            )
+            out.push(json.obj().with("position", position).with("label", json.text(
+                (": " + tys[0].as_str()).as_str()
+            )).with("kind", json.int(1)))
         }
         Json.Arr(out)
     }

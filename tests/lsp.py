@@ -147,6 +147,19 @@ def mixed_line_endings(compiler, directory):
         assert diagnostic["range"] == word_range(5, "missing"), diagnostic
         assert change(2, text.replace("missing", "0")) == []
 
+        def hints(start, end):
+            return client.request("textDocument/inlayHint", {
+                "textDocument": document, "range": {"start": start, "end": end}})
+
+        expected_hints = [
+            {"position": word_range(line, name)["end"], "label": label, "kind": 1}
+            for line, name, label in [(3, "title", ": str"), (3, "value", ": i64"), (4, "copy", ": i64")]
+        ]
+        assert hints(point(0, 0), point(6, 0)) == expected_hints
+        value_end, copy_end = (hint["position"] for hint in expected_hints[1:])
+        assert hints(value_end, copy_end) == expected_hints[1:2]
+        assert hints(copy_end, point(5, 0)) == expected_hints[2:]
+
         use = word_range(4, "value")
         past_end = {**use["end"], "character": use["end"]["character"] + 1}
         definition = {"uri": document["uri"], "range": word_range(3, "value")}
