@@ -69,6 +69,12 @@ impl BufReader {
         BufReader { file, buffer: Vec(u8).with_capacity(65536), size: 65536, pos: 0, end: 0 }
     }
 
+    pub fn nonblocking(sink file: os.File) -> Result(NonblockingLineReader, os.Error) {
+        var file = file
+        file.set_nonblocking(true)?
+        Ok(NonblockingLineReader { reader: Self.new(file), pending: String.new() })
+    }
+
     fn append_line(inout self, inout out: String) -> Result((), os.Error) {
         loop {
             if self.pos == self.end {
@@ -108,6 +114,42 @@ impl BufRead for BufReader {
             Ok(_) => Ok(out.len() - start)
             Err(e) => {
                 out.bytes.truncate(start)
+                Err(e)
+            }
+        }
+    }
+}
+
+// Retains an unfinished line between nonblocking reads.
+pub struct NonblockingLineReader {
+    reader: BufReader
+    pending: String
+}
+
+impl NonblockingLineReader {
+    pub fn wait_readable(self, timeout_ms: i64) -> Result(bool, os.Error) {
+        if self.reader.pos < self.reader.end { return Ok(true) }
+        self.reader.file.wait_readable(timeout_ms)
+    }
+}
+
+impl BufRead for NonblockingLineReader {
+    fn read_line(inout self, inout out: String) -> Result(i64, os.Error) {
+        match self.reader.append_line(&self.pending) {
+            Ok(_) => {
+                let line = self.pending.as_str()
+                let result: Result(i64, os.Error) = if utf8.validate(line).is_err() {
+                    Err(os.Error.InvalidData)
+                } else {
+                    if line.len > 0 { out.push_str(line) }
+                    Ok(line.len)
+                }
+                self.pending.clear()
+                result
+            }
+            Err(WouldBlock) => Err(os.Error.WouldBlock)
+            Err(e) => {
+                self.pending.clear()
                 Err(e)
             }
         }

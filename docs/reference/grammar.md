@@ -25,7 +25,11 @@ sep        a `,`, a `;`, or a newline before the next element
   `1.5e-3` (decimal only; `1.` and `.5` are not floats). After a `.`, digits
   are always an integer, so `t.0.1` is two tuple fields.
 - `'a'` is one byte (`u8`); `'가'` is an error, since it is more than one byte.
-  `"..."` is a string, on one line. Escapes in both: `\n \t \r \0 \\ \' \" \xNN`.
+  `"..."` is a string, on one line. Both accept `\n \t \r \0 \\ \' \"`
+  and `\xNN`, which inserts a byte from two hex digits. A Unicode escape
+  `\u{H...}` takes one to six ASCII hex digits and denotes a scalar value
+  (U+0000 through U+10FFFF, excluding U+D800 through U+DFFF). Strings store
+  its UTF-8 encoding. In a byte literal the scalar must be ASCII.
 - The keywords:
 
   ```text

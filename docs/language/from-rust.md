@@ -1,6 +1,3 @@
-| `for x in &v` | `for x in v` (borrows) |
-| `for x in v` (moves `v`) | `for x in v.into_iter()` |
-| `let (mut a, b) = t` | `let (var a, b) = t` |
 # Coming from Rust
 
 jihoo looks like Rust and shares many of its ideas, so the places where it
@@ -22,6 +19,7 @@ recognizes the most common Rust spellings (`::`, `Vec<T>`, `fn f<T>`,
 | `Vec::new()`, `Shape::Circle(r)` | `Vec.new()`, `Shape.Circle(r)` (no `::`) |
 | `Vec::<u8>::new()` | `Vec(u8).new()` |
 | `let mut x = 0;` | `var x = 0` (no semicolons needed) |
+| `let (mut a, b) = t` | `let (var a, b) = t` |
 | `x: &T` | `x: T` (borrowing is the default) |
 | `x: &mut T`, call `f(&mut x)` | `inout x: T`, call `f(&x)` |
 | `x: T` (moves) | `sink x: T` |
@@ -35,6 +33,8 @@ recognizes the most common Rust spellings (`::`, `Vec<T>`, `fn f<T>`,
 | `move \|x\| x + n` | `move fn(x) { x + n }`: owns its captures, no allocation |
 | `Box<dyn Fn(i64) -> i64>` | `dyn fn(i64) -> i64`, `fn(x) { x + n }` where one is expected |
 | `usize`, `char` | `i64` for lengths and indices; `u8` for bytes (`'a'` is a `u8`) |
+| `for x in &v` | `for x in v` (borrows) |
+| `for x in v` (moves `v`) | `for x in v.into_iter()` |
 | `for i in 0..=n` | the same; `..=` includes `n`, even at the integer type's maximum |
 | `if let Some(x) = o { ... }` | `match o { Some(x) => ..., None => {} }` |
 | `while let Some(x) = it.next()` | `loop { let Some(x) = it.next() else { break } ... }` |
@@ -43,7 +43,7 @@ recognizes the most common Rust spellings (`::`, `Vec<T>`, `fn f<T>`,
 | `println!("{}", x)` | `println(x)` (one argument, with `Show`), or `fmt.println("{} {}", (a, b))` |
 | `#[derive(Clone, PartialEq, Debug)]` | `#[derive(Clone, Eq, Show)]`; `Show` prints like `{:?}` without quotes around strings |
 | `Self::new()` | `Self.new()` or `Type.new()` |
-| `x.len()` on `&str`, `&[T]` | `x.len`: a field on `str` and slices; `v.len()` on `Vec`, `String`, `Map` |
+| `x.len()` on `&str`, `&[T]`, or `[T; N]` | `x.len` on `str`, slices and arrays. `v.len()` on `Vec`, `String`, and `Map` |
 | `unsafe { *p }`, `p.add(n)` | `unsafe { *p }`, `p + n` (in elements) |
 | `std::ptr::null()` | `null`, where a pointer type is expected |
 | `std::mem::take(&mut x)` | `mem.take(&x)` (after `import std.mem`) |

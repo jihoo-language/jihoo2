@@ -1,0 +1,15 @@
+fn escape() -> LineIter {
+    let source = String.from("temporary\n")
+    source.line_iter()
+}
+
+fn main() {
+    var source = String.from("one\ntwo")
+    var iter = source.line_iter()
+    let line = iter.next().unwrap()
+    drop(iter)
+    source.clear()
+    println(line)
+}
+// error: `source` goes away here while it is still borrowed
+// error: `source` is changed here while it is borrowed

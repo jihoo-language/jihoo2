@@ -304,14 +304,13 @@ impl Sources {
         s.push_str("\n    ")
         push_lossy(&s, text[ls..le])
         s.push_str("\n    ")
-        repeat(&s, ' ', lo - ls)
-        repeat(&s, '^', width)
-    }
-}
-
-fn repeat(inout s: String, b: u8, n: i64) {
-    for _ in 0..n {
-        s.push(b)
+        // Preserve tab stops from the source line.
+        for b in text[ls..lo] {
+            s.push(if b == '\t' { '\t' } else { ' ' })
+        }
+        for _ in 0..width {
+            s.push('^')
+        }
     }
 }
 

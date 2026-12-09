@@ -52,10 +52,13 @@ struct Doc {
     uri: String
     path: String
     text: String
+    version: Option(i64)
     // Whether it changed since it was last checked.
     dirty: bool
     // The documents its last check published diagnostics to.
     published: Vec(String)
+    // Byte range and message of each published length-field suggestion.
+    length_fixes: Vec((i64, i64, String))
 }
 
 struct Server {
@@ -67,6 +70,7 @@ struct Server {
     // Positions count UTF-8 bytes when the client accepts it, otherwise
     // UTF-16 code units, the protocol's default.
     utf8: bool
+    diagnostic_versions: bool
     initialized: bool
     shutdown: bool
     input: Input
@@ -222,6 +226,7 @@ pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers
         version: version.to_string(),
         docs: Vec(Doc).new(),
         utf8: false,
+        diagnostic_versions: false,
         initialized: false,
         shutdown: false,
         input: Input { buf: Vec(u8).filled(65536, 0), pos: 0, end: 0 },
@@ -229,20 +234,19 @@ pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers
         uses: UsesCache.new()
     }
     loop {
-        // While a check runs, wait for whichever comes first: a message
-        // or the check's result.
-        while s.job.is_some() && !s.input.pending() {
-            let fd = match &s.job {
-                Some(j) => j.fd
-                None => -1
-            }
+        // Between messages, keep checking dirty documents. With a job
+        // running, wait for the client or for the job's pipe.
+        while !s.input.pending() {
+            if s.check_dirty() { continue }
+            let Some(job) = s.job else { break }
             var ps = [
                 PollFd { fd: 0, events: 1, revents: 0 },
-                PollFd { fd: fd, events: 1, revents: 0 }
+                PollFd { fd: job.fd, events: 1, revents: 0 }
             ]
             if unsafe { poll(&ps[0], 2, -1) } < 0 { continue }
-            if ps[1].revents != 0 { s.read_job() }
+            // A pending edit can make the job's result stale.
             if ps[0].revents != 0 { break }
+            if ps[1].revents != 0 { s.read_job() }
         }
         let Some(text) = s.input.message() else {
             s.cancel_job()
@@ -262,7 +266,6 @@ pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers
                 json.obj().with("code", json.int(-32700)).with("message", json.text("parse error"))
             ))
         }
-        if !s.input.pending() { s.check_dirty() }
     }
 }
 
@@ -286,15 +289,19 @@ fn reply_error(id: Json, code: i64, msg: str) {
     ))
 }
 
-fn notify(method: str, sink params: Json) {
-    send(notification(method, params))
-}
-
 fn notification(method: str, sink params: Json) -> Json {
     json.obj().with("jsonrpc", json.text("2.0")).with("method", json.text(method)).with(
         "params",
         params
     )
+}
+
+fn document_version(document: Json) -> Option(i64) {
+    let Some(version) = document.get("version") else { return None }
+    match version {
+        Num(n) => n.as_str().parse_int()
+        _ => None
+    }
 }
 
 impl Server {
@@ -319,7 +326,19 @@ impl Server {
                 }
                 _ => {}
             }
+            self.diagnostic_versions = match params.at([
+                "capabilities", "textDocument", "publishDiagnostics", "versionSupport"
+            ]) {
+                Bool(supported) => supported
+                _ => false
+            }
             self.initialized = true
+            let rename = match params.at(
+                ["capabilities", "textDocument", "rename", "prepareSupport"]
+            ) {
+                Bool(true) => json.obj().with("prepareProvider", Json.Bool(true))
+                _ => Json.Bool(true)
+            }
             let caps = json.obj().with("positionEncoding", json.text(if self.utf8 {
                 "utf-8"
             } else {
@@ -336,7 +355,7 @@ impl Server {
             ).with("documentFormattingProvider", Json.Bool(true)).with(
                 "referencesProvider",
                 Json.Bool(true)
-            ).with("renameProvider", Json.Bool(true)).with(
+            ).with("renameProvider", rename).with(
                 "codeActionProvider",
                 Json.Bool(true)
             ).with(
@@ -366,34 +385,39 @@ impl Server {
         }
         if method == "shutdown" {
             self.shutdown = true
+            self.cancel_job()
             reply(id, Json.Null)
         } else if method == "textDocument/didOpen" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            let uri = params.at(["textDocument", "uri"]).str_or("")
-            let text = params.at(["textDocument", "text"]).str_or("")
+            let document = params.at(["textDocument"])
+            let uri = document.at(["uri"]).str_or("")
+            let text = document.at(["text"]).str_or("")
+            self.invalidate_length_fixes()
             self.close(uri.as_str())
             self.docs.push(Doc {
                 path: uri_path(uri.as_str()),
                 uri: uri,
                 text: text,
+                version: document_version(document),
                 dirty: true,
-                published: Vec(String).new()
+                published: Vec(String).new(),
+                length_fixes: Vec((i64, i64, String)).new()
             })
         } else if method == "textDocument/didChange" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let document = params.at(["textDocument"])
+            let uri = document.at(["uri"]).str_or("")
             // Full synchronization: the last change is the whole text.
             match params.at(["contentChanges"]) {
                 Arr(changes) => if changes.len() > 0 {
+                    let Some(i) = self.doc(uri.as_str()) else { return }
                     let text = changes[changes.len() - 1].at(["text"]).str_or("")
-                    for i in 0..self.docs.len() {
-                        if self.docs[i].uri == uri {
-                            self.docs[i].text = text.clone()
-                            self.docs[i].dirty = true
-                        }
-                    }
+                    self.invalidate_length_fixes()
+                    self.docs[i].text = text
+                    self.docs[i].version = document_version(document)
+                    self.docs[i].dirty = true
                 }
                 _ => {}
             }
@@ -401,11 +425,15 @@ impl Server {
             // A check running now would publish for the old text.
             self.cancel_job()
             // Other documents may import the saved one.
-            for i in 0..self.docs.len() { self.docs[i].dirty = true }
+            for i in 0..self.docs.len() {
+                self.docs[i].dirty = true
+                self.docs[i].length_fixes.clear()
+            }
         } else if method == "textDocument/didClose" {
             // A check running now would publish for the old text.
             self.cancel_job()
             let uri = params.at(["textDocument", "uri"]).str_or("")
+            if self.doc(uri.as_str()).is_some() { self.invalidate_length_fixes() }
             self.close(uri.as_str())
         } else if method == "textDocument/definition" {
             let uri = params.at(["textDocument", "uri"]).str_or("")
@@ -451,6 +479,7 @@ impl Server {
                     let actions = self.code_actions(
                         i,
                         uri.as_str(),
+                        params.at(["range"]),
                         params.at(["context", "diagnostics"])
                     )
                     reply(id, actions)
@@ -470,11 +499,9 @@ impl Server {
             }
         } else if method == "textDocument/inlayHint" {
             let uri = params.at(["textDocument", "uri"]).str_or("")
-            let from = params.at(["range", "start", "line"]).int_or(0)
-            let to = params.at(["range", "end", "line"]).int_or(1 << 40)
             match self.doc(uri.as_str()) {
                 Some(i) => {
-                    let hints = self.inlay_hints(i, from, to)
+                    let hints = self.inlay_hints(i, params.at(["range"]))
                     reply(id, hints)
                 }
                 None => reply(id, Json.Null)
@@ -499,6 +526,14 @@ impl Server {
                     let items = self.completion(i, line, character)
                     reply(id, items)
                 }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/prepareRename" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => reply(id, self.prepare_rename(i, line, character, &cache))
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/rename" {
@@ -547,10 +582,10 @@ impl Server {
     fn close(inout self, uri: str) {
         match self.doc(uri) {
             Some(i) => {
-                for u in self.docs[i].published {
-                    notify("textDocument/publishDiagnostics", json.obj().with("uri", json.text(
-                        u.as_str()
-                    )).with("diagnostics", Json.Arr(Vec(Json).new())))
+                let published = self.docs[i].published.clone()
+                for u in published {
+                    let clear = self.diagnostic_notification(u.as_str(), Vec(Json).new())
+                    self.publish_diagnostics(clear)
                 }
                 let _ = self.docs.remove(i)
             }
@@ -566,17 +601,29 @@ impl Server {
         m
     }
 
-    // Starts checking the first document that changed, unless a check is
-    // running.
-    fn check_dirty(inout self) {
-        if self.job.is_some() { return }
+    // An overlay change can add or remove a method in another document.
+    // Recheck the documents whose published fixes depended on that lookup.
+    fn invalidate_length_fixes(inout self) {
+        for i in 0..self.docs.len() {
+            if !self.docs[i].length_fixes.is_empty() {
+                self.docs[i].length_fixes.clear()
+                self.docs[i].dirty = true
+            }
+        }
+    }
+
+    // Starts a check, or completes one synchronously if the worker could
+    // not start. Returns true when a dirty document was picked up.
+    fn check_dirty(inout self) -> bool {
+        if self.shutdown || self.job.is_some() { return false }
         for i in 0..self.docs.len() {
             if self.docs[i].dirty {
                 self.docs[i].dirty = false
                 self.start_job(i)
-                return
+                return true
             }
         }
+        false
     }
 
     // Forks a child that checks document `i` and writes the result to a
@@ -669,24 +716,68 @@ impl Server {
     // Sends a check's notifications and records where it published.
     fn publish(inout self, sink result: (Vec(Json), Vec(String)), uri: String) {
         let (messages, published) = result
-        for m in messages { send(m) }
+        for m in messages { self.publish_diagnostics(m) }
         for i in 0..self.docs.len() {
             if self.docs[i].uri == uri { self.docs[i].published = published.clone() }
         }
     }
 
+    fn publish_diagnostics(inout self, message: Json) {
+        send(message)
+        let uri = message.at(["params", "uri"]).str_or("")
+        let Some(i) = self.doc(uri.as_str()) else { return }
+        let text = self.docs[i].text.as_str()
+        var fixes = Vec((i64, i64, String)).new()
+        match message.at(["params", "diagnostics"]) {
+            Arr(ds) => for d in ds {
+                let Some(message) = length_message(d) else { continue }
+                let Some((lo, hi)) = self.fix_range(text, d.at(["range"])) else { continue }
+                fixes.push((lo, hi, message))
+            }
+            _ => {}
+        }
+        self.docs[i].length_fixes = fixes
+    }
+
+    // A check uses the target's version from its snapshot of the open documents.
+    fn diagnostic_notification(self, uri: str, sink diagnostics: Vec(Json)) -> Json {
+        var params = json.obj().with("uri", json.text(uri)).with(
+            "diagnostics",
+            Json.Arr(diagnostics)
+        )
+        if self.diagnostic_versions {
+            match self.doc(uri).and_then(fn(i) { self.docs[i].version }) {
+                Some(version) => params = params.with("version", json.int(version))
+                None => {}
+            }
+        }
+        notification("textDocument/publishDiagnostics", params)
+    }
+
     // Checks a document: the notifications that publish its diagnostics,
     // grouped by the document each belongs to, and those documents.
     fn check(self, i: i64) -> (Vec(Json), Vec(String)) {
+        // Imports use the last opened document for each overlay key. The
+        // checked document supplies its own text even if it has an alias.
+        var targets = Map(String, i64).new()
+        for j, d in self.docs {
+            if j != i { targets.insert(load.file_key(d.path.as_str()), j); }
+        }
+        let path = self.docs[i].path.as_str()
+        targets.insert(load.file_key(path), i)
+        var overlay = Map(String, String).new()
+        for key in targets.keys() {
+            let j = targets.get(key).unwrap()
+            overlay.insert(key.clone(), self.docs[j].text.clone())
+        }
         var sources = diag.Sources.new()
-        let path = self.docs[i].path.clone()
-        let errors = self.diagnostics(path.as_str(), &sources)
+        let errors = self.diagnostics(path, &sources, overlay)
         var uris = Vec(String).new()
         var lists = Vec(Vec(Json)).new()
         for d in errors {
-            let place = where_shown(d, path.as_str(), sources)
+            let place = where_shown(d, path, sources)
             if place.file as i64 >= sources.files.len() { continue }
-            let uri = path_uri(sources.files[place.file as i64].path.as_str())
+            let uri = self.diagnostic_uri(sources.files[place.file as i64].path.as_str(), targets)
             var at = -1
             for j, u in uris {
                 if u == uri { at = j }
@@ -696,7 +787,7 @@ impl Server {
                 lists.push(Vec(Json).new())
                 at = uris.len() - 1
             }
-            lists[at].push(self.lsp_diagnostic(d, place, sources))
+            lists[at].push(self.lsp_diagnostic(d, place, sources, targets))
         }
         // The document itself is always published, so fixed errors go away.
         let own = self.docs[i].uri.clone()
@@ -716,27 +807,19 @@ impl Server {
                 if v == u { still = true }
             }
             if !still {
-                out.push(notification("textDocument/publishDiagnostics", json.obj().with(
-                    "uri",
-                    json.text(u.as_str())
-                ).with("diagnostics", Json.Arr(Vec(Json).new()))))
+                out.push(self.diagnostic_notification(u.as_str(), Vec(Json).new()))
             }
         }
         for j, u in uris {
-            out.push(notification(
-                "textDocument/publishDiagnostics",
-                json.obj().with("uri", json.text(u.as_str())).with(
-                    "diagnostics",
-                    Json.Arr(lists[j].clone())
-                )
-            ))
+            out.push(self.diagnostic_notification(u.as_str(), lists[j].clone()))
         }
         (out, uris)
     }
 
     // The errors of checking `path` as a library, each on its own.
-    fn diagnostics(self, path: str, inout sources: diag.Sources) -> Vec(Diag) {
-        let overlay = self.overlay()
+    fn diagnostics(
+        self, path: str, inout sources: diag.Sources, sink overlay: Map(String, String)
+    ) -> Vec(Diag) {
         let result = analyze(path, self.search.clone(), self.tgt, self.workers, &sources, overlay)
         var out = Vec(Diag).new()
         match result {
@@ -751,23 +834,59 @@ impl Server {
         out
     }
 
-    fn lsp_diagnostic(self, d: Diag, place: Span, sources: diag.Sources) -> Json {
+    // Use the URI whose text supplied this source, or the disk file's URI.
+    fn diagnostic_uri(self, path: str, targets: Map(String, i64)) -> String {
+        match targets.get(path) {
+            Some(i) => return self.docs[i].uri.clone()
+            None => {}
+        }
+        let key = load.file_key(path)
+        match targets.get(key) {
+            Some(i) => self.docs[i].uri.clone()
+            None => file_uri(key.as_str())
+        }
+    }
+
+    fn diagnostic_location(
+        self,
+        span: Span,
+        sources: diag.Sources,
+        targets: Map(String, i64)
+    ) -> Json {
+        let uri = self.diagnostic_uri(sources.files[span.file as i64].path.as_str(), targets)
+        self.location_at_uri(span, sources, uri.as_str())
+    }
+
+    fn lsp_diagnostic(
+        self,
+        d: Diag,
+        place: Span,
+        sources: diag.Sources,
+        targets: Map(String, i64)
+    ) -> Json {
         var related = Vec(Json).new()
         var msg = d.msg.clone()
         if place.file != d.span.file || place.lo != d.span.lo {
-            related.push(json.obj().with("location", self.location(d.span, sources)).with(
-                "message",
-                json.text("the error is here")
-            ))
+            related.push(
+                json.obj().with("location", self.diagnostic_location(d.span, sources, targets)).with(
+                    "message",
+                    json.text("the error is here")
+                )
+            )
         }
         for n in d.notes {
             match n.span {
                 Some(sp) => {
                     if (sp.file as i64) < sources.files.len() {
-                        related.push(json.obj().with("location", self.location(sp, sources)).with(
-                            "message",
-                            json.text(n.msg.as_str())
-                        ))
+                        related.push(
+                            json.obj().with(
+                                "location",
+                                self.diagnostic_location(sp, sources, targets)
+                            ).with(
+                                "message",
+                                json.text(n.msg.as_str())
+                            )
+                        )
                     }
                 }
                 None => {
@@ -785,35 +904,29 @@ impl Server {
     }
 
     fn location(self, span: Span, sources: diag.Sources) -> Json {
-        json.obj().with(
-            "uri",
-            json.text(path_uri(sources.files[span.file as i64].path.as_str()).as_str())
-        ).with(
-            "range",
-            self.range(span, sources)
-        )
+        let uri = path_uri(sources.files[span.file as i64].path.as_str())
+        self.location_at_uri(span, sources, uri.as_str())
+    }
+
+    fn location_at_uri(self, span: Span, sources: diag.Sources, uri: str) -> Json {
+        json.obj().with("uri", json.text(uri)).with("range", self.range(span, sources))
     }
 
     fn range(self, span: Span, sources: diag.Sources) -> Json {
         let text = sources.files[span.file as i64].text.as_str()
         let lo = min(span.lo as i64, text.len)
         let hi = max(lo, min(span.hi as i64, text.len))
+        self.byte_range(text, lo, hi)
+    }
+
+    fn byte_range(self, text: str, lo: i64, hi: i64) -> Json {
         json.obj().with("start", self.position(text, lo)).with("end", self.position(text, hi))
     }
 
     // The protocol position of a byte offset.
     fn position(self, text: str, offset: i64) -> Json {
-        var line = 0
-        var start = 0
-        for i in 0..offset {
-            if text[i] == '\n' {
-                line += 1
-                start = i + 1
-            }
-        }
-        json.obj().with("line", json.int(line)).with("character", json.int(self.units(
-            text[start..offset]
-        )))
+        let (line, prefix) = line_prefix(text, offset)
+        json.obj().with("line", json.int(line)).with("character", json.int(self.units(prefix)))
     }
 
     // The length of `s` in the client's position units.
@@ -839,20 +952,28 @@ impl Server {
 
     // The byte offset of a protocol position, clamped to its line.
     fn offset(self, text: str, line: i64, character: i64) -> i64 {
+        let (offset, _) = self.position_offset(text, line, character)
+        offset
+    }
+
+    // The byte offset and whether the position maps exactly to a character boundary.
+    fn position_offset(self, text: str, line: i64, character: i64) -> (i64, bool) {
         var i = 0
         var l = 0
         while l < line && i < text.len {
-            if text[i] == '\n' { l += 1 }
-            i += 1
+            if is_line_break(text[i]) {
+                l += 1
+                i = after_line_break(text, i)
+            } else { i += 1 }
         }
         var units = 0
-        while i < text.len && text[i] != '\n' && units < character {
+        while i < text.len && !is_line_break(text[i]) && units < character {
             let k = diag.utf8_at(text, i)
             let size = if k > 0 { k } else { 0 - k }
             units += if self.utf8 { size } else if k == 4 { 2 } else { 1 }
             i += size
         }
-        i
+        (i, l == line && units == character)
     }
 
     fn formatting(self, i: i64) -> Json {
@@ -1098,6 +1219,13 @@ impl Server {
     }
 }
 
+struct ReferenceSites {
+    origin: Span
+    uses: Vec(Span)
+    declarations: Vec(Span)
+    std_files: Vec(u32)
+}
+
 impl Server {
     // The uses of what the name at a position stands for, as `Location`s,
     // with its declarations if asked: the members the compiler resolved to
@@ -1112,35 +1240,33 @@ impl Server {
         inout cache: UsesCache
     ) -> Json {
         var sources = diag.Sources.new()
-        let Some((found, defs, _)) = self.find_references(i, line, character, &sources, &cache) else {
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
             return Json.Null
         }
         var locations = Vec(Json).new()
-        for sp in found {
-            if !declaration && has_span(defs, sp) { continue }
+        for sp in sites.uses {
+            if !declaration && has_span(sites.declarations, sp) { continue }
             locations.push(self.location(sp, sources))
         }
         if declaration {
-            for sp in defs {
-                if !has_span(found, sp) { locations.push(self.location(sp, sources)) }
+            for sp in sites.declarations {
+                if !has_span(sites.uses, sp) { locations.push(self.location(sp, sources)) }
             }
         }
         Json.Arr(locations)
     }
 
-    // The uses and the declarations, by their names, of what the name at a
-    // position stands for, with the loaded files in `sources`, and which of
-    // those files are the standard library's.
+    // Finds the name at the offset, its uses and declarations, and which of
+    // the files loaded into `sources` belong to the standard library.
     fn find_references(
         self,
         i: i64,
-        line: i64,
-        character: i64,
+        offset: i64,
         inout sources: diag.Sources,
         inout cache: UsesCache
-    ) -> Option((Vec(Span), Vec(Span), Vec(u32))) {
+    ) -> Option(ReferenceSites) {
         let d = self.docs[i]
-        let offset = self.offset(d.text.as_str(), line, character)
         let overlay = self.overlay()
         let a = match load.load_with(
             d.path.as_str(),
@@ -1153,8 +1279,8 @@ impl Server {
             Ok(a) => a
             Err(_) => return None
         }
+        let Some((name, origin)) = word_at(sources, a, offset) else { return None }
         let uses = cache.get(a, sources, self.tgt, self.workers)
-        let Some((name, _)) = word_at(sources, a, offset) else { return None }
         // Declarations by their names, however each was found.
         let defs = names_in(sources, definitions(a, sources, uses, offset), name.as_str())
         if defs.len() == 0 { return None }
@@ -1193,7 +1319,12 @@ impl Server {
         if defs.len() == 1 && generated_at(a, defs[0]).is_some() {
             self.generated_references(a, name.as_str(), defs[0], &sources, &found)
         }
-        Some((found, defs, std_files))
+        Some(ReferenceSites {
+            origin: origin,
+            uses: found,
+            declarations: defs,
+            std_files: std_files
+        })
     }
 
     fn generated_references(
@@ -1239,6 +1370,29 @@ impl Server {
         }
     }
 
+    // The name and its range at the cursor, when rename can edit it.
+    fn prepare_rename(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
+        let (offset, exact) = self.position_offset(self.docs[i].text.as_str(), line, character)
+        if !exact { return Json.Null }
+        var sources = diag.Sources.new()
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
+            return Json.Null
+        }
+        let sp = sites.origin
+        if !has_span(sites.uses, sp) && !has_span(sites.declarations, sp) { return Json.Null }
+        for d in sites.declarations {
+            // An import can resolve to the start of the imported file without a name to edit.
+            if d.lo == d.hi || sites.std_files.contains(d.file) { return Json.Null }
+        }
+        for u in sites.uses {
+            if sites.std_files.contains(u.file) { return Json.Null }
+        }
+        let text = sources.files[sp.file as i64].text.as_str()
+        json.obj().with("range", self.range(sp, sources)).with("placeholder", json.text(
+            source_text(text, sp)
+        ))
+    }
+
     // A `WorkspaceEdit` renaming what the name at a position stands for,
     // its declarations and uses, or why it cannot: the new name is not a
     // name, or is already in a document the rename changes (where it could
@@ -1260,17 +1414,12 @@ impl Server {
             Err(_) => return Err("`" + new_name + "` is not a name")
         }
         var sources = diag.Sources.new()
-        let Some((found, defs, std_files)) = self.find_references(
-            i,
-            line,
-            character,
-            &sources,
-            &cache
-        ) else {
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
             return Err(String.from("there is nothing to rename here"))
         }
-        var spans = found.clone()
-        for sp in defs { push_span(&spans, sp) }
+        var spans = sites.uses.clone()
+        for sp in sites.declarations { push_span(&spans, sp) }
         // The files to change, in order of first edit, with their spans.
         var files = Vec(u32).new()
         for sp in spans {
@@ -1284,11 +1433,7 @@ impl Server {
         var changes = json.obj()
         for f in files {
             let file = sources.files[f as i64]
-            var in_std = false
-            for x in std_files {
-                if x == f { in_std = true }
-            }
-            if in_std {
+            if sites.std_files.contains(f) {
                 return Err("it is also declared or used in the standard library (" +
                     file.path.as_str() + ")")
             }
@@ -1297,7 +1442,7 @@ impl Server {
                 Ok(toks) => {
                     for t in toks {
                         if t.tok == lex.Tok.Ident && t.text == new_name {
-                            let (l, _) = line_col(text, t.span.lo as i64)
+                            let (l, _) = line_prefix(text, t.span.lo as i64)
                             return Err("`" + new_name + "` is already used in " +
                                 file.path.as_str() + " (line " + (l + 1).to_string() + ")")
                         }
@@ -1363,11 +1508,12 @@ impl Server {
     // stands for, its declarations among them, as `DocumentHighlight`s.
     fn highlights(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
         var sources = diag.Sources.new()
-        let Some((found, defs, _)) = self.find_references(i, line, character, &sources, &cache) else {
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
             return Json.Null
         }
-        var spans = found.clone()
-        for sp in defs { push_span(&spans, sp) }
+        var spans = sites.uses.clone()
+        for sp in sites.declarations { push_span(&spans, sp) }
         let path = self.docs[i].path.clone()
         var out = Vec(Json).new()
         for sp in spans {
@@ -1377,11 +1523,10 @@ impl Server {
         Json.Arr(out)
     }
 
-    // The types the compiler inferred for `let x = ...` and `var x = ...`
-    // written without one, between two lines of the document, as
-    // `InlayHint`s after the names: `: Vec(String)`. A name whose type
-    // differs between generic instances has none.
-    fn inlay_hints(self, i: i64, from: i64, to: i64) -> Json {
+    // Types inferred for unannotated `let` and `var` bindings whose names
+    // end within the requested range. A name whose type differs between
+    // generic instances has no hint.
+    fn inlay_hints(self, i: i64, range: Json) -> Json {
         let d = self.docs[i]
         var sources = diag.Sources.new()
         let a = match load.load_with(
@@ -1401,31 +1546,106 @@ impl Server {
             Ok(t) => t
             Err(_) => return Json.Null
         }
-        let (fns, types) = sema.lowered(a, self.tgt, self.workers)
+        let start = self.offset(
+            text,
+            range.at(["start", "line"]).int_or(0),
+            range.at(["start", "character"]).int_or(0)
+        )
+        let end = self.offset(
+            text,
+            range.at(["end", "line"]).int_or(1 << 40),
+            range.at(["end", "character"]).int_or(1 << 40)
+        )
         var out = Vec(Json).new()
+        if start >= end { return Json.Arr(out) }
+        let (fns, types) = sema.lowered(a, self.tgt, self.workers)
+        // Identifier ends are in order and never split a scalar or line break.
+        var previous = 0
+        var line = 0
+        var character = 0
         for k in 2..toks.len() {
             let kw = toks[k - 2].tok
             if (kw != lex.Tok.Let && kw != lex.Tok.Var) || toks[k - 1].tok != lex.Tok.Ident ||
                 toks[k].tok != lex.Tok.Assign { continue }
             let name = toks[k - 1]
-            let (l, _) = line_col(text, name.span.hi as i64)
-            if l < from || l > to { continue }
+            let at = name.span.hi as i64
+            if at < start || at >= end { continue }
             let tys = lowered_local_types(fns, types, name.span, name.text.as_str())
             if tys.len() != 1 { continue }
-            out.push(json.obj().with("position", self.position(text, name.span.hi as i64)).with(
-                "label",
-                json.text((": " + tys[0].as_str()).as_str())
-            ).with("kind", json.int(1)))
+            let (lines, prefix) = line_prefix(text[previous..], at - previous)
+            let units = self.units(prefix)
+            line += lines
+            character = if lines == 0 { character + units } else { units }
+            previous = at
+            let position = json.obj().with("line", json.int(line)).with(
+                "character",
+                json.int(character)
+            )
+            out.push(json.obj().with("position", position).with("label", json.text(
+                (": " + tys[0].as_str()).as_str()
+            )).with("kind", json.int(1)))
         }
         Json.Arr(out)
     }
 }
 
 impl Server {
-    // Quick fixes for the diagnostics the client sends: for "`x` cannot be
-    // changed; declare it with `var`", the `let` that binds `x` in scope
-    // there, as `var`. From the document's own syntax tree.
-    fn code_actions(self, i: i64, uri: str, diagnostics: Json) -> Json {
+    fn fix_range(self, text: str, range: Json) -> Option((i64, i64)) {
+        let (lo, start_ok) = self.position_offset(
+            text,
+            range.at(["start", "line"]).int_or(-1),
+            range.at(["start", "character"]).int_or(-1)
+        )
+        let (hi, end_ok) = self.position_offset(
+            text,
+            range.at(["end", "line"]).int_or(-1),
+            range.at(["end", "character"]).int_or(-1)
+        )
+        if start_ok && end_ok && lo <= hi { Some((lo, hi)) } else { None }
+    }
+
+    fn fix_edit(self, text: str, lo: i64, hi: i64, replacement: str) -> Json {
+        json.obj().with("range", self.byte_range(text, lo, hi)).with(
+            "newText",
+            json.text(replacement)
+        )
+    }
+
+    // The call ends at the diagnostic's last token. Only its own empty
+    // argument list can be changed, leaving trivia between the tokens.
+    fn length_edits(self, text: str, toks: Vec(lex.Token), lo: i64, hi: i64) -> Option(Vec(Json)) {
+        for k in 3..toks.len() - 1 {
+            let close = toks[k]
+            if close.span.hi as i64 > hi { break }
+            if close.tok != lex.Tok.RParen || close.span.hi as i64 != hi { continue }
+            let open = toks[k - 1]
+            let name = toks[k - 2]
+            let dot = toks[k - 3]
+            if open.tok != lex.Tok.LParen || open.nl_before || name.tok != lex.Tok.Ident ||
+                name.text != "len" || dot.tok != lex.Tok.Dot || dot.span.lo as i64 <= lo { break }
+            var edits = Vec(Json).new()
+            let next = toks[k + 1]
+            let grouped = close.nl_before && !next.nl_before && match next.tok {
+                Dot | Comma | Semi | RParen | RBracket | RBrace => false
+                _ => true
+            }
+            // Keep the closing token as a grouping delimiter when syntax
+            // continues on its line.
+            if grouped { edits.push(self.fix_edit(text, lo, lo, "(")) }
+            edits.push(self.fix_edit(text, open.span.lo as i64, open.span.hi as i64, ""))
+            if !grouped {
+                // `xs.len()as i32` needs a space to keep `as` a token.
+                let joins = name.span.hi == open.span.lo && open.span.hi == close.span.lo &&
+                    hi < text.len && word(text[hi])
+                let replacement = if joins { " " } else { "" }
+                edits.push(self.fix_edit(text, close.span.lo as i64, hi, replacement))
+            }
+            return Some(edits)
+        }
+        None
+    }
+
+    fn code_actions(self, i: i64, uri: str, selection: Json, diagnostics: Json) -> Json {
         let text = self.docs[i].text.as_str()
         var out = Vec(Json).new()
         let ds = match diagnostics {
@@ -1440,7 +1660,20 @@ impl Server {
             Ok(m) => m
             Err(_) => return Json.Arr(out)
         }
+        let selection = self.fix_range(text, selection)
         for d in ds {
+            match length_message(d) {
+                Some(message) => {
+                    let Some((start, end)) = selection else { continue }
+                    let Some((lo, hi)) = self.fix_range(text, d.at(["range"])) else { continue }
+                    if !self.docs[i].length_fixes.contains((lo, hi, message)) || start >= hi ||
+                        end < lo || (start != end && end == lo) { continue }
+                    let Some(edits) = self.length_edits(text, toks, lo, hi) else { continue }
+                    out.push(quick_fix(uri, "Read length with `.len`", d, edits))
+                    continue
+                }
+                None => {}
+            }
             let msg = d.at(["message"]).str_or("")
             let suffix = "` cannot be changed; declare it with `var`"
             if !msg.as_str().starts_with("`") || !msg.as_str().ends_with(suffix) { continue }
@@ -1466,30 +1699,39 @@ impl Server {
             }
             if keyword < 0 { continue }
             let sp = toks[keyword].span
-            var edits = Vec(Json).new()
-            edits.push(json.obj().with(
-                "range",
-                json.obj().with("start", self.position(text, sp.lo as i64)).with(
-                    "end",
-                    self.position(text, sp.hi as i64)
-                )
-            ).with("newText", json.text("var")))
-            out.push(
-                json.obj().with("title", json.text(("Declare `" + name +
-                    "` with `var`").as_str())).with(
-                        "kind",
-                        json.text("quickfix")
-                    ).with("diagnostics", Json.Arr(vec_of(d.clone()))).with(
-                        "isPreferred",
-                        Json.Bool(true)
-                    ).with(
-                        "edit",
-                        json.obj().with("changes", json.obj().with(uri, Json.Arr(edits)))
-                    )
-            )
+            let edit = self.fix_edit(text, sp.lo as i64, sp.hi as i64, "var")
+            let title = "Declare `" + name + "` with `var`"
+            out.push(quick_fix(uri, title.as_str(), d, vec_of(edit)))
         }
         Json.Arr(out)
     }
+}
+
+fn length_message(d: Json) -> Option(String) {
+    let message = d.at(["message"]).str_or("")
+    let text = message.as_str()
+    let Some(first) = text.find("\n") else { return None }
+    if !text[..first].ends_with(" has no method `len`") { return None }
+    // A diagnostic moved to an instantiation site points back to the call
+    // in its related information.
+    match d.at(["relatedInformation"]) {
+        Arr(notes) => for note in notes {
+            if note.at(["message"]).str_or("") == "the error is here" { return None }
+        }
+        _ => {}
+    }
+    if !text[first + 1..].lines().contains("read the length with `.len`, without parentheses") {
+        return None
+    }
+    Some(message)
+}
+
+fn quick_fix(uri: str, title: str, diagnostic: Json, sink edits: Vec(Json)) -> Json {
+    json.obj().with("title", json.text(title)).with("kind", json.text("quickfix")).with(
+        "diagnostics", Json.Arr(vec_of(diagnostic.clone()))
+    ).with("isPreferred", Json.Bool(true)).with(
+        "edit", json.obj().with("changes", json.obj().with(uri, Json.Arr(edits)))
+    )
 }
 
 fn two_texts(a: str, b: str) -> Vec(Json) {
@@ -1499,53 +1741,156 @@ fn two_texts(a: str, b: str) -> Vec(Json) {
     v
 }
 
+fn signature_tokens(text: str, offset: i64) -> Option(Vec(lex.Token)) {
+    // The cursor can be before a lexical error or inside an incomplete
+    // token. An unfinished escape can first point inside its literal.
+    var end = text.len
+    for _ in 0..4 {
+        match lex.lex(0, text[0..end]) {
+            Ok(toks) => return Some(toks)
+            Err(d) => end = min(offset, d.span.lo as i64)
+        }
+    }
+    None
+}
+
+struct SignatureFrame {
+    open: i64
+    separators: i64
+    last_separator: i64
+}
+
+fn delimiter_close(tok: lex.Tok) -> lex.Tok {
+    match tok {
+        LParen => lex.Tok.RParen
+        LBracket => lex.Tok.RBracket
+        LBrace => lex.Tok.RBrace
+        _ => lex.Tok.Eof
+    }
+}
+
+// The matching closing token, when the argument list is balanced.
+fn signature_end(toks: [lex.Token], open: i64) -> Option(i64) {
+    var closes = Vec(lex.Tok).new()
+    for k in open..toks.len {
+        let tok = toks[k].tok
+        match tok {
+            LParen | LBracket | LBrace => closes.push(delimiter_close(tok))
+            RParen | RBracket | RBrace => {
+                let Some(close) = closes.pop() else { return None }
+                if tok != close { return None }
+                if closes.len() == 0 { return Some(k) }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// In a multiline argument list the parser distinguishes a newline
+// separator from a continuation of an expression.
+fn signature_parameter(
+    text: str,
+    toks: [lex.Token],
+    end: i64,
+    offset: i64,
+    frame: SignatureFrame
+) -> i64 {
+    let list = toks[frame.open..end]
+    let last = list[list.len - 1].span
+    let from = list[0].span.lo as i64
+    if !text[from..max(last.hi as i64, offset)].contains("\n") { return frame.separators }
+    let close = Span { file: last.file, lo: last.hi, hi: last.hi }
+    let Ok(args) = parse.parse_call_args(list.to_vec(), close) else { return frame.separators }
+    var active = 0
+    var arg_end = -1
+    for k, arg in args {
+        if arg.span.lo as i64 > offset { break }
+        active = k
+        arg_end = arg.span.hi as i64
+    }
+    // A newline starts the next slot only after the entire expression ends.
+    if arg_end >= 0 && arg_end <= offset &&
+        (arg_end <= frame.last_separator || text[arg_end..offset].contains("\n")) {
+        active += 1
+    }
+    active
+}
+
 impl Server {
-    // The signature of the function whose call's arguments the position is
-    // in, with the parameter being written: the innermost `(` still open
-    // before it, after a name (`f(`, `x.f(`, `m.f(`). The call is analyzed
-    // as `f()` with the rest of its line left out, since it is unfinished.
+    // The signature and active parameter of the innermost named call at
+    // the cursor. An unfinished call can be analyzed with an empty argument list.
     fn signature_help(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
         let d = self.docs[i]
         let text = d.text.as_str()
         let offset = min(self.offset(text, line, character), text.len)
-        // The open `(` and the commas after it at its level.
-        var depth = 0
-        var commas = 0
-        var open = -1
-        var j = offset
-        while j > 0 && open < 0 {
-            j -= 1
-            let c = text[j]
-            if c == ')' || c == ']' || c == '}' { depth += 1 }
-            else if c == '(' || c == '[' || c == '{' {
-                if depth == 0 {
-                    if c != '(' { return Json.Null }
-                    open = j
-                } else { depth -= 1 }
-            } else if c == ',' && depth == 0 { commas += 1 }
-            else if c == ';' && depth == 0 { return Json.Null }
+        let Some(toks) = signature_tokens(text, offset) else { return Json.Null }
+        var frames = Vec(SignatureFrame).new()
+        var prefix_end = 0
+        for k, t in toks {
+            if t.tok == lex.Tok.Eof || t.span.hi as i64 > offset { break }
+            prefix_end = k + 1
+            match t.tok {
+                LParen | LBracket | LBrace => frames.push(SignatureFrame {
+                    open: k, separators: 0, last_separator: -1
+                })
+                RParen | RBracket | RBrace => {
+                    let Some(frame) = frames.pop() else { continue }
+                    if delimiter_close(toks[frame.open].tok) != t.tok { return Json.Null }
+                }
+                Comma | Semi => if frames.len() > 0 {
+                    let top = frames.len() - 1
+                    frames[top].separators += 1
+                    frames[top].last_separator = t.span.lo as i64
+                }
+                _ => {}
+            }
         }
-        if open <= 0 || !word(text[open - 1]) { return Json.Null }
-        var name_start = open
-        while name_start > 0 && word(text[name_start - 1]) { name_start -= 1 }
-        let method = name_start > 0 && text[name_start - 1] == '.'
-        var line_end = offset
-        while line_end < text.len && text[line_end] != '\n' { line_end += 1 }
-        let edited = text[0..open].to_string() + "()" + text[line_end..text.len]
-        var overlay = self.overlay()
-        overlay.insert(load.file_key(d.path.as_str()), edited)
+        var level = frames.len() - 1
+        while level >= 0 {
+            let k = frames[level].open
+            if k > 0 && toks[k].tok == lex.Tok.LParen && !toks[k].nl_before &&
+                toks[k - 1].tok == lex.Tok.Ident && (k < 2 || toks[k - 2].tok != lex.Tok.Fn) {
+                break
+            }
+            level -= 1
+        }
+        if level < 0 { return Json.Null }
+        let frame = frames[level]
+        let open = toks[frame.open].span.lo as i64
+        let name_start = toks[frame.open - 1].span.lo as i64
+        let method = frame.open >= 2 && toks[frame.open - 2].tok == lex.Tok.Dot
+        let close = signature_end(toks.as_slice(), frame.open)
+        let argument = signature_parameter(
+            text,
+            toks.as_slice(),
+            close.unwrap_or(prefix_end),
+            offset,
+            frame
+        )
+
         var sources = diag.Sources.new()
-        let a = match load.load_with(
-            d.path.as_str(),
-            load.default_search(self.search.clone()),
-            self.tgt.name(),
-            &sources,
-            false,
-            overlay
-        ) {
-            Ok(a) => a
-            Err(_) => return Json.Null
+        let path = d.path.as_str()
+        var loaded = if close.is_some() { self.load_signature(path, None, &sources) } else { None }
+        if loaded.is_none() {
+            var line_end = offset
+            while line_end < text.len && text[line_end] != '\n' && text[line_end] != '\r' {
+                line_end += 1
+            }
+            let edited = text[0..open].to_string() + "()" + text[line_end..]
+            loaded = self.load_signature(path, Some(edited), &sources)
         }
+        if loaded.is_none() {
+            // Keep the prefix available when an outer expression is also
+            // unfinished or when later text cannot be parsed.
+            var prefix = text[0..open].to_string() + "()"
+            while level > 0 {
+                level -= 1
+                prefix.push_str(lex.tok_text(delimiter_close(toks[frames[level].open].tok)))
+            }
+            loaded = self.load_signature(path, Some(prefix), &sources)
+        }
+        let Some(a) = loaded else { return Json.Null }
         let uses = cache.get(a, sources, self.tgt, self.workers)
         var signatures = Vec(Json).new()
         var active = 0
@@ -1576,7 +1921,7 @@ impl Server {
                     decl_line(sources, item_span)
                 }
             }
-            active = min(commas, max(labels.len() - 1, 0))
+            if signatures.len() == 0 { active = min(argument, max(labels.len() - 1, 0)) }
             signatures.push(json.obj().with(
                 "label",
                 json.text(label.as_str())
@@ -1587,6 +1932,21 @@ impl Server {
             "activeParameter",
             json.int(active)
         )
+    }
+
+    fn load_signature(
+        self, path: str, sink edited: Option(String), inout sources: diag.Sources
+    ) -> Option(load.Ast) {
+        var overlay = self.overlay()
+        match edited {
+            Some(text) => { overlay.insert(load.file_key(path), text); }
+            None => {}
+        }
+        sources = diag.Sources.new()
+        load.load_with(
+            path, load.default_search(self.search.clone()), self.tgt.name(),
+            &sources, false, overlay
+        ).ok()
     }
 }
 
@@ -1860,13 +2220,58 @@ struct Candidate {
     detail: String
 }
 
+struct CompletionReceiver {
+    dot: i64
+    // Present only when the tokens before the dot form a simple path.
+    path: Vec(String)
+    start: i64
+}
+
+fn completion_receiver(text: str, dot: i64) -> Option(CompletionReceiver) {
+    let Ok(toks) = lex.lex(0, text[..dot + 1]) else { return None }
+    let last = toks.len() - 2
+    if last < 1 || toks[last].tok != lex.Tok.Dot || toks[last].span.lo as i64 != dot { return None }
+    var path = Vec(String).new()
+    var first = last - 1
+    while first >= 2 && toks[first - 1].tok == lex.Tok.Dot { first -= 2 }
+    for k in first..last {
+        if (k - first) % 2 != 0 { continue }
+        if toks[k].tok != lex.Tok.Ident {
+            path.clear()
+            break
+        }
+        path.push(toks[k].text.clone())
+    }
+    Some(CompletionReceiver { dot, path, start: toks[first].span.lo as i64 })
+}
+
+// Complete only unmatched opening delimiters in a lexically valid buffer.
+fn close_completion_source(text: str) -> Option(String) {
+    let toks = lex.lex(0, text).ok()?
+    var closes = Vec(lex.Tok).new()
+    for t in toks {
+        match t.tok {
+            LParen | LBracket | LBrace => closes.push(delimiter_close(t.tok))
+            RParen | RBracket | RBrace => {
+                let Some(close) = closes.pop() else { return None }
+                if t.tok != close { return None }
+            }
+            _ => {}
+        }
+    }
+    if closes.is_empty() { return None }
+    var closed = text.to_string()
+    // A trailing line comment must end before the synthetic tokens.
+    closed.push('\n')
+    while !closes.is_empty() {
+        closed.push_str(lex.tok_text(closes.pop().unwrap()))
+    }
+    Some(closed)
+}
+
 impl Server {
-    // The names that can complete the word before a position. After `x.`:
-    // the fields and methods of the type the compiler gave the local `x`
-    // (with the `.word` being typed removed, so the text checks as far as
-    // it can), the items of a module, or the variants and functions of a
-    // type. Elsewhere: the locals in scope, the items of the module, of
-    // the modules it imports and of the prelude, and keywords.
+    // The names that can complete the word before a position. A temporary
+    // field lets the ordinary parser and lowering identify its receiver.
     fn completion(self, i: i64, line: i64, character: i64) -> Json {
         let d = self.docs[i]
         let text = d.text.as_str()
@@ -1875,36 +2280,26 @@ impl Server {
         while start > 0 && word(text[start - 1]) { start -= 1 }
         let prefix = text[start..offset]
         let member = start > 0 && text[start - 1] == '.'
-        var q_start = start - 1
-        if member {
-            while q_start > 0 && word(text[q_start - 1]) { q_start -= 1 }
-        }
-        let q = if member { text[q_start..start - 1] } else { "" }
-        // The text without the `.word` being typed, which may not parse.
+        let receiver = if member {
+            let Some(r) = completion_receiver(text, start - 1) else {
+                return Json.Arr(Vec(Json).new())
+            }
+            Some(r)
+        } else { None }
         var edited = text.to_string()
+        var end = offset
         if member {
-            edited = text[0..start - 1].to_string() + text[offset..text.len]
+            while end < text.len && word(text[end]) { end += 1 }
+            edited = text[..start].to_string() + sema.COMPLETION_FIELD + text[end..]
         }
-        var overlay = self.overlay()
-        overlay.insert(load.file_key(d.path.as_str()), edited)
         var sources = diag.Sources.new()
         var out = Vec(Candidate).new()
-        match load.load_with(
-            d.path.as_str(),
-            load.default_search(self.search.clone()),
-            self.tgt.name(),
-            &sources,
-            false,
-            overlay
-        ) {
-            Ok(a) => {
-                if member {
-                    if q.len > 0 { self.member_candidates(a, sources, q, q_start, &out) }
-                } else {
-                    scope_candidates(a, sources, start, &out)
-                }
+        match self.load_completion(d.path.as_str(), edited, &sources) {
+            Some(a) => match receiver {
+                Some(r) => self.member_candidates(a, sources, r, prefix, &out)
+                None => scope_candidates(a, sources, start, &out)
             }
-            Err(_) => {}
+            None => {}
         }
         if !member {
             for k in [
@@ -1917,42 +2312,80 @@ impl Server {
             }
         }
         var items = Vec(Json).new()
-        var seen = Vec(String).new()
+        var seen = Vec((String, i64)).new()
+        var selector_range = Json.Null
         for c in out {
             if !c.name.as_str().starts_with(prefix) { continue }
             var dup = false
             for x in seen {
-                if x == c.name { dup = true }
+                if x.0 == c.name && (!member || x.1 == c.kind) { dup = true }
             }
             if dup { continue }
-            seen.push(c.name.clone())
+            seen.push((c.name.clone(), c.kind))
             var item = json.obj().with("label", json.text(c.name.as_str())).with(
                 "kind",
                 json.int(c.kind)
             )
             if c.detail.len() > 0 { item = item.with("detail", json.text(c.detail.as_str())) }
+            // Some editors treat the dot as part of a numeric word.
+            if c.kind == 5 && is_digit(c.name.as_str()[0]) {
+                if selector_range.is_null() {
+                    selector_range = self.byte_range(text, start, end)
+                }
+                item = item.with("textEdit", json.obj().with("range", selector_range.clone()).with(
+                    "newText", json.text(c.name.as_str())
+                ))
+            }
             items.push(item)
         }
         Json.Arr(items)
     }
 
-    // The members after `q.`, where `q` starts at byte `at` of the root.
+    fn load_completion(
+        self, path: str, sink edited: String, inout sources: diag.Sources
+    ) -> Option(load.Ast) {
+        let key = load.file_key(path)
+        var overlay = self.overlay()
+        overlay.insert(key.clone(), edited)
+        match load.load_with(
+            path, load.default_search(self.search.clone()), self.tgt.name(),
+            &sources, false, overlay
+        ) {
+            Ok(a) => Some(a)
+            Err(d) => {
+                // Retry only when loading stopped at the root's end of file.
+                if d.span.file as i64 >= sources.files.len() { return None }
+                let file = sources.files[d.span.file as i64]
+                if file.path != path || d.span.lo as i64 != file.text.len() { return None }
+                let closed = close_completion_source(file.text.as_str())?
+                overlay.insert(key.clone(), closed)
+                sources = diag.Sources.new()
+                load.load_with(
+                    path, load.default_search(self.search.clone()), self.tgt.name(),
+                    &sources, false, overlay
+                ).ok()
+            }
+        }
+    }
+
     fn member_candidates(
         self,
         a: load.Ast,
         sources: diag.Sources,
-        q: str,
-        at: i64,
+        receiver: CompletionReceiver,
+        prefix: str,
         inout out: Vec(Candidate)
     ) {
         let root = a.modules[a.root as i64]
         var binding: Option(Binding) = None
-        for b in locals(root.ast, at as u32) {
-            if b.name == q { binding = Some(b.clone()) }
+        if receiver.path.len() > 0 {
+            for b in locals(root.ast, receiver.start as u32) {
+                if b.name == receiver.path[0] { binding = Some(b.clone()) }
+            }
         }
-        match binding {
-            Some(b) => {
-                if b.world_owner {
+        if receiver.path.len() == 1 {
+            match &binding {
+                Some(b) => if b.world_owner {
                     for name in ["add", "get", "get_mut", "len"] {
                         out.push(Candidate {
                             name: name.to_string(),
@@ -1962,40 +2395,208 @@ impl Server {
                     }
                     return
                 }
-                // A value: its type's fields and methods taking `self`.
-                let sp = narrow(sources, b.span, q)
-                let (fns, types) = sema.lowered(a, self.tgt, self.workers)
-                for t in lowered_local_types(fns, types, sp, q) {
-                    let ty = bare_type(t.as_str())
+                None => for imp in root.imports {
+                    // An explicit import stays usable even if semantic
+                    // collection stops at an unrelated definition error.
+                    if imp.alias == receiver.path[0] {
+                        module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
+                        return
+                    }
+                }
+            }
+        }
+
+        let dot = receiver.dot
+        let site = Span.new(root.ast.file, dot, dot + 1 + sema.COMPLETION_FIELD.len)
+        var lowered = sema.lower_for_editor(a, self.tgt, self.workers, Some(site))
+        let receivers = lowered.editor_receiver_types.clone()
+        var known_types = Vec(u32).new()
+        for t in receivers {
+            let Some(base) = resolved_member_type(lowered.types, t) else { continue }
+            known_types.push(base)
+            resolved_member_candidates(&lowered, sources, t, base, a.root, prefix, &out)
+        }
+
+        // A simple binding can still have a lowered declaration when its
+        // use was unreachable. A compound expression has no such fallback.
+        let Some(b) = binding else {
+            if receivers.is_empty() && !receiver.path.is_empty() {
+                namespace_candidates(a, &lowered, sources, receiver.path, site, prefix, &out)
+            }
+            return
+        }
+        if receiver.path.len() != 1 { return }
+        let q = receiver.path[0].as_str()
+        let sp = narrow(sources, b.span, q)
+        for t in lowered_local_type_ids(lowered.out, sp, q).into_iter() {
+            match resolved_member_type(lowered.types, t) {
+                Some(base) => {
+                    // A stored reference can just be the storage for a borrow.
+                    if !known_types.contains(base) {
+                        known_types.push(base)
+                        resolved_member_candidates(
+                            &lowered,
+                            sources,
+                            base,
+                            base,
+                            a.root,
+                            prefix,
+                            &out
+                        )
+                    }
+                }
+                None => {
+                    let ty = bare_type(lowered.types.show(t).as_str())
                     for k, m in a.modules {
                         for it in m.ast.items {
-                            type_candidates(
+                            local_type_candidates(
                                 sources,
                                 it,
                                 ty.as_str(),
-                                true,
                                 k == a.root as i64,
                                 &out
                             )
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+fn namespace_candidates(
+    a: load.Ast,
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    path: Vec(String),
+    site: Span,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    // A definition error can stop collection before imports and the prelude
+    // have entries in the semantic scopes.
+    if lowered.mods.len() < a.modules.len() { return }
+    let module = a.root
+    match lowered.lookup_path(module, path) {
+        Some((Module(m), _)) => module_candidates(a, a.modules[m as i64], sources, true, &out)
+        Some((Adt(d), _)) if !lowered.adts[d as i64].params().is_empty() => {
+            type_namespace_candidates(&lowered, sources, Some(d), None, module, prefix, &out)
+        }
+        Some((Adt(_), _)) | Some((Alias(_), _)) => {
+            let Ok(t) = lowered.resolve_path_ty_pub(path, sema.Env.new(module), site) else {
                 return
             }
-            None => {}
+            type_namespace_candidates(&lowered, sources, None, Some(t), module, prefix, &out)
         }
-        for imp in root.imports {
-            if imp.alias == q {
-                module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
-                return
+        None if path.len() == 1 => {
+            let Some(t) = sema.Sema.builtin_ty(path[0].as_str()) else { return }
+            type_namespace_candidates(&lowered, sources, None, Some(t), module, prefix, &out)
+        }
+        _ => {}
+    }
+}
+
+fn type_namespace_candidates(
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    generic: Option(u32),
+    concrete: Option(u32),
+    module: u32,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    let decl = match concrete {
+        Some(t) => match lowered.types.adt_index(t) {
+            Some(i) => Some(lowered.types.adts[i as i64].decl)
+            None => None
+        }
+        None => generic
+    }
+    match decl {
+        Some(d) => match lowered.adts[d as i64].kind {
+            Enum(e) => for v in sema.at(e).variants {
+                if v.name.as_str().starts_with(prefix) {
+                    out.push(Candidate {
+                        name: v.name.clone(),
+                        kind: 20,
+                        detail: decl_line(sources, v.span)
+                    })
+                }
+            }
+            _ => {}
+        }
+        None => {}
+    }
+    for (name, signature) in lowered.completion_associated(
+        generic,
+        concrete,
+        module,
+        prefix
+    ).into_iter() {
+        let text = sources.files[signature.file as i64].text.as_str()
+        out.push(Candidate { name, kind: 3, detail: one_line(source_text(text, signature)) })
+    }
+}
+
+fn resolved_member_type(types: types.Types, t: u32) -> Option(u32) {
+    let receiver = match types.kind(t) {
+        Ref(inner) | RefMut(inner) => inner
+        _ => t
+    }
+    match types.kind(receiver) {
+        Adt(_) | Array(_, _) | Slice(_) | Str | Int(_) | Float(_) | Bool | Tuple(_) => Some(
+            receiver
+        )
+        _ => None
+    }
+}
+
+fn resolved_member_candidates(
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    t: u32,
+    base: u32,
+    module: u32,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    match lowered.types.kind(base) {
+        Adt(adt) => {
+            let decl = lowered.adts[lowered.types.adts[adt as i64].decl as i64]
+            match decl.kind {
+                Struct(s) => for f in sema.at(s).fields {
+                    let name = f.name.as_str()
+                    if !name.starts_with(prefix) { continue }
+                    if lowered.check_field_visibility(
+                        module,
+                        adt,
+                        name,
+                        f.public,
+                        f.span
+                    ).is_ok() {
+                        out.push(Candidate {
+                            name: f.name.clone(), kind: 5, detail: decl_line(sources, f.span)
+                        })
+                    }
+                }
+                _ => {}
             }
         }
-        // A type: its variants and functions.
-        for k, m in a.modules {
-            for it in m.ast.items {
-                type_candidates(sources, it, q, false, k == a.root as i64, &out)
-            }
+        Array(_, _) | Slice(_) | Str => out.push(Candidate {
+            name: String.from("len"), kind: 5, detail: String.from("len: i64")
+        })
+        Tuple(elements) => for index, element in elements {
+            var name = String.new()
+            index.show(&name)
+            if !name.as_str().starts_with(prefix) { continue }
+            let detail = name.as_str() + ": " + lowered.types.show(element).as_str()
+            out.push(Candidate { name, kind: 5, detail })
         }
+        _ => {}
+    }
+    for (name, signature) in lowered.completion_methods(t, module, prefix).into_iter() {
+        let text = sources.files[signature.file as i64].text.as_str()
+        out.push(Candidate { name, kind: 2, detail: one_line(source_text(text, signature)) })
     }
 }
 
@@ -2017,15 +2618,10 @@ fn bare_type(t: str) -> String {
     s[start..end].to_string()
 }
 
-// The types (as shown) of the locals named `name` declared at `sp`, in the
-// functions lowered.
-fn lowered_local_types(
-    fns: Vec(mir.Function),
-    types: types.Types,
-    sp: Span,
-    name: str
-) -> Vec(String) {
-    var out = Vec(String).new()
+// The distinct types of the locals named `name` declared at `sp` in
+// the lowered functions.
+fn lowered_local_type_ids(fns: Vec(mir.Function), sp: Span, name: str) -> Vec(u32) {
+    var out = Vec(u32).new()
     for f in fns {
         match f.body {
             Some(b) => {
@@ -2033,12 +2629,7 @@ fn lowered_local_types(
                     let Some(n) = l.name else { continue }
                     if n != name || l.span.file != sp.file { continue }
                     if l.span.lo > sp.lo || sp.lo >= l.span.hi { continue }
-                    let t = types.show(l.ty)
-                    var seen = false
-                    for x in out {
-                        if x == t { seen = true }
-                    }
-                    if !seen { out.push(t) }
+                    if !out.contains(l.ty) { out.push(l.ty) }
                 }
             }
             None => {}
@@ -2047,29 +2638,30 @@ fn lowered_local_types(
     out
 }
 
-// The members of type `ty` that `it` declares: with `value`, a value's
-// fields and methods (functions taking `self`); otherwise the type's
-// variants and its other functions. Outside the document's own module,
-// only public fields and functions.
-fn type_candidates(
+fn lowered_local_types(
+    fns: Vec(mir.Function),
+    types: types.Types,
+    sp: Span,
+    name: str
+) -> Vec(String) {
+    var out = Vec(String).new()
+    for t in lowered_local_type_ids(fns, sp, name) {
+        let shown = types.show(t)
+        if !out.contains(shown) { out.push(shown) }
+    }
+    out
+}
+
+// Fallback fields and methods for locals outside the supported receiver types.
+fn local_type_candidates(
     sources: diag.Sources,
     it: ast.Item,
     ty: str,
-    value: bool,
     own: bool,
     inout out: Vec(Candidate)
 ) {
     match it.kind {
-        Enum(e) => if e.name == ty && !value {
-            for v in e.variants {
-                out.push(Candidate {
-                    name: v.name.clone(),
-                    kind: 20,
-                    detail: decl_line(sources, v.span)
-                })
-            }
-        }
-        Struct(s) => if s.name == ty && value {
+        Struct(s) => if s.name == ty {
             for f in s.fields {
                 if !own && !f.public { continue }
                 out.push(Candidate {
@@ -2087,10 +2679,10 @@ fn type_candidates(
                             let method = f.params.len() > 0 && f.params[0].name == "self"
                             // A trait's methods are as public as the trait.
                             let public = x.public || im.trait_.is_some()
-                            if method == value && (own || public) {
+                            if method && (own || public) {
                                 out.push(Candidate {
                                     name: f.name.clone(),
-                                    kind: if method { 2 } else { 3 },
+                                    kind: 2,
                                     detail: decl_line(sources, x.span)
                                 })
                             }
@@ -2170,16 +2762,30 @@ fn scope_candidates(a: load.Ast, sources: diag.Sources, at: i64, inout out: Vec(
     }
 }
 
-fn line_col(text: str, offset: i64) -> (i64, i64) {
+fn is_line_break(b: u8) -> bool { b == '\n' || b == '\r' }
+
+fn after_line_break(text: str, i: i64) -> i64 {
+    let next = i + 1
+    if text[i] == '\r' && next < text.len && text[next] == '\n' { next + 1 } else { next }
+}
+
+// The protocol line and its content through the offset. A byte offset inside
+// CRLF maps to the end of the preceding line.
+fn line_prefix(text: str, offset: i64) -> (i64, str) {
     var line = 0
     var start = 0
-    for i in 0..min(offset, text.len) {
-        if text[i] == '\n' {
+    var i = 0
+    let end = min(offset, text.len)
+    while i < end {
+        if is_line_break(text[i]) {
+            let next = after_line_break(text, i)
+            if next > end { break }
             line += 1
-            start = i + 1
-        }
+            start = next
+            i = next
+        } else { i += 1 }
     }
-    (line, offset - start)
+    (line, text[start..i])
 }
 
 fn sort_spans(inout spans: Vec(Span)) {
@@ -2322,11 +2928,14 @@ fn decl_line(sources: diag.Sources, sp: Span) -> String {
     let rest = md.as_str()[code.len..]
     var end = 0
     while end + 3 <= rest.len && rest[end..end + 3] != "\n``" { end += 1 }
+    one_line(rest[0..end])
+}
+
+fn one_line(text: str) -> String {
     var s = String.new()
     var space = false
-    for j in 0..end {
-        let c = rest[j]
-        if c == '\n' || c == ' ' {
+    for c in text {
+        if is_line_break(c) || c == ' ' {
             space = true
         } else {
             if space && s.len() > 0 { s.push(' ') }
@@ -2343,7 +2952,7 @@ fn declaration(sources: diag.Sources, sp: Span) -> String {
     if sp.file as i64 >= sources.files.len() { return String.new() }
     let text = sources.files[sp.file as i64].text.as_str()
     var start = min(sp.lo as i64, text.len)
-    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    while start > 0 && !is_line_break(text[start - 1]) { start -= 1 }
     var end = start
     var depth = 0
     while end < text.len {
@@ -2351,7 +2960,7 @@ fn declaration(sources: diag.Sources, sp: Span) -> String {
         if c == '(' || c == '[' { depth += 1 }
         if c == ')' || c == ']' { depth -= 1 }
         if c == '{' && depth <= 0 { break }
-        if c == '\n' && depth <= 0 { break }
+        if is_line_break(c) && depth <= 0 { break }
         end += 1
     }
     let code = text[start..end].trim()
@@ -2360,9 +2969,15 @@ fn declaration(sources: diag.Sources, sp: Span) -> String {
     var doc = Vec(str).new()
     var l = start
     while l > 0 {
-        var b = l - 1
-        while b > 0 && text[b - 1] != '\n' { b -= 1 }
-        let ln = text[b..l - 1].trim()
+        let last = l - 1
+        let e = if last > 0 && text[last] == '\n' && text[last - 1] == '\r' {
+            last - 1
+        } else {
+            last
+        }
+        var b = e
+        while b > 0 && !is_line_break(text[b - 1]) { b -= 1 }
+        let ln = text[b..e].trim()
         if !ln.starts_with("//") { break }
         doc.push(ln[2..].trim())
         l = b
@@ -2445,13 +3060,13 @@ fn hex_value(b: u8) -> i64 {
 }
 
 fn path_uri(path: str) -> String {
-    let absolute = match os.canonical(path) {
-        Some(c) => c
-        None => path.to_string()
-    }
+    file_uri(load.file_key(path).as_str())
+}
+
+fn file_uri(path: str) -> String {
     let digits = "0123456789ABCDEF"
     var out = String.from("file://")
-    for b in absolute.as_str() {
+    for b in path {
         if is_alpha(b) || is_digit(b) || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' {
             out.push(b)
         } else {

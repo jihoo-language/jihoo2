@@ -1,0 +1,13 @@
+// exit: 134
+import std.fmt
+
+fn main() {
+    var spec = fmt.Spec.default()
+    spec.fill = 0xd800
+    spec.width = 2
+    var out = String.new()
+    fmt.pad(&out, "ab", spec, false)
+    println(out)
+    //> ab
+    fmt.pad(&out, "a", spec, false)
+}

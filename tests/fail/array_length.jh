@@ -1,0 +1,28 @@
+const WRAPS: u128 = (1 as u128) << 64 | 2
+const FIRST_EXCLUDED: u64 = (1 as u64) << 63
+const LARGEST: u128 = 0 -% (1 as u128)
+
+type Wrapped = [i64; WRAPS]
+
+struct NoBytes {}
+struct Generic(N: u128) { elements: [NoBytes; N] }
+
+fn alias_length() { let _: Wrapped = [19, 23] }
+
+fn type_expression() { let _ = size_of([NoBytes; FIRST_EXCLUDED]) }
+
+fn repeated_values() { let _ = [7; WRAPS as i128] }
+
+fn generic_dimension() { let _ = size_of(Generic(LARGEST)) }
+
+fn negative() { let _ = [7; -1] }
+
+fn noninteger() { let _ = [7; false] }
+
+fn main() {}
+// error: array_length.jh:5:22: an array's length does not fit in `i64`
+// error: array_length.jh:8:47: an array's length does not fit in `i64`
+// error: array_length.jh:12:50: an array's length does not fit in `i64`
+// error: array_length.jh:14:36: an array's length does not fit in `i64`
+// error: array_length.jh:18:29: an array's length cannot be negative
+// error: array_length.jh:20:31: expected a compile-time integer

@@ -38,6 +38,8 @@ type Const = mir.Const
 pub const BUILTIN_IMPL: u32 = 4294967294
 pub const DERIVED_IMPL: u32 = 4294967295
 
+pub const COMPLETION_FIELD: str = "__jihoo_completion_receiver"
+
 // A compile-time value: a generic argument or a constant.
 pub enum CVal {
     World(u32)
@@ -523,10 +525,24 @@ pub struct Sema {
     pub record_uses: bool
     pub uses: Vec((Span, Span))
     pub use_at: Option(Span)
+    // The completion field suffix and the types of its base in lowered instances.
+    pub editor_receiver: Option(Span)
+    pub editor_receiver_types: Vec(u32)
 }
 
 pub fn ty_err(span: Span, msg: str) -> Diag {
     Diag.new(span, msg)
+}
+
+pub fn exact_int_float(magnitude: u128, negative: bool, ty: u32, span: Span) -> Result(f64, Diag) {
+    let wide = magnitude as f64
+    let f = if ty == types.F32 { wide as f32 as f64 } else { wide }
+    // Reject 2^128 before casting back, since the cast saturates to u128::MAX.
+    let two_128 = 18446744073709551616.0 * 18446744073709551616.0
+    if f >= two_128 || f as u128 != magnitude {
+        return Err(ty_err(span, "this integer is not exact as a float"))
+    }
+    Ok(if negative && magnitude != 0 { -f } else { f })
 }
 
 fn no_span() -> Span {
@@ -637,6 +653,8 @@ impl Sema {
             record_uses: false
             uses: Vec((Span, Span)).new()
             use_at: None
+            editor_receiver: None
+            editor_receiver_types: Vec(u32).new()
         }
     }
 
@@ -1695,11 +1713,8 @@ impl Sema {
             }
             Array(e, n) => {
                 let et = self.resolve_ty(e.deref(), env)?
-                let n = self.const_int(n.deref(), env)?
-                if n < 0 {
-                    return Err(ty_err(t.span, "an array's length cannot be negative"))
-                }
-                Ok(self.types.intern(TyKind.Array(et, n as u64)))
+                let n = self.array_length(n.deref(), env)?
+                Ok(self.types.intern(TyKind.Array(et, n)))
             }
             Slice(e) => {
                 let et = self.resolve_ty(e.deref(), env)?
@@ -2156,9 +2171,8 @@ impl Sema {
             }
             ArrayRepeat(el, n) => {
                 let Some(t) = self.try_expr_ty(el.deref(), env)? else { return Ok(None) }
-                let n = self.const_int(n.deref(), env)?
-                if n < 0 { return Err(ty_err(e.span, "an array's length cannot be negative")) }
-                self.types.intern(TyKind.Array(t, n as u64))
+                let n = self.array_length(n.deref(), env)?
+                self.types.intern(TyKind.Array(t, n))
             }
             Array(items) => {
                 if items.len() != 1 {
@@ -3889,6 +3903,22 @@ impl Sema {
         }
     }
 
+    // An array's length has to fit the i64 length and index types.
+    pub fn array_length(inout self, e: ast.Expr, env: Env) -> Result(u64, Diag) {
+        let r = self.const_expr(e, env, Some(types.I64))?
+        let Const.Int(n, _) = r.c else {
+            return Err(ty_err(e.span, "expected a compile-time integer"))
+        }
+        // A u128 constant is stored as its bits, including the sign bit.
+        if n < 0 && r.ty != types.U128 {
+            return Err(ty_err(e.span, "an array's length cannot be negative"))
+        }
+        if n as u128 > 9223372036854775807 {
+            return Err(ty_err(e.span, "an array's length does not fit in `i64`"))
+        }
+        Ok(n as u64)
+    }
+
     // Whether `v` is a value of `t`. A 128-bit constant is its value's bit
     // pattern (a `u128` past `i128::MAX` is negative here); every such
     // pattern fits, except a negative literal for a `u128`.
@@ -4018,7 +4048,10 @@ impl Sema {
             Comptime(inner) => self.const_expr(inner.deref(), env, exp)
             Int(v) => {
                 match exp_float {
-                    Some(t) => return Ok(TypedConst { c: Const.Float(v as f64, t), ty: t })
+                    Some(t) => {
+                        let f = exact_int_float(v, false, t, e.span)?
+                        return Ok(TypedConst { c: Const.Float(f, t), ty: t })
+                    }
                     None => {}
                 }
                 let t = exp_int.unwrap_or(types.I64)
@@ -4036,9 +4069,9 @@ impl Sema {
                 let t = exp_int.unwrap_or(types.U8)
                 Ok(TypedConst { c: Const.Int(c as i128, t), ty: t })
             }
-            Float(f) => {
+            Float(wide, narrow) => {
                 let t = exp_float.unwrap_or(types.F64)
-                let v = if t == types.F32 { f as f32 as f64 } else { f }
+                let v = if t == types.F32 { narrow as f64 } else { wide }
                 Ok(TypedConst { c: Const.Float(v, t), ty: t })
             }
             Bool(b) => Ok(TypedConst { c: Const.Bool(b), ty: types.BOOL })
@@ -4094,7 +4127,14 @@ impl Sema {
                 Neg => {
                     // `-128` is an `i8` although 128 is not, as in `let`.
                     match inner.kind {
-                        Int(v) => if exp_float.is_none() {
+                        Int(v) => {
+                            match exp_float {
+                                Some(t) => {
+                                    let f = exact_int_float(v, true, t, e.span)?
+                                    return Ok(TypedConst { c: Const.Float(f, t), ty: t })
+                                }
+                                None => {}
+                            }
                             let t = exp_int.unwrap_or(types.I64)
                             if self.neg_lit_fits(v, t) {
                                 let n = 0 -% (v as i128)
@@ -4125,7 +4165,7 @@ impl Sema {
                             )) }
                             Ok(TypedConst { c: Const.Int(self.wrap_int(0 -% v, t), t), ty: t })
                         }
-                        Float(v, t) => Ok(TypedConst { c: Const.Float(0.0 - v, t), ty: t })
+                        Float(v, t) => Ok(TypedConst { c: Const.Float(-v, t), ty: t })
                         _ => Err(ty_err(e.span, "cannot negate this"))
                     }
                 }
@@ -4231,6 +4271,7 @@ impl Sema {
                         Sub => Ok(fl(x - y))
                         Mul => Ok(fl(x * y))
                         Div => Ok(fl(x / y))
+                        Rem => Ok(fl(x % y))
                         Eq => Ok(cbool(x == y))
                         Ne => Ok(cbool(x != y))
                         Lt => Ok(cbool(x < y))
@@ -4334,28 +4375,17 @@ impl Sema {
             Int(v, _) => match tk {
                 Int(_) => return Ok(Const.Int(self.wrap_int(v, to), to))
                 Float(_) => {
-                    let unsigned_128 = match self.types.int(from) {
-                        Some(i) => i.bits == 128 && !i.signed
-                        None => false
+                    let is_signed = match self.types.int(from) {
+                        Some(i) => i.signed
+                        None => true
                     }
-                    return Ok(Const.Float(
-                        if unsigned_128 { v as u128 as f64 } else { v as f64 },
-                        to
-                    ))
+                    return Ok(Const.Float(interp.int_to_float(v, is_signed, to), to))
                 }
                 _ => {}
             }
             Float(v, _) => match tk {
                 Float(b) => return Ok(Const.Float(if b == 32 { v as f32 as f64 } else { v }, to))
-                Int(i) => {
-                    var x: i128 = 0
-                    if i.bits == 128 {
-                        x = if i.signed { v as i128 } else { v as u128 as i128 }
-                    } else {
-                        x = if i.signed { v as i64 as i128 } else { v as u64 as i128 }
-                    }
-                    return Ok(Const.Int(self.wrap_int(x, to), to))
-                }
+                Int(i) => return Ok(Const.Int(interp.float_to_int(v, i), to))
                 _ => {}
             }
             Bool(b) => match tk {
@@ -4794,14 +4824,31 @@ pub fn member_uses(a: load.Ast, tgt: target.Target, workers: i64) -> Vec((Span, 
 // The functions lowered from the program, and their types, as far as it
 // could be lowered (a function with an error has no body): for editors.
 pub fn lowered(a: load.Ast, tgt: target.Target, workers: i64) -> (Vec(mir.Function), Types) {
+    let Sema { out, types, .. } = lower_for_editor(a, tgt, workers, None)
+    (out, types)
+}
+
+// Retain the semantic tables so an editor can resolve methods on the
+// types inferred by the same lowering pass.
+pub fn lower_for_editor(
+    a: load.Ast,
+    tgt: target.Target,
+    workers: i64,
+    receiver: Option(Span)
+) -> Sema {
     var s = Sema.new(a, tgt, true, workers)
+    s.editor_receiver = receiver
     match compile_inner(&s, a, tgt, true, true, target.Codegen.default()) {
         // The program took them.
         Ok(p) => match p {
-            mir.Program { fns, types, .. } => (fns, types)
+            mir.Program { fns, types, .. } => {
+                s.out = fns
+                s.types = types
+            }
         }
-        Err(_) => (mem.replace(&s.out, Vec(mir.Function).new()), mem.replace(&s.types, Types.new()))
+        Err(_) => {}
     }
+    s
 }
 
 fn compile_inner(

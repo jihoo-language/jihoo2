@@ -50,7 +50,7 @@ impl Iterator for RevRange {
 
 impl(T: type) [T] {
     pub fn iter(self) -> vec.Iter(T) {
-        unsafe { vec.Iter(T) { ptr: self.ptr, end: self.ptr + self.len } }
+        vec.Iter(T) { ptr: self.ptr, remaining: self.len }
     }
 }
 
@@ -393,8 +393,9 @@ pub trait IteratorExt: Iterator {
         out
     }
 
-    // The item at position `n` (from 0), if there are that many.
+    // The item at position `n` (from 0). A negative position requires no calls to `next`.
     fn nth(sink self, n: i64) -> Option(Self.Item) {
+        if n < 0 { return None }
         var it = self
         var i = 0
         loop {

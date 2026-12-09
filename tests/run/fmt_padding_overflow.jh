@@ -1,0 +1,11 @@
+// exit: 134
+// run-release
+import std.fmt
+
+fn main() {
+    var spec = fmt.Spec.default()
+    spec.fill = 0xe9
+    spec.width = 9223372036854775807
+    var out = String.new()
+    fmt.pad(&out, "", spec, false)
+}

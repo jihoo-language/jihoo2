@@ -88,9 +88,30 @@ impl String {
     pub fn strip_prefix(self, p: str) -> Option(str) { self.as_str().strip_prefix(p) }
     pub fn strip_suffix(self, p: str) -> Option(str) { self.as_str().strip_suffix(p) }
     pub fn split(self, sep: str) -> Vec(str) { self.as_str().split(sep) }
+
+    #[no_alloc]
+    pub fn split_once(self, sep: str) -> Option((str, str)) { self.as_str().split_once(sep) }
+
+    #[no_alloc]
+    pub fn rsplit_once(self, sep: str) -> Option((str, str)) { self.as_str().rsplit_once(sep) }
+
     pub fn split_whitespace(self) -> Vec(str) { self.as_str().split_whitespace() }
     pub fn lines(self) -> Vec(str) { self.as_str().lines() }
+
+    #[no_alloc]
+    pub fn line_iter(self) -> LineIter { self.as_str().line_iter() }
+
     pub fn parse_int(self) -> Option(i64) { self.as_str().parse_int() }
+
+    #[no_alloc]
+    pub fn parse_u64(self) -> Option(u64) { self.as_str().parse_u64() }
+
+    #[no_alloc]
+    pub fn parse_i128(self) -> Option(i128) { self.as_str().parse_i128() }
+
+    #[no_alloc]
+    pub fn parse_u128(self) -> Option(u128) { self.as_str().parse_u128() }
+
     pub fn parse_float(self) -> Option(f64) { self.as_str().parse_float() }
     pub fn parse_f32(self) -> Option(f32) { self.as_str().parse_f32() }
     pub fn replace(self, from: str, to: str) -> String { self.as_str().replace(from, to) }
@@ -217,6 +238,23 @@ fn show_128(neg: bool, bits: u128, inout out: String) {
     }
 }
 
+// A nonempty sequence of decimal digits, within the range of U.
+#[no_alloc]
+fn parse_unsigned_decimal(comptime U: Unsigned, digits: str) -> Option(U) {
+    if digits.len == 0 { return None }
+    let max = 0 -% (1 as U)
+    let cutoff = max / 10
+    let last_digit = (max % 10) as u8
+    var n: U = 0
+    for b in digits {
+        if !is_digit(b) { return None }
+        let digit = b - '0'
+        if n > cutoff || (n == cutoff && digit > last_digit) { return None }
+        n = n *% 10 +% digit as U
+    }
+    Some(n)
+}
+
 impl str {
     // The bytes, as a slice.
     pub fn as_bytes(self) -> [u8] {
@@ -285,13 +323,40 @@ impl str {
         out
     }
 
-    // The lines, without their newlines.
+    // The parts before and after the first occurrence of `sep`.
+    #[no_alloc]
+    pub fn split_once(self, sep: str) -> Option((str, str)) {
+        let i = self.find(sep)?
+        Some((self[..i], self[i + sep.len..]))
+    }
+
+    // The parts before and after the last occurrence of `sep`.
+    #[no_alloc]
+    pub fn rsplit_once(self, sep: str) -> Option((str, str)) {
+        let i = self.rfind(sep)?
+        Some((self[..i], self[i + sep.len..]))
+    }
+
+    // Collect the borrowed lines of this text.
     pub fn lines(self) -> Vec(str) {
-        var out = self.split("\n")
-        if out.len() > 0 && out[out.len() - 1].len == 0 {
-            out.pop()
+        var out = Vec(str).new()
+        var start = 0
+        for i, b in self {
+            if b == '\n' {
+                out.push(self[start..line_end(self, start, i)])
+                start = i + 1
+            }
+        }
+        if start < self.len {
+            out.push(self[start..])
         }
         out
+    }
+
+    // Yields borrowed lines at `\n` and `\r\n` terminators.
+    #[no_alloc]
+    pub fn line_iter(self) -> LineIter {
+        LineIter { rest: self }
     }
 
     // A decimal integer, with an optional sign; None if it does not fit
@@ -327,6 +392,32 @@ impl str {
         if neg { return Some(n) }
         if n == least { return None }
         Some(0 - n)
+    }
+
+    #[no_alloc]
+    pub fn parse_u64(self) -> Option(u64) {
+        parse_unsigned_decimal(u64, self.strip_prefix("+").unwrap_or(self))
+    }
+
+    #[no_alloc]
+    pub fn parse_i128(self) -> Option(i128) {
+        if self.len == 0 { return None }
+        let neg = self[0] == '-'
+        let digits = if neg || self[0] == '+' { self[1..] } else { self }
+        let n = parse_unsigned_decimal(u128, digits)?
+        let min_magnitude = (1 as u128) << 127
+        if neg {
+            if n > min_magnitude { return None }
+            // Negate in u128 so this also produces the bits of i128's minimum.
+            return Some((0 -% n) as i128)
+        }
+        if n >= min_magnitude { return None }
+        Some(n as i128)
+    }
+
+    #[no_alloc]
+    pub fn parse_u128(self) -> Option(u128) {
+        parse_unsigned_decimal(u128, self.strip_prefix("+").unwrap_or(self))
     }
 
     pub fn is_empty(self) -> bool {
@@ -422,11 +513,25 @@ impl str {
     }
 
     // `n` copies, one after another (none when `n` is not positive).
+    // Panics if the resulting byte length does not fit in `i64`.
     pub fn repeat(self, n: i64) -> String {
-        var out = String.with_capacity(if n > 0 { self.len * n } else { 0 })
-        for _ in 0..n {
-            out.push_str(self)
+        if n <= 0 || self.len == 0 { return String.new() }
+        let (total, overflow) = overflowing_mul(self.len, n)
+        if overflow { panic("capacity overflow") }
+
+        var out = String.with_capacity(total)
+        unsafe {
+            let dst = out.bytes.ptr
+            mem_copy(dst, self.ptr, self.len)
+            var written = self.len
+            while written < total {
+                // Copy at most the initialized prefix so the two ranges are disjoint.
+                let count = min(written, total - written)
+                mem_copy(dst + written, dst, count)
+                written += count
+            }
         }
+        out.bytes.len = total
         out
     }
 
@@ -454,6 +559,33 @@ impl str {
         r.push_str(self)
         r.push_str(other)
         r
+    }
+}
+
+fn line_end(text: str, start: i64, newline: i64) -> i64 {
+    if newline > start && text[newline - 1] == '\r' { newline - 1 } else { newline }
+}
+
+// The lines remaining in borrowed text.
+pub struct LineIter {
+    rest: str
+}
+
+impl Iterator for LineIter {
+    type Item = str
+
+    #[no_alloc]
+    fn next(inout self) -> Option(str) {
+        let text = self.rest
+        if text.len == 0 { return None }
+        for i, b in text {
+            if b == '\n' {
+                self.rest = text[i + 1..]
+                return Some(text[..line_end(text, 0, i)])
+            }
+        }
+        self.rest = ""
+        Some(text)
     }
 }
 

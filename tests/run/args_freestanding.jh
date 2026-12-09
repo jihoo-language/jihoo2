@@ -1,0 +1,23 @@
+#![freestanding]
+// run-release
+// args: hello
+
+import std.env
+
+unsafe fn scan(p: *u8) -> i64 {
+    var n = 0
+    while *(p + n) != 0 {
+        n += 1
+    }
+    n
+}
+
+fn main() {
+    let args = env.args()
+    println(args.len())
+    println(args[1])
+    println(unsafe { scan(*(argv() + 1)) })
+}
+//> 2
+//> hello
+//> 5

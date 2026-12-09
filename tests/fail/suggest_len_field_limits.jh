@@ -1,0 +1,35 @@
+// error: `[i64; 2]` has no method `len`
+// error: `i64` has no method `len`
+// error: `len` takes 1 argument(s), 0 given
+// error: expected `i64`, found `str`
+// no-error: read the length with `.len`, without parentheses
+
+impl [i64; 3] {
+    fn len(self, n: i64) -> i64 { n }
+}
+
+fn arguments_to_field() {
+    let a = [1, 2]
+    println(a.len(1))
+}
+
+fn unrelated_receiver(n: i64) {
+    println(n.len())
+}
+
+fn wrong_arity() {
+    let a = [1, 2, 3]
+    println(a.len())
+}
+
+fn wrong_type() {
+    let a = [1, 2, 3]
+    println(a.len("abc"))
+}
+
+fn main() {
+    arguments_to_field()
+    unrelated_receiver(1)
+    wrong_arity()
+    wrong_type()
+}

@@ -1,0 +1,67 @@
+// run-release
+
+struct Record { rank: i64, name: String }
+
+#[no_alloc]
+fn find_rank(records: Vec(Record), key: i64) -> Result(i64, i64) {
+    records.binary_search_by(fn(row) { row.rank.compare(key) })
+}
+
+#[no_alloc]
+fn find_word(words: [String], key: String) -> Result(i64, i64) {
+    words.binary_search(key)
+}
+
+fn owned_records() {
+    var records = Vec(Record).new()
+    records.push(Record { rank: 5, name: String.from("five") })
+    records.push(Record { rank: 1, name: String.from("one") })
+    records.push(Record { rank: 3, name: String.from("three") })
+    records.sort_by(fn(a, b) { a.rank < b.rank })
+    assert(find_rank(records, 3) == Ok(1), "find by captured rank")
+    assert(find_rank(records, 4) == Err(2), "insert between records")
+    assert(
+        find_rank(records, 0) == Err(0) && find_rank(records, 6) == Err(3),
+        "insert at either end"
+    )
+    assert(records.len() == 3 && records[1].name == "three", "records remain owned by the vector")
+
+    let words = [String.from("apple"), String.from("pear")]
+    let key = String.from("pear")
+    assert(
+        find_word(words, key) == Ok(1) && key == words[1],
+        "ordinary search still borrows owned values"
+    )
+}
+
+fn descending_order() {
+    let values = [9, 7, 7, 3]
+    let key = 7
+    let result = values.binary_search_by(fn(value) { key.compare(value) })
+    assert(result == Ok(1) || result == Ok(2), "array can find either duplicate")
+
+    let slice = values[1..]
+    for (key, position) in [(10, 0), (5, 2), (0, 3)] {
+        assert(
+            slice.binary_search_by(fn(value) { key.compare(value) }) == Err(position),
+            "descending insertion"
+        )
+    }
+}
+
+fn comparison_counts() {
+    var calls = 0
+    let empty: [i64] = []
+    assert(empty.binary_search_by(fn(value) { calls += 1; value.compare(0) }) == Err(0), "empty")
+    assert(calls == 0, "empty search never compares")
+
+    let values = [0; 256]
+    let result = values.binary_search_by(fn(value) { calls += 1; value.compare(1) })
+    assert(result == Err(256) && calls > 0 && calls <= 9, "logarithmic comparisons")
+}
+
+fn main() {
+    owned_records()
+    descending_order()
+    comparison_counts()
+}

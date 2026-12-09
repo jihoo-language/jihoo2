@@ -4,6 +4,17 @@ import std.os
 import std.env
 
 fn main() {
+    let args = env.args()
+    if args.len() > 1 && args[1] == "lookup-env" {
+        assert(env.get("JIHOO_ENV_GET_KEY") == Some("first=second=third"), "full value")
+        assert(env.get("JIHOO_ENV_GET_EMPTY") == Some(""), "empty value")
+        assert(env.get("JIHOO_ENV_GET_KE").is_none(), "partial name")
+        assert(env.get("JIHOO_ENV_GET_KEY=first").is_none(), "equals sign in name")
+        assert(env.get("").is_none(), "empty name")
+        assert(env.get("JIHOO_ENV_GET_KEY\0").is_none(), "zero byte in name")
+        return
+    }
+
     let r = process.run("sh", ["-c", "exit 3"]).unwrap()
     match r {
         Code(c) => println(c)
@@ -14,6 +25,11 @@ fn main() {
     println(process.run("no-such-program-xyz", []).is_err())
     println(env.get("PATH").is_some())
     println(env.get("NO_SUCH_VARIABLE_XYZ").is_none())
+    let lookup = process.run("env", [
+        "-i", "JIHOO_ENV_GET_KEY=first=second=third", "JIHOO_ENV_GET_EMPTY=", "=empty-name",
+        args[0], "lookup-env"
+    ]).unwrap()
+    assert(lookup.success(), "environment lookups")
 
     // Capturing what a program writes.
     let o = process.output("sh", ["-c", "echo out; echo err >&2; exit 4"]).unwrap()

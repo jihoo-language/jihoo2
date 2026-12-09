@@ -291,7 +291,7 @@ pub struct ForIndex {
 
 pub enum ExprKind {
     Int(u128)
-    Float(f64)
+    Float(f64, f32)
     Str(String)
     Char(u8)
     Bool(bool)
@@ -565,7 +565,7 @@ impl Clone for ExprKind {
     fn clone(self) -> ExprKind {
         match self {
             Int(n) => ExprKind.Int(n)
-            Float(f) => ExprKind.Float(f)
+            Float(wide, narrow) => ExprKind.Float(wide, narrow)
             Str(s) => ExprKind.Str(s.clone())
             Char(c) => ExprKind.Char(c)
             Bool(b) => ExprKind.Bool(b)

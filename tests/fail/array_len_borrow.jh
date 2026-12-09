@@ -1,0 +1,24 @@
+// error: `owned` is used here after it was moved away
+// error: `maybe` is used here, but it may have been moved away before
+// error: `xs` is changed here while it is borrowed
+
+fn moved() {
+    let owned = [String.from("owned")]
+    drop(owned)
+    println(owned.len)
+}
+
+fn maybe_moved(flag: bool) {
+    let maybe = [String.from("owned")]
+    if flag { drop(maybe) }
+    println(maybe.len)
+}
+
+fn consume_length(inout xs: [i64; 2], count: i64) {}
+
+fn conflict() {
+    var xs = [1, 2]
+    consume_length(&xs, xs.len)
+}
+
+fn main() {}

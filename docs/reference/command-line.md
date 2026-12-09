@@ -443,7 +443,11 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   as the use of a generic instance, with the error's own location in
   `relatedInformation`; otherwise in the file it belongs to. Notes become
   `relatedInformation`, and notes without a location are appended to the
-  message.
+  message. Clients that advertise `textDocument.publishDiagnostics.versionSupport`
+  also receive the target document's version when the server knows it.
+  Diagnostics use the URI the client opened for each buffer. Each buffer is
+  checked with its own text. If several open URIs refer to an imported file,
+  the last opened buffer supplies the imported text and URI.
 - **Go to definition**, from the syntax trees the loader builds: a local
   binding in scope (a parameter, `let`/`var`, a `for`, `match` or closure
   binding), then items of the module and of its imports, the prelude and
@@ -475,30 +479,44 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   captured), when a declaration or use is in the standard library, and
   when a program that checked would not check renamed, as when a use it
   cannot see remains (a module that uses an item of another, neither of
-  them the document).
+  them the document). Editors that support `prepareRename` can select the
+  name at the cursor and check whether it can be renamed before asking
+  for the new name.
 - **Completion** of the word before the cursor, also on typing `.`.
-  After `x.`, where `x` is a local or parameter: the fields and methods of
-  the type the compiler gave it (public ones outside its module, trait
-  methods included), found with the `.word` being typed left out, so as
-  far as the rest of the program checks. After `module.`: the module's
-  public items; after `Type.`: its variants and functions. Elsewhere: the
-  locals in scope, the module's items, the modules it imports, the
-  prelude's items, and keywords. Each comes with its kind and declaration.
+  After an expression and `.`, the server uses the receiver type inferred
+  by the compiler. Receivers can include constants, field accesses, calls,
+  indexes and parenthesized expressions. Completion can close unmatched
+  `(`, `[` and `{` at the end of the buffer when the delimiters are correctly
+  nested. It uses a temporary copy, so the document and its diagnostics
+  stay as written. The resulting program must parse and the compiler must
+  be able to lower the receiver. For structs, enums, tuples, arrays, slices,
+  `str`, integers, floats and `bool`, completion offers visible fields and
+  checks method impls against the receiver type and its arguments. It includes
+  numbered tuple fields such as `.0` and `.1`, with each element's inferred
+  type, and the `len` field on arrays, slices and `str`.
+  It follows built-in borrows and array-to-slice conversion and stops at
+  calls to a user-defined `deref`. For module and type names in scope,
+  completion offers the module's public items or the type's variants and
+  functions. Elsewhere it offers locals in scope, the module's items,
+  imported modules, the prelude's items, and keywords. Each comes with its
+  kind and declaration.
 - **Signature help** inside a call's arguments, also on typing `(` and
   `,`: the declaration of the function the innermost open `(` calls
   (`f(`, `x.method(`, `module.f(`), found as go to definition finds it,
   with its parameters and the one being written. A method's `self` and a
   type parameter that calls infer (`comptime T: type`) are not among them.
-  The call is analyzed as `f()` with the rest of its line left out.
+  Punctuation in a literal or comment is ignored. The server can use an
+  empty argument list to resolve a call while its arguments are unfinished.
 - **Highlights**: the occurrences in the document of what the name at the
   cursor stands for, found as references are.
 - **Inlay hints**: after the name of each `let x = ...` and `var x = ...`
   written without a type, the type the compiler inferred (`: Vec(String)`),
   as far as the program could be lowered; a name whose type differs
-  between generic instances has none.
-- **Quick fixes** (code actions) for the diagnostics the client sends:
-  for "`x` cannot be changed; declare it with `var`", the `let` that binds
-  `x` where the error is, made `var`.
+  between generic instances has none. A hint appears when its insertion
+  point is at or after the start of the requested range and before its end.
+- **Quick fixes** (code actions) change a reassigned `let` binding to `var`
+  and turn `.len()` into field access when a diagnostic suggests `.len`
+  on an array, slice or `str`.
 - **Document symbols**: the outline of a document from its own syntax
   tree, so also while it does not check: its functions, structs (with
   their fields), enums (with their variants), traits and impls (`impl Show

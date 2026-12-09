@@ -9,12 +9,10 @@ page is how it got there and how it stays there.
 
 ## Stages
 
-- **Stage 0**, the seed, is the compiler of a selected
-  [release](https://github.com/jihoolang/jihoo/releases). Exact x86_64 and
-  aarch64 release archives are checked into `bootstrap/`, with their version in
-  `bootstrap/VERSION` and SHA-256 hashes in `bootstrap/SHA256SUMS`;
-  `jihoo_seed` in `graft.graft` unpacks the one for the machine. Builds do
-  not fetch the seed from GitHub Releases.
+- **Stage 0**, the seed, is the compiler from a selected jihoo2 release.
+  `jihoo_seed` in `graft.graft` unpacks the x86_64 or aarch64 archive bundled
+  in `bootstrap/`. See the [bootstrap seed](../../bootstrap/README.md) for
+  the pinned version, hashes and release asset names.
 - **Stage 1** is `compiler/main.jh` compiled by the seed.
 - **Stage 2** is `compiler/main.jh` compiled by stage 1.
 
@@ -71,12 +69,12 @@ the Debian packages, unless its store already has them (CI caches it by
 versioned layouts and compiler architectures without graft or network access;
 CI runs it on every pull request.
 
-The v0.3.0 archives together add about 2.10 MiB to a checkout. Each seed update
-adds binary data to Git history, so keep only the current pair in the working
-tree and update the seed only when needed. Git LFS is not used: its extra
-download service would reintroduce an external dependency. These released
-binaries remain a trusted bootstrap input; vendoring them does not prove
-their correspondence with source or remove the compiler's other trust assumptions.
+Each seed update adds binary data to Git history, so keep only the current
+pair in the working tree and update the seed only when needed. Git LFS is
+not used: its extra download service would reintroduce an external
+dependency. These released binaries remain a trusted bootstrap input;
+vendoring them does not prove their correspondence with source or remove
+the compiler's other trust assumptions.
 
 ## History
 

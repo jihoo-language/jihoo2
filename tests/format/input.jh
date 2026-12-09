@@ -14,10 +14,11 @@ let copy=unsafe{* (pointer as *i64)}
 let negated=- (value+1)
 let total=1+ // keep this comment
 2*3
-let text="가  // not a comment /* either */ \x41"
+let text="가  // not a comment /* either */ \x41\u{0000aB}"
 /* outer /* nested */
    comment body stays here */
 println(text)
+println('\u{000041}')
 println(copy+negated)
 println(total)
 println(value- -1)

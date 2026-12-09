@@ -6,6 +6,7 @@
 // and a plain enum compares with `==`.
 
 import std.float
+import std.utf8
 import diag
 
 type Diag = diag.Diag
@@ -181,7 +182,9 @@ pub struct Token {
     pub text: String
     // The value of an `Int` (up to 2^128 - 1) or a `Char`.
     pub int: u128
+    // A `Float` rounded from its digits at each precision.
     pub float: f64
+    pub float32: f32
     // The operator of an `OpAssign`.
     pub op: Op
 }
@@ -195,6 +198,7 @@ impl Token {
             text: String.new(),
             int: 0,
             float: 0.0,
+            float32: 0.0,
             op: Op.Add
         }
     }
@@ -209,6 +213,7 @@ impl Clone for Token {
             text: self.text.clone(),
             int: self.int,
             float: self.float,
+            float32: self.float32,
             op: self.op
         }
     }
@@ -434,7 +439,13 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
                     break
                 }
                 if c == '\\' {
-                    t.text.push(escape(file, src, &i)?)
+                    if at(src, i) == 'u' {
+                        var bytes: [u8; 4] = [0; 4]
+                        let width = unicode_escape(file, src, &i, &bytes)?
+                        for k in 0..width { t.text.push(bytes[k]) }
+                    } else {
+                        t.text.push(escape(file, src, &i)?)
+                    }
                 } else {
                     t.text.push(c)
                 }
@@ -442,18 +453,35 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
         } else if c == '\'' {
             i += 1
             var b: u8 = 0
-            if at(src, i) == '\\' {
+            let escaped = at(src, i) == '\\'
+            if escaped {
                 i += 1
-                b = escape(file, src, &i)?
+                if at(src, i) == 'u' {
+                    let escape_start = i - 1
+                    var bytes: [u8; 4] = [0; 4]
+                    let width = unicode_escape(file, src, &i, &bytes)?
+                    if width != 1 {
+                        return Err(Diag.new(
+                            Span.new(file, escape_start, i),
+                            "a Unicode escape in a byte literal must be ASCII"
+                        ))
+                    }
+                    b = bytes[0]
+                } else {
+                    b = escape(file, src, &i)?
+                }
             } else {
                 i += 1
                 b = at(src, i - 1)
             }
             if at(src, i) != '\'' {
-                return Err(Diag.new(
-                    Span.new(file, start, i),
-                    "a character literal is one byte between quotes"
-                ))
+                let width = if !escaped && b >= 0x80 { diag.utf8_at(src, i - 1) } else { 1 }
+                let span = if width > 1 {
+                    Span.new(file, i - 1, i - 1 + width)
+                } else {
+                    Span.new(file, start, min(i, n))
+                }
+                return Err(Diag.new(span, "a character literal is one byte between quotes"))
             }
             i += 1
             t.tok = Tok.Char
@@ -461,7 +489,7 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
         } else {
             let len = punct(c, at(src, i + 1), at(src, i + 2), &t)
             if len == 0 {
-                return Err(Diag.new(Span.new(file, i, i + 1), unexpected(src, i).as_str()))
+                return Err(unexpected(file, src, i))
             }
             i += len
         }
@@ -650,32 +678,19 @@ fn arith(
     }
 }
 
-// "unexpected character `c`", or the byte in hex when the next four bytes
-// (as many as there are) are not valid UTF-8.
-fn unexpected(src: str, i: i64) -> String {
+// Point at a whole scalar, or at the first byte of an invalid sequence.
+fn unexpected(file: u32, src: str, i: i64) -> Diag {
     var s = String.from("unexpected character `")
-    let window = src[i..min(i + 4, src.len)]
-    if valid_utf8(window) {
-        s.push_str(window[0..diag.utf8_at(window, 0)])
+    let n = diag.utf8_at(src, i)
+    if n > 0 {
+        s.push_str(src[i..i + n])
     } else {
         s.push_str("byte 0x")
         s.push(hex_digit(src[i] >> 4))
         s.push(hex_digit(src[i] & 15))
     }
-    s.push_str("`")
-    s
-}
-
-fn valid_utf8(s: str) -> bool {
-    var i = 0
-    while i < s.len {
-        let n = diag.utf8_at(s, i)
-        if n < 0 {
-            return false
-        }
-        i += n
-    }
-    true
+    s.push('`')
+    Diag.new(Span.new(file, i, i + max(n, 1)), s.as_str())
 }
 
 fn hex_digit(d: u8) -> u8 {
@@ -712,9 +727,60 @@ fn escape(file: u32, src: str, inout i: i64) -> Result(u8, Diag) {
             i += 2
             (a * 16 + b) as u8
         }
-        _ => return Err(Diag.new(Span.new(file, start, i), "unknown escape"))
+        _ => {
+            let escaped = i - 1
+            let end = if escaped < src.len {
+                escaped + max(diag.utf8_at(src, escaped), 1)
+            } else {
+                src.len
+            }
+            return Err(Diag.new(Span.new(file, start, end), "unknown escape"))
+        }
     }
     Ok(b)
+}
+
+fn unicode_escape(file: u32, src: str, inout i: i64, inout bytes: [u8; 4]) -> Result(i64, Diag) {
+    let start = i - 1
+    i += 1
+    if at(src, i) != '{' {
+        return Err(Diag.new(Span.new(file, start, i), "expected `{` after `\\u`"))
+    }
+    i += 1
+    let digits = i
+    var cp: u32 = 0
+    loop {
+        let c = at(src, i)
+        if c == '}' && i > digits {
+            i += 1
+            break
+        }
+        let digit = hex_value(c)
+        if digit >= 16 || i - digits == 6 {
+            let end = if digit < 16 || c == '}' { i + 1 } else { i }
+            return Err(Diag.new(
+                Span.new(file, start, end),
+                "expected one to six hex digits followed by `}` in a Unicode escape"
+            ))
+        }
+        cp = cp * 16 + digit as u32
+        i += 1
+    }
+    match utf8.encode(cp, &bytes) {
+        Some(width) => Ok(width)
+        None => Err(Diag.new(
+            Span.new(file, start, i),
+            "a Unicode escape must denote a Unicode scalar value"
+        ))
+    }
+}
+
+fn malformed_number(file: u32, src: str, start: i64, suffix: i64) -> Diag {
+    var end = suffix
+    while is_alnum(at(src, end)) {
+        end += 1
+    }
+    Diag.new(Span.new(file, start, end), "malformed number")
 }
 
 fn number(
@@ -761,25 +827,28 @@ fn number(
         if at(src, j) == '+' || at(src, j) == '-' {
             j += 1
         }
-        if is_digit(at(src, j)) {
-            is_float = true
-            digits.push('e')
-            digits.push_str(src[i + 1..j])
-            i = j
-            while is_digit(at(src, i)) {
-                digits.push(at(src, i))
-                i += 1
-            }
+        if !is_digit(at(src, j)) {
+            return Err(malformed_number(file, src, start, j))
+        }
+        is_float = true
+        digits.push('e')
+        digits.push_str(src[i + 1..j])
+        i = j
+        while is_digit(at(src, i)) {
+            digits.push(at(src, i))
+            i += 1
         }
     }
-    let span = Span.new(file, start, i)
-    if is_alnum(at(src, i)) || at(src, i) == '_' {
-        return Err(Diag.new(span, "malformed number"))
+    if is_alnum(at(src, i)) {
+        return Err(malformed_number(file, src, start, i))
     }
     if is_float {
         t.tok = Tok.Float
         // Correctly rounded, as strtod is, without the C library.
-        t.float = float.parse_f64(digits.as_str()).unwrap()
+        let text = digits.as_str()
+        let wide = float.parse_f64(text).unwrap()
+        t.float = wide
+        t.float32 = round_f32_literal(text, wide)
         return Ok(())
     }
     // Up to 2^128 - 1, for `u128`; sema checks the literal's type.
@@ -795,9 +864,22 @@ fn number(
         v = v * radix as u128 + d
     }
     if !ok {
-        return Err(Diag.new(span, "malformed or too large integer literal"))
+        return Err(Diag.new(Span.new(file, start, i), "malformed or too large integer literal"))
     }
     t.tok = Tok.Int
     t.int = v
     Ok(())
+}
+
+fn round_f32_literal(text: str, wide: f64) -> f32 {
+    // Float tokens are unsigned. Zero and infinity round directly to f32.
+    let bits = wide.to_bits()
+    if bits == 0 || bits == 0x7ff0000000000000 { return wide as f32 }
+    // The decimal lies between the two f64 neighbors. If they round to
+    // the same f32, the decimal rounds there too. Near an f32 midpoint,
+    // round the digits directly to avoid rounding twice.
+    let lo = f64.from_bits(bits - 1) as f32
+    let hi = f64.from_bits(bits + 1) as f32
+    if lo == hi { return lo }
+    float.parse_f32(text).unwrap()
 }

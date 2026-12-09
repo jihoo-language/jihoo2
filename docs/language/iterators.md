@@ -17,12 +17,18 @@ fn main() {
 ```
 
 `IteratorExt` provides these methods for every type implementing
-[`Iterator`](generics.md#standard-traits). A `Vec` or slice supplies an
-iterator through `.iter()`; `v.into_iter()` gives ownership of the vector's
-elements to the iterator. `iter.range(start, end)` yields `i64` values from
-`start` up to, but excluding, `end`; reversed ranges are empty. `.rev()`
-on a range or on a `Vec`'s or slice's `.iter()` gives what is left of it
-from the last value down: `for x in v.iter().rev()`.
+[`Iterator`](generics.md#standard-traits). A `Vec`, slice, or array supplies
+a borrowing iterator through `.iter()`. It yields one item per element,
+including zero-sized elements. `v.into_iter()` gives ownership of the
+vector's elements to the iterator. `iter.range(start, end)` yields `i64`
+values from `start` up to, but excluding, `end`. Reversed ranges are empty.
+On a range or one of those `.iter()` results, `.rev()` yields the remaining
+items in reverse order, as in `for x in v.iter().rev()`.
+
+On a vector's `into_iter()` result, `.rev()` consumes the iterator and
+yields its remaining elements last to first. In `for x in v.into_iter().rev()`,
+each `x` is owned. The reverse iterator uses the vector's existing storage
+and drops any elements it has yet to yield, including after an early `break`.
 
 ## Adapters and consumers
 
@@ -45,7 +51,8 @@ from the last value down: `for x in v.iter().rev()`.
 | `all(pred)` | Stop at the first false result; empty input gives true |
 | `find(pred)` | The first item `pred` holds of, as an `Option` |
 | `position(pred)` | The index of that item, as an `Option(i64)` |
-| `last()`, `nth(n)` | The last item, or the one at index `n` |
+| `last()` | The last item, or `None` if the iterator is empty |
+| `nth(n)` | The item at zero-based index `n`, or `None` if it is absent |
 | `min()`, `max()` | The least (first of equals) or greatest (last of equals) item with `Ord` |
 | `sum()`, `product()` | The total or product of number items (0 and 1 for none) |
 | `collect()` | The items in a `Vec`, in order |
@@ -75,6 +82,8 @@ For a `map`/`filter` chain, one element is mapped and tested before the
 next is requested. This order also applies to callback side effects and
 traps; it differs from constructing a complete mapped collection first.
 `take`, `any` and `all` stop requesting elements as soon as they finish.
+`nth` consumes its iterator. For a negative index, it drops the iterator and
+returns `None` without calling `next`.
 `zip` requests its left item before its right item. It may consume one
 unpaired left item when the right input ends, and stays exhausted after
 either input returns `None`.

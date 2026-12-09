@@ -1,0 +1,56 @@
+// run-release
+
+struct Entry { name: String }
+struct Empty {}
+
+const MIN_INDEX: i64 = 0 - 9223372036854775807 - 1
+const MAX_INDEX: i64 = 9223372036854775807
+
+fn arrays_and_slices() {
+    let items = [Entry { name: String.from("first") }, Entry { name: String.from("second") }]
+    assert(items.get(0).unwrap().name == "first", "array element")
+    let rest = items[1..]
+    assert(rest.get(0).unwrap().name == "second", "subslice element")
+    for i in [MIN_INDEX, -1, 2, MAX_INDEX] {
+        assert(items.get(i).is_none(), "array index out of range")
+    }
+    for i in [MIN_INDEX, -1, 1, MAX_INDEX] {
+        assert(rest.get(i).is_none(), "slice index out of range")
+    }
+    let empty: [Entry; 0] = []
+    assert(empty.get(0).is_none(), "empty array")
+    assert(rest[..0].get(0).is_none(), "empty slice")
+}
+
+fn vectors() {
+    var items = Vec(Entry).with_capacity(8)
+    assert(items.get(0).is_none(), "empty vector")
+    assert(items.get_mut(0).is_none(), "empty mutable vector")
+    items.push(Entry { name: String.from("one") })
+    items.push(Entry { name: String.from("two") })
+    assert(items.get(0).unwrap().name == "one", "shared vector element")
+    let Some(entry) = items.get_mut(1) else { panic("missing mutable element") }
+    entry.name.push_str("!")
+    assert(items.get(1).unwrap().name == "two!", "write through mutable borrow")
+    for i in [MIN_INDEX, -1, 2, MAX_INDEX] {
+        assert(items.get(i).is_none(), "vector index out of range")
+        assert(items.get_mut(i).is_none(), "mutable vector index out of range")
+    }
+}
+
+fn zero_sized_elements() {
+    let a = [Empty {}; 2]
+    assert(a.get(1).is_some() && a.get(2).is_none(), "zero-sized array elements")
+    assert(a[1..].get(0).is_some() && a[1..].get(1).is_none(), "zero-sized slice elements")
+    var v = Vec(Empty).new()
+    assert(v.get(0).is_none() && v.get_mut(0).is_none(), "empty zero-sized vector")
+    v.push(Empty {})
+    assert(v.get(0).is_some() && v.get(1).is_none(), "zero-sized vector elements")
+    assert(v.get_mut(0).is_some() && v.get_mut(1).is_none(), "mutable zero-sized vector elements")
+}
+
+fn main() {
+    arrays_and_slices()
+    vectors()
+    zero_sized_elements()
+}

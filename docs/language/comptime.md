@@ -21,7 +21,7 @@ fn main() {
     let answer = comptime factorial(6)    // 720, calculated while compiling
     let table: [i64; LIMIT] = [0; LIMIT]  // 24 elements
     println(answer)
-    println(table.len)
+    println(table[..].len)
 }
 ```
 
@@ -172,7 +172,10 @@ Current limitations:
   not implemented in the interpreter. `mem_copy` and `mem_fill` work on
   interpreter memory.
 
-This feature is implemented in the compiler written in jihoo
-(`compiler/interp.jh`). The frozen Rust bootstrap compiler builds that
-compiler but does not provide the new evaluator itself. Build stage 1 or
-use the installed compiler to compile programs using this feature.
+Save the factorial example as `factorial.jh` in the repository root. From
+that directory, run `graft develop -c jihoo run factorial.jh` with the
+pinned release compiler.
+To try the compiler from this checkout, run `graft task dev` and then
+`graft develop -c out/dev-jihoo run factorial.jh`. The evaluator lives in
+`compiler/interp.jh`. For how the release compiler builds the checkout,
+see [Self-hosting](../internals/self-hosting.md).

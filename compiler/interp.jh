@@ -222,6 +222,27 @@ fn float_value(v: Value, ty: u32, span: Span) -> Result(f64, Diag) {
     Ok(unsafe { *(&x as *f64) })
 }
 
+// Round at the destination precision before putting the value in the f64 carrier.
+pub fn int_to_float(x: i128, is_signed: bool, to: u32) -> f64 {
+    if to == types.F32 {
+        return if is_signed { x as f32 as f64 } else { x as u128 as f32 as f64 }
+    }
+    if is_signed { x as f64 } else { x as u128 as f64 }
+}
+
+// The host casts truncate and saturate. Clamp again for narrower integer types.
+pub fn float_to_int(f: f64, i: types.IntTy) -> i128 {
+    if i.bits == 128 {
+        return if i.signed { f as i128 } else { f as u128 as i128 }
+    }
+    if i.signed {
+        let hi = (1 as i128 << (i.bits - 1)) - 1
+        let lo = 0 - hi - 1
+        return max(lo, min(hi, f as i64 as i128))
+    }
+    min(f as u64 as i128, (1 as i128 << i.bits) - 1)
+}
+
 impl Interpreter {
     pub fn new(profile: bool) -> Interpreter {
         Interpreter { memory: Vec(Allocation).new(), used: 0, steps: 0,
@@ -708,27 +729,12 @@ impl Interpreter {
         if t.is_float(from) {
             let f = float_value(v, from, span)?
             if t.is_float(to) { return Ok(float_bytes(f, to)) }
-            let i = t.int(to).unwrap()
-            let x: u128 = if i.signed {
-                if i.bits == 128 { (f as i128) as u128 } else { (f as i64) as u128 }
-            } else {
-                if i.bits == 128 { f as u128 } else { (f as u64) as u128 }
-            }
-            // Float-to-integer casts saturate to the destination width.
-            if i.bits < 64 {
-                if i.signed {
-                    let hi = (1 as i128 << (i.bits - 1)) - 1
-                    let lo = 0 - hi - 1
-                    return Ok(integer(max(lo, min(hi, x as i128)) as u128, n))
-                }
-                return Ok(integer(min(x, (1 as u128 << i.bits) - 1), n))
-            }
-            return Ok(integer(x, n))
+            return Ok(integer(float_to_int(f, t.int(to).unwrap()) as u128, n))
         }
         let x = bits(v, span)?
         if t.is_float(to) {
             let is_signed = match t.int(from) { Some(i) => i.signed, None => false }
-            return Ok(float_bytes(if is_signed { signed(t, x, from) as f64 } else { x as f64 }, to))
+            return Ok(float_bytes(int_to_float(signed(t, x, from), is_signed, to), to))
         }
         Ok(integer(signed(t, x, from) as u128, n))
     }

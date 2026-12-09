@@ -1,0 +1,12 @@
+// exit: 132
+
+fn index() -> i64 {
+    println("index evaluated")
+    1
+}
+
+fn main() {
+    let rows = [[0, 1]]
+    println(rows[index()].len)
+}
+//> index evaluated

@@ -34,13 +34,25 @@ of `Clone` values gives a `Vec` of copies with `to_vec()`. Slices and
 arrays have `Show` (`[1, 2, 3]`, as a `Vec` prints) and `Eq` (the same
 length and equal values in order) when their values do. `windows(n)`
 and `chunks(n)` on a slice give its overlapping parts of `n` values, or
-its consecutive parts of `n` (the last one shorter). `Clone` and `Eq` when
-`T` has them; with `Eq`, `contains(x)` (also on slices), and with `Ord`,
-`sort()` and `binary_search(x)` (also on slices: `Ok` with a position of
-`x`, or `Err` with where it would go); `sort_by(less)` for any `T`.
+its consecutive parts of `n` (the last one shorter). The vector implements
+`Clone` and `Eq` when `T` does. With `Eq`, `contains(x)` is also available on
+slices. `sort()` requires `Ord`, and `sort_by(less)` works for any `T`.
 `for x in v` borrows each element; `for x in v.into_iter()`
 owns each one (`into_iter` takes the `Vec`; the values a loop that stops
 early does not reach are dropped with it).
+
+Vectors, slices, and fixed-size arrays offer `binary_search(x)` for `Ord`
+elements and `binary_search_by(compare)` for any element type. The comparison
+closure borrows an element and returns its `Ordering` relative to the sought
+key in the collection's sorted order. The closure is specialized at compile
+time and can capture a runtime key. Both methods use a logarithmic number of
+comparisons and return `Ok(index)` for any match, or `Err(index)` for the
+insertion position if the key is absent.
+
+Vectors, slices, and fixed-size arrays offer `get(i: i64) -> Option(ref T)`.
+Vectors also offer `get_mut(i: i64) -> Option(inout T)` for changing the
+element in place. An index outside `0..len` returns `None`. The returned
+borrow refers to the existing element, and these methods allocate no memory.
 
 ## Iterators
 
@@ -69,20 +81,59 @@ without copying.
 `==` and `<` with other strings; and the `str` methods below that read the
 text, on its `as_str()`.
 
-`str` (and slices) have the fields `len` and `ptr`, not methods: `s.len`.
+`str` and slices have the fields `len` and `ptr`. Fixed-size arrays have a
+read-only `len` field ([Types](../language/types.md#arrays)).
 `str`: `s[i]` (a byte), `s[a..b]` (a part), `to_string`, `is_empty`,
 `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix` (an `Option`
 of the rest), `find`, `rfind`, `contains`, `trim`, `trim_start`,
-`trim_end`, `split`, `split_whitespace`, `lines`, `replace(from, to)`,
-`to_upper`, `to_lower` (ASCII letters), `repeat(n)`, `parse_int` (`None`
-for text that is not a decimal `i64`, or does not fit one), `parse_float`
-and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`, rounded to the
-nearest float, half to even, from the exact decimal value), `+`; `for b in
-s` gives bytes. A slice of `str` or of `String` has `join(sep)`.
+`trim_end`, `split`, `split_once`, `rsplit_once`, `split_whitespace`, `lines`,
+`line_iter`, `replace(from, to)`, `to_upper`, `to_lower` (ASCII letters), `repeat(n)`,
+`parse_int`, `parse_u64`, `parse_i128`, `parse_u128`,
+`parse_float` and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`,
+rounded to the nearest float, half to even, from the exact decimal value),
+`+`; `for b in s` gives bytes. A slice of `str` or of `String` has `join(sep)`.
 
-`import std.utf8` adds `s.chars()`, an iterator of `Result(u32, String)`
-Unicode scalar values. Invalid UTF-8 yields one error, then ends iteration.
-`utf8.decode(s, byte_offset)` returns `(scalar, byte_width)` or an error;
+On `str` and `String`, `parse_int()`, `parse_u64()`, `parse_i128()` and
+`parse_u128()` return `Option` of `i64`, `u64`, `i128` and `u128`,
+respectively. They parse one or more ASCII decimal digits, allowing leading
+zeros and an optional leading `+`. The signed methods also accept a leading `-`
+and the type's minimum value. The unsigned methods return `None` for
+`-0` or any other input starting with `-`. Malformed or out-of-range text
+returns `None`. These methods allocate no memory.
+
+`split_once(sep)` and `rsplit_once(sep)` return `Some((before, after))`
+around the first or last occurrence of the separator's bytes, respectively,
+or `None` if it is absent. Both slices borrow the receiver. In a direct call,
+the borrow of the separator ends when the call returns. The methods allocate
+no memory. An empty separator splits at the start with `split_once` and at
+the end with `rsplit_once`.
+
+On `str` and `String`, `line_iter()` yields borrowed lines one at a time
+without allocating. `lines()` collects the same lines into a `Vec(str)`.
+Both treat `\n` and `\r\n` as line terminators and keep standalone `\r`
+bytes and empty lines. Empty input has no lines. A final terminator simply
+closes the current line.
+
+`repeat(n)` returns a `String` with `n` copies of the original bytes. Zero
+and negative counts return an empty string. It panics if the output byte
+length does not fit in `i64`.
+
+`import std.utf8` adds `chars()` and `char_indices()` to `str` and `String`.
+`chars()` yields Unicode scalar values as `Result(u32, String)`.
+`char_indices()` yields `Result((i64, u32), String)` with the scalar's
+starting byte offset within the borrowed text followed by the scalar.
+Both iterators borrow their receiver and allocate no memory on construction.
+Invalid UTF-8 yields one error and ends iteration.
+`utf8.decode(s, byte_offset)` returns `(scalar, byte_width)` or an error.
+`utf8.encode(scalar, &bytes)` writes a scalar into the start of a `[u8; 4]`
+buffer and returns `Some(byte_width)`, leaving the remaining bytes intact.
+Surrogates and values above `U+10FFFF` return `None` and leave the buffer
+intact. Encoding allocates no memory.
+
+`String.push_char(scalar)` from the same module appends the UTF-8 bytes of a
+`u32` scalar and returns `Some(byte_width)`. Invalid scalars return `None`
+and leave the string's contents and capacity intact.
+
 `utf8.validate(s)` checks the whole string. `utf8.is_whitespace(scalar)`
 recognizes Unicode White_Space; byte-oriented `is_space` keeps its meaning.
 
@@ -167,6 +218,8 @@ the output's previous length; input already consumed is not restored.
 Interrupted reads are retried. Lines may span buffers, and the final line
 needs no newline. Both readers work in native and freestanding code. Only
 the memory reader can be used during compile-time evaluation.
+On a nonblocking file, ordinary `BufReader` discards the partial line
+when it returns `WouldBlock`.
 
 ```jihoo
 import std.io
@@ -179,7 +232,46 @@ fn read() -> Result(i64, os.Error) {
 }
 ```
 
-`lines()` on either reader gives an iterator of its lines as new
+`io.BufReader.nonblocking(file)` takes an `os.File`, sets `O_NONBLOCK` and
+returns `Result(NonblockingLineReader, os.Error)`. The flag is shared with
+any other descriptors for the same open file description and stays set
+when the reader is dropped. The reader owns the `File` value and closes
+owned descriptors on drop.
+
+This reader implements `BufRead` in native and freestanding programs.
+`WouldBlock` leaves the destination untouched and keeps the partial line
+in the reader. A retry can use a different destination. A complete line
+is appended once, returning its total byte count. At EOF, an unterminated
+final line is returned before `Ok(0)`. Invalid UTF-8 consumes the line and
+returns `InvalidData`, leaving the next line available. Other read errors
+discard pending bytes. `wait_readable(ms)` waits for bytes or EOF, including
+bytes already buffered. Readiness may precede a complete line.
+
+```jihoo
+import std.io
+import std.os
+
+fn print_lines(sink file: os.File) -> Result((), os.Error) {
+    var reader = io.BufReader.nonblocking(file)?
+    var line = String.new()
+    loop {
+        match reader.read_line(&line) {
+            Ok(0) => return Ok(())
+            Ok(_) => {
+                print(line)
+                line.clear()
+            }
+            Err(WouldBlock) => {
+                reader.wait_readable(-1)?
+                continue
+            }
+            Err(e) => return Err(e)
+        }
+    }
+}
+```
+
+`lines()` on `StrReader` and `BufReader` gives an iterator of their lines as new
 `String`s, without `\n` or `\r\n`; each is a `Result`, and the first
 error ends it. `io.stdin_lines()` is that of standard input:
 
@@ -230,10 +322,12 @@ value at index `N`; `{{` and `}}` are braces. After `:` comes
 Values format through the `Format` trait (`fn format(self, inout out:
 String, spec: fmt.Spec)`). Integers, floats, `bool`, `str` and `String`
 implement it; any other type with `Show` uses its `show` text, padded. A
-type can implement `Format` itself, using `fmt.pad` for the width. A
-pattern written as a literal is checked while compiling: a malformed one, a
-placeholder without a value, or a `kind` for a value that is not an integer
-(`x`, `X`, `o`, `b`) or a float (`e`) is a compile error at the literal.
+type can implement `Format` itself, using `fmt.pad` for the width. When
+padding is needed, an invalid Unicode scalar in `spec.fill` makes `fmt.pad`
+panic before writing. The compiler reports malformed literal patterns,
+placeholders without values, and `kind` options incompatible with a value's
+type at the literal. The kinds `x`, `X`, `o` and `b` require an integer,
+and `e` requires a float.
 `fmt.check_pattern(T, pattern)` makes that check. A pattern made while the
 program runs is read then, and the same mistakes panic. Formatting works in
 compile-time code, so
@@ -283,10 +377,10 @@ nodes.
 |--------|---|
 | `std.iter` | lazy iterator adapters, consumers, slice iteration and `range` |
 | `std.modint` | `Mod(N)`, the integers modulo `N` (`+ - *`, `pow`, `inv`), and `div_euclid`/`rem_euclid`, which round down where `/` and `%` round toward zero |
-| `std.io` | printing and `BufRead`, `StrReader`, `BufReader` for buffered UTF-8 lines |
+| `std.io` | printing and `BufRead`, `StrReader`, `BufReader`, `NonblockingLineReader` for buffered UTF-8 lines |
 | `std.fmt` | `format`, `write`, `print`, `println`, `eprintln` with patterns, and the `Format` trait ([formatting](#formatting)) |
 | `std.float` | exact decimal digits of floats: shortest, fixed and exponent forms |
-| `std.utf8` | strict UTF-8 decoding, validation, scalar iteration and Unicode whitespace |
+| `std.utf8` | strict UTF-8 encoding, decoding, validation, scalar iteration and Unicode whitespace |
 | `std.thread` | `join(a, b)`, `each(lo, hi, f)`, `map(xs, f)`, `each_mut(&v, f)`, their `_uneven` forms, `cpu_count()`: work on several threads that borrows from the caller ([threads](../language/threads.md)) |
 | `std.arena` | `Arena(T)` and `Id(T)`, `Pool(T)` and `Handle(T)`, `Soa(T)`: data that refers to data by index ([data by index](../language/data-oriented.md)) |
 | `std.history` | `Put`, `Read` and `Take` describe resource updates. `Observe` computes a slot's final state type and `Separation` computes its minimum distinguishing record length. [Observer-indexed history types](../language/observed-histories.md) |

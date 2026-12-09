@@ -46,7 +46,8 @@ impl(T: type) Vec(T) {
         // of two numbers that are not negative wraps below the first.
         let need = self.len +% more
         if need < self.len { panic("capacity overflow") }
-        var c = if self.cap == 0 { 4 } else { self.cap * 2 }
+        // If doubling wraps, it is negative and falls back to the needed capacity.
+        var c = if self.cap == 0 { 4 } else { self.cap *% 2 }
         if c < need {
             c = need
         }
@@ -91,6 +92,19 @@ impl(T: type) Vec(T) {
         forget(move self)
     }
 
+    #[no_alloc]
+    pub fn get(self, i: i64) -> Option(ref T) {
+        self.as_slice().get(i)
+    }
+
+    #[no_alloc]
+    pub fn get_mut(inout self, i: i64) -> Option(inout T) {
+        if (i as u64) >= (self.len as u64) {
+            return None
+        }
+        unsafe { Some(*(self.ptr + i)) }
+    }
+
     pub fn index(self, i: i64) -> ref T {
         // One unsigned comparison checks both ends.
         if (i as u64) >= (self.len as u64) {
@@ -107,11 +121,11 @@ impl(T: type) Vec(T) {
     }
 
     pub fn first(self) -> Option(ref T) {
-        if self.len == 0 { None } else { Some(self.index(0)) }
+        self.get(0)
     }
 
     pub fn last(self) -> Option(ref T) {
-        if self.len == 0 { None } else { Some(self.index(self.len - 1)) }
+        self.get(self.len - 1)
     }
 
     pub fn as_slice(self) -> [T] {
@@ -243,7 +257,7 @@ impl(T: type) Vec(T) {
     }
 
     pub fn iter(self) -> Iter(T) {
-        Iter(T) { ptr: self.ptr, end: unsafe { self.ptr + self.len } }
+        Iter(T) { ptr: self.ptr, remaining: self.len }
     }
 
     // Gives the values away one by one: `for x in v.into_iter()` owns each
@@ -257,16 +271,18 @@ impl(T: type) Vec(T) {
 #[view]
 pub struct Iter(T: type) {
     ptr: *T
-    end: *T
+    // Pointer arithmetic does not advance for zero-sized values.
+    remaining: i64
 }
 
 impl(T: type) Iterator for Iter(T) {
     type Item = ref T
 
     fn next(inout self) -> Option(ref T) {
-        if self.ptr == self.end {
+        if self.remaining <= 0 {
             return None
         }
+        self.remaining -= 1
         unsafe {
             let p = self.ptr
             self.ptr = self.ptr + 1
@@ -278,7 +294,7 @@ impl(T: type) Iterator for Iter(T) {
 impl(T: type) Iter(T) {
     // The values not yet given, from the last down: `for x in v.iter().rev()`.
     pub fn rev(sink self) -> RevIter(T) {
-        RevIter(T) { start: self.ptr, ptr: self.end }
+        RevIter(T) { start: self.ptr, remaining: self.remaining }
     }
 }
 
@@ -286,21 +302,21 @@ impl(T: type) Iter(T) {
 #[view]
 pub struct RevIter(T: type) {
     start: *T
-    ptr: *T
+    remaining: i64
 }
 
 impl(T: type) Iterator for RevIter(T) {
     type Item = ref T
 
     fn next(inout self) -> Option(ref T) {
-        if self.ptr == self.start {
+        if self.remaining <= 0 {
             return None
         }
+        self.remaining -= 1
         // Through a copy of the pointer, as `Iter.next` reads: what it
         // gives borrows what the iterator borrows, not the iterator.
         unsafe {
-            let p = self.ptr - 1
-            self.ptr = p
+            let p = self.start + self.remaining
             Some(*p)
         }
     }
@@ -334,6 +350,30 @@ impl(T: type) Drop for IntoIter(T) {
             }
         }
         self.v.len = 0
+    }
+}
+
+impl(T: type) IntoIter(T) {
+    // Gives the remaining values away from the last down.
+    pub fn rev(sink self) -> RevIntoIter(T) {
+        RevIntoIter(T) { inner: self }
+    }
+}
+
+// Owns the remaining `Vec` values and gives them away in reverse order.
+pub struct RevIntoIter(T: type) {
+    inner: IntoIter(T)
+}
+
+impl(T: type) Iterator for RevIntoIter(T) {
+    type Item = T
+
+    fn next(inout self) -> Option(T) {
+        // Only `next..v.len` still contains values the iterator owns.
+        if self.inner.next == self.inner.v.len {
+            return None
+        }
+        self.inner.v.pop()
     }
 }
 
@@ -378,6 +418,14 @@ impl(T: Eq) Vec(T) {
 }
 
 impl(T: type) [T] {
+    #[no_alloc]
+    pub fn get(self, i: i64) -> Option(ref T) {
+        if (i as u64) >= (self.len as u64) {
+            return None
+        }
+        Some(self[i])
+    }
+
     // The parts of `n` values that start at each position, overlapping:
     // `[1, 2, 3].windows(2)` gives `[1, 2]`, `[2, 3]`. Panics if `n` is not
     // positive.
@@ -409,7 +457,7 @@ impl(T: type) Iterator for Windows(T) {
     type Item = [T]
 
     fn next(inout self) -> Option([T]) {
-        if self.at + self.n > self.xs.len {
+        if self.n > self.xs.len - self.at {
             return None
         }
         let i = self.at
@@ -433,10 +481,7 @@ impl(T: type) Iterator for Chunks(T) {
             return None
         }
         let i = self.at
-        var end = i + self.n
-        if end > self.xs.len {
-            end = self.xs.len
-        }
+        let end = i + min(self.n, self.xs.len - i)
         self.at = end
         Some(self.xs[i..end])
     }

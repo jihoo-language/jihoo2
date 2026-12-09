@@ -1,0 +1,33 @@
+// run-release
+// exit: 5
+import std.sys
+
+struct Empty {}
+
+const FIRST_WRAP: i64 = 1 << 62
+const MAX_CAPACITY: i64 = 9223372036854775807
+
+#[panic_handler]
+fn on_panic(msg: str) -> never {
+    println(msg)
+    sys.exit(5)
+}
+
+fn main() {
+    // Zero-sized elements let these capacities be tested without allocating.
+    var last_doubling = Vec(Empty).with_capacity(FIRST_WRAP - 1)
+    last_doubling.reserve(FIRST_WRAP)
+    assert(last_doubling.capacity() == MAX_CAPACITY - 1, "last fitting doubling")
+
+    var v = Vec(Empty).with_capacity(FIRST_WRAP)
+    v.reserve(FIRST_WRAP + 1)
+    assert(v.capacity() == FIRST_WRAP + 1, "fall back to the requested capacity")
+    v.push(Empty {})
+    v.reserve(MAX_CAPACITY - 1)
+    assert(
+        v.capacity() == MAX_CAPACITY && v.len() == 1,
+        "maximum additional capacity with one item"
+    )
+    v.reserve(MAX_CAPACITY)
+    //> capacity overflow
+}

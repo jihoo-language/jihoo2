@@ -1,0 +1,41 @@
+// run-release
+import std.iter
+
+#[no_alloc]
+fn first_line(source: String) -> Option(str) {
+    for line in source.line_iter() { return Some(line) }
+    None
+}
+
+fn expect_lines(text: str, expected: [str]) {
+    assert(text.lines().as_slice() == expected, "eager lines")
+    var iter = text.line_iter()
+    for line in expected {
+        assert(iter.next().unwrap() == line, "lazy str lines")
+    }
+    assert(iter.next().is_none() && iter.next().is_none(), "line iterator stays exhausted")
+    let owned = String.from(text)
+    assert(owned.line_iter().collect().as_slice() == expected, "lazy String lines")
+}
+
+fn borrowed_lines() {
+    var source = String.from("one\r\ntwo\nthree\r")
+    let first = first_line(source).unwrap()
+    var iter = source.line_iter()
+    let one = iter.next().unwrap()
+    let two = iter.next().unwrap()
+    drop(iter)
+    assert(first == one && one == "one" && two == "two", "lines outlive their iterator")
+    source.clear()
+    assert(first_line(source).is_none(), "empty source")
+}
+
+fn main() {
+    expect_lines("", [])
+    expect_lines("plain", ["plain"])
+    expect_lines("\n\n", ["", ""])
+    expect_lines("a\r\n\r\nb\n", ["a", "", "b"])
+    expect_lines("a\r\r\nb\rc\r", ["a\r", "b\rc\r"])
+    expect_lines("\xff\0\r\n한글\n\x80", ["\xff\0", "한글", "\x80"])
+    borrowed_lines()
+}

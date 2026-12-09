@@ -44,12 +44,24 @@ already has its type, so a literal too large for `i64` needs a context:
 
 ## Floats
 
+A decimal literal rounds directly to the nearest value of its contextual
+float type, with ties to even. The default type is `f64`. A conversion with
+`as` uses the operand's type, so `1.25 as f32` converts the default `f64`
+value to `f32`.
+
+An integer literal in a float context must be exactly representable in
+that type. `let x: f32 = 16_777_216` works, while `16_777_217` needs an
+explicit conversion such as `16_777_217 as f32` to round. The integer
+spelling `-0` gives positive zero in a float context. The float spelling
+`-0.0` gives negative zero.
+
 `+ - * /` and `%` (C's `fmod`) follow IEEE 754. A freestanding program
 gets `fmod`, and `floor`, `ceil`, `trunc` and `round` where the machine has
 no instruction for them, from the standard library (`std/rt.jh`), a native
-one from libm. Converting a float to an
-integer with `as` saturates: NaN becomes 0, and values out of range become
-the nearest end.
+one from libm. Converting an integer to a float with `as` rounds directly
+to the destination precision with ties to even. Converting a float to an
+integer truncates toward zero and saturates to the destination range. NaN
+becomes 0. The same conversion rules apply during compile-time evaluation.
 
 `x.to_bits()` is a float's IEEE 754 bits (`u64` for `f64`, `u32` for
 `f32`), and `f64.from_bits(b)` and `f32.from_bits(b)` the float of given
@@ -67,6 +79,15 @@ half to even.
 `as` converts between integers (truncating or extending), integers and
 floats, `bool` to integers, enums without payloads to integers, pointers to
 pointers, and pointers to and from `i64`/`u64`.
+
+## Arrays
+
+In `[T; N]` and `[value; N]`, `N` is a compile-time integer in the range
+`0..=9223372036854775807`, the nonnegative values representable as `i64`.
+
+An array `a` of type `[T; N]` has a read-only field `a.len` of type `i64`
+whose value is `N`. Reading it evaluates `a` and follows the borrowing
+rules of `a[..].len`.
 
 ## Views
 

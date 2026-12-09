@@ -56,6 +56,38 @@ def validate_span(span):
     assert span["end"] == position(source, end), span
 
 
+def tabbed_diagnostic_snippets(compiler, path):
+    source = (
+        'fn main() {\n'
+        '\tvar value = String.from("word")\n'
+        '\t  let view =\t value.as_str()\n'
+        '\t \tlet _ = 1; \tvalue.clear()\n'
+        '    println(view)\n'
+        '}\n'
+    ).encode("utf-8")
+    path.write_bytes(source)
+    result = run(compiler, "check", path)
+    structured = run(compiler, "check", path, "--error-format=json")
+    assert result.returncode == structured.returncode == 1, (result, structured)
+    assert not result.stdout and not structured.stdout, (result, structured)
+    text = result.stderr.decode("utf-8")
+    value = document(structured.stderr)
+    compare(text, value)
+    diagnostic, = value["diagnostics"]
+    note, = diagnostic["notes"]
+    lines = text.splitlines()
+    for item, token in [(diagnostic, "value.clear()"), (note, "value.as_str()")]:
+        start = position(source, source.index(token.encode("utf-8")))
+        assert item["span"]["start"] == start, item
+        snippet = "    " + source.splitlines()[start["line"] - 1].decode("utf-8")
+        underline = lines[lines.index(snippet) + 1]
+        assert set(underline[:underline.index("^")]) <= {" ", "\t"}, underline
+        for tab_width in (4, 8):
+            token_column = snippet.expandtabs(tab_width).index(token)
+            caret_column = underline.expandtabs(tab_width).index("^")
+            assert token_column == caret_column, (tab_width, snippet, underline)
+
+
 def compare(text, structured):
     cursor = 0
     for diagnostic in structured["diagnostics"]:
@@ -77,6 +109,150 @@ def compare(text, structured):
         re.findall(r"^note: ", text, re.MULTILINE))
     summary = re.search(r"\n\n(\d+) errors(?: \(the first \d+ shown\))?$", text)
     assert structured["error_count"] == (int(summary[1]) if summary else 1)
+
+
+def malformed_number_spans(compiler, path):
+    cases = [
+        ("", "1e+", "", "malformed number"),
+        ('\n"가", ', "2.5E-", "; 7", "malformed number"),
+        ("", "123abc_45", "+6", "malformed number"),
+        ("", "1e9suffix", ", 7", "malformed number"),
+        ("-", "1e-", "-2", "malformed number"),
+        ("", "1e", " + 2", "malformed number"),
+        ("", "1e+bad", " + 2", "malformed number"),
+        ("t.", "0e", "+1", "malformed number"),
+        ("", "0b102", "+1", "malformed or too large integer literal"),
+    ]
+    for before, literal, after, message in cases:
+        source = (before + literal + after).encode("utf-8")
+        path.write_bytes(source)
+        result = run(compiler, "emit-tokens", path, "--error-format=json")
+        assert result.returncode == 1 and not result.stdout, (source, result)
+        value = document(result.stderr)
+        assert value["error_count"] == 1, (source, value)
+        diagnostic = value["diagnostics"][0]
+        assert diagnostic["kind"] == "source" and diagnostic["message"] == message, (source, value)
+        start = len(before.encode("utf-8"))
+        end = start + len(literal)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start), "end": position(source, end),
+        }, (source, diagnostic)
+
+
+def unicode_escape_spans(compiler, path):
+    string = 'fn main() {\n    let text = "가'.encode("utf-8")
+    byte = b"fn main() { let value = '"
+    following = b'" + "next"; let value = 7\n}'
+    opening = r"expected `{` after `\u`"
+    syntax = "expected one to six hex digits followed by `}` in a Unicode escape"
+    scalar = "a Unicode escape must denote a Unicode scalar value"
+    width = "a Unicode escape in a byte literal must be ASCII"
+    cases = [
+        (string, rb"\u", b"0041" + following, opening),
+        (string, rb"\u", b"", opening),
+        (string, rb"\u{}", following, syntax),
+        (string, rb"\u{", b"g}" + following, syntax),
+        (string, rb"\u{4", b"_1}" + following, syntax),
+        (string, rb"\u{4", "１}".encode("utf-8") + following, syntax),
+        (string, rb"\u{0000004", b"1}" + following, syntax),
+        (string, rb"\u{41", following, syntax),
+        (string, rb"\u{41", b"\n" + following, syntax),
+        (string, rb"\u{41", b"", syntax),
+        (string, rb"\u{d800}", following, scalar),
+        (string, rb"\u{DFFF}", following, scalar),
+        (string, rb"\u{110000}", following, scalar),
+        (byte, rb"\u{80}", b"'; println(value) }", width),
+        (byte, rb"\u{41", b"'; println(value) }", syntax),
+    ]
+    for before, escape, after, message in cases:
+        source = before + escape + after
+        path.write_bytes(source)
+        result = run(compiler, "emit-tokens", path, "--error-format=json")
+        assert result.returncode == 1 and not result.stdout, (source, result)
+        diagnostic, = document(result.stderr)["diagnostics"]
+        assert diagnostic["kind"] == "source" and diagnostic["message"] == message, (source, diagnostic)
+        start = len(before)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start), "end": position(source, start + len(escape)),
+        }, (source, diagnostic)
+
+
+def unexpected_character_spans(compiler, path):
+    before = 'fn main() {\n    let text = "가"; '.encode("utf-8")
+    cases = [
+        ("한".encode("utf-8"), "글 }".encode("utf-8"), "한"),
+        ("é".encode("utf-8"), b"\xff }", "é"),
+        ("🙂".encode("utf-8"), "한글 }".encode("utf-8"), "🙂"),
+        (b"@", b"\xff }", "@"),
+        (b"\xe2", b"\x82", "byte 0xe2"),  # Truncated after two bytes.
+        (b"\xed", b"\xa0\x80 }", "byte 0xed"),  # Surrogate code point.
+        (b"\xf4", b"\x90\x80\x80 }", "byte 0xf4"),  # Beyond U+10FFFF.
+        (b"\x80", b" }", "byte 0x80"),  # Lone continuation byte.
+    ]
+    for offending, after, label in cases:
+        source = before + offending + after
+        path.write_bytes(source)
+        text = run(compiler, "check", path)
+        result = run(compiler, "check", path, "--error-format=json")
+        assert text.returncode == result.returncode == 1, (source, text, result)
+        assert not text.stdout and not result.stdout, (source, text, result)
+        value = document(result.stderr)
+        assert value["error_count"] == 1, (source, value)
+        diagnostic = value["diagnostics"][0]
+        assert diagnostic["kind"] == "source", (source, diagnostic)
+        assert diagnostic["message"] == f"unexpected character `{label}`", (source, diagnostic)
+        start = len(before)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start),
+            "end": position(source, start + len(offending)),
+        }, (source, diagnostic)
+        compare(text.stderr.decode("utf-8"), value)
+
+
+def literal_scalar_spans(compiler, path):
+    prefix = 'fn main() {\n    let text = "한🙂"; let value = '.encode("utf-8")
+    byte = prefix + b"'"
+    string = prefix + b'"'
+    byte_error = "a character literal is one byte between quotes"
+    unknown = "unknown escape"
+    cases = [
+        (byte, "é".encode(), b"'; 7 }", byte_error),
+        (byte, "한".encode(), "글'; 7 }".encode(), byte_error),
+        (byte, "🙂".encode(), b"'; 7 }", byte_error),
+        (byte, r"\é".encode(), b"'; 7 }", unknown),
+        (string, r"\한".encode(), '글"; 7 }'.encode(), unknown),
+        (string, r"\🙂".encode(), b'"; 7 }', unknown),
+        (prefix, b"'a", b"b'; 7 }", byte_error),
+        (prefix, b"'\xe2", b"\x82", byte_error),
+        (prefix, b"'", b"", byte_error),
+        (string, rb"\q", b'"; 7 }', unknown),
+        (string, b"\\\n", b'"; 7 }', unknown),
+        (string, b"\\\xe2", b"\x82", unknown),
+        (string, b"\\", b"", unknown),
+    ]
+    for before, selected, after, message in cases:
+        source = before + selected + after
+        path.write_bytes(source)
+        text = run(compiler, "emit-tokens", path)
+        result = run(compiler, "emit-tokens", path, "--error-format=json")
+        assert text.returncode == result.returncode == 1, (source, text, result)
+        assert not text.stdout and not result.stdout, (source, text, result)
+        value = document(result.stderr)
+        diagnostic, = value["diagnostics"]
+        assert diagnostic["kind"] == "source" and diagnostic["message"] == message, (source, diagnostic)
+        start = len(before)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start),
+            "end": position(source, start + len(selected)),
+        }, (source, diagnostic)
+        compare(text.stderr.decode("utf-8"), value)
+
+    path.write_bytes(b"'\xff' '\xed' '\\xFF' '\\u{41}' " + '"é한🙂"'.encode())
+    result = run(compiler, "emit-tokens", path)
+    assert result.returncode == 0 and not result.stderr, result
+    assert [line.split(maxsplit=3)[3] for line in result.stdout.splitlines()] == [
+        b"char 255", b"char 237", b"char 255", b"char 65", b"str c3a9ed959cf09f9982", b"eof",
+    ], result.stdout
 
 
 def main():
@@ -136,6 +312,8 @@ def main():
             assert value["diagnostics"][0]["kind"] == "io", value
             assert "cannot read" in value["diagnostics"][0]["message"], value
 
+        tabbed_diagnostic_snippets(compiler, Path(directory) / "tabbed.jh")
+
         # Every unsuccessful invocation has one document: usage errors,
         # backend and linker errors, and files that need formatting.
         failures = [
@@ -191,6 +369,11 @@ def main():
         assert span["file"] == str(source), span
         assert span["start"]["byte"] == source.read_bytes().index(b"missing"), span
         validate_span(span)
+
+        malformed_number_spans(compiler, Path(directory) / "malformed-number.jh")
+        unicode_escape_spans(compiler, Path(directory) / "unicode-escape.jh")
+        unexpected_character_spans(compiler, Path(directory) / "unexpected-character.jh")
+        literal_scalar_spans(compiler, Path(directory) / "literal-scalar.jh")
 
     environment = os.environ.copy()
     environment.update(JIHOO_LLVM="/no-library.so", JIHOO_CC="/no-compiler", JIHOO_LD="/no-linker")

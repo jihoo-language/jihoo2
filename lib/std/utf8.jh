@@ -1,4 +1,35 @@
-// Strict UTF-8 decoding. Offsets and widths are measured in bytes.
+// Strict UTF-8 encoding and decoding. Offsets and widths are measured in bytes.
+
+fn is_scalar(cp: u32) -> bool {
+    cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+}
+
+// Write the UTF-8 bytes of a scalar, leaving the rest of the buffer intact.
+// Invalid scalars return None and leave the buffer intact.
+#[no_alloc]
+pub fn encode(cp: u32, inout bytes: [u8; 4]) -> Option(i64) {
+    if cp < 0x80 {
+        bytes[0] = cp as u8
+        return Some(1)
+    }
+    if !is_scalar(cp) { return None }
+    if cp < 0x800 {
+        bytes[0] = (0xc0 | cp >> 6) as u8
+        bytes[1] = (0x80 | cp & 63) as u8
+        return Some(2)
+    }
+    if cp < 0x10000 {
+        bytes[0] = (0xe0 | cp >> 12) as u8
+        bytes[1] = (0x80 | cp >> 6 & 63) as u8
+        bytes[2] = (0x80 | cp & 63) as u8
+        return Some(3)
+    }
+    bytes[0] = (0xf0 | cp >> 18) as u8
+    bytes[1] = (0x80 | cp >> 12 & 63) as u8
+    bytes[2] = (0x80 | cp >> 6 & 63) as u8
+    bytes[3] = (0x80 | cp & 63) as u8
+    Some(4)
+}
 
 pub fn decode(s: str, at: i64) -> Result((u32, i64), String) {
     if at < 0 || at >= s.len {
@@ -16,8 +47,7 @@ pub fn decode(s: str, at: i64) -> Result((u32, i64), String) {
         cp = (cp << 6) | (c & 0x3f) as u32
     }
     if (width == 2 && cp < 0x80) || (width == 3 && cp < 0x800) ||
-        (width == 4 && cp < 0x10000) || cp > 0x10ffff ||
-        (cp >= 0xd800 && cp <= 0xdfff) {
+        (width == 4 && cp < 0x10000) || !is_scalar(cp) {
         return Err("invalid UTF-8")
     }
     Ok((cp, width))
@@ -63,9 +93,44 @@ impl Iterator for Chars {
     }
 }
 
+// The starting byte offset and value of each scalar in the borrowed text.
+pub struct CharIndices {
+    chars: Chars
+}
+
+impl Iterator for CharIndices {
+    type Item = Result((i64, u32), String)
+
+    fn next(inout self) -> Option(Result((i64, u32), String)) {
+        let at = self.chars.at
+        Some(self.chars.next()?.map(fn(cp) { (at, cp) }))
+    }
+}
+
 impl str {
+    #[no_alloc]
     pub fn chars(self) -> Chars {
         Chars { text: self, at: 0 }
+    }
+
+    #[no_alloc]
+    pub fn char_indices(self) -> CharIndices {
+        CharIndices { chars: self.chars() }
+    }
+}
+
+impl String {
+    #[no_alloc]
+    pub fn chars(self) -> Chars { self.as_str().chars() }
+
+    #[no_alloc]
+    pub fn char_indices(self) -> CharIndices { self.as_str().char_indices() }
+
+    pub fn push_char(inout self, cp: u32) -> Option(i64) {
+        var bytes: [u8; 4] = [0; 4]
+        let width = encode(cp, &bytes)?
+        self.bytes.extend_from_slice(bytes[..width])
+        Some(width)
     }
 }
 
@@ -92,4 +157,76 @@ fn decodes_and_validates() {
     }
     assert(n == 4, "four scalars")
     assert(is_whitespace(0x20) && is_whitespace(0x3000) && !is_whitespace(0x61), "whitespace")
+}
+
+#[test]
+fn encodes_scalars() {
+    let original = [0x11 as u8, 0x22, 0x33, 0x44]
+    let cases = [
+        (0 as u32, "\0"),
+        (0x7f, "\x7f"),
+        (0x80, "\xc2\x80"),
+        (0xe9, "é"),
+        (0x7ff, "\xdf\xbf"),
+        (0x800, "\xe0\xa0\x80"),
+        (0xd7ff, "\xed\x9f\xbf"),
+        (0xe000, "\xee\x80\x80"),
+        (0xffff, "\xef\xbf\xbf"),
+        (0x10000, "\xf0\x90\x80\x80"),
+        (0x10ffff, "\xf4\x8f\xbf\xbf")
+    ]
+    var appended = String.new()
+    for (cp, expected) in cases {
+        var bytes = original
+        let width = encode(cp, &bytes).unwrap()
+        assert(bytes[..width] == expected.as_bytes(), "encoded bytes and width")
+        assert(bytes[width..] == original[width..], "preserved buffer suffix")
+        let text = unsafe { make_str(&bytes[0], width) }
+        assert(decoded(text, 0, cp, width), "round trip")
+        let start = appended.len()
+        assert(appended.push_char(cp) == Some(expected.len), "appended byte width")
+        assert(appended.as_str()[start..] == expected, "appended bytes")
+    }
+}
+
+#[test]
+fn rejects_invalid_scalars() {
+    let original = [0x11 as u8, 0x22, 0x33, 0x44]
+    var bytes = original
+    for cp in [0xd800 as u32, 0xdfff, 0x110000, 0xffffffff] {
+        assert(encode(cp, &bytes).is_none(), "invalid scalar")
+        assert(bytes == original, "preserved buffer")
+    }
+}
+
+#[test]
+fn appends_to_borrowed_and_owned_strings() {
+    var literal: String = "\xff\0"
+    let literal_ptr = literal.bytes.ptr
+    var full = String.with_capacity(4)
+    full.push_str("abc")
+    let ptr = full.bytes.ptr
+    let capacity = full.bytes.cap
+    assert(full.push_char(0) == Some(1) && full.as_str() == "abc\0", "append into existing storage")
+    assert(full.bytes.ptr == ptr && full.bytes.cap == capacity, "reuse storage when it has room")
+    for cp in [0xd800 as u32, 0xdfff, 0x110000, 0xffffffff] {
+        assert(
+            literal.push_char(cp).is_none() && full.push_char(cp).is_none(),
+            "reject invalid scalar"
+        )
+        assert(
+            literal.as_str() == "\xff\0" && literal.bytes.ptr == literal_ptr &&
+                literal.bytes.cap == 0,
+            "invalid scalar preserves literal storage"
+        )
+        assert(
+            full.as_str() == "abc\0" && full.bytes.ptr == ptr && full.bytes.cap == capacity,
+            "invalid scalar preserves full owned storage"
+        )
+    }
+    assert(
+        literal.push_char(0xd55c) == Some(3) && literal.as_str() == "\xff\0한",
+        "preserve borrowed raw bytes when appending"
+    )
+    assert(full.push_char(0x1f642) == Some(4) && full.as_str() == "abc\0🙂", "grow owned storage")
 }

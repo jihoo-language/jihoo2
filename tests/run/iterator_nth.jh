@@ -1,0 +1,44 @@
+// run-release
+import std.iter
+
+static POLLS: i64 = 0
+static DROPS: i64 = 0
+
+struct Source { remaining: i64 }
+
+impl Iterator for Source {
+    type Item = i64
+
+    fn next(inout self) -> Option(i64) {
+        assert(self.remaining >= 0, "polled after exhaustion")
+        unsafe { POLLS += 1 }
+        self.remaining -= 1
+        if self.remaining < 0 { None } else { Some(self.remaining) }
+    }
+}
+
+impl Drop for Source {
+    fn drop(inout self) { unsafe { DROPS += 1 } }
+}
+
+fn check_nth(len: i64, index: i64, expected: Option(i64), polls: i64) {
+    unsafe {
+        POLLS = 0
+        DROPS = 0
+    }
+    let source = Source { remaining: len }
+    assert(source.nth(index) == expected, "nth result")
+    assert(unsafe { POLLS } == polls, "nth next calls")
+    assert(unsafe { DROPS } == 1, "nth drops the source once")
+}
+
+fn main() {
+    check_nth(3, -1, None, 0)
+    check_nth(3, -9223372036854775808, None, 0)
+    check_nth(0, 0, None, 1)
+    check_nth(3, 0, Some(2), 1)
+    check_nth(3, 1, Some(1), 2)
+    check_nth(3, 2, Some(0), 3)
+    check_nth(3, 3, None, 4)
+    check_nth(3, 9223372036854775807, None, 4)
+}

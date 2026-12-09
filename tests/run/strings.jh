@@ -2,6 +2,52 @@ fn greet(name: str) -> String {
     "Hello, " + name + "!"
 }
 
+fn expect_lines(text: str, expected: [str]) {
+    let lines = text.lines()
+    assert(lines.as_slice() == expected, "str.lines()")
+
+    let owned = String.from(text)
+    let owned_lines = owned.lines()
+    assert(owned_lines.as_slice() == expected, "String.lines()")
+}
+
+fn expect_splits(text: str, sep: str, first: Option((str, str)), last: Option((str, str))) {
+    assert(text.split_once(sep) == first, "str.split_once()")
+    assert(text.rsplit_once(sep) == last, "str.rsplit_once()")
+}
+
+fn single_splits() {
+    expect_splits(
+        "name=rice=barley",
+        "=",
+        Some(("name", "rice=barley")),
+        Some(("name=rice", "barley"))
+    )
+    expect_splits(
+        "밥🍚쌀🍚보리",
+        "🍚",
+        Some(("밥", "쌀🍚보리")),
+        Some(("밥🍚쌀", "보리"))
+    )
+    expect_splits("éé", "\xa9", Some(("\xc3", "é")), Some(("é\xc3", "")))
+    expect_splits("aba", "a", Some(("", "ba")), Some(("ab", "")))
+    expect_splits("aaaa", "aaa", Some(("", "a")), Some(("a", "")))
+    expect_splits("abc", "", Some(("", "abc")), Some(("abc", "")))
+    expect_splits("", "", Some(("", "")), Some(("", "")))
+    expect_splits("abc", "x", None, None)
+    expect_splits("abc", "abcd", None, None)
+    expect_splits("", "=", None, None)
+
+    var owned = String.from("left::middle::right")
+    var separator = String.from("::")
+    let first = owned.split_once(separator.as_str())
+    let last = owned.rsplit_once(separator.as_str())
+    separator.clear()
+    assert(first == Some(("left", "middle::right")), "String.split_once()")
+    assert(last == Some(("left::middle", "right")), "String.rsplit_once()")
+    owned.clear()
+}
+
 fn main() {
     let s = greet("jihoo")
     println(s)
@@ -28,6 +74,16 @@ fn main() {
         }
     }
     println(n)
+
+    expect_lines("", [])
+    expect_lines("\n", [""])
+    expect_lines("first\n\nsecond", ["first", "", "second"])
+    expect_lines("first\nsecond\n", ["first", "second"])
+    expect_lines("\r\n", [""])
+    expect_lines("한글\r\nsecond\n\r\n", ["한글", "second", ""])
+    expect_lines("left\rright\r\nmiddle\r\r\nlast\r", ["left\rright", "middle\r", "last\r"])
+    expect_lines("\r", ["\r"])
+    single_splits()
 }
 //> Hello, jihoo!
 //> 13

@@ -901,10 +901,14 @@ impl Tests {
             "tests/run/dyn_traits.jh",
             "tests/run/closures.jh",
             "tests/run/threads.jh",
-            "tests/run/dyn_threads_freestanding.jh"
+            "tests/run/dyn_threads_freestanding.jh",
+            "tests/run/args_freestanding.jh"
         ]
         for file in files {
             let src = read_file(file)?
+            let release = !directives(src.as_str(), "// run-release").is_empty()
+            var args = Vec(str).new()
+            words(src.as_str(), "// args:", &args)
             var want = String.new()
             for d in directives(src.as_str(), "//> ") {
                 want.push_str(d)
@@ -916,6 +920,7 @@ impl Tests {
                 a.push(self.compiler.as_str())
                 a.push("build")
                 a.push(opt)
+                if release { a.push("--release") }
                 a.push(file)
                 words(src.as_str(), "// link:", &a)
                 a.push("-o")
@@ -924,7 +929,7 @@ impl Tests {
                 if !built.status.success() {
                     return Err(file + ": three units " + opt + ": does not compile:\n" + built.stderr.as_str())
                 }
-                let r = exec(exe.as_str(), [])
+                let r = exec(exe.as_str(), args.as_slice())
                 if !r.status.success() || r.stdout != want.as_str() {
                     return Err(file + ": three units " + opt + ": prints\n" + r.stdout.as_str() + r.stderr.as_str())
                 }
@@ -1288,12 +1293,12 @@ impl Tests {
             }
         }
         let red = exec(self.compiler.as_str(), ["emit-llvm", "--lib", "-mno-red-zone", file])
-        if !red.stdout.as_str().contains("attributes #0 = { noredzone }") {
+        if !red.stdout.as_str().contains("attributes #0 = { noredzone \"no-builtins\" }") {
             return Err("-mno-red-zone alone:\n" + red.stdout.as_str() + red.stderr.as_str())
         }
         let plain = exec(self.compiler.as_str(), ["emit-llvm", "--lib", file])
-        if !plain.status.success() || plain.stdout.as_str().contains("attributes #0") {
-            return Err("the default IR has attributes:\n" + plain.stdout.as_str())
+        if !plain.status.success() || !plain.stdout.as_str().contains("attributes #0 = { \"no-builtins\" }") {
+            return Err("the default freestanding IR has the wrong attributes:\n" + plain.stdout.as_str())
         }
         let floats = "tests/ffi/kernel_floats.jh"
         let rejected = exec(
@@ -1793,6 +1798,7 @@ fn runs_on_uefi(path: str) -> bool {
         "freestanding",
         "files_args",
         "gridsynth",
+        "nonblocking_lines",
         "os_io",
         "process",
         "qec",

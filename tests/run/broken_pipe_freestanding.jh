@@ -33,8 +33,10 @@ fn main() {
     //> 141
     //>
 
-    // Bit 13 of the child's ignored signals (0x1000) is clear.
-    let s = process.output("grep", ["SigIgn", "/proc/self/status"]).unwrap()
-    println(s.stdout.as_str().trim())
-    //> SigIgn:	0000000000000000
+    let s = process.output("grep", ["^SigIgn:", "/proc/self/status"]).unwrap()
+    let mask = s.stdout.as_str().strip_prefix("SigIgn:").unwrap().trim()
+    // SIGPIPE (0x1000) is the low bit of the fourth hex digit from the right.
+    let digit = mask[mask.len - 4..mask.len - 3]
+    println("02468aceACE".contains(digit))
+    //> true
 }
