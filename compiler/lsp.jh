@@ -916,6 +916,10 @@ impl Server {
         let text = sources.files[span.file as i64].text.as_str()
         let lo = min(span.lo as i64, text.len)
         let hi = max(lo, min(span.hi as i64, text.len))
+        self.byte_range(text, lo, hi)
+    }
+
+    fn byte_range(self, text: str, lo: i64, hi: i64) -> Json {
         json.obj().with("start", self.position(text, lo)).with("end", self.position(text, hi))
     }
 
@@ -1589,9 +1593,10 @@ impl Server {
     }
 
     fn fix_edit(self, text: str, lo: i64, hi: i64, replacement: str) -> Json {
-        json.obj().with("range", json.obj().with("start", self.position(text, lo)).with(
-            "end", self.position(text, hi)
-        )).with("newText", json.text(replacement))
+        json.obj().with("range", self.byte_range(text, lo, hi)).with(
+            "newText",
+            json.text(replacement)
+        )
     }
 
     // The call ends at the diagnostic's last token. Only its own empty
@@ -2296,6 +2301,7 @@ impl Server {
         }
         var items = Vec(Json).new()
         var seen = Vec((String, i64)).new()
+        var selector_range = Json.Null
         for c in out {
             if !c.name.as_str().starts_with(prefix) { continue }
             var dup = false
@@ -2311,7 +2317,12 @@ impl Server {
             if c.detail.len() > 0 { item = item.with("detail", json.text(c.detail.as_str())) }
             // Some editors treat the dot as part of a numeric word.
             if c.kind == 5 && is_digit(c.name.as_str()[0]) {
-                item = item.with("textEdit", self.fix_edit(text, start, end, c.name.as_str()))
+                if selector_range.is_null() {
+                    selector_range = self.byte_range(text, start, end)
+                }
+                item = item.with("textEdit", json.obj().with("range", selector_range.clone()).with(
+                    "newText", json.text(c.name.as_str())
+                ))
             }
             items.push(item)
         }
