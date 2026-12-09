@@ -1015,8 +1015,8 @@ def main():
             # Completion, at the end of an unfinished line.
             assert client.capabilities["completionProvider"]["triggerCharacters"] == ["."]
 
-            def completion_items(typed, source):
-                text = source.replace("    println(", "    let w = " + typed + "\n    println(")
+            def completion_items(typed, source, suffix=""):
+                text = source.replace("    println(", "    let w = " + typed + suffix + "\n    println(")
                 edit_scratch(text)
                 offset = text.encode().index(b"let w = ") + 8 + len(typed.encode())
                 return client.request("textDocument/completion", {
@@ -1132,13 +1132,22 @@ def main():
                 "}\n"
                 "impl Parcel(i64) { pub fn numeric(self) -> i64 { self.value } }\n"
                 "pub enum Mode(T: type) { Active(T), Idle }\n"
-                "impl Mode(i64) { pub fn read(self) -> i64 { 2 } }\n"
+                "impl Mode(i64) {\n"
+                "    pub fn read(self) -> i64 { 2 }\n"
+                "    pub fn from_int(x: i64) -> Mode(i64) { Mode(i64).Active(x) }\n"
+                "    fn hidden_factory() -> Mode(i64) { Mode(i64).Idle }\n"
+                "}\n"
+                "impl Mode(bool) { pub fn from_bool(x: bool) -> Mode(bool) { Mode(bool).Active(x) } }\n"
+                "pub type IntegerMode = Mode(i64)\n"
+                "enum HiddenMode { Secret }\n"
             )
             nominal = (
                 "import std.sort\nimport completion_nominal as decls\n"
                 "struct Plain { value: i64 }\n"
                 "struct Parcel(T: type) { wrong_field: T }\n"
                 "impl(T: type) Parcel(T) { fn wrong_method(self) -> i64 { 8 } }\n"
+                "enum Mode { Wrong }\n"
+                "impl Mode { fn wrong() -> Mode { Mode.Wrong } }\n"
                 "trait Summary { fn report(self) -> i64 { 99 } }\n"
                 "impl(T: Eq) Summary for decls.Parcel(T) {}\n"
                 "fn examine(borrowed: ref decls.Parcel(i64)) {\n"
@@ -1166,6 +1175,52 @@ def main():
             assert not {"numeric", "report"} & complete("parcel.", nominal).keys()
             assert complete("numeric_mode.re", nominal)["read"]["detail"] == "pub fn read(self) -> i64"
             assert complete("other_mode.re", nominal) == {}
+            assert complete("decls.Mode.Ac", nominal)["Active"]["kind"] == 20
+            qualified = complete("decls.Mode.", nominal)
+            assert {name: c["kind"] for name, c in qualified.items()} == {
+                "Active": 20, "Idle": 20, "from_int": 3, "from_bool": 3}, qualified
+            aliased = complete("decls.IntegerMode.", nominal)
+            assert {name: c["kind"] for name, c in aliased.items()} == {
+                "Active": 20, "Idle": 20, "from_int": 3}, aliased
+            assert complete("decls.HiddenMode.", nominal) == {}
+            compound = (
+                "struct Leaf {\n    amount: i64\n}\n"
+                "impl Leaf { fn score(self) -> i64 { self.amount } }\n"
+                "struct Tree { leaf: Leaf }\n"
+                "fn make() -> Leaf { Leaf { amount: 9 } }\n"
+                "fn main() {\n"
+                "    let tree = Tree { leaf: make() }\n"
+                "    let leaf = Vec(i64).new()\n"
+                "    let leaves = [make(), make()]\n"
+                "    let text = \"abc\"\n"
+                "    println(0)\n"
+                "}\n"
+            )
+            for typed, suffix in [
+                ("tree.leaf.sco", ""), ("make().sco", ""), ("(make()).sco", ""),
+                ("tree /* receiver */ . leaf .sco", ""), ("(tree.leaf.sco", ")"),
+                ("make().sc", "ore()"), ("1 + make().sco", ""),
+                ('println("가😀"); tree.leaf.sco', ""),
+            ]:
+                items = completion_items(typed, compound, suffix)
+                assert items == [{"label": "score", "kind": 2, "detail": "fn score(self) -> i64"}], items
+            assert complete("tree.leaf.pu", compound) == {}
+            assert complete("unknown.leaf.pu", compound) == {}
+            assert complete("leaves[0].am", compound) == {
+                "amount": {"label": "amount", "kind": 5, "detail": "amount: i64"}}
+            assert complete("leaves[..].le", compound) == {"len": length}
+            assert complete("(text).le", compound) == {"len": length}
+            generic_receivers = (
+                "struct Leaf { amount: i64 }\n"
+                "impl Leaf { fn score(self) -> i64 { self.amount } }\n"
+                "struct Tree { leaf: Leaf }\n"
+                "fn identity(comptime T: type, sink value: T) -> T { value }\n"
+                "fn inspect(comptime T: type, sink value: T) {\n    println(0)\n}\n"
+                "fn main() { inspect(Leaf { amount: 9 }); inspect(Tree { leaf: Leaf { amount: 3 } }) }\n"
+            )
+            items = completion_items("identity(value).", generic_receivers)
+            assert sum(c["label"] == "score" and c["kind"] == 2 for c in items) == 1, items
+            assert sum(c["label"] == "leaf" and c["kind"] == 5 for c in items) == 1, items
             # A module's items; a type's functions, not its methods.
             assert sorted(complete("helper.")) == ["twice"]
             found = complete("Vec.")

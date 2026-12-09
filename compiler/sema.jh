@@ -38,6 +38,8 @@ type Const = mir.Const
 pub const BUILTIN_IMPL: u32 = 4294967294
 pub const DERIVED_IMPL: u32 = 4294967295
 
+pub const COMPLETION_FIELD: str = "__jihoo_completion_receiver"
+
 // A compile-time value: a generic argument or a constant.
 pub enum CVal {
     World(u32)
@@ -523,7 +525,7 @@ pub struct Sema {
     pub record_uses: bool
     pub uses: Vec((Span, Span))
     pub use_at: Option(Span)
-    // The named receiver under completion and its types in the lowered instances.
+    // The completion field suffix and the types of its base in lowered instances.
     pub editor_receiver: Option(Span)
     pub editor_receiver_types: Vec(u32)
 }

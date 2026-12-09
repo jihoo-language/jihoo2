@@ -2552,6 +2552,9 @@ impl sema.Sema {
         if wm {
             match e.kind {
                 Field(base, name) => {
+                    if self.is_editor_receiver(span, base.span, name.as_str()) {
+                        return self.probe_receiver(&fb, base.deref())
+                    }
                     match sema.expr_path(e) {
                         Some(p) => {
                             if fb.lookup(p[0].as_str()).is_none() {
@@ -3108,6 +3111,22 @@ impl sema.Sema {
         }
     }
 
+    // A group can extend a field's span through its closing parenthesis.
+    // The base must still end before the completion dot.
+    fn is_editor_receiver(self, field: Span, base: Span, name: str) -> bool {
+        match self.editor_receiver {
+            Some(s) => field.file == s.file && base.hi <= s.lo && s.hi <= field.hi &&
+                name == sema.COMPLETION_FIELD
+            None => false
+        }
+    }
+
+    fn probe_receiver(inout self, inout fb: Fb, base: ast.Expr) -> Result(Val, Diag) {
+        let v = self.expr(&fb, base, None)?
+        if !self.editor_receiver_types.contains(v.ty) { self.editor_receiver_types.push(v.ty) }
+        Ok(v)
+    }
+
     // The type an expression would have, for literals beside it; only for
     // simple expressions that can be looked at without lowering.
     fn peek_type(inout self, fb: Fb, e: ast.Expr) -> Option(u32) {
@@ -3136,6 +3155,9 @@ impl sema.Sema {
                 self.resolve_ty(t, env).ok()
             }
             Field(b, f) => {
+                if self.is_editor_receiver(e.span, b.span, f.as_str()) {
+                    return self.peek_type(fb, b.deref())
+                }
                 var t = self.peek_type(fb, b.deref())?
                 // Through `deref`, as `field_expr` goes (`Box(T)` and the like).
                 for _ in 0..8 {
@@ -3248,13 +3270,6 @@ impl sema.Sema {
             Some(v) => {
                 let p = self.var_place(fb, v)
                 let t = self.place_ty(fb, p)
-                match self.editor_receiver {
-                    Some(sp) if sp.file == span.file && sp.lo == span.lo &&
-                        !self.editor_receiver_types.contains(t) => self.editor_receiver_types.push(
-                        t
-                    )
-                    _ => {}
-                }
                 return Ok(val_place(p, t))
             }
             None => {}
@@ -3462,6 +3477,7 @@ impl sema.Sema {
         exp: Option(u32)
     ) -> Result(Val, Diag) {
         let span = whole.span
+        if self.is_editor_receiver(span, base.span, name) { return self.probe_receiver(&fb, base) }
         // A path: `module.item`, `Type.Variant`, `Type.CONST`.
         match sema.expr_path(whole) {
             Some(p) => {
@@ -5978,6 +5994,9 @@ impl sema.Sema {
                 Err(suggest.with_note(d, n.as_str(), self.names_in_scope(fb, env.module)))
             }
             Field(base, name) => {
+                if self.is_editor_receiver(callee.span, base.span, name.as_str()) {
+                    return self.probe_receiver(&fb, base.deref())
+                }
                 // `module.f(...)`, `Type.f(...)`, `Enum.Variant(...)`
                 match sema.expr_path(callee) {
                     Some(p) => {
@@ -6596,14 +6615,7 @@ impl sema.Sema {
         }
     }
 
-    // The methods a named receiver can resolve without
-    // evaluating arguments or calling a user-defined deref method.
-    pub fn completion_methods(
-        inout self,
-        t: u32,
-        module: u32,
-        prefix: str
-    ) -> Vec((String, Span)) {
+    fn completion_method_names(self, t: u32, prefix: str) -> Vec(String) {
         var impls = self.impl_candidates(t)
         if self.types.is_ref(t) {
             let inner = self.types.pointee(t).unwrap()
@@ -6626,28 +6638,78 @@ impl sema.Sema {
                 }
             }
         }
+        names
+    }
+
+    fn completion_signature(self, fid: u32, module: u32, receiver: bool) -> Option(Span) {
+        let f = self.fns[fid as i64]
+        let decl = sema.at(f.decl)
+        let method = decl.params.len() > 0 && decl.params[0].name == "self"
+        if !self.fn_visible(fid, module) || method != receiver { return None }
+        var signature = f.span
+        match decl.body {
+            Some(b) => signature.hi = b.span.lo
+            None => {}
+        }
+        Some(signature)
+    }
+
+    // The methods a receiver can resolve without evaluating arguments or
+    // calling a user-defined deref method.
+    pub fn completion_methods(
+        inout self,
+        t: u32,
+        module: u32,
+        prefix: str
+    ) -> Vec((String, Span)) {
+        let names = self.completion_method_names(t, prefix)
         var out = Vec((String, Span)).new()
         for name in names {
             var recv = t
             for _ in 0..8 {
                 match self.receiver_method(recv, name.as_str()) {
                     Ok(Call(h)) => {
-                        let f = self.fns[h.imp as i64]
-                        let decl = sema.at(f.decl)
-                        if self.fn_visible(h.imp, module) && decl.params.len() > 0 &&
-                            decl.params[0].name == "self" {
-                            var signature = f.span
-                            match decl.body {
-                                Some(b) => signature.hi = b.span.lo
-                                None => {}
-                            }
-                            out.push((name.clone(), signature))
+                        match self.completion_signature(h.imp, module, true) {
+                            Some(signature) => out.push((name.clone(), signature))
+                            None => {}
                         }
                         break
                     }
                     Ok(AutoDeref) => recv = self.types.pointee(recv).unwrap()
                     Ok(Slice(st)) => recv = st
                     _ => break
+                }
+            }
+        }
+        out
+    }
+
+    // For a generic type without explicit arguments, list its declared
+    // associated functions, whose arguments can be inferred at a call.
+    pub fn completion_associated(
+        inout self,
+        adt: u32,
+        concrete: Option(u32),
+        module: u32,
+        prefix: str
+    ) -> Vec((String, Span)) {
+        var out = Vec((String, Span)).new()
+        match concrete {
+            Some(t) => for name in self.completion_method_names(t, prefix) {
+                let Ok(Some(hit)) = self.find_method(t, name.as_str()) else { continue }
+                let Some(signature) = self.completion_signature(hit.imp, module, false) else {
+                    continue
+                }
+                out.push((name.clone(), signature))
+            }
+            None => for imp in self.adts[adt as i64].impls {
+                for (key, fid) in self.impls[imp as i64].fns {
+                    let name = key.as_str()
+                    if !name.starts_with(prefix) { continue }
+                    let Some(signature) = self.completion_signature(fid, module, false) else {
+                        continue
+                    }
+                    out.push((name.to_string(), signature))
                 }
             }
         }

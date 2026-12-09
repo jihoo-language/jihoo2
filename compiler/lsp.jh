@@ -2203,13 +2203,34 @@ struct Candidate {
     detail: String
 }
 
+struct CompletionReceiver {
+    dot: i64
+    // Present only when the tokens before the dot form a simple path.
+    path: Vec(String)
+    start: i64
+}
+
+fn completion_receiver(text: str, dot: i64) -> Option(CompletionReceiver) {
+    let Ok(toks) = lex.lex(0, text[..dot + 1]) else { return None }
+    let last = toks.len() - 2
+    if last < 1 || toks[last].tok != lex.Tok.Dot || toks[last].span.lo as i64 != dot { return None }
+    var path = Vec(String).new()
+    var first = last - 1
+    while first >= 2 && toks[first - 1].tok == lex.Tok.Dot { first -= 2 }
+    for k in first..last {
+        if (k - first) % 2 != 0 { continue }
+        if toks[k].tok != lex.Tok.Ident {
+            path.clear()
+            break
+        }
+        path.push(toks[k].text.clone())
+    }
+    Some(CompletionReceiver { dot, path, start: toks[first].span.lo as i64 })
+}
+
 impl Server {
-    // The names that can complete the word before a position. After `x.`:
-    // the fields and methods of the type the compiler gave the local `x`
-    // (with the `.word` being typed removed, so the text checks as far as
-    // it can), the items of a module, or the variants and functions of a
-    // type. Elsewhere: the locals in scope, the items of the module, of
-    // the modules it imports and of the prelude, and keywords.
+    // The names that can complete the word before a position. A temporary
+    // field lets the ordinary parser and lowering identify its receiver.
     fn completion(self, i: i64, line: i64, character: i64) -> Json {
         let d = self.docs[i]
         let text = d.text.as_str()
@@ -2218,15 +2239,17 @@ impl Server {
         while start > 0 && word(text[start - 1]) { start -= 1 }
         let prefix = text[start..offset]
         let member = start > 0 && text[start - 1] == '.'
-        var q_start = start - 1
-        if member {
-            while q_start > 0 && word(text[q_start - 1]) { q_start -= 1 }
-        }
-        let q = if member { text[q_start..start - 1] } else { "" }
-        // The text without the `.word` being typed, which may not parse.
+        let receiver = if member {
+            let Some(r) = completion_receiver(text, start - 1) else {
+                return Json.Arr(Vec(Json).new())
+            }
+            Some(r)
+        } else { None }
         var edited = text.to_string()
         if member {
-            edited = text[0..start - 1].to_string() + text[offset..text.len]
+            var end = offset
+            while end < text.len && word(text[end]) { end += 1 }
+            edited = text[..start].to_string() + sema.COMPLETION_FIELD + text[end..]
         }
         var overlay = self.overlay()
         overlay.insert(load.file_key(d.path.as_str()), edited)
@@ -2241,10 +2264,9 @@ impl Server {
             overlay
         ) {
             Ok(a) => {
-                if member {
-                    if q.len > 0 { self.member_candidates(a, sources, q, q_start, prefix, &out) }
-                } else {
-                    scope_candidates(a, sources, start, &out)
+                match receiver {
+                    Some(r) => self.member_candidates(a, sources, r, prefix, &out)
+                    None => scope_candidates(a, sources, start, &out)
                 }
             }
             Err(_) => {}
@@ -2279,24 +2301,25 @@ impl Server {
         Json.Arr(items)
     }
 
-    // The members after `q.`, where `q` starts at byte `at` of the root.
     fn member_candidates(
         self,
         a: load.Ast,
         sources: diag.Sources,
-        q: str,
-        at: i64,
+        receiver: CompletionReceiver,
         prefix: str,
         inout out: Vec(Candidate)
     ) {
         let root = a.modules[a.root as i64]
         var binding: Option(Binding) = None
-        for b in locals(root.ast, at as u32) {
-            if b.name == q { binding = Some(b.clone()) }
+        if receiver.path.len() > 0 {
+            for b in locals(root.ast, receiver.start as u32) {
+                if b.name == receiver.path[0] { binding = Some(b.clone()) }
+            }
         }
-        match binding {
-            Some(b) => {
-                if b.world_owner {
+        if receiver.path.len() == 1 {
+            let q = receiver.path[0].as_str()
+            match &binding {
+                Some(b) => if b.world_owner {
                     for name in ["add", "get", "get_mut", "len"] {
                         out.push(Candidate {
                             name: name.to_string(),
@@ -2306,49 +2329,96 @@ impl Server {
                     }
                     return
                 }
-                // A value: its type's fields and methods taking `self`.
-                let sp = narrow(sources, b.span, q)
-                let site = Span.new(root.ast.file, at, at + q.len)
-                var lowered = sema.lower_for_editor(a, self.tgt, self.workers, Some(site))
-                let receivers = lowered.editor_receiver_types.clone()
-                var known_types = Vec(u32).new()
-                for t in receivers {
-                    let Some(base) = resolved_member_type(lowered.types, t) else { continue }
-                    known_types.push(base)
-                    resolved_member_candidates(&lowered, sources, t, base, a.root, prefix, &out)
-                }
-                for t in lowered_local_type_ids(lowered.out, sp, q).into_iter() {
-                    match resolved_member_type(lowered.types, t) {
-                        Some(base) => {
-                            // A stored reference can just be the storage for a borrow.
-                            if !known_types.contains(base) {
-                                known_types.push(base)
-                                resolved_member_candidates(
-                                    &lowered,
-                                    sources,
-                                    base,
-                                    base,
-                                    a.root,
-                                    prefix,
-                                    &out
-                                )
-                            }
-                            continue
+                None => {
+                    for imp in root.imports {
+                        if imp.alias == q {
+                            module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
+                            return
                         }
-                        None => {}
                     }
-                    let receiver = match lowered.types.kind(t) {
-                        Ref(inner) | RefMut(inner) => inner
-                        _ => t
+                    type_name_candidates(a, sources, q, &out)
+                    return
+                }
+            }
+        }
+
+        let dot = receiver.dot
+        let site = Span.new(root.ast.file, dot, dot + 1 + sema.COMPLETION_FIELD.len)
+        var lowered = sema.lower_for_editor(a, self.tgt, self.workers, Some(site))
+        let receivers = lowered.editor_receiver_types.clone()
+        var known_types = Vec(u32).new()
+        for t in receivers {
+            let Some(base) = resolved_member_type(lowered.types, t) else { continue }
+            known_types.push(base)
+            resolved_member_candidates(&lowered, sources, t, base, a.root, prefix, &out)
+        }
+
+        if receiver.path.len() != 1 {
+            if receivers.is_empty() && receiver.path.len() > 1 && binding.is_none() {
+                match lowered.lookup_path(a.root, receiver.path) {
+                    Some((Module(m), _)) => module_candidates(
+                        a,
+                        a.modules[m as i64],
+                        sources,
+                        true,
+                        &out
+                    )
+                    Some((Adt(d), _)) => {
+                        let t = if lowered.adts[d as i64].params().is_empty() {
+                            let Ok(t) = lowered.resolve_path_ty_pub(
+                                receiver.path, sema.Env.new(a.root), site
+                            ) else { return }
+                            Some(t)
+                        } else { None }
+                        qualified_type_candidates(&lowered, sources, d, t, a.root, prefix, &out)
                     }
-                    match lowered.types.kind(receiver) {
-                        Str => out.push(Candidate {
-                            name: String.from("len"),
-                            kind: 5,
-                            detail: String.from("len: i64")
-                        })
-                        _ => {}
+                    Some((Alias(_), _)) => {
+                        let Ok(t) = lowered.resolve_path_ty_pub(
+                            receiver.path,
+                            sema.Env.new(a.root),
+                            site
+                        ) else { return }
+                        let Some(adt) = lowered.types.adt_index(t) else { return }
+                        let d = lowered.types.adts[adt as i64].decl
+                        qualified_type_candidates(
+                            &lowered,
+                            sources,
+                            d,
+                            Some(t),
+                            a.root,
+                            prefix,
+                            &out
+                        )
                     }
+                    _ => {}
+                }
+            }
+            return
+        }
+
+        // A simple binding can still have a lowered declaration when its
+        // use was unreachable. A compound expression has no such fallback.
+        let Some(b) = binding else { return }
+        let q = receiver.path[0].as_str()
+        let sp = narrow(sources, b.span, q)
+        for t in lowered_local_type_ids(lowered.out, sp, q).into_iter() {
+            match resolved_member_type(lowered.types, t) {
+                Some(base) => {
+                    // A stored reference can just be the storage for a borrow.
+                    if !known_types.contains(base) {
+                        known_types.push(base)
+                        resolved_member_candidates(
+                            &lowered,
+                            sources,
+                            base,
+                            base,
+                            a.root,
+                            prefix,
+                            &out
+                        )
+                    }
+                }
+                None => {
                     let ty = bare_type(lowered.types.show(t).as_str())
                     for k, m in a.modules {
                         for it in m.ast.items {
@@ -2363,22 +2433,48 @@ impl Server {
                         }
                     }
                 }
-                return
-            }
-            None => {}
-        }
-        for imp in root.imports {
-            if imp.alias == q {
-                module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
-                return
             }
         }
-        // A type: its variants and functions.
-        for k, m in a.modules {
-            for it in m.ast.items {
-                type_candidates(sources, it, q, false, k == a.root as i64, &out)
+    }
+}
+
+fn type_name_candidates(a: load.Ast, sources: diag.Sources, name: str, inout out: Vec(Candidate)) {
+    for k, m in a.modules {
+        for it in m.ast.items {
+            type_candidates(sources, it, name, false, k == a.root as i64, &out)
+        }
+    }
+}
+
+fn qualified_type_candidates(
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    decl: u32,
+    concrete: Option(u32),
+    module: u32,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    match lowered.adts[decl as i64].kind {
+        Enum(e) => for v in sema.at(e).variants {
+            if v.name.as_str().starts_with(prefix) {
+                out.push(Candidate {
+                    name: v.name.clone(),
+                    kind: 20,
+                    detail: decl_line(sources, v.span)
+                })
             }
         }
+        _ => {}
+    }
+    for (name, signature) in lowered.completion_associated(
+        decl,
+        concrete,
+        module,
+        prefix
+    ).into_iter() {
+        let text = sources.files[signature.file as i64].text.as_str()
+        out.push(Candidate { name, kind: 3, detail: one_line(source_text(text, signature)) })
     }
 }
 
@@ -2388,7 +2484,7 @@ fn resolved_member_type(types: types.Types, t: u32) -> Option(u32) {
         _ => t
     }
     match types.kind(receiver) {
-        Adt(_) | Array(_, _) | Slice(_) => Some(receiver)
+        Adt(_) | Array(_, _) | Slice(_) | Str => Some(receiver)
         _ => None
     }
 }
@@ -2424,7 +2520,7 @@ fn resolved_member_candidates(
                 _ => {}
             }
         }
-        Array(_, _) | Slice(_) => out.push(Candidate {
+        Array(_, _) | Slice(_) | Str => out.push(Candidate {
             name: String.from("len"), kind: 5, detail: String.from("len: i64")
         })
         _ => {}

@@ -483,12 +483,13 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   name at the cursor and check whether it can be renamed before asking
   for the new name.
 - **Completion** of the word before the cursor, also on typing `.`.
-  After `x.`, where `x` is a local or parameter: the fields and methods of
-  the type the compiler gave it (public ones outside its module, trait
-  methods included), found with the `.word` being typed left out, so as
-  far as the rest of the program checks. This includes the `len` field on
-  arrays, slices and `str`. Method completion on structs, enums, arrays
-  and slices checks impls against the receiver type and its arguments.
+  After an expression and `.`, the server uses the receiver type inferred
+  by the compiler. Receivers can include field accesses, calls, indexes
+  and parenthesized expressions. The edited program must parse and the
+  compiler must be able to lower the receiver. For structs, enums, arrays,
+  slices and `str`, completion offers visible fields and checks method
+  impls against the receiver type and its arguments. It includes the
+  `len` field on arrays, slices and `str`.
   It follows built-in borrows and array-to-slice conversion and stops at
   calls to a user-defined `deref`. After `module.`: the module's public
   items; after `Type.`: its variants and functions. Elsewhere: the locals
