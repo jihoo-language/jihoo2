@@ -34,13 +34,20 @@ of `Clone` values gives a `Vec` of copies with `to_vec()`. Slices and
 arrays have `Show` (`[1, 2, 3]`, as a `Vec` prints) and `Eq` (the same
 length and equal values in order) when their values do. `windows(n)`
 and `chunks(n)` on a slice give its overlapping parts of `n` values, or
-its consecutive parts of `n` (the last one shorter). `Clone` and `Eq` when
-`T` has them; with `Eq`, `contains(x)` (also on slices), and with `Ord`,
-`sort()` and `binary_search(x)` (also on slices: `Ok` with a position of
-`x`, or `Err` with where it would go); `sort_by(less)` for any `T`.
+its consecutive parts of `n` (the last one shorter). The vector implements
+`Clone` and `Eq` when `T` does. With `Eq`, `contains(x)` is also available on
+slices. `sort()` requires `Ord`, and `sort_by(less)` works for any `T`.
 `for x in v` borrows each element; `for x in v.into_iter()`
 owns each one (`into_iter` takes the `Vec`; the values a loop that stops
 early does not reach are dropped with it).
+
+Vectors, slices, and fixed-size arrays offer `binary_search(x)` for `Ord`
+elements and `binary_search_by(compare)` for any element type. The comparison
+closure borrows an element and returns its `Ordering` relative to the sought
+key in the collection's sorted order. The closure is specialized at compile
+time and can capture a runtime key. Both methods use a logarithmic number of
+comparisons and return `Ok(index)` for any match, or `Err(index)` for the
+insertion position if the key is absent.
 
 Vectors, slices, and fixed-size arrays offer `get(i: i64) -> Option(ref T)`.
 Vectors also offer `get_mut(i: i64) -> Option(inout T)` for changing the

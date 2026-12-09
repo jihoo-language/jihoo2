@@ -81,11 +81,19 @@ impl(T: Ord) Vec(T) {
 
 impl(T: Ord) [T] {
     pub fn binary_search(self, x: T) -> Result(i64, i64) {
+        self.binary_search_by(fn(item) { item.compare(x) })
+    }
+}
+
+impl(T: type) [T] {
+    // Compares each candidate to the sought key in the slice's sorted order.
+    // Returns a matching index in `Ok`, or the insertion index in `Err`.
+    pub fn binary_search_by(self, comptime compare: fn(T) -> Ordering) -> Result(i64, i64) {
         var lo = 0
         var hi = self.len
         while lo < hi {
             let mid = lo + (hi - lo) / 2
-            match self[mid].compare(x) {
+            match compare(self[mid]) {
                 Less => lo = mid + 1
                 Greater => hi = mid
                 Equal => return Ok(mid)
@@ -99,6 +107,10 @@ impl(T: type) Vec(T) {
     // Sorts by a function saying whether its first argument goes first.
     pub fn sort_by(inout self, comptime less: fn(T, T) -> bool) {
         sort_by(&self, less)
+    }
+
+    pub fn binary_search_by(self, comptime compare: fn(T) -> Ordering) -> Result(i64, i64) {
+        self.as_slice().binary_search_by(compare)
     }
 }
 
