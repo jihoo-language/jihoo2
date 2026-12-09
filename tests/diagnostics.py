@@ -209,6 +209,52 @@ def unexpected_character_spans(compiler, path):
         compare(text.stderr.decode("utf-8"), value)
 
 
+def literal_scalar_spans(compiler, path):
+    prefix = 'fn main() {\n    let text = "한🙂"; let value = '.encode("utf-8")
+    byte = prefix + b"'"
+    string = prefix + b'"'
+    byte_error = "a character literal is one byte between quotes"
+    unknown = "unknown escape"
+    cases = [
+        (byte, "é".encode(), b"'; 7 }", byte_error),
+        (byte, "한".encode(), "글'; 7 }".encode(), byte_error),
+        (byte, "🙂".encode(), b"'; 7 }", byte_error),
+        (byte, r"\é".encode(), b"'; 7 }", unknown),
+        (string, r"\한".encode(), '글"; 7 }'.encode(), unknown),
+        (string, r"\🙂".encode(), b'"; 7 }', unknown),
+        (prefix, b"'a", b"b'; 7 }", byte_error),
+        (prefix, b"'\xe2", b"\x82", byte_error),
+        (prefix, b"'", b"", byte_error),
+        (string, rb"\q", b'"; 7 }', unknown),
+        (string, b"\\\n", b'"; 7 }', unknown),
+        (string, b"\\\xe2", b"\x82", unknown),
+        (string, b"\\", b"", unknown),
+    ]
+    for before, selected, after, message in cases:
+        source = before + selected + after
+        path.write_bytes(source)
+        text = run(compiler, "emit-tokens", path)
+        result = run(compiler, "emit-tokens", path, "--error-format=json")
+        assert text.returncode == result.returncode == 1, (source, text, result)
+        assert not text.stdout and not result.stdout, (source, text, result)
+        value = document(result.stderr)
+        diagnostic, = value["diagnostics"]
+        assert diagnostic["kind"] == "source" and diagnostic["message"] == message, (source, diagnostic)
+        start = len(before)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start),
+            "end": position(source, start + len(selected)),
+        }, (source, diagnostic)
+        compare(text.stderr.decode("utf-8"), value)
+
+    path.write_bytes(b"'\xff' '\xed' '\\xFF' '\\u{41}' " + '"é한🙂"'.encode())
+    result = run(compiler, "emit-tokens", path)
+    assert result.returncode == 0 and not result.stderr, result
+    assert [line.split(maxsplit=3)[3] for line in result.stdout.splitlines()] == [
+        b"char 255", b"char 237", b"char 255", b"char 65", b"str c3a9ed959cf09f9982", b"eof",
+    ], result.stdout
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
@@ -327,6 +373,7 @@ def main():
         malformed_number_spans(compiler, Path(directory) / "malformed-number.jh")
         unicode_escape_spans(compiler, Path(directory) / "unicode-escape.jh")
         unexpected_character_spans(compiler, Path(directory) / "unexpected-character.jh")
+        literal_scalar_spans(compiler, Path(directory) / "literal-scalar.jh")
 
     environment = os.environ.copy()
     environment.update(JIHOO_LLVM="/no-library.so", JIHOO_CC="/no-compiler", JIHOO_LD="/no-linker")

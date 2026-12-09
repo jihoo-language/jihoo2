@@ -453,7 +453,8 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
         } else if c == '\'' {
             i += 1
             var b: u8 = 0
-            if at(src, i) == '\\' {
+            let escaped = at(src, i) == '\\'
+            if escaped {
                 i += 1
                 if at(src, i) == 'u' {
                     let escape_start = i - 1
@@ -474,10 +475,13 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
                 b = at(src, i - 1)
             }
             if at(src, i) != '\'' {
-                return Err(Diag.new(
-                    Span.new(file, start, i),
-                    "a character literal is one byte between quotes"
-                ))
+                let width = if !escaped && b >= 0x80 { diag.utf8_at(src, i - 1) } else { 1 }
+                let span = if width > 1 {
+                    Span.new(file, i - 1, i - 1 + width)
+                } else {
+                    Span.new(file, start, min(i, n))
+                }
+                return Err(Diag.new(span, "a character literal is one byte between quotes"))
             }
             i += 1
             t.tok = Tok.Char
@@ -723,7 +727,15 @@ fn escape(file: u32, src: str, inout i: i64) -> Result(u8, Diag) {
             i += 2
             (a * 16 + b) as u8
         }
-        _ => return Err(Diag.new(Span.new(file, start, i), "unknown escape"))
+        _ => {
+            let escaped = i - 1
+            let end = if escaped < src.len {
+                escaped + max(diag.utf8_at(src, escaped), 1)
+            } else {
+                src.len
+            }
+            return Err(Diag.new(Span.new(file, start, end), "unknown escape"))
+        }
     }
     Ok(b)
 }
