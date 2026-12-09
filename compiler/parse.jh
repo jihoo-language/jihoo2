@@ -1187,9 +1187,10 @@ impl Parser {
                 ExprKind.Int(n)
             }
             Float => {
-                let f = self.toks[self.i].float
+                let wide = self.toks[self.i].float
+                let narrow = self.toks[self.i].float32
                 self.bump()
-                ExprKind.Float(f)
+                ExprKind.Float(wide, narrow)
             }
             Str => {
                 let s = self.toks[self.i].text.clone()

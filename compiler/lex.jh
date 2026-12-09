@@ -181,7 +181,9 @@ pub struct Token {
     pub text: String
     // The value of an `Int` (up to 2^128 - 1) or a `Char`.
     pub int: u128
+    // A `Float` rounded from its digits at each precision.
     pub float: f64
+    pub float32: f32
     // The operator of an `OpAssign`.
     pub op: Op
 }
@@ -195,6 +197,7 @@ impl Token {
             text: String.new(),
             int: 0,
             float: 0.0,
+            float32: 0.0,
             op: Op.Add
         }
     }
@@ -209,6 +212,7 @@ impl Clone for Token {
             text: self.text.clone(),
             int: self.int,
             float: self.float,
+            float32: self.float32,
             op: self.op
         }
     }
@@ -779,7 +783,10 @@ fn number(
     if is_float {
         t.tok = Tok.Float
         // Correctly rounded, as strtod is, without the C library.
-        t.float = float.parse_f64(digits.as_str()).unwrap()
+        let text = digits.as_str()
+        let wide = float.parse_f64(text).unwrap()
+        t.float = wide
+        t.float32 = round_f32_literal(text, wide)
         return Ok(())
     }
     // Up to 2^128 - 1, for `u128`; sema checks the literal's type.
@@ -800,4 +807,17 @@ fn number(
     t.tok = Tok.Int
     t.int = v
     Ok(())
+}
+
+fn round_f32_literal(text: str, wide: f64) -> f32 {
+    // Float tokens are unsigned. Zero and infinity round directly to f32.
+    let bits = wide.to_bits()
+    if bits == 0 || bits == 0x7ff0000000000000 { return wide as f32 }
+    // The decimal lies between the two f64 neighbors. If they round to
+    // the same f32, the decimal rounds there too. Near an f32 midpoint,
+    // round the digits directly to avoid rounding twice.
+    let lo = f64.from_bits(bits - 1) as f32
+    let hi = f64.from_bits(bits + 1) as f32
+    if lo == hi { return lo }
+    float.parse_f32(text).unwrap()
 }

@@ -2931,7 +2931,7 @@ impl sema.Sema {
                 }
                 Ok(val_op(int_const(c as i128, t), t))
             }
-            Float(f) => {
+            Float(wide, narrow) => {
                 var t = types.F64
                 match exp {
                     Some(x) => {
@@ -2941,7 +2941,7 @@ impl sema.Sema {
                     }
                     None => {}
                 }
-                let v = if t == types.F32 { f as f32 as f64 } else { f }
+                let v = if t == types.F32 { narrow as f64 } else { wide }
                 Ok(val_op(Operand.Const(Const.Float(v, t)), t))
             }
             Bool(b) => Ok(val_op(Operand.Const(Const.Bool(b)), types.BOOL))
@@ -7991,7 +7991,7 @@ fn is_integer_literal(e: ast.Expr) -> bool {
 
 fn is_literal(e: ast.Expr) -> bool {
     match e.kind {
-        Int(_) | Float(_) | Char(_) => true
+        Int(_) | Float(_, _) | Char(_) => true
         _ => false
     }
 }
@@ -10685,7 +10685,7 @@ impl sema.Sema {
     fn ad_looks_pure(inout self, b: AdBuilder, e: ast.Expr) -> Result(bool, Diag) {
         match e.kind {
             Bool(_) | Int(_) => Ok(true)
-            Float(_) => Ok(false)
+            Float(_, _) => Ok(false)
             Name(n) => match b.lookup(n.as_str()) {
                 Some(vid) => Ok(!b.vars[vid].is_float)
                 None => match self.ad_resolve_const(b.module, e)? {
@@ -10889,12 +10889,12 @@ impl sema.Sema {
         inout ops: Vec(adjoint.AdOp)
     ) -> Result((i64, u32), Diag) {
         match e.kind {
-            Float(x) => {
+            Float(wide, narrow) => {
                 let ty = match exp {
                     Some(t) if adjoint.is_float_ty(t) => t
                     _ => types.F64
                 }
-                let val = if ty == types.F32 { x as f32 as f64 } else { x }
+                let val = if ty == types.F32 { narrow as f64 } else { wide }
                 let id = b.new_val(ty)
                 ops.push(adjoint.AdOp.FloatConst(id, val, ty, e.span))
                 Ok((id, ty))
@@ -10967,7 +10967,7 @@ impl sema.Sema {
                 let mut_exp = match exp {
                     Some(t) => Some(t)
                     None => match lhs.kind {
-                        Float(_) | Int(_) => self.ad_peek_float_ty(b, rhs.deref())
+                        Float(_, _) | Int(_) => self.ad_peek_float_ty(b, rhs.deref())
                         _ => None
                     }
                 }

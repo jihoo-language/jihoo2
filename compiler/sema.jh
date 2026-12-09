@@ -4036,9 +4036,9 @@ impl Sema {
                 let t = exp_int.unwrap_or(types.U8)
                 Ok(TypedConst { c: Const.Int(c as i128, t), ty: t })
             }
-            Float(f) => {
+            Float(wide, narrow) => {
                 let t = exp_float.unwrap_or(types.F64)
-                let v = if t == types.F32 { f as f32 as f64 } else { f }
+                let v = if t == types.F32 { narrow as f64 } else { wide }
                 Ok(TypedConst { c: Const.Float(v, t), ty: t })
             }
             Bool(b) => Ok(TypedConst { c: Const.Bool(b), ty: types.BOOL })
@@ -4125,7 +4125,7 @@ impl Sema {
                             )) }
                             Ok(TypedConst { c: Const.Int(self.wrap_int(0 -% v, t), t), ty: t })
                         }
-                        Float(v, t) => Ok(TypedConst { c: Const.Float(0.0 - v, t), ty: t })
+                        Float(v, t) => Ok(TypedConst { c: Const.Float(-v, t), ty: t })
                         _ => Err(ty_err(e.span, "cannot negate this"))
                     }
                 }

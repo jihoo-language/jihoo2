@@ -488,7 +488,7 @@ impl Dump {
                 self.s(" ")
                 n.show(&self.out)
             }
-            Float(f) => {
+            Float(f, _) => {
                 self.open("float", sp)
                 self.s(" ")
                 var x = f

@@ -44,6 +44,11 @@ already has its type, so a literal too large for `i64` needs a context:
 
 ## Floats
 
+A decimal literal rounds directly to the nearest value of its contextual
+float type, with ties to even. The default type is `f64`. A conversion with
+`as` uses the operand's type, so `1.25 as f32` converts the default `f64`
+value to `f32`.
+
 `+ - * /` and `%` (C's `fmod`) follow IEEE 754. A freestanding program
 gets `fmod`, and `floor`, `ceil`, `trunc` and `round` where the machine has
 no instruction for them, from the standard library (`std/rt.jh`), a native

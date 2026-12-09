@@ -1,0 +1,38 @@
+const ABOVE: f32 = 1.000000059604644775390625000001
+const NEGATIVE: f32 = -1.000000059604644775390625000001
+const TINY: f32 = -7.006492321624085e-46
+const CAST = 1.000000059604644775390625000001 as f32
+
+fn bits(x: f32) -> u32 { x.to_bits() }
+
+#[adjoint(scale_vjp)]
+fn scale(x: f32) -> f32 { x * 1.000000059604644775390625000001 }
+
+fn main() {
+    let x: f32 = (1.000_000_059_604_644_775_390_625_000_001e0)
+    assert(x.to_bits() == 0x3f800001, "round up from above an even-lower midpoint")
+    assert(bits(1.000000059604644775390625) == 0x3f800000, "tie rounds down to even")
+    assert(bits(1.000000178813934326171875) == 0x3f800002, "tie rounds up to even")
+    assert(
+        bits(1.000000178813934326171874999999) == 0x3f800001,
+        "round down from below an odd-lower midpoint"
+    )
+    assert(bits(-1.000000059604644775390625000001) == 0xbf800001, "negative literal")
+    assert(bits(7.006492321624086e-46) == 1, "round up to the smallest subnormal")
+    assert(
+        bits(340282356779733661637539395458142568447.0) == 0x7f7fffff,
+        "round down to the largest finite float"
+    )
+
+    assert(ABOVE.to_bits() == 0x3f800001 && NEGATIVE.to_bits() == 0xbf800001, "typed constants")
+    assert(TINY.to_bits() == 0x80000000, "negative underflow in a constant")
+    let wide = 1.000000059604644775390625000001
+    assert(wide.to_bits() == 0x3ff0000010000000, "default f64")
+    assert(bits(wide as f32) == 0x3f800000, "cast of an f64 value")
+    assert(bits(1.000000059604644775390625000001 as f32) == 0x3f800000, "cast of a literal")
+    assert(CAST.to_bits() == 0x3f800000, "cast in a constant")
+
+    var gradient: f32 = 0.0
+    let primal = scale_vjp(1.0, 1.0, &gradient)
+    assert(primal == ABOVE && gradient == ABOVE, "adjoint primal and gradient")
+}
