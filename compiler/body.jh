@@ -3137,6 +3137,10 @@ impl sema.Sema {
                     if self.types.is_ref(t) || self.types.is_ptr(t) {
                         t = self.types.pointee(t).unwrap()
                     }
+                    match self.types.kind(t) {
+                        Array(_, _) | Slice(_) | Str if f == "len" => return Some(types.I64)
+                        _ => {}
+                    }
                     let a = self.types.adt_index(t)?
                     match self.types.adts[a as i64].body {
                         Struct(fs) => {
@@ -3553,6 +3557,14 @@ impl sema.Sema {
                     }
                 }
                 None => {}
+            }
+            // Use the same borrow and temporary storage as a full-array slice.
+            match self.types.kind(bv.ty) {
+                Array(e, _) if name == "len" => {
+                    let slice = self.view_ty(TyKind.Slice(e))
+                    bv = self.coerce(&fb, bv, slice, span)?
+                }
+                _ => {}
             }
             // `len` of views is a field; the rest are methods.
             let elem = match self.types.kind(bv.ty) {

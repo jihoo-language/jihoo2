@@ -1,0 +1,14 @@
+// error: cannot assign to this
+// error: has no field `ptr`
+
+fn assign() {
+    var a = [1, 2]
+    a.len = 1
+}
+
+fn pointer() {
+    let a = [1, 2]
+    let p = a.ptr
+}
+
+fn main() {}

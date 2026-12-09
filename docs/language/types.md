@@ -80,6 +80,12 @@ half to even.
 floats, `bool` to integers, enums without payloads to integers, pointers to
 pointers, and pointers to and from `i64`/`u64`.
 
+## Arrays
+
+An array `a` of type `[T; N]` has a read-only field `a.len` of type `i64`
+whose value is `N`. Reading it evaluates `a` and follows the borrowing
+rules of `a[..].len`.
+
 ## Views
 
 `str`, slices, closures and borrows are *views*: they point into values

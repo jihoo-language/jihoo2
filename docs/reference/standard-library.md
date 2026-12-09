@@ -69,7 +69,8 @@ without copying.
 `==` and `<` with other strings; and the `str` methods below that read the
 text, on its `as_str()`.
 
-`str` (and slices) have the fields `len` and `ptr`, not methods: `s.len`.
+`str` and slices have the fields `len` and `ptr`. Fixed-size arrays have a
+read-only `len` field ([Types](../language/types.md#arrays)).
 `str`: `s[i]` (a byte), `s[a..b]` (a part), `to_string`, `is_empty`,
 `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix` (an `Option`
 of the rest), `find`, `rfind`, `contains`, `trim`, `trim_start`,

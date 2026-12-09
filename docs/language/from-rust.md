@@ -43,7 +43,7 @@ recognizes the most common Rust spellings (`::`, `Vec<T>`, `fn f<T>`,
 | `println!("{}", x)` | `println(x)` (one argument, with `Show`), or `fmt.println("{} {}", (a, b))` |
 | `#[derive(Clone, PartialEq, Debug)]` | `#[derive(Clone, Eq, Show)]`; `Show` prints like `{:?}` without quotes around strings |
 | `Self::new()` | `Self.new()` or `Type.new()` |
-| `x.len()` on `&str`, `&[T]` | `x.len`: a field on `str` and slices; `v.len()` on `Vec`, `String`, `Map` |
+| `x.len()` on `&str`, `&[T]`, or `[T; N]` | `x.len` on `str`, slices and arrays. `v.len()` on `Vec`, `String`, and `Map` |
 | `unsafe { *p }`, `p.add(n)` | `unsafe { *p }`, `p + n` (in elements) |
 | `std::ptr::null()` | `null`, where a pointer type is expected |
 | `std::mem::take(&mut x)` | `mem.take(&x)` (after `import std.mem`) |
