@@ -6,6 +6,7 @@
 // and a plain enum compares with `==`.
 
 import std.float
+import std.utf8
 import diag
 
 type Diag = diag.Diag
@@ -438,7 +439,13 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
                     break
                 }
                 if c == '\\' {
-                    t.text.push(escape(file, src, &i)?)
+                    if at(src, i) == 'u' {
+                        var bytes: [u8; 4] = [0; 4]
+                        let width = unicode_escape(file, src, &i, &bytes)?
+                        for k in 0..width { t.text.push(bytes[k]) }
+                    } else {
+                        t.text.push(escape(file, src, &i)?)
+                    }
                 } else {
                     t.text.push(c)
                 }
@@ -448,7 +455,20 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
             var b: u8 = 0
             if at(src, i) == '\\' {
                 i += 1
-                b = escape(file, src, &i)?
+                if at(src, i) == 'u' {
+                    let escape_start = i - 1
+                    var bytes: [u8; 4] = [0; 4]
+                    let width = unicode_escape(file, src, &i, &bytes)?
+                    if width != 1 {
+                        return Err(Diag.new(
+                            Span.new(file, escape_start, i),
+                            "a Unicode escape in a byte literal must be ASCII"
+                        ))
+                    }
+                    b = bytes[0]
+                } else {
+                    b = escape(file, src, &i)?
+                }
             } else {
                 i += 1
                 b = at(src, i - 1)
@@ -706,6 +726,41 @@ fn escape(file: u32, src: str, inout i: i64) -> Result(u8, Diag) {
         _ => return Err(Diag.new(Span.new(file, start, i), "unknown escape"))
     }
     Ok(b)
+}
+
+fn unicode_escape(file: u32, src: str, inout i: i64, inout bytes: [u8; 4]) -> Result(i64, Diag) {
+    let start = i - 1
+    i += 1
+    if at(src, i) != '{' {
+        return Err(Diag.new(Span.new(file, start, i), "expected `{` after `\\u`"))
+    }
+    i += 1
+    let digits = i
+    var cp: u32 = 0
+    loop {
+        let c = at(src, i)
+        if c == '}' && i > digits {
+            i += 1
+            break
+        }
+        let digit = hex_value(c)
+        if digit >= 16 || i - digits == 6 {
+            let end = if digit < 16 || c == '}' { i + 1 } else { i }
+            return Err(Diag.new(
+                Span.new(file, start, end),
+                "expected one to six hex digits followed by `}` in a Unicode escape"
+            ))
+        }
+        cp = cp * 16 + digit as u32
+        i += 1
+    }
+    match utf8.encode(cp, &bytes) {
+        Some(width) => Ok(width)
+        None => Err(Diag.new(
+            Span.new(file, start, i),
+            "a Unicode escape must denote a Unicode scalar value"
+        ))
+    }
 }
 
 fn malformed_number(file: u32, src: str, start: i64, suffix: i64) -> Diag {

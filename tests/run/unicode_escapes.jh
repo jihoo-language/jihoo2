@@ -1,0 +1,15 @@
+const ASCII: u8 = '\u{000041}'
+const ASCII_TEXT: str = "\u{41}\u{0}"
+
+fn main() {
+    assert(ASCII == 'A' && '\u{7F}' == '\x7f' && '\u{0}' == 0, "ASCII and NUL byte escapes")
+    assert('\u{27}' == '\'', "escaped quote in a byte")
+    assert(ASCII_TEXT == "A\0" && ASCII_TEXT.len == 2, "ASCII and NUL string escapes")
+    assert("\u{d55c}\u{1F642}e\u{301}" == "한🙂e\xcc\x81", "UTF-8 scalar widths")
+    assert("\u{10FFFF}" == "\xf4\x8f\xbf\xbf", "largest Unicode scalar")
+    assert(
+        "\u{22}\u{5c}\xFF" == "\"\\\xff" && '\xff' == 255,
+        "raw byte escapes beside Unicode escapes"
+    )
+    assert("\\u{41}" == "\u{5c}u{41}" && "\u{41}B" == "AB", "escape boundaries")
+}

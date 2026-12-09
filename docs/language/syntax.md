@@ -55,7 +55,11 @@ function returning `()` can end with a call that returns something.
 | `"text"` | `str`; a `String` where one is expected, without copying |
 | `true`, `false` | `bool` |
 
-Escapes are `\n \t \r \0 \\ \' \" \xNN`.
+Both literal forms support `\n \t \r \0 \\ \' \"` and `\xNN` for any byte.
+Use `\u{...}` with one to six ASCII hex digits to write a Unicode scalar.
+A string encodes it as UTF-8, so `"e\u{301}"` contains `e` followed by a
+combining acute accent. A byte literal accepts only ASCII scalars, such as
+`'\u{41}'` for `'A'`.
 
 ## Keywords
 

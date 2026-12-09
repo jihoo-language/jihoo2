@@ -139,6 +139,44 @@ def malformed_number_spans(compiler, path):
         }, (source, diagnostic)
 
 
+def unicode_escape_spans(compiler, path):
+    string = 'fn main() {\n    let text = "가'.encode("utf-8")
+    byte = b"fn main() { let value = '"
+    following = b'" + "next"; let value = 7\n}'
+    opening = r"expected `{` after `\u`"
+    syntax = "expected one to six hex digits followed by `}` in a Unicode escape"
+    scalar = "a Unicode escape must denote a Unicode scalar value"
+    width = "a Unicode escape in a byte literal must be ASCII"
+    cases = [
+        (string, rb"\u", b"0041" + following, opening),
+        (string, rb"\u", b"", opening),
+        (string, rb"\u{}", following, syntax),
+        (string, rb"\u{", b"g}" + following, syntax),
+        (string, rb"\u{4", b"_1}" + following, syntax),
+        (string, rb"\u{4", "１}".encode("utf-8") + following, syntax),
+        (string, rb"\u{0000004", b"1}" + following, syntax),
+        (string, rb"\u{41", following, syntax),
+        (string, rb"\u{41", b"\n" + following, syntax),
+        (string, rb"\u{41", b"", syntax),
+        (string, rb"\u{d800}", following, scalar),
+        (string, rb"\u{DFFF}", following, scalar),
+        (string, rb"\u{110000}", following, scalar),
+        (byte, rb"\u{80}", b"'; println(value) }", width),
+        (byte, rb"\u{41", b"'; println(value) }", syntax),
+    ]
+    for before, escape, after, message in cases:
+        source = before + escape + after
+        path.write_bytes(source)
+        result = run(compiler, "emit-tokens", path, "--error-format=json")
+        assert result.returncode == 1 and not result.stdout, (source, result)
+        diagnostic, = document(result.stderr)["diagnostics"]
+        assert diagnostic["kind"] == "source" and diagnostic["message"] == message, (source, diagnostic)
+        start = len(before)
+        assert diagnostic["span"] == {
+            "file": str(path), "start": position(source, start), "end": position(source, start + len(escape)),
+        }, (source, diagnostic)
+
+
 def unexpected_character_spans(compiler, path):
     before = 'fn main() {\n    let text = "가"; '.encode("utf-8")
     cases = [
@@ -287,6 +325,7 @@ def main():
         validate_span(span)
 
         malformed_number_spans(compiler, Path(directory) / "malformed-number.jh")
+        unicode_escape_spans(compiler, Path(directory) / "unicode-escape.jh")
         unexpected_character_spans(compiler, Path(directory) / "unexpected-character.jh")
 
     environment = os.environ.copy()
