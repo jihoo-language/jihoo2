@@ -596,6 +596,7 @@ def main():
             shape = symbols[3]
             assert [c["name"] for c in shape["children"]] == ["Dot", "Square"], shape
             assert [(c["name"], c["kind"]) for c in symbols[4]["children"]] == [("to_string", 12)], symbols[4]
+            assert client.diagnostics(uri(main_file)) == []
             # References.
             client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 105},
                                                      "contentChanges": [{"text": fixed}]})
@@ -702,16 +703,28 @@ def main():
             assert "`old` is already used" in error["message"], error
             error = client.request_error("textDocument/rename", rename_params("len", src.index(b"old.len"), "size"))
             assert "standard library" in error["message"], error
+
+            # Asynchronous diagnostics from these edits belong to a separate document.
+            scratch = {"uri": uri(directory / "unfinished.jh")}
+            scratch_version = 1
+            client.notify("textDocument/didOpen", {"textDocument": {
+                **scratch, "languageId": "jihoo", "version": scratch_version, "text": fixed}})
+
+            def edit_scratch(text):
+                nonlocal scratch_version
+                scratch_version += 1
+                client.notify("textDocument/didChange", {"textDocument": {**scratch, "version": scratch_version},
+                                                         "contentChanges": [{"text": text}]})
+
             # Completion, at the end of an unfinished line.
             assert client.capabilities["completionProvider"]["triggerCharacters"] == ["."]
 
             def completion_items(typed, source):
                 text = source.replace("    println(", "    let w = " + typed + "\n    println(")
-                client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 106},
-                                                         "contentChanges": [{"text": text}]})
+                edit_scratch(text)
                 offset = text.encode().index(b"let w = ") + 8 + len(typed.encode())
                 return client.request("textDocument/completion", {
-                    "textDocument": {"uri": uri(main_file)}, "position": position(text, offset, utf8)})
+                    "textDocument": scratch, "position": position(text, offset, utf8)})
 
             def complete(typed, source=fixed):
                 return {c["label"]: c for c in completion_items(typed, source)}
@@ -762,11 +775,6 @@ def main():
             assert sorted(complete("Poi")) == ["Point"]
             assert "println" in complete("pri")
             assert complete("ret")["return"]["kind"] == 14
-            client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 107},
-                                                     "contentChanges": [{"text": fixed}]})
-            # The checks of the unfinished texts publish first.
-            while client.diagnostics(uri(main_file)) != []:
-                pass
             # Signature help inside an unfinished call.
             assert client.capabilities["signatureHelpProvider"]["triggerCharacters"] == ["(", ","]
 
@@ -774,11 +782,10 @@ def main():
                 label = "fn label(a: str, b: i64, c: i64) -> i64 { b + c }\n"
                 text = fixed.replace("fn main()", label + declarations + "\nfn main()")
                 text = text.replace("    println(", "    let w = " + typed + suffix + "\n    println(") + tail
-                client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 108},
-                                                         "contentChanges": [{"text": text}]})
+                edit_scratch(text)
                 offset = text.encode().index(b"let w = ") + 8 + len(typed.encode())
                 return client.request("textDocument/signatureHelp", {
-                    "textDocument": {"uri": uri(main_file)}, "position": position(text, offset, utf8)})
+                    "textDocument": scratch, "position": position(text, offset, utf8)})
             found = signature("helper.twice(")
             assert found["signatures"][0]["label"] == "pub fn twice(x: i64) -> i64", found
             assert found["signatures"][0]["parameters"] == [{"label": "x: i64"}], found
@@ -846,11 +853,11 @@ def main():
             assert [len(s["parameters"]) for s in found["signatures"]] == [3], found
             assert found["activeParameter"] == 1, found
             assert signature("1 + 2") is None
-            client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 109},
-                                                     "contentChanges": [{"text": fixed}]})
-            # The checks of the unfinished texts publish first.
-            while client.diagnostics(uri(main_file)) != []:
-                pass
+            # Unparsable text has no outline.
+            edit_scratch("fn main( {\n")
+            assert client.request("textDocument/documentSymbol", {"textDocument": scratch}) is None
+            client.notify("textDocument/didClose", {"textDocument": scratch})
+
             # Inlay hints: the inferred types of `let`s and `var`s written
             # without one, after their names.
             assert client.capabilities["inlayHintProvider"] is True
@@ -901,9 +908,7 @@ def main():
             client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 110},
                                                      "contentChanges": [{"text": changed}]})
             diagnostics = client.diagnostics(uri(main_file))
-            while not diagnostics:
-                diagnostics = client.diagnostics(uri(main_file))
-            assert "declare it with `var`" in diagnostics[0]["message"], diagnostics
+            assert diagnostics and "declare it with `var`" in diagnostics[0]["message"], diagnostics
             actions = client.request("textDocument/codeAction", {
                 "textDocument": {"uri": uri(main_file)}, "range": diagnostics[0]["range"],
                 "context": {"diagnostics": diagnostics}})
@@ -918,17 +923,7 @@ def main():
                 "context": {"diagnostics": [{"range": diagnostics[0]["range"], "message": "other"}]}}) == []
             client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 111},
                                                      "contentChanges": [{"text": fixed}]})
-            while client.diagnostics(uri(main_file)) != []:
-                pass
-            # Unparsable text has no outline.
-            client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 104},
-                                                     "contentChanges": [{"text": "fn main( {\n"}]})
-            assert client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri(main_file)}}) is None
-            client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 101},
-                                                     "contentChanges": [{"text": fixed}]})
-            # The unparsable text's check may publish first.
-            while client.diagnostics(uri(main_file)) != []:
-                pass
+            assert client.diagnostics(uri(main_file)) == []
             # The comment above a declaration comes with it.
             assert "Puts v in the place" in hover("replace"), hover("replace")
             assert client.request("textDocument/hover", {
