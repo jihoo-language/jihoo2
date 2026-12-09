@@ -489,10 +489,11 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   `(`, `[` and `{` at the end of the buffer when the delimiters are correctly
   nested. It uses a temporary copy, so the document and its diagnostics
   stay as written. The resulting program must parse and the compiler must
-  be able to lower the receiver. For structs, enums, arrays, slices, `str`,
-  integers, floats and `bool`, completion offers visible fields and checks
-  method impls against the receiver type and its arguments. It includes the
-  `len` field on arrays, slices and `str`.
+  be able to lower the receiver. For structs, enums, tuples, arrays, slices,
+  `str`, integers, floats and `bool`, completion offers visible fields and
+  checks method impls against the receiver type and its arguments. It includes
+  numbered tuple fields such as `.0` and `.1`, with each element's inferred
+  type, and the `len` field on arrays, slices and `str`.
   It follows built-in borrows and array-to-slice conversion and stops at
   calls to a user-defined `deref`. For module and type names in scope,
   completion offers the module's public items or the type's variants and

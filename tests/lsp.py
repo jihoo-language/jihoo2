@@ -1339,6 +1339,50 @@ def main():
                           "f32value().from_b", "truth().cre"):
                 assert complete(query, scalars) == {}, query
             assert complete("bool.cre", scalars)["create"]["kind"] == 3
+            tuples = (
+                "import std.utf8\n"
+                "type Pair = (u8, i64)\n"
+                "type NumericPair = (i64, i64)\n"
+                "impl NumericPair { fn pair_mark(self) -> i64 { 3 } }\n"
+                "trait Mark { fn flagged(self) -> i64 { 4 } }\n"
+                "impl Mark for (i64, i64) {}\n"
+                "fn sample() -> Pair { ('A', 42) }\n"
+                "fn borrowed(value: Pair) -> ref Pair { value }\n"
+                "fn main() {\n"
+                "    let pair = sample()\n"
+                "    let nested = ((true, 'b'), pair)\n"
+                "    let wide = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)\n"
+                '    let text = "가😀"\n'
+                "    println(0)\n}\n"
+            )
+
+            def tuple_fields(typed, source=tuples, suffix=""):
+                found = completion_items(typed, source, suffix)
+                return [(item["label"], item["detail"]) for item in found if item["kind"] == 5]
+
+            expected_pair = [("0", "0: u8"), ("1", "1: i64")]
+            for receiver in ("pair", "sample()", "borrowed(pair)", "nested.1"):
+                assert tuple_fields(receiver + ".") == expected_pair, receiver
+            assert tuple_fields("nested.0.") == [("0", "0: bool"), ("1", "1: u8")]
+            assert tuple_fields("utf8.decode(text, 0).unwrap().") == [("0", "0: u32"), ("1", "1: i64")]
+            assert tuple_fields("sample().", tuples.removesuffix("}\n")) == expected_pair
+            assert tuple_fields("wide.1") == [("1", "1: i64"), ("10", "10: i64"), ("11", "11: i64")]
+            numeric = complete("(1, 2).", tuples)
+            assert {name: numeric.get(name, {}).get("kind") for name in
+                    ("0", "1", "pair_mark", "flagged", "to_string")} == {
+                        "0": 5, "1": 5, "pair_mark": 2, "flagged": 2, "to_string": 2}, numeric
+            assert not {"pair_mark", "flagged"} & complete("sample().", tuples).keys()
+            numbers = '("가😀", wide.1'
+            suffix = "0)"
+            edited = tuples.replace("    println(", "    let w = " + numbers + suffix + "\n    println(")
+            lo = edited.encode().index(numbers.encode()) + len(numbers.encode()) - 1
+            span = {"start": position(edited, lo, utf8), "end": position(edited, lo + 2, utf8)}
+            items = completion_items(numbers, tuples, suffix)
+            assert [c["label"] for c in items] == ["1", "10", "11"], items
+            assert all(c["textEdit"] == {"range": span, "newText": c["label"]} for c in items), items
+            for query in ("wide.12", "pair.01", "pair.0.1", "(4).1", "(1.5).1", "().0", "unknown.0"):
+                assert complete(query, tuples) == {}, query
+            assert complete("sample().0.to_ascii_l", tuples)["to_ascii_lowercase"]["kind"] == 2
             # A module's items; a type's functions, not its methods.
             assert sorted(complete("helper.")) == ["twice"]
             found = complete("Vec.")

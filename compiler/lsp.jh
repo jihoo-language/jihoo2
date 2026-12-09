@@ -2270,8 +2270,8 @@ impl Server {
             Some(r)
         } else { None }
         var edited = text.to_string()
+        var end = offset
         if member {
-            var end = offset
             while end < text.len && word(text[end]) { end += 1 }
             edited = text[..start].to_string() + sema.COMPLETION_FIELD + text[end..]
         }
@@ -2309,6 +2309,10 @@ impl Server {
                 json.int(c.kind)
             )
             if c.detail.len() > 0 { item = item.with("detail", json.text(c.detail.as_str())) }
+            // Some editors treat the dot as part of a numeric word.
+            if c.kind == 5 && is_digit(c.name.as_str()[0]) {
+                item = item.with("textEdit", self.fix_edit(text, start, end, c.name.as_str()))
+            }
             items.push(item)
         }
         Json.Arr(items)
@@ -2517,7 +2521,9 @@ fn resolved_member_type(types: types.Types, t: u32) -> Option(u32) {
         _ => t
     }
     match types.kind(receiver) {
-        Adt(_) | Array(_, _) | Slice(_) | Str | Int(_) | Float(_) | Bool => Some(receiver)
+        Adt(_) | Array(_, _) | Slice(_) | Str | Int(_) | Float(_) | Bool | Tuple(_) => Some(
+            receiver
+        )
         _ => None
     }
 }
@@ -2556,6 +2562,13 @@ fn resolved_member_candidates(
         Array(_, _) | Slice(_) | Str => out.push(Candidate {
             name: String.from("len"), kind: 5, detail: String.from("len: i64")
         })
+        Tuple(elements) => for index, element in elements {
+            var name = String.new()
+            index.show(&name)
+            if !name.as_str().starts_with(prefix) { continue }
+            let detail = name.as_str() + ": " + lowered.types.show(element).as_str()
+            out.push(Candidate { name, kind: 5, detail })
+        }
         _ => {}
     }
     for (name, signature) in lowered.completion_methods(t, module, prefix).into_iter() {
