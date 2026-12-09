@@ -229,20 +229,19 @@ pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers
         uses: UsesCache.new()
     }
     loop {
-        // While a check runs, wait for whichever comes first: a message
-        // or the check's result.
-        while s.job.is_some() && !s.input.pending() {
-            let fd = match &s.job {
-                Some(j) => j.fd
-                None => -1
-            }
+        // Between messages, keep checking dirty documents. With a job
+        // running, wait for the client or for the job's pipe.
+        while !s.input.pending() {
+            if s.check_dirty() { continue }
+            let Some(job) = s.job else { break }
             var ps = [
                 PollFd { fd: 0, events: 1, revents: 0 },
-                PollFd { fd: fd, events: 1, revents: 0 }
+                PollFd { fd: job.fd, events: 1, revents: 0 }
             ]
             if unsafe { poll(&ps[0], 2, -1) } < 0 { continue }
-            if ps[1].revents != 0 { s.read_job() }
+            // A pending edit can make the job's result stale.
             if ps[0].revents != 0 { break }
+            if ps[1].revents != 0 { s.read_job() }
         }
         let Some(text) = s.input.message() else {
             s.cancel_job()
@@ -262,7 +261,6 @@ pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers
                 json.obj().with("code", json.int(-32700)).with("message", json.text("parse error"))
             ))
         }
-        if !s.input.pending() { s.check_dirty() }
     }
 }
 
@@ -372,6 +370,7 @@ impl Server {
         }
         if method == "shutdown" {
             self.shutdown = true
+            self.cancel_job()
             reply(id, Json.Null)
         } else if method == "textDocument/didOpen" {
             // A check running now would publish for the old text.
@@ -578,17 +577,18 @@ impl Server {
         m
     }
 
-    // Starts checking the first document that changed, unless a check is
-    // running.
-    fn check_dirty(inout self) {
-        if self.job.is_some() { return }
+    // Starts a check, or completes one synchronously if the worker could
+    // not start. Returns true when a dirty document was picked up.
+    fn check_dirty(inout self) -> bool {
+        if self.shutdown || self.job.is_some() { return false }
         for i in 0..self.docs.len() {
             if self.docs[i].dirty {
                 self.docs[i].dirty = false
                 self.start_job(i)
-                return
+                return true
             }
         }
+        false
     }
 
     // Forks a child that checks document `i` and writes the result to a

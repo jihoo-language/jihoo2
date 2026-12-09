@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import time
@@ -333,6 +334,41 @@ def effect_diagnostics(compiler, directory):
     })
     assert client.diagnostics(uri(path)) == []
     client.close()
+
+
+def queued_diagnostics(compiler, directory):
+    # Send independent opens in one write and leave stdin open and idle.
+    docs = [(uri(directory / f"queued_{name}.jh"), f"missing_{name}") for name in ("alpha", "beta")]
+    batch = bytearray()
+    for document, missing in docs:
+        body = json.dumps({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": document, "languageId": "jihoo", "version": 1,
+                             "text": f"fn main() {{ {missing} }}\n"}}}).encode()
+        batch.extend(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+    def timeout(_signum, _frame):
+        raise AssertionError("timed out waiting for queued diagnostics")
+
+    client = Client(compiler, None)
+    with client.process:
+        previous = signal.signal(signal.SIGALRM, timeout)
+        try:
+            signal.alarm(5)
+            client.process.stdin.write(batch)
+            client.process.stdin.flush()
+            for document, missing in docs:
+                diagnostics = client.diagnostics(document)
+                assert [d["message"] for d in diagnostics] == [f"unknown name `{missing}`"], diagnostics
+            client.close()
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+            if client.process.poll() is None:
+                client.process.stdin.close()
+                try:
+                    client.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    client.process.kill()
 
 
 def main():
@@ -824,6 +860,7 @@ def main():
         erasure_symbols(compiler, directory)
         adjoint_symbols(compiler, directory)
         effect_diagnostics(compiler, directory)
+        queued_diagnostics(compiler, directory)
 
         # Requests before initialization fail; exit without shutdown is status 1.
         process = subprocess.Popen([str(compiler), "lsp"], stdin=subprocess.PIPE,
