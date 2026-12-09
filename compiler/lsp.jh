@@ -1743,7 +1743,7 @@ struct SignatureFrame {
     last_separator: i64
 }
 
-fn signature_close(tok: lex.Tok) -> lex.Tok {
+fn delimiter_close(tok: lex.Tok) -> lex.Tok {
     match tok {
         LParen => lex.Tok.RParen
         LBracket => lex.Tok.RBracket
@@ -1758,7 +1758,7 @@ fn signature_end(toks: [lex.Token], open: i64) -> Option(i64) {
     for k in open..toks.len {
         let tok = toks[k].tok
         match tok {
-            LParen | LBracket | LBrace => closes.push(signature_close(tok))
+            LParen | LBracket | LBrace => closes.push(delimiter_close(tok))
             RParen | RBracket | RBrace => {
                 let Some(close) = closes.pop() else { return None }
                 if tok != close { return None }
@@ -1819,7 +1819,7 @@ impl Server {
                 })
                 RParen | RBracket | RBrace => {
                     let Some(frame) = frames.pop() else { continue }
-                    if signature_close(toks[frame.open].tok) != t.tok { return Json.Null }
+                    if delimiter_close(toks[frame.open].tok) != t.tok { return Json.Null }
                 }
                 Comma | Semi => if frames.len() > 0 {
                     let top = frames.len() - 1
@@ -1869,7 +1869,7 @@ impl Server {
             var prefix = text[0..open].to_string() + "()"
             while level > 0 {
                 level -= 1
-                prefix.push_str(lex.tok_text(signature_close(toks[frames[level].open].tok)))
+                prefix.push_str(lex.tok_text(delimiter_close(toks[frames[level].open].tok)))
             }
             loaded = self.load_signature(path, Some(prefix), &sources)
         }
@@ -2228,6 +2228,30 @@ fn completion_receiver(text: str, dot: i64) -> Option(CompletionReceiver) {
     Some(CompletionReceiver { dot, path, start: toks[first].span.lo as i64 })
 }
 
+// Complete only unmatched opening delimiters in a lexically valid buffer.
+fn close_completion_source(text: str) -> Option(String) {
+    let toks = lex.lex(0, text).ok()?
+    var closes = Vec(lex.Tok).new()
+    for t in toks {
+        match t.tok {
+            LParen | LBracket | LBrace => closes.push(delimiter_close(t.tok))
+            RParen | RBracket | RBrace => {
+                let Some(close) = closes.pop() else { return None }
+                if t.tok != close { return None }
+            }
+            _ => {}
+        }
+    }
+    if closes.is_empty() { return None }
+    var closed = text.to_string()
+    // A trailing line comment must end before the synthetic tokens.
+    closed.push('\n')
+    while !closes.is_empty() {
+        closed.push_str(lex.tok_text(closes.pop().unwrap()))
+    }
+    Some(closed)
+}
+
 impl Server {
     // The names that can complete the word before a position. A temporary
     // field lets the ordinary parser and lowering identify its receiver.
@@ -2251,25 +2275,14 @@ impl Server {
             while end < text.len && word(text[end]) { end += 1 }
             edited = text[..start].to_string() + sema.COMPLETION_FIELD + text[end..]
         }
-        var overlay = self.overlay()
-        overlay.insert(load.file_key(d.path.as_str()), edited)
         var sources = diag.Sources.new()
         var out = Vec(Candidate).new()
-        match load.load_with(
-            d.path.as_str(),
-            load.default_search(self.search.clone()),
-            self.tgt.name(),
-            &sources,
-            false,
-            overlay
-        ) {
-            Ok(a) => {
-                match receiver {
-                    Some(r) => self.member_candidates(a, sources, r, prefix, &out)
-                    None => scope_candidates(a, sources, start, &out)
-                }
+        match self.load_completion(d.path.as_str(), edited, &sources) {
+            Some(a) => match receiver {
+                Some(r) => self.member_candidates(a, sources, r, prefix, &out)
+                None => scope_candidates(a, sources, start, &out)
             }
-            Err(_) => {}
+            None => {}
         }
         if !member {
             for k in [
@@ -2299,6 +2312,33 @@ impl Server {
             items.push(item)
         }
         Json.Arr(items)
+    }
+
+    fn load_completion(
+        self, path: str, sink edited: String, inout sources: diag.Sources
+    ) -> Option(load.Ast) {
+        let key = load.file_key(path)
+        var overlay = self.overlay()
+        overlay.insert(key.clone(), edited)
+        match load.load_with(
+            path, load.default_search(self.search.clone()), self.tgt.name(),
+            &sources, false, overlay
+        ) {
+            Ok(a) => Some(a)
+            Err(d) => {
+                // Retry only when loading stopped at the root's end of file.
+                if d.span.file as i64 >= sources.files.len() { return None }
+                let file = sources.files[d.span.file as i64]
+                if file.path != path || d.span.lo as i64 != file.text.len() { return None }
+                let closed = close_completion_source(file.text.as_str())?
+                overlay.insert(key.clone(), closed)
+                sources = diag.Sources.new()
+                load.load_with(
+                    path, load.default_search(self.search.clone()), self.tgt.name(),
+                    &sources, false, overlay
+                ).ok()
+            }
+        }
     }
 
     fn member_candidates(

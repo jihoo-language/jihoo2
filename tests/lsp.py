@@ -738,6 +738,56 @@ def imported_length_quick_fixes(compiler, directory):
         client.close()
 
 
+def completion_recovery(client, directory, utf8):
+    imported = directory / "completion_recovery_import.jh"
+    imported.write_text("pub fn make() -> i64 { 0 }\n")
+    dependency = {"uri": uri(imported)}
+    client.notify("textDocument/didOpen", {"textDocument": {
+        **dependency, "languageId": "jihoo", "version": 1, "text": 'pub fn make() -> str { "[" }\n'}})
+    assert client.diagnostics(dependency["uri"]) == []
+
+    document = {"uri": uri(directory / "completion_recovery.jh")}
+    prefix = 'fn main() { let data = [1, 2, 3]; println("가😀"); println(data.le'
+    client.notify("textDocument/didOpen", {"textDocument": {
+        **document, "languageId": "jihoo", "version": 1, "text": prefix}})
+    diagnostic, = client.diagnostics(document["uri"])
+    eof = position(prefix, len(prefix.encode()), utf8)
+    assert diagnostic["range"] == {"start": eof, "end": eof}, diagnostic
+
+    def complete(source_prefix, suffix=""):
+        return client.request("textDocument/completion", {"textDocument": document,
+            "position": position(source_prefix + suffix, len(source_prefix.encode()), utf8)})
+
+    length = {"label": "len", "kind": 5, "detail": "len: i64"}
+    assert complete(prefix) == [length]
+    assert client.request("textDocument/documentSymbol", {"textDocument": document}) is None
+    cases = [
+        ("fn main() {\r\n    let data = [1, 2, 3]\r\n    let mark = ')'\r\n    println([data.le",
+         " /* ] /* nested ) */ } */ // {)]", [length]),
+        ("import completion_recovery_import\nfn main() { let x = completion_recovery_import.make().le",
+         "", [length]),
+        ("fn main() { let data = [1]; let x = dat", "", [{"label": "data", "kind": 6}]),
+        (prefix, "]", []),
+        (prefix, " /* unterminated", []),
+        (prefix, ' + "unterminated', []),
+        ("fn main() { let data = [1]; let x = data.le", "\nlet broken =", []),
+        ("import nonexistent_completion_module\n" + prefix, "", []),
+    ]
+    for version, (start, suffix, expected) in enumerate(cases, 2):
+        client.notify("textDocument/didChange", {"textDocument": {**document, "version": version},
+            "contentChanges": [{"text": start + suffix}]})
+        assert client.diagnostics(document["uri"])
+        items = complete(start, suffix)
+        assert items == expected, (start, suffix, items)
+
+    client.notify("textDocument/didChange", {"textDocument": {**document, "version": len(cases) + 2},
+        "contentChanges": [{"text": prefix + "n) }"}]})
+    assert client.diagnostics(document["uri"]) == []
+    assert complete(prefix, "n) }") == [length]
+    for doc in (document, dependency):
+        client.notify("textDocument/didClose", {"textDocument": doc})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
@@ -1260,6 +1310,7 @@ def main():
             assert sorted(complete("Poi")) == ["Point"]
             assert "println" in complete("pri")
             assert complete("ret")["return"]["kind"] == 14
+            completion_recovery(client, directory, utf8)
             # Signature help inside an unfinished call.
             assert client.capabilities["signatureHelpProvider"]["triggerCharacters"] == ["(", ","]
 
