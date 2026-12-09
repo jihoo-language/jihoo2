@@ -1,0 +1,82 @@
+// run-release
+
+static DROPS: [i64; 4] = [0; 4]
+static EMPTY_DROPS: i64 = 0
+
+struct Token { id: i64, text: String }
+
+impl Drop for Token {
+    fn drop(inout self) { unsafe { DROPS[self.id] += 1 } }
+}
+
+struct Empty {}
+
+impl Drop for Empty {
+    fn drop(inout self) { unsafe { EMPTY_DROPS += 1 } }
+}
+
+fn tokens() -> Vec(Token) {
+    var out = Vec(Token).new()
+    for id in 0..4 { out.push(Token { id, text: id.to_string() }) }
+    out
+}
+
+fn reverse_remainder() {
+    var forward = tokens().into_iter()
+    let first = forward.next().unwrap()
+    assert(first.id == 0, "first forward item")
+
+    var reversed = forward.rev()
+    for i in 1..4 {
+        let token = reversed.next().unwrap()
+        assert(token.id == 4 - i, "remaining items in reverse order")
+    }
+    assert(reversed.next().is_none() && reversed.next().is_none(), "stays exhausted")
+    drop(reversed)
+    assert(
+        unsafe { DROPS } == [0, 1, 1, 1],
+        "reversed iterator leaves the first item with its owner"
+    )
+    assert(first.text == "0", "yielded item outlives its iterator")
+}
+
+fn break_early() {
+    var forward = tokens().into_iter()
+    let first = forward.next().unwrap()
+    for token in forward.rev() {
+        assert(token.id == 3 && token.text == "3", "last item before break")
+        break
+    }
+    assert(unsafe { DROPS } == [1, 2, 2, 2], "break drops the rest and the last item")
+    assert(first.text == "0", "break leaves the first item owned")
+}
+
+fn zero_sized_items() {
+    assert(size_of(Empty) == 0, "zero-sized item")
+    var values = Vec(Empty).new()
+    for _ in 0..3 { values.push(Empty {}) }
+    var forward = values.into_iter()
+    drop(forward.next().unwrap())
+    var reversed = forward.rev()
+    drop(reversed.next().unwrap())
+    assert(unsafe { EMPTY_DROPS } == 2, "one zero-sized item yielded from each end")
+    drop(reversed)
+    assert(unsafe { EMPTY_DROPS } == 3, "one zero-sized item left to drop")
+}
+
+fn main() {
+    var names = Vec(String).new()
+    names.push(String.from("Ada"))
+    names.push(String.from("Lin"))
+    var joined = String.new()
+    for name in names.into_iter().rev() { joined.push_str(name.as_str()) }
+    assert(joined == "LinAda", "reverse loop over a fresh vector")
+
+    reverse_remainder()
+    assert(unsafe { DROPS } == [1, 1, 1, 1], "each exhausted item dropped once")
+    break_early()
+    assert(unsafe { DROPS } == [2, 2, 2, 2], "each partially consumed item dropped once")
+    var empty = Vec(Token).new().into_iter().rev()
+    assert(empty.next().is_none(), "empty reverse iterator")
+    zero_sized_items()
+}

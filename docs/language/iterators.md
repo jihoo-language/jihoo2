@@ -25,6 +25,11 @@ values from `start` up to, but excluding, `end`. Reversed ranges are empty.
 On a range or one of those `.iter()` results, `.rev()` yields the remaining
 items in reverse order, as in `for x in v.iter().rev()`.
 
+On a vector's `into_iter()` result, `.rev()` consumes the iterator and
+yields its remaining elements last to first. In `for x in v.into_iter().rev()`,
+each `x` is owned. The reverse iterator uses the vector's existing storage
+and drops any elements it has yet to yield, including after an early `break`.
+
 ## Adapters and consumers
 
 | Method | Behavior |
