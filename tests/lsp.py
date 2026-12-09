@@ -12,13 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Client:
-    def __init__(self, compiler, encodings):
+    def __init__(self, compiler, encodings, prepare_support=False):
         self.process = subprocess.Popen(
             [str(compiler), "lsp"], cwd=ROOT, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.next_id = 0
         self.notifications = []
         capabilities = {"general": {"positionEncodings": encodings}} if encodings else {}
+        if prepare_support:
+            capabilities["textDocument"] = {"rename": {"prepareSupport": True}}
         result = self.request("initialize", {"processId": None, "rootUri": None,
                                              "capabilities": capabilities})
         self.capabilities = result["capabilities"]
@@ -212,7 +214,8 @@ def reversible_symbols(compiler, directory):
     )
     helper.write_text(declaration)
     main.write_text(source)
-    client = Client(compiler, None)
+    client = Client(compiler, None, prepare_support=True)
+    assert client.capabilities["renameProvider"] == {"prepareProvider": True}
     for file, text in [(main, source), (helper, declaration)]:
         client.notify("textDocument/didOpen", {"textDocument": {
             "uri": uri(file), "languageId": "jihoo", "version": 1, "text": text}})
@@ -235,6 +238,12 @@ def reversible_symbols(compiler, directory):
     }}, location
     assert label in client.request("textDocument/hover", use)["contents"]["value"]
     assert label in client.request("textDocument/hover", declared)["contents"]["value"]
+    for params, text, offset in [(use, source, call), (declared, declaration, arg)]:
+        selection = client.request("textDocument/prepareRename", params)
+        assert selection == {"range": {
+            "start": position(text, offset, False),
+            "end": position(text, offset + len(name), False),
+        }, "placeholder": name.decode()}, selection
 
     for written, file, text, target, signature in [
         (b"inverse(s.step)", helper, declaration, b"pub fn step", "pub fn step(inout x: u8, key: u8)"),
@@ -351,7 +360,7 @@ def main():
         error_offset = source.encode().index(b"missing")
 
         for encodings, utf8 in [(["utf-8", "utf-16"], True), (None, False)]:
-            client = Client(compiler, encodings)
+            client = Client(compiler, encodings, prepare_support=utf8)
             assert client.capabilities["positionEncoding"] == ("utf-8" if utf8 else "utf-16")
             assert client.capabilities["definitionProvider"] is True
 
@@ -518,7 +527,40 @@ def main():
             found = references("twice", 0, 0, True)
             assert found == sorted([(uri(helper), 0, 7), at(src.index(b"twice"))]), found
             # Rename: every edit, in each file that changes.
-            assert client.capabilities["renameProvider"] is True
+            if utf8:
+                assert client.capabilities["renameProvider"] == {"prepareProvider": True}
+            else:
+                assert client.capabilities["renameProvider"] is True
+
+            if utf8:
+                def prepare(pos, file=main_file):
+                    return client.request("textDocument/prepareRename", {
+                        "textDocument": {"uri": uri(file)}, "position": pos})
+
+                # Clicked declarations and uses have different ranges. The
+                # string before `value` and `twice` affects their columns.
+                for name, offset in [("value", declared), ("value", src.index(b"x: value") + 3),
+                                     ("twice", src.index(b"twice"))]:
+                    end = offset + len(name)
+                    expected = {"range": {
+                        "start": position(fixed, offset, utf8),
+                        "end": position(fixed, end, utf8),
+                    }, "placeholder": name}
+                    # As with direct rename, the caret can be at the end of the name.
+                    for caret in (offset + 1, end):
+                        selection = prepare(position(fixed, caret, utf8))
+                        assert selection == expected, selection
+                # A caret after the opening parenthesis is past that boundary.
+                after_twice = src.index(b"twice(") + len(b"twice")
+                assert prepare(position(fixed, after_twice + 1, utf8)) is None
+                assert prepare(position(fixed, src.index(b"helper.twice") + 1, utf8)) is None
+                assert prepare(position(fixed, src.index(b"old.len") + 5, utf8)) is None
+                assert prepare(position(fixed, src.index(b"    let s") + 1, utf8)) is None
+                emoji = position(fixed, src.index("😀".encode()), utf8)
+                assert prepare({**emoji, "character": emoji["character"] + 1}) is None
+                assert prepare({"line": 0, "character": -1}) is None
+                assert prepare({"line": 100, "character": 0}) is None
+                assert prepare({"line": 0, "character": 0}, helper) is None
 
             def rename_params(word, after, new_name):
                 return {"textDocument": {"uri": uri(main_file)},

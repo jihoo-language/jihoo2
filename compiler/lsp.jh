@@ -320,6 +320,12 @@ impl Server {
                 _ => {}
             }
             self.initialized = true
+            let rename = match params.at(
+                ["capabilities", "textDocument", "rename", "prepareSupport"]
+            ) {
+                Bool(true) => json.obj().with("prepareProvider", Json.Bool(true))
+                _ => Json.Bool(true)
+            }
             let caps = json.obj().with("positionEncoding", json.text(if self.utf8 {
                 "utf-8"
             } else {
@@ -336,7 +342,7 @@ impl Server {
             ).with("documentFormattingProvider", Json.Bool(true)).with(
                 "referencesProvider",
                 Json.Bool(true)
-            ).with("renameProvider", Json.Bool(true)).with(
+            ).with("renameProvider", rename).with(
                 "codeActionProvider",
                 Json.Bool(true)
             ).with(
@@ -497,6 +503,14 @@ impl Server {
                     let items = self.completion(i, line, character)
                     reply(id, items)
                 }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/prepareRename" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => reply(id, self.prepare_rename(i, line, character, &cache))
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/rename" {
@@ -837,6 +851,12 @@ impl Server {
 
     // The byte offset of a protocol position, clamped to its line.
     fn offset(self, text: str, line: i64, character: i64) -> i64 {
+        let (offset, _) = self.position_offset(text, line, character)
+        offset
+    }
+
+    // The byte offset and whether the position maps exactly to a character boundary.
+    fn position_offset(self, text: str, line: i64, character: i64) -> (i64, bool) {
         var i = 0
         var l = 0
         while l < line && i < text.len {
@@ -850,7 +870,7 @@ impl Server {
             units += if self.utf8 { size } else if k == 4 { 2 } else { 1 }
             i += size
         }
-        i
+        (i, l == line && units == character)
     }
 
     fn formatting(self, i: i64) -> Json {
@@ -1096,6 +1116,13 @@ impl Server {
     }
 }
 
+struct ReferenceSites {
+    origin: Span
+    uses: Vec(Span)
+    declarations: Vec(Span)
+    std_files: Vec(u32)
+}
+
 impl Server {
     // The uses of what the name at a position stands for, as `Location`s,
     // with its declarations if asked: the members the compiler resolved to
@@ -1110,35 +1137,33 @@ impl Server {
         inout cache: UsesCache
     ) -> Json {
         var sources = diag.Sources.new()
-        let Some((found, defs, _)) = self.find_references(i, line, character, &sources, &cache) else {
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
             return Json.Null
         }
         var locations = Vec(Json).new()
-        for sp in found {
-            if !declaration && has_span(defs, sp) { continue }
+        for sp in sites.uses {
+            if !declaration && has_span(sites.declarations, sp) { continue }
             locations.push(self.location(sp, sources))
         }
         if declaration {
-            for sp in defs {
-                if !has_span(found, sp) { locations.push(self.location(sp, sources)) }
+            for sp in sites.declarations {
+                if !has_span(sites.uses, sp) { locations.push(self.location(sp, sources)) }
             }
         }
         Json.Arr(locations)
     }
 
-    // The uses and the declarations, by their names, of what the name at a
-    // position stands for, with the loaded files in `sources`, and which of
-    // those files are the standard library's.
+    // Finds the name at the offset, its uses and declarations, and which of
+    // the files loaded into `sources` belong to the standard library.
     fn find_references(
         self,
         i: i64,
-        line: i64,
-        character: i64,
+        offset: i64,
         inout sources: diag.Sources,
         inout cache: UsesCache
-    ) -> Option((Vec(Span), Vec(Span), Vec(u32))) {
+    ) -> Option(ReferenceSites) {
         let d = self.docs[i]
-        let offset = self.offset(d.text.as_str(), line, character)
         let overlay = self.overlay()
         let a = match load.load_with(
             d.path.as_str(),
@@ -1151,8 +1176,8 @@ impl Server {
             Ok(a) => a
             Err(_) => return None
         }
+        let Some((name, origin)) = word_at(sources, a, offset) else { return None }
         let uses = cache.get(a, sources, self.tgt, self.workers)
-        let Some((name, _)) = word_at(sources, a, offset) else { return None }
         // Declarations by their names, however each was found.
         let defs = names_in(sources, definitions(a, sources, uses, offset), name.as_str())
         if defs.len() == 0 { return None }
@@ -1191,7 +1216,12 @@ impl Server {
         if defs.len() == 1 && generated_at(a, defs[0]).is_some() {
             self.generated_references(a, name.as_str(), defs[0], &sources, &found)
         }
-        Some((found, defs, std_files))
+        Some(ReferenceSites {
+            origin: origin,
+            uses: found,
+            declarations: defs,
+            std_files: std_files
+        })
     }
 
     fn generated_references(
@@ -1237,6 +1267,29 @@ impl Server {
         }
     }
 
+    // The name and its range at the cursor, when rename can edit it.
+    fn prepare_rename(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
+        let (offset, exact) = self.position_offset(self.docs[i].text.as_str(), line, character)
+        if !exact { return Json.Null }
+        var sources = diag.Sources.new()
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
+            return Json.Null
+        }
+        let sp = sites.origin
+        if !has_span(sites.uses, sp) && !has_span(sites.declarations, sp) { return Json.Null }
+        for d in sites.declarations {
+            // An import can resolve to the start of the imported file without a name to edit.
+            if d.lo == d.hi || sites.std_files.contains(d.file) { return Json.Null }
+        }
+        for u in sites.uses {
+            if sites.std_files.contains(u.file) { return Json.Null }
+        }
+        let text = sources.files[sp.file as i64].text.as_str()
+        json.obj().with("range", self.range(sp, sources)).with("placeholder", json.text(
+            source_text(text, sp)
+        ))
+    }
+
     // A `WorkspaceEdit` renaming what the name at a position stands for,
     // its declarations and uses, or why it cannot: the new name is not a
     // name, or is already in a document the rename changes (where it could
@@ -1258,17 +1311,12 @@ impl Server {
             Err(_) => return Err("`" + new_name + "` is not a name")
         }
         var sources = diag.Sources.new()
-        let Some((found, defs, std_files)) = self.find_references(
-            i,
-            line,
-            character,
-            &sources,
-            &cache
-        ) else {
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
             return Err(String.from("there is nothing to rename here"))
         }
-        var spans = found.clone()
-        for sp in defs { push_span(&spans, sp) }
+        var spans = sites.uses.clone()
+        for sp in sites.declarations { push_span(&spans, sp) }
         // The files to change, in order of first edit, with their spans.
         var files = Vec(u32).new()
         for sp in spans {
@@ -1282,11 +1330,7 @@ impl Server {
         var changes = json.obj()
         for f in files {
             let file = sources.files[f as i64]
-            var in_std = false
-            for x in std_files {
-                if x == f { in_std = true }
-            }
-            if in_std {
+            if sites.std_files.contains(f) {
                 return Err("it is also declared or used in the standard library (" +
                     file.path.as_str() + ")")
             }
@@ -1361,11 +1405,12 @@ impl Server {
     // stands for, its declarations among them, as `DocumentHighlight`s.
     fn highlights(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
         var sources = diag.Sources.new()
-        let Some((found, defs, _)) = self.find_references(i, line, character, &sources, &cache) else {
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
             return Json.Null
         }
-        var spans = found.clone()
-        for sp in defs { push_span(&spans, sp) }
+        var spans = sites.uses.clone()
+        for sp in sites.declarations { push_span(&spans, sp) }
         let path = self.docs[i].path.clone()
         var out = Vec(Json).new()
         for sp in spans {

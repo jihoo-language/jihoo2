@@ -475,7 +475,9 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   captured), when a declaration or use is in the standard library, and
   when a program that checked would not check renamed, as when a use it
   cannot see remains (a module that uses an item of another, neither of
-  them the document).
+  them the document). Editors that support `prepareRename` can select the
+  name at the cursor and check whether it can be renamed before asking
+  for the new name.
 - **Completion** of the word before the cursor, also on typing `.`.
   After `x.`, where `x` is a local or parameter: the fields and methods of
   the type the compiler gave it (public ones outside its module, trait
