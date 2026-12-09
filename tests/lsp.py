@@ -97,6 +97,77 @@ def position(text, offset, utf8):
     return {"line": line, "character": units}
 
 
+def mixed_line_endings(compiler, directory):
+    path = directory / "line-endings.jh"
+    lines = [
+        "fn earlier() {}\r",
+        "fn occupied() {}\r\n",
+        "fn main() {\n",
+        '    let title = "한😀"; let value = 1;\r',
+        '    print("한😀"); let copy = value\r\n',
+        '    occupied(); println("한😀"); println(copy + missing);\n',
+        "}\r",
+    ]
+    text = "".join(lines)
+    path.write_bytes(text.encode())
+    document = {"uri": uri(path)}
+    for encodings, encoding in [(["utf-8", "utf-16"], "utf-8"), (None, "utf-16")]:
+        client = Client(compiler, encodings, prepare_support=True)
+        assert client.capabilities["positionEncoding"] == encoding
+
+        def units(s):
+            return len(s.encode()) if encoding == "utf-8" else len(s.encode("utf-16-le")) // 2
+
+        def point(line, index):
+            return {"line": line, "character": units(lines[line][:index])}
+
+        def word_range(line, word):
+            start = lines[line].index(word)
+            return {"start": point(line, start), "end": point(line, start + len(word))}
+
+        def at(pos):
+            return {"textDocument": document, "position": pos}
+
+        def change(version, source):
+            client.notify("textDocument/didChange", {
+                "textDocument": {**document, "version": version}, "contentChanges": [{"text": source}],
+            })
+            return client.diagnostics(document["uri"])
+
+        client.notify("textDocument/didOpen", {"textDocument": {
+            **document, "languageId": "jihoo", "version": 1, "text": text}})
+        diagnostic, = client.diagnostics(document["uri"])
+        assert "missing" in diagnostic["message"], diagnostic
+        assert diagnostic["range"] == word_range(5, "missing"), diagnostic
+        assert change(2, text.replace("missing", "0")) == []
+
+        use = word_range(4, "value")
+        past_end = {**use["end"], "character": use["end"]["character"] + 1}
+        definition = {"uri": document["uri"], "range": word_range(3, "value")}
+        assert client.request("textDocument/definition", at(use["start"])) == definition
+        assert client.request("textDocument/definition", at(past_end)) == definition
+        assert client.request("textDocument/prepareRename", at(use["end"])) == {
+            "range": use, "placeholder": "value"}
+        assert client.request("textDocument/prepareRename", at(past_end)) is None
+        emoji = point(4, lines[4].index("😀"))
+        partial_scalar = {**emoji, "character": emoji["character"] + 1}
+        assert client.request("textDocument/prepareRename", at(partial_scalar)) is None
+
+        hover = client.request("textDocument/hover", at(word_range(5, "occupied")["start"]))
+        assert "fn occupied()" in hover["contents"]["value"], hover
+        conflict = client.request_error("textDocument/rename", {**at(use["start"]), "newName": "occupied"})
+        assert "(line 2)" in conflict["message"], conflict
+        edit, = client.request("textDocument/formatting", {"textDocument": document, "options": {}})
+        assert edit["range"]["end"] == {"line": len(lines), "character": 0}, edit
+
+        # The lexer stops the unterminated literal at LF, inside the CRLF pair.
+        prefix = 'fn main() { let s = "한😀'
+        unterminated, = change(3, prefix + "\r\n}")
+        assert unterminated["message"] == "unterminated string", unterminated
+        assert unterminated["range"]["end"] == {"line": 0, "character": units(prefix)}, unterminated
+        client.close()
+
+
 def erasure_symbols(compiler, directory):
     library = directory / "eraser.jh"
     main = directory / "erasure_use.jh"
@@ -378,6 +449,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="jihoo-lsp-") as directory:
         directory = Path(directory)
+        mixed_line_endings(compiler, directory)
         helper = directory / "helper.jh"
         helper.write_text("pub fn twice(x: i64) -> i64 { x * 2 }\n")
         main_file = directory / "main.jh"

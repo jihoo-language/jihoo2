@@ -815,17 +815,8 @@ impl Server {
 
     // The protocol position of a byte offset.
     fn position(self, text: str, offset: i64) -> Json {
-        var line = 0
-        var start = 0
-        for i in 0..offset {
-            if text[i] == '\n' {
-                line += 1
-                start = i + 1
-            }
-        }
-        json.obj().with("line", json.int(line)).with("character", json.int(self.units(
-            text[start..offset]
-        )))
+        let (line, prefix) = line_prefix(text, offset)
+        json.obj().with("line", json.int(line)).with("character", json.int(self.units(prefix)))
     }
 
     // The length of `s` in the client's position units.
@@ -860,11 +851,13 @@ impl Server {
         var i = 0
         var l = 0
         while l < line && i < text.len {
-            if text[i] == '\n' { l += 1 }
-            i += 1
+            if is_line_break(text[i]) {
+                l += 1
+                i = after_line_break(text, i)
+            } else { i += 1 }
         }
         var units = 0
-        while i < text.len && text[i] != '\n' && units < character {
+        while i < text.len && !is_line_break(text[i]) && units < character {
             let k = diag.utf8_at(text, i)
             let size = if k > 0 { k } else { 0 - k }
             units += if self.utf8 { size } else if k == 4 { 2 } else { 1 }
@@ -1339,7 +1332,7 @@ impl Server {
                 Ok(toks) => {
                     for t in toks {
                         if t.tok == lex.Tok.Ident && t.text == new_name {
-                            let (l, _) = line_col(text, t.span.lo as i64)
+                            let (l, _) = line_prefix(text, t.span.lo as i64)
                             return Err("`" + new_name + "` is already used in " +
                                 file.path.as_str() + " (line " + (l + 1).to_string() + ")")
                         }
@@ -2223,16 +2216,30 @@ fn scope_candidates(a: load.Ast, sources: diag.Sources, at: i64, inout out: Vec(
     }
 }
 
-fn line_col(text: str, offset: i64) -> (i64, i64) {
+fn is_line_break(b: u8) -> bool { b == '\n' || b == '\r' }
+
+fn after_line_break(text: str, i: i64) -> i64 {
+    let next = i + 1
+    if text[i] == '\r' && next < text.len && text[next] == '\n' { next + 1 } else { next }
+}
+
+// The protocol line and its content through the offset. A byte offset inside
+// CRLF maps to the end of the preceding line.
+fn line_prefix(text: str, offset: i64) -> (i64, str) {
     var line = 0
     var start = 0
-    for i in 0..min(offset, text.len) {
-        if text[i] == '\n' {
+    var i = 0
+    let end = min(offset, text.len)
+    while i < end {
+        if is_line_break(text[i]) {
+            let next = after_line_break(text, i)
+            if next > end { break }
             line += 1
-            start = i + 1
-        }
+            start = next
+            i = next
+        } else { i += 1 }
     }
-    (line, offset - start)
+    (line, text[start..i])
 }
 
 fn sort_spans(inout spans: Vec(Span)) {
@@ -2379,7 +2386,7 @@ fn decl_line(sources: diag.Sources, sp: Span) -> String {
     var space = false
     for j in 0..end {
         let c = rest[j]
-        if c == '\n' || c == ' ' {
+        if is_line_break(c) || c == ' ' {
             space = true
         } else {
             if space && s.len() > 0 { s.push(' ') }
@@ -2396,7 +2403,7 @@ fn declaration(sources: diag.Sources, sp: Span) -> String {
     if sp.file as i64 >= sources.files.len() { return String.new() }
     let text = sources.files[sp.file as i64].text.as_str()
     var start = min(sp.lo as i64, text.len)
-    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    while start > 0 && !is_line_break(text[start - 1]) { start -= 1 }
     var end = start
     var depth = 0
     while end < text.len {
@@ -2404,7 +2411,7 @@ fn declaration(sources: diag.Sources, sp: Span) -> String {
         if c == '(' || c == '[' { depth += 1 }
         if c == ')' || c == ']' { depth -= 1 }
         if c == '{' && depth <= 0 { break }
-        if c == '\n' && depth <= 0 { break }
+        if is_line_break(c) && depth <= 0 { break }
         end += 1
     }
     let code = text[start..end].trim()
@@ -2413,9 +2420,15 @@ fn declaration(sources: diag.Sources, sp: Span) -> String {
     var doc = Vec(str).new()
     var l = start
     while l > 0 {
-        var b = l - 1
-        while b > 0 && text[b - 1] != '\n' { b -= 1 }
-        let ln = text[b..l - 1].trim()
+        let last = l - 1
+        let e = if last > 0 && text[last] == '\n' && text[last - 1] == '\r' {
+            last - 1
+        } else {
+            last
+        }
+        var b = e
+        while b > 0 && !is_line_break(text[b - 1]) { b -= 1 }
+        let ln = text[b..e].trim()
         if !ln.starts_with("//") { break }
         doc.push(ln[2..].trim())
         l = b
