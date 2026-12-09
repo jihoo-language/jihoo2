@@ -87,7 +87,7 @@ read-only `len` field ([Types](../language/types.md#arrays)).
 `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix` (an `Option`
 of the rest), `find`, `rfind`, `contains`, `trim`, `trim_start`,
 `trim_end`, `split`, `split_once`, `rsplit_once`, `split_whitespace`, `lines`,
-`replace(from, to)`, `to_upper`, `to_lower` (ASCII letters), `repeat(n)`,
+`line_iter`, `replace(from, to)`, `to_upper`, `to_lower` (ASCII letters), `repeat(n)`,
 `parse_int`, `parse_u64`, `parse_i128`, `parse_u128`,
 `parse_float` and `parse_f32` (`1.5`, `-2e-3`, `.5`, `inf`, `nan`,
 rounded to the nearest float, half to even, from the exact decimal value),
@@ -108,10 +108,11 @@ the borrow of the separator ends when the call returns. The methods allocate
 no memory. An empty separator splits at the start with `split_once` and at
 the end with `rsplit_once`.
 
-On `str` and `String`, `lines()` returns a `Vec(str)` of borrowed slices.
-It treats `\n` and `\r\n` as line terminators and keeps standalone `\r`
-bytes and empty lines. Empty input returns an empty vector, and a final
-terminator simply closes the current line.
+On `str` and `String`, `line_iter()` yields borrowed lines one at a time
+without allocating. `lines()` collects the same lines into a `Vec(str)`.
+Both treat `\n` and `\r\n` as line terminators and keep standalone `\r`
+bytes and empty lines. Empty input has no lines. A final terminator simply
+closes the current line.
 
 `repeat(n)` returns a `String` with `n` copies of the original bytes. Zero
 and negative counts return an empty string. It panics if the output byte

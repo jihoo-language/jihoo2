@@ -97,6 +97,10 @@ impl String {
 
     pub fn split_whitespace(self) -> Vec(str) { self.as_str().split_whitespace() }
     pub fn lines(self) -> Vec(str) { self.as_str().lines() }
+
+    #[no_alloc]
+    pub fn line_iter(self) -> LineIter { self.as_str().line_iter() }
+
     pub fn parse_int(self) -> Option(i64) { self.as_str().parse_int() }
 
     #[no_alloc]
@@ -333,14 +337,13 @@ impl str {
         Some((self[..i], self[i + sep.len..]))
     }
 
-    // Split into lines at `\n` and `\r\n` terminators.
+    // Collect the borrowed lines of this text.
     pub fn lines(self) -> Vec(str) {
         var out = Vec(str).new()
         var start = 0
         for i, b in self {
             if b == '\n' {
-                let end = if i > start && self[i - 1] == '\r' { i - 1 } else { i }
-                out.push(self[start..end])
+                out.push(self[start..line_end(self, start, i)])
                 start = i + 1
             }
         }
@@ -348,6 +351,12 @@ impl str {
             out.push(self[start..])
         }
         out
+    }
+
+    // Yields borrowed lines at `\n` and `\r\n` terminators.
+    #[no_alloc]
+    pub fn line_iter(self) -> LineIter {
+        LineIter { rest: self }
     }
 
     // A decimal integer, with an optional sign; None if it does not fit
@@ -550,6 +559,33 @@ impl str {
         r.push_str(self)
         r.push_str(other)
         r
+    }
+}
+
+fn line_end(text: str, start: i64, newline: i64) -> i64 {
+    if newline > start && text[newline - 1] == '\r' { newline - 1 } else { newline }
+}
+
+// The lines remaining in borrowed text.
+pub struct LineIter {
+    rest: str
+}
+
+impl Iterator for LineIter {
+    type Item = str
+
+    #[no_alloc]
+    fn next(inout self) -> Option(str) {
+        let text = self.rest
+        if text.len == 0 { return None }
+        for i, b in text {
+            if b == '\n' {
+                self.rest = text[i + 1..]
+                return Some(text[..line_end(text, 0, i)])
+            }
+        }
+        self.rest = ""
+        Some(text)
     }
 }
 

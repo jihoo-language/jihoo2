@@ -199,7 +199,7 @@ impl FnCx {
             return
         }
         // Every instruction gets the location, labels do not.
-        for l in s.lines() {
+        for l in s.line_iter() {
             self.body.push_str("  ")
             self.body.push_str(l)
             if !l.ends_with(":") { self.body.push_str(self.dbg.as_str()) }
@@ -3349,7 +3349,7 @@ impl Gen {
 // is one line that ends with its opening brace.
 fn with_attributes(ir: str, attrs: str) -> String {
     var out = String.new()
-    for line in ir.lines() {
+    for line in ir.line_iter() {
         if line.starts_with("define ") && line.ends_with(" {") {
             // The attributes come before a `!dbg` attachment.
             let end = match line.find(" !dbg !") {
