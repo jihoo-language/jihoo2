@@ -46,7 +46,8 @@ items in reverse order, as in `for x in v.iter().rev()`.
 | `all(pred)` | Stop at the first false result; empty input gives true |
 | `find(pred)` | The first item `pred` holds of, as an `Option` |
 | `position(pred)` | The index of that item, as an `Option(i64)` |
-| `last()`, `nth(n)` | The last item, or the one at index `n` |
+| `last()` | The last item, or `None` if the iterator is empty |
+| `nth(n)` | The item at zero-based index `n`, or `None` if it is absent |
 | `min()`, `max()` | The least (first of equals) or greatest (last of equals) item with `Ord` |
 | `sum()`, `product()` | The total or product of number items (0 and 1 for none) |
 | `collect()` | The items in a `Vec`, in order |
@@ -76,6 +77,8 @@ For a `map`/`filter` chain, one element is mapped and tested before the
 next is requested. This order also applies to callback side effects and
 traps; it differs from constructing a complete mapped collection first.
 `take`, `any` and `all` stop requesting elements as soon as they finish.
+`nth` consumes its iterator. For a negative index, it drops the iterator and
+returns `None` without calling `next`.
 `zip` requests its left item before its right item. It may consume one
 unpaired left item when the right input ends, and stays exhausted after
 either input returns `None`.

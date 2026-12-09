@@ -393,8 +393,9 @@ pub trait IteratorExt: Iterator {
         out
     }
 
-    // The item at position `n` (from 0), if there are that many.
+    // The item at position `n` (from 0). A negative position requires no calls to `next`.
     fn nth(sink self, n: i64) -> Option(Self.Item) {
+        if n < 0 { return None }
         var it = self
         var i = 0
         loop {
