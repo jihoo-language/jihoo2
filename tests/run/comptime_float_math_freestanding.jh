@@ -15,6 +15,13 @@ fn g(z: i64) -> [i64; 3] { [abs(-5 + z), abs(-9223372036854775807 - 1 + z), abs(
 const F = f(0.0)
 const G = g(0)
 
+// Remainder in direct scalar constant expressions.
+const REM_F64: f64 = -7.5 % 2.0
+const REM_F32: f32 = 16777217.0 % 3.0
+const REM_NEG_ZERO: f32 = -4.0 % -2.0
+const REM_NAN: f64 = 1.0 % 0.0
+const REM_INF_DIVISOR: f64 = 5.5 % (1.0 / 0.0)
+
 fn main() {
     // 0 however many arguments there are, unknown while compiling
     let z = env.args().len() >> 40
@@ -22,6 +29,13 @@ fn main() {
     let b = g(z)
     for i in 0..12 { println(a[i].to_string() + " " + F[i].to_string()) }
     for i in 0..3 { println(b[i].to_string() + " " + G[i].to_string()) }
+
+    let rem_f32: f32 = (16777217.0 + z as f32) % 3.0
+    assert(REM_F64 == a[9], "f64 constant remainder")
+    assert(REM_F32 == rem_f32 && REM_F32 == 1.0, "f32 constant remainder")
+    assert(REM_NEG_ZERO.to_bits() == 0x80000000, "negative zero remainder")
+    assert(REM_NAN != REM_NAN, "zero divisor gives NaN")
+    assert(REM_INF_DIVISOR == 5.5, "infinite divisor keeps the dividend")
 }
 //> 1.4142135623730951 1.4142135623730951
 //> -1.0 -1.0

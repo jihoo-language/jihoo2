@@ -4252,6 +4252,7 @@ impl Sema {
                         Sub => Ok(fl(x - y))
                         Mul => Ok(fl(x * y))
                         Div => Ok(fl(x / y))
+                        Rem => Ok(fl(x % y))
                         Eq => Ok(cbool(x == y))
                         Ne => Ok(cbool(x != y))
                         Lt => Ok(cbool(x < y))
