@@ -482,10 +482,11 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   After `x.`, where `x` is a local or parameter: the fields and methods of
   the type the compiler gave it (public ones outside its module, trait
   methods included), found with the `.word` being typed left out, so as
-  far as the rest of the program checks. After `module.`: the module's
-  public items; after `Type.`: its variants and functions. Elsewhere: the
-  locals in scope, the module's items, the modules it imports, the
-  prelude's items, and keywords. Each comes with its kind and declaration.
+  far as the rest of the program checks. This includes the `len` field on
+  arrays, slices and `str`. After `module.`: the module's public items;
+  after `Type.`: its variants and functions. Elsewhere: the locals in
+  scope, the module's items, the modules it imports, the prelude's items,
+  and keywords. Each comes with its kind and declaration.
 - **Signature help** inside a call's arguments, also on typing `(` and
   `,`: the declaration of the function the innermost open `(` calls
   (`f(`, `x.method(`, `module.f(`), found as go to definition finds it,

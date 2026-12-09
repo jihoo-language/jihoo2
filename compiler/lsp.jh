@@ -2081,15 +2081,15 @@ impl Server {
             }
         }
         var items = Vec(Json).new()
-        var seen = Vec(String).new()
+        var seen = Vec((String, i64)).new()
         for c in out {
             if !c.name.as_str().starts_with(prefix) { continue }
             var dup = false
             for x in seen {
-                if x == c.name { dup = true }
+                if x.0 == c.name && (!member || x.1 == c.kind) { dup = true }
             }
             if dup { continue }
-            seen.push(c.name.clone())
+            seen.push((c.name.clone(), c.kind))
             var item = json.obj().with("label", json.text(c.name.as_str())).with(
                 "kind",
                 json.int(c.kind)
@@ -2129,8 +2129,20 @@ impl Server {
                 // A value: its type's fields and methods taking `self`.
                 let sp = narrow(sources, b.span, q)
                 let (fns, types) = sema.lowered(a, self.tgt, self.workers)
-                for t in lowered_local_types(fns, types, sp, q) {
-                    let ty = bare_type(t.as_str())
+                for t in lowered_local_type_ids(fns, sp, q) {
+                    let receiver = match types.kind(t) {
+                        Ref(inner) | RefMut(inner) => inner
+                        _ => t
+                    }
+                    match types.kind(receiver) {
+                        Array(_, _) | Slice(_) | Str => out.push(Candidate {
+                            name: String.from("len"),
+                            kind: 5,
+                            detail: String.from("len: i64")
+                        })
+                        _ => {}
+                    }
+                    let ty = bare_type(types.show(t).as_str())
                     for k, m in a.modules {
                         for it in m.ast.items {
                             type_candidates(
@@ -2181,15 +2193,10 @@ fn bare_type(t: str) -> String {
     s[start..end].to_string()
 }
 
-// The types (as shown) of the locals named `name` declared at `sp`, in the
-// functions lowered.
-fn lowered_local_types(
-    fns: Vec(mir.Function),
-    types: types.Types,
-    sp: Span,
-    name: str
-) -> Vec(String) {
-    var out = Vec(String).new()
+// The distinct types of the locals named `name` declared at `sp` in
+// the lowered functions.
+fn lowered_local_type_ids(fns: Vec(mir.Function), sp: Span, name: str) -> Vec(u32) {
+    var out = Vec(u32).new()
     for f in fns {
         match f.body {
             Some(b) => {
@@ -2197,16 +2204,25 @@ fn lowered_local_types(
                     let Some(n) = l.name else { continue }
                     if n != name || l.span.file != sp.file { continue }
                     if l.span.lo > sp.lo || sp.lo >= l.span.hi { continue }
-                    let t = types.show(l.ty)
-                    var seen = false
-                    for x in out {
-                        if x == t { seen = true }
-                    }
-                    if !seen { out.push(t) }
+                    if !out.contains(l.ty) { out.push(l.ty) }
                 }
             }
             None => {}
         }
+    }
+    out
+}
+
+fn lowered_local_types(
+    fns: Vec(mir.Function),
+    types: types.Types,
+    sp: Span,
+    name: str
+) -> Vec(String) {
+    var out = Vec(String).new()
+    for t in lowered_local_type_ids(fns, sp, name) {
+        let shown = types.show(t)
+        if !out.contains(shown) { out.push(shown) }
     }
     out
 }

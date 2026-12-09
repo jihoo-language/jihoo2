@@ -705,21 +705,53 @@ def main():
             # Completion, at the end of an unfinished line.
             assert client.capabilities["completionProvider"]["triggerCharacters"] == ["."]
 
-            def complete(typed):
-                text = fixed.replace("    println(", "    let w = " + typed + "\n    println(")
+            def completion_items(typed, source):
+                text = source.replace("    println(", "    let w = " + typed + "\n    println(")
                 client.notify("textDocument/didChange", {"textDocument": {"uri": uri(main_file), "version": 106},
                                                          "contentChanges": [{"text": text}]})
                 offset = text.encode().index(b"let w = ") + 8 + len(typed.encode())
-                found = client.request("textDocument/completion", {
+                return client.request("textDocument/completion", {
                     "textDocument": {"uri": uri(main_file)}, "position": position(text, offset, utf8)})
-                return {c["label"]: c for c in found}
+
+            def complete(typed, source=fixed):
+                return {c["label"]: c for c in completion_items(typed, source)}
             # A local's type's public fields and methods, trait methods too.
             found = complete("old.")
             assert {"push", "len", "clone", "iter"} <= set(found) and "cap" not in found, sorted(found)
             assert found["push"]["kind"] == 2 and "fn push(" in found["push"]["detail"], found["push"]
+            assert found["len"]["kind"] == 2, found["len"]
             assert sorted(complete("old.pu")) == ["push"]
             found = complete("p.")
             assert sorted(found) == ["x"] and found["x"]["kind"] == 5, found
+            native = (
+                "fn lengths(a: [i64; 3], s: [u8], text: str, inout work: [i64; 3], raw: *[i64; 3]) {\n"
+                "    let local = [1, 2, 3]\n"
+                "    let borrowed = a\n"
+                "    inout writable = &work\n"
+                "    println(0)\n"
+                "}\n"
+            )
+            length = {"label": "len", "kind": 5, "detail": "len: i64"}
+            for receiver in ("a", "s", "text", "work", "local", "borrowed", "writable"):
+                found = complete(receiver + ".le", native)
+                assert found == {"len": length}, (receiver, found)
+            assert complete("a.pt", native) == {}
+            assert complete("raw.le", native) == {}
+            native_overlap = (
+                "impl str { fn len(self) -> i64 { 42 } }\n"
+                "trait Length { fn len(self) -> i64 }\n"
+                "impl Length for str { fn len(self) -> i64 { 7 } }\n"
+                "fn examine(value: str) {\n    println(0)\n}\n"
+            )
+            struct_overlap = (
+                "struct Measured {\n    len: bool\n}\n"
+                "impl Measured { fn len(self) -> i64 { 42 } }\n"
+                "fn examine(value: Measured) {\n    println(0)\n}\n"
+            )
+            for example, field in [(native_overlap, "len: i64"), (struct_overlap, "len: bool")]:
+                found = completion_items("value.le", example)
+                assert sorted((c["label"], c["kind"]) for c in found) == [("len", 2), ("len", 5)], found
+                assert [c["detail"] for c in found if c["kind"] == 5] == [field], found
             # A module's items; a type's functions, not its methods.
             assert sorted(complete("helper.")) == ["twice"]
             found = complete("Vec.")
