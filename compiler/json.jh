@@ -52,15 +52,15 @@ impl Json {
 
     // The member at a path of keys, or `Null`.
     pub fn at(self, keys: [str]) -> Json {
-        var cur = self.clone()
+        var cur: Option(ref Json) = Some(self)
         for k in keys {
-            let next = match cur.get(k) {
-                Some(v) => v.clone()
-                None => return Json.Null
-            }
-            cur = next
+            let Some(node) = cur else { return Json.Null }
+            cur = node.get(k)
         }
-        cur
+        match cur {
+            Some(node) => node.clone()
+            None => Json.Null
+        }
     }
 
     pub fn str_or(self, default: str) -> String {
@@ -143,6 +143,36 @@ impl Json {
         }
         j
     }
+}
+
+const PATH_LOOKUP_INPUT: str = "{\"params\":{\"position\":{\"line\":4,\"line\":9}},\"null\":null,\"items\":[1]}"
+
+fn lookup_copies() -> (Json, Json) {
+    let root = parse(PATH_LOOKUP_INPUT).unwrap()
+    (root.at([]), root.at(["params", "position"]))
+}
+
+#[test]
+fn path_lookup() {
+    let (whole, selected) = lookup_copies()
+    assert(whole.to_text() == PATH_LOOKUP_INPUT, "empty path clones the root")
+    let selected = selected.with("owned", int(7))
+    assert(
+        selected.to_text() == "{\"line\":4,\"line\":9,\"owned\":7}",
+        "selected object survives the root"
+    )
+    assert(whole.at(["params", "position", "owned"]).is_null(), "independent selected object")
+    assert(whole.at(["params", "position", "line"]).int_or(-1) == 4, "first matching key")
+    assert(whole.at(["params", "missing", "line"]).is_null(), "missing intermediate key")
+    assert(whole.at(["params", "missing"]).is_null(), "missing last key")
+    assert(whole.at(["null"]).is_null() && whole.at(["null", "key"]).is_null(), "null member")
+    assert(whole.at(["params", "position", "line", "key"]).is_null(), "scalar member")
+    assert(whole.at(["items", "0"]).is_null(), "array member")
+
+    var deep = int(17)
+    for _ in 0..128 { deep = obj().with("child", deep) }
+    assert(deep.at(["child"; 128]).int_or(-1) == 17, "deep path")
+    assert(deep.at(["missing"; 2048]).is_null(), "early miss in long path")
 }
 
 // The value `text` holds, if it is exactly one JSON value.
