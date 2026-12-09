@@ -6561,6 +6561,15 @@ impl sema.Sema {
         match self.unmet_bound(recv.ty, name)? {
             Some(m) => Err(d.note(None, m.as_str()))
             None => {
+                if name == "len" && args.is_empty() {
+                    match self.types.kind(recv.ty) {
+                        Array(_, _) | Slice(_) | Str => return Err(d.note(
+                            None,
+                            "read the length with `.len`, without parentheses"
+                        ))
+                        _ => {}
+                    }
+                }
                 let names = self.method_names(recv.ty)?
                 Err(suggest.with_note(d, name, names))
             }

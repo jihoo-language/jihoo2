@@ -1,0 +1,30 @@
+// error: `[i64; 3]` has no method `len`
+// error: `str` has no method `len`
+// error: `[i64]` has no method `len`
+// error: `[i64; 2]` has no method `len`
+// error: read the length with `.len`, without parentheses
+
+fn array_len() {
+    let a = [1, 2, 3]
+    println(a.len())
+}
+
+fn str_len(s: str) {
+    println(s.len())
+}
+
+fn slice_len(s: [i64]) {
+    println(s.len())
+}
+
+fn boxed_len() {
+    let a = Box.new([1, 2])
+    println(a.len())
+}
+
+fn main() {
+    array_len()
+    str_len("abc")
+    slice_len([1, 2])
+    boxed_len()
+}
