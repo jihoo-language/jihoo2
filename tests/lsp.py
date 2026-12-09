@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Client:
-    def __init__(self, compiler, encodings, prepare_support=False):
+    def __init__(self, compiler, encodings, prepare_support=False, diagnostic_version_support=None):
         self.process = subprocess.Popen(
             [str(compiler), "lsp"], cwd=ROOT, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -22,6 +22,9 @@ class Client:
         capabilities = {"general": {"positionEncodings": encodings}} if encodings else {}
         if prepare_support:
             capabilities["textDocument"] = {"rename": {"prepareSupport": True}}
+        if diagnostic_version_support is not None:
+            capabilities.setdefault("textDocument", {})["publishDiagnostics"] = {
+                "versionSupport": diagnostic_version_support}
         result = self.request("initialize", {"processId": None, "rootUri": None,
                                              "capabilities": capabilities})
         self.capabilities = result["capabilities"]
@@ -70,12 +73,15 @@ class Client:
 
     def diagnostics(self, uri):
         """The next diagnostics published for `uri`."""
+        return self.diagnostic_report(uri)["diagnostics"]
+
+    def diagnostic_report(self, uri):
         while True:
             for i, message in enumerate(self.notifications):
                 if (message.get("method") == "textDocument/publishDiagnostics"
                         and message["params"]["uri"] == uri):
                     del self.notifications[i]
-                    return message["params"]["diagnostics"]
+                    return message["params"]
             self.notifications.append(self.receive())
 
     def close(self):
@@ -440,6 +446,72 @@ def queued_diagnostics(compiler, directory):
                     client.process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     client.process.kill()
+
+
+def diagnostic_versions(compiler, directory):
+    def open_file(client, path, text, **version):
+        client.notify("textDocument/didOpen", {"textDocument": {
+            "uri": uri(path), "languageId": "jihoo", "text": text, **version}})
+
+    def change_params(path, text, **version):
+        return {"textDocument": {"uri": uri(path), **version}, "contentChanges": [{"text": text}]}
+
+    def report(client, path, version, messages):
+        publication = client.diagnostic_report(uri(path))
+        if version is None:
+            assert "version" not in publication, publication
+        else:
+            assert publication.get("version") == version, publication
+        assert [d["message"] for d in publication["diagnostics"]] == messages, publication
+
+    path = directory / "versioned.jh"
+    broken = "fn main() { missing }\n"
+    fixed = "fn main() {}\n"
+    for support in (True, False, None):
+        client = Client(compiler, None, diagnostic_version_support=support)
+        with client.process:
+            open_file(client, path, broken, version=21)
+            report(client, path, 21 if support else None, ["unknown name `missing`"])
+
+            # Apply the complete burst before checking the document again.
+            batch = bytearray()
+            for version, text in ((23, "fn main() { old23 }\n"), (25, "fn main() { old25 }\n"), (27, fixed)):
+                body = json.dumps({"jsonrpc": "2.0", "method": "textDocument/didChange",
+                                   "params": change_params(path, text, version=version)}).encode()
+                batch.extend(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            client.process.stdin.write(batch)
+            client.process.stdin.flush()
+            report(client, path, 27 if support else None, [])
+            client.notify("textDocument/didClose", {"textDocument": {"uri": uri(path)}})
+            report(client, path, 27 if support else None, [])
+
+            if support:
+                open_file(client, path, broken)
+                report(client, path, None, ["unknown name `missing`"])
+                client.notify("textDocument/didChange", change_params(path, fixed, version=0))
+                report(client, path, 0, [])
+                client.notify("textDocument/didChange", change_params(path, broken))
+                report(client, path, None, ["unknown name `missing`"])
+            client.close()
+
+    dependency = directory / "versioned_dependency.jh"
+    dependency.write_text("pub fn bad() { missing_disk }\n")
+    importing = "import versioned_dependency\nfn main() { versioned_dependency.bad() }\n"
+    client = Client(compiler, None, diagnostic_version_support=True)
+    with client.process:
+        open_file(client, path, importing, version=90)
+        report(client, dependency, None, ["unknown name `missing_disk`"])
+        report(client, path, 90, [])
+
+        open_file(client, dependency, "pub fn bad() { missing_overlay }\n", version=41)
+        report(client, dependency, 41, ["unknown name `missing_overlay`"])
+        client.notify("textDocument/didChange", change_params(path, importing, version=92))
+        report(client, dependency, 41, ["unknown name `missing_overlay`"])
+        report(client, path, 92, [])
+        client.notify("textDocument/didChange", change_params(path, fixed, version=93))
+        report(client, dependency, 41, [])
+        report(client, path, 93, [])
+        client.close()
 
 
 def length_quick_fixes(compiler, directory):
@@ -1234,6 +1306,7 @@ def main():
         adjoint_symbols(compiler, directory)
         effect_diagnostics(compiler, directory)
         queued_diagnostics(compiler, directory)
+        diagnostic_versions(compiler, directory)
         length_quick_fixes(compiler, directory)
         imported_length_quick_fixes(compiler, directory)
 

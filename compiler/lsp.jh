@@ -52,6 +52,7 @@ struct Doc {
     uri: String
     path: String
     text: String
+    version: Option(i64)
     // Whether it changed since it was last checked.
     dirty: bool
     // The documents its last check published diagnostics to.
@@ -69,6 +70,7 @@ struct Server {
     // Positions count UTF-8 bytes when the client accepts it, otherwise
     // UTF-16 code units, the protocol's default.
     utf8: bool
+    diagnostic_versions: bool
     initialized: bool
     shutdown: bool
     input: Input
@@ -224,6 +226,7 @@ pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers
         version: version.to_string(),
         docs: Vec(Doc).new(),
         utf8: false,
+        diagnostic_versions: false,
         initialized: false,
         shutdown: false,
         input: Input { buf: Vec(u8).filled(65536, 0), pos: 0, end: 0 },
@@ -293,6 +296,14 @@ fn notification(method: str, sink params: Json) -> Json {
     )
 }
 
+fn document_version(document: Json) -> Option(i64) {
+    let Some(version) = document.get("version") else { return None }
+    match version {
+        Num(n) => n.as_str().parse_int()
+        _ => None
+    }
+}
+
 impl Server {
     fn handle(inout self, m: Json, method: str) {
         // The members cache, lent to the request for its duration.
@@ -314,6 +325,12 @@ impl Server {
                     }
                 }
                 _ => {}
+            }
+            self.diagnostic_versions = match params.at([
+                "capabilities", "textDocument", "publishDiagnostics", "versionSupport"
+            ]) {
+                Bool(supported) => supported
+                _ => false
             }
             self.initialized = true
             let rename = match params.at(
@@ -373,14 +390,16 @@ impl Server {
         } else if method == "textDocument/didOpen" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            let uri = params.at(["textDocument", "uri"]).str_or("")
-            let text = params.at(["textDocument", "text"]).str_or("")
+            let document = params.at(["textDocument"])
+            let uri = document.at(["uri"]).str_or("")
+            let text = document.at(["text"]).str_or("")
             self.invalidate_length_fixes()
             self.close(uri.as_str())
             self.docs.push(Doc {
                 path: uri_path(uri.as_str()),
                 uri: uri,
                 text: text,
+                version: document_version(document),
                 dirty: true,
                 published: Vec(String).new(),
                 length_fixes: Vec((i64, i64, String)).new()
@@ -388,7 +407,8 @@ impl Server {
         } else if method == "textDocument/didChange" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let document = params.at(["textDocument"])
+            let uri = document.at(["uri"]).str_or("")
             // Full synchronization: the last change is the whole text.
             match params.at(["contentChanges"]) {
                 Arr(changes) => if changes.len() > 0 {
@@ -396,6 +416,7 @@ impl Server {
                     let text = changes[changes.len() - 1].at(["text"]).str_or("")
                     self.invalidate_length_fixes()
                     self.docs[i].text = text
+                    self.docs[i].version = document_version(document)
                     self.docs[i].dirty = true
                 }
                 _ => {}
@@ -563,12 +584,8 @@ impl Server {
             Some(i) => {
                 let published = self.docs[i].published.clone()
                 for u in published {
-                    self.publish_diagnostics(notification(
-                        "textDocument/publishDiagnostics",
-                        json.obj().with("uri", json.text(u.as_str())).with(
-                            "diagnostics", Json.Arr(Vec(Json).new())
-                        )
-                    ))
+                    let clear = self.diagnostic_notification(u.as_str(), Vec(Json).new())
+                    self.publish_diagnostics(clear)
                 }
                 let _ = self.docs.remove(i)
             }
@@ -722,6 +739,21 @@ impl Server {
         self.docs[i].length_fixes = fixes
     }
 
+    // A check uses the target's version from its snapshot of the open documents.
+    fn diagnostic_notification(self, uri: str, sink diagnostics: Vec(Json)) -> Json {
+        var params = json.obj().with("uri", json.text(uri)).with(
+            "diagnostics",
+            Json.Arr(diagnostics)
+        )
+        if self.diagnostic_versions {
+            match self.doc(uri).and_then(fn(i) { self.docs[i].version }) {
+                Some(version) => params = params.with("version", json.int(version))
+                None => {}
+            }
+        }
+        notification("textDocument/publishDiagnostics", params)
+    }
+
     // Checks a document: the notifications that publish its diagnostics,
     // grouped by the document each belongs to, and those documents.
     fn check(self, i: i64) -> (Vec(Json), Vec(String)) {
@@ -763,20 +795,11 @@ impl Server {
                 if v == u { still = true }
             }
             if !still {
-                out.push(notification("textDocument/publishDiagnostics", json.obj().with(
-                    "uri",
-                    json.text(u.as_str())
-                ).with("diagnostics", Json.Arr(Vec(Json).new()))))
+                out.push(self.diagnostic_notification(u.as_str(), Vec(Json).new()))
             }
         }
         for j, u in uris {
-            out.push(notification(
-                "textDocument/publishDiagnostics",
-                json.obj().with("uri", json.text(u.as_str())).with(
-                    "diagnostics",
-                    Json.Arr(lists[j].clone())
-                )
-            ))
+            out.push(self.diagnostic_notification(u.as_str(), lists[j].clone()))
         }
         (out, uris)
     }

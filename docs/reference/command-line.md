@@ -443,7 +443,8 @@ takes no files; `-I` and `--target` apply to every document. It provides:
   as the use of a generic instance, with the error's own location in
   `relatedInformation`; otherwise in the file it belongs to. Notes become
   `relatedInformation`, and notes without a location are appended to the
-  message.
+  message. Clients that advertise `textDocument.publishDiagnostics.versionSupport`
+  also receive the target document's version when the server knows it.
 - **Go to definition**, from the syntax trees the loader builds: a local
   binding in scope (a parameter, `let`/`var`, a `for`, `match` or closure
   binding), then items of the module and of its imports, the prelude and
