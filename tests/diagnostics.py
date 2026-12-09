@@ -56,6 +56,38 @@ def validate_span(span):
     assert span["end"] == position(source, end), span
 
 
+def tabbed_diagnostic_snippets(compiler, path):
+    source = (
+        'fn main() {\n'
+        '\tvar value = String.from("word")\n'
+        '\t  let view =\t value.as_str()\n'
+        '\t \tlet _ = 1; \tvalue.clear()\n'
+        '    println(view)\n'
+        '}\n'
+    ).encode("utf-8")
+    path.write_bytes(source)
+    result = run(compiler, "check", path)
+    structured = run(compiler, "check", path, "--error-format=json")
+    assert result.returncode == structured.returncode == 1, (result, structured)
+    assert not result.stdout and not structured.stdout, (result, structured)
+    text = result.stderr.decode("utf-8")
+    value = document(structured.stderr)
+    compare(text, value)
+    diagnostic, = value["diagnostics"]
+    note, = diagnostic["notes"]
+    lines = text.splitlines()
+    for item, token in [(diagnostic, "value.clear()"), (note, "value.as_str()")]:
+        start = position(source, source.index(token.encode("utf-8")))
+        assert item["span"]["start"] == start, item
+        snippet = "    " + source.splitlines()[start["line"] - 1].decode("utf-8")
+        underline = lines[lines.index(snippet) + 1]
+        assert set(underline[:underline.index("^")]) <= {" ", "\t"}, underline
+        for tab_width in (4, 8):
+            token_column = snippet.expandtabs(tab_width).index(token)
+            caret_column = underline.expandtabs(tab_width).index("^")
+            assert token_column == caret_column, (tab_width, snippet, underline)
+
+
 def compare(text, structured):
     cursor = 0
     for diagnostic in structured["diagnostics"]:
@@ -195,6 +227,8 @@ def main():
             assert value["diagnostics"][0]["span"] is None, value
             assert value["diagnostics"][0]["kind"] == "io", value
             assert "cannot read" in value["diagnostics"][0]["message"], value
+
+        tabbed_diagnostic_snippets(compiler, Path(directory) / "tabbed.jh")
 
         # Every unsuccessful invocation has one document: usage errors,
         # backend and linker errors, and files that need formatting.
