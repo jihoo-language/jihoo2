@@ -178,6 +178,33 @@ impl Parser {
         false
     }
 
+    fn eat_byte(inout self, byte: u8) -> bool {
+        if self.pos >= self.text.len || self.text[self.pos] != byte { return false }
+        self.pos += 1
+        true
+    }
+
+    fn digits(inout self) -> bool {
+        let start = self.pos
+        while self.pos < self.text.len && is_digit(self.text[self.pos]) { self.pos += 1 }
+        self.pos > start
+    }
+
+    fn number(inout self) -> Option(Json) {
+        let start = self.pos
+        self.eat_byte('-')
+        // The integer part is either one zero or a nonzero digit followed by digits.
+        if self.eat_byte('0') {
+            if self.pos < self.text.len && is_digit(self.text[self.pos]) { return None }
+        } else if !self.digits() { return None }
+        if self.eat_byte('.') && !self.digits() { return None }
+        if self.eat_byte('e') || self.eat_byte('E') {
+            let _ = self.eat_byte('+') || self.eat_byte('-')
+            if !self.digits() { return None }
+        }
+        Some(Json.Num(self.text[start..self.pos].to_string()))
+    }
+
     fn value(inout self) -> Option(Json) {
         self.space()
         if self.pos >= self.text.len || self.depth > 512 { return None }
@@ -223,6 +250,8 @@ impl Parser {
             Some(Json.Arr(xs))
         } else if b == '"' {
             Some(Json.Str(self.string()?))
+        } else if b == '-' || is_digit(b) {
+            self.number()
         } else if self.eat("null") {
             Some(Json.Null)
         } else if self.eat("true") {
@@ -230,16 +259,7 @@ impl Parser {
         } else if self.eat("false") {
             Some(Json.Bool(false))
         } else {
-            let start = self.pos
-            while self.pos < self.text.len {
-                let c = self.text[self.pos]
-                if !is_digit(c) && c != '-' && c != '+' && c != '.' && c != 'e' && c != 'E' {
-                    break
-                }
-                self.pos += 1
-            }
-            if self.pos == start { return None }
-            Some(Json.Num(self.text[start..self.pos].to_string()))
+            None
         }
     }
 
@@ -320,5 +340,30 @@ pub fn push_utf8(inout s: String, c: i64) {
         s.push((0x80 | ((c >> 12) & 63)) as u8)
         s.push((0x80 | ((c >> 6) & 63)) as u8)
         s.push((0x80 | (c & 63)) as u8)
+    }
+}
+
+#[test]
+fn json_number_spelling() {
+    for spelling in [
+        "0", "-0", "42", "-42", "0.01", "-19.000", "1e0", "1E+0002", "-0.0e-04",
+        "12345678901234567890123456789012345678901234567890.001E-12345678901234567890",
+    ] {
+        let value = parse(" \t" + spelling + "\r\n").unwrap()
+        assert(value.to_text() == spelling, spelling)
+    }
+    let document = "{\"numbers\":[0,-0,2.00,1e+02,43E-0]}"
+    assert(parse(document).unwrap().to_text() == document, "nested number spelling")
+}
+
+#[test]
+fn json_rejects_invalid_numbers() {
+    for number in [
+        "01", "-01", "00.5", "+1", "-", "--2", "1-2", ".1", "1.", "1.e2", "1e",
+        "1e+", "1E-", "1e+-2", "1e2e3", "1e 2", "0x10", "NaN", "Infinity", "١",
+    ] {
+        assert(parse(number).is_none(), number)
+        assert(parse("[" + number + "]").is_none(), number)
+        assert(parse("{\"n\":" + number + "}").is_none(), number)
     }
 }

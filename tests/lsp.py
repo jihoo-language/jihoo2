@@ -32,7 +32,9 @@ class Client:
         self.notify("initialized", {})
 
     def send(self, message):
-        body = json.dumps(message).encode()
+        self.send_raw(json.dumps(message).encode())
+
+    def send_raw(self, body):
         self.process.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
         self.process.stdin.flush()
 
@@ -101,6 +103,15 @@ def position(text, offset, utf8):
     column = before[before.rfind("\n") + 1:]
     units = len(column.encode()) if utf8 else len(column.encode("utf-16-le")) // 2
     return {"line": line, "character": units}
+
+
+def malformed_json_number(compiler):
+    client = Client(compiler, None)
+    client.send_raw(b'{"jsonrpc":"2.0","id":99,"method":"shutdown","params":{"number":01}}')
+    response = client.receive()
+    assert response == {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32700, "message": "parse error"}}, response
+    client.close()
 
 
 def mixed_line_endings(compiler, directory):
@@ -806,6 +817,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
     compiler = parser.parse_args().compiler.resolve()
 
+    malformed_json_number(compiler)
     with tempfile.TemporaryDirectory(prefix="jihoo-lsp-") as directory:
         directory = Path(directory)
         mixed_line_endings(compiler, directory)
