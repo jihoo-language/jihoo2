@@ -93,10 +93,38 @@ impl Iterator for Chars {
     }
 }
 
+// The starting byte offset and value of each scalar in the borrowed text.
+pub struct CharIndices {
+    chars: Chars
+}
+
+impl Iterator for CharIndices {
+    type Item = Result((i64, u32), String)
+
+    fn next(inout self) -> Option(Result((i64, u32), String)) {
+        let at = self.chars.at
+        Some(self.chars.next()?.map(fn(cp) { (at, cp) }))
+    }
+}
+
 impl str {
+    #[no_alloc]
     pub fn chars(self) -> Chars {
         Chars { text: self, at: 0 }
     }
+
+    #[no_alloc]
+    pub fn char_indices(self) -> CharIndices {
+        CharIndices { chars: self.chars() }
+    }
+}
+
+impl String {
+    #[no_alloc]
+    pub fn chars(self) -> Chars { self.as_str().chars() }
+
+    #[no_alloc]
+    pub fn char_indices(self) -> CharIndices { self.as_str().char_indices() }
 }
 
 fn decoded(s: str, at: i64, cp: u32, n: i64) -> bool {

@@ -110,8 +110,12 @@ terminator simply closes the current line.
 and negative counts return an empty string. It panics if the output byte
 length does not fit in `i64`.
 
-`import std.utf8` adds `s.chars()`, an iterator of `Result(u32, String)`
-Unicode scalar values. Invalid UTF-8 yields one error, then ends iteration.
+`import std.utf8` adds `chars()` and `char_indices()` to `str` and `String`.
+`chars()` yields Unicode scalar values as `Result(u32, String)`.
+`char_indices()` yields `Result((i64, u32), String)` with the scalar's
+starting byte offset within the borrowed text followed by the scalar.
+Both iterators borrow their receiver and allocate no memory on construction.
+Invalid UTF-8 yields one error and ends iteration.
 `utf8.decode(s, byte_offset)` returns `(scalar, byte_width)` or an error.
 `utf8.encode(scalar, &bytes)` writes a scalar into the start of a `[u8; 4]`
 buffer and returns `Some(byte_width)`, leaving the remaining bytes intact.

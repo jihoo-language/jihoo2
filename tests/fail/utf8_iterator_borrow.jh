@@ -1,0 +1,23 @@
+import std.utf8
+
+fn escaping_indices() -> utf8.CharIndices {
+    let source = String.from("한글")
+    source.char_indices()
+}
+
+fn main() {
+    var indexed = String.from("hello")
+    var indices = indexed.char_indices()
+    indexed.clear()
+    println(indices.next())
+}
+
+fn changing_scalars() {
+    var text = String.from("abc")
+    var chars = text.chars()
+    text.clear()
+    println(chars.next())
+}
+// error: `source` goes away here while it is still borrowed
+// error: `indexed` is changed here while it is borrowed
+// error: `text` is changed here while it is borrowed

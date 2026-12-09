@@ -1,0 +1,34 @@
+import std.utf8
+
+fn check_indices(sink indices: utf8.CharIndices, expected: [(i64, u32)]) {
+    var indices = indices
+    for (at, cp) in expected {
+        assert(indices.next() == Some(Ok((at, cp))), "byte offset and scalar")
+    }
+    assert(indices.next().is_none() && indices.next().is_none(), "exhausted indices")
+}
+
+fn main() {
+    let text = "A한🙂\0e\xcc\x81"
+    let expected = [(0, 0x41 as u32), (1, 0xd55c), (4, 0x1f642), (8, 0), (9, 0x65), (10, 0x301)]
+    check_indices(text.char_indices(), expected)
+    check_indices(text[1..8].char_indices(), [(0, 0xd55c as u32), (3, 0x1f642)])
+    check_indices("".char_indices(), [])
+
+    let owned = String.from(text)
+    check_indices(owned.char_indices(), expected)
+    var chars = owned.chars()
+    for (_, cp) in expected { assert(chars.next() == Some(Ok(cp)), "owned scalar") }
+    assert(chars.next().is_none() && chars.next().is_none(), "exhausted scalars")
+
+    let invalid = String.from("한\xf0\x9f\xffx")
+    var indices = invalid.char_indices()
+    assert(indices.next() == Some(Ok((0, 0xd55c as u32))), "scalar before error")
+    assert(indices.next().unwrap().is_err(), "invalid UTF-8")
+    assert(indices.next().is_none() && indices.next().is_none(), "indices end after the error")
+
+    var scalars = invalid.chars()
+    assert(scalars.next() == Some(Ok(0xd55c as u32)), "scalar before error")
+    assert(scalars.next().unwrap().is_err(), "invalid UTF-8")
+    assert(scalars.next().is_none() && scalars.next().is_none(), "scalars end after the error")
+}
