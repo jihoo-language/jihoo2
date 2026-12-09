@@ -4356,28 +4356,17 @@ impl Sema {
             Int(v, _) => match tk {
                 Int(_) => return Ok(Const.Int(self.wrap_int(v, to), to))
                 Float(_) => {
-                    let unsigned_128 = match self.types.int(from) {
-                        Some(i) => i.bits == 128 && !i.signed
-                        None => false
+                    let is_signed = match self.types.int(from) {
+                        Some(i) => i.signed
+                        None => true
                     }
-                    return Ok(Const.Float(
-                        if unsigned_128 { v as u128 as f64 } else { v as f64 },
-                        to
-                    ))
+                    return Ok(Const.Float(interp.int_to_float(v, is_signed, to), to))
                 }
                 _ => {}
             }
             Float(v, _) => match tk {
                 Float(b) => return Ok(Const.Float(if b == 32 { v as f32 as f64 } else { v }, to))
-                Int(i) => {
-                    var x: i128 = 0
-                    if i.bits == 128 {
-                        x = if i.signed { v as i128 } else { v as u128 as i128 }
-                    } else {
-                        x = if i.signed { v as i64 as i128 } else { v as u64 as i128 }
-                    }
-                    return Ok(Const.Int(self.wrap_int(x, to), to))
-                }
+                Int(i) => return Ok(Const.Int(interp.float_to_int(v, i), to))
                 _ => {}
             }
             Bool(b) => match tk {

@@ -58,9 +58,10 @@ spelling `-0` gives positive zero in a float context. The float spelling
 `+ - * /` and `%` (C's `fmod`) follow IEEE 754. A freestanding program
 gets `fmod`, and `floor`, `ceil`, `trunc` and `round` where the machine has
 no instruction for them, from the standard library (`std/rt.jh`), a native
-one from libm. Converting a float to an
-integer with `as` saturates: NaN becomes 0, and values out of range become
-the nearest end.
+one from libm. Converting an integer to a float with `as` rounds directly
+to the destination precision with ties to even. Converting a float to an
+integer truncates toward zero and saturates to the destination range. NaN
+becomes 0. The same conversion rules apply during compile-time evaluation.
 
 `x.to_bits()` is a float's IEEE 754 bits (`u64` for `f64`, `u32` for
 `f32`), and `f64.from_bits(b)` and `f32.from_bits(b)` the float of given

@@ -1,0 +1,82 @@
+const POS_INF = 1.0 / 0.0
+const NEG_INF = -POS_INF
+const NAN = 0.0 / 0.0
+
+const CLAMP_U8 = 300.0 as u8
+const CLAMP_I8 = -200.0 as i8
+const CLAMP_U16 = 65536.0 as u16
+const CLAMP_I16 = 32768.0 as i16
+const CLAMP_U32 = 4294967296.0 as u32
+const CLAMP_I32 = -2147483649.0 as i32
+const CLAMP_U64 = POS_INF as u64
+const CLAMP_I64 = POS_INF as i64
+const CLAMP_U128 = POS_INF as u128
+const CLAMP_I128 = NEG_INF as i128
+const NAN_SIGNED = NAN as i64
+const NAN_UNSIGNED = NAN as u128
+const NEG_UNSIGNED = -12.9 as u8
+const FRACTION = -127.9 as i8
+const BELOW_U64_LIMIT = 18446744073709549568.0 as u64
+const FROM_F32 = (300.0 as f32) as u8
+const NESTED_F32 = (16777217 as f32) as f64
+
+// On either side of an f32 midpoint, close enough to round to the midpoint in f64.
+const MID_I64: i64 = 4_611_686_293_305_294_849
+const MID_U64: u64 = 9_223_372_586_610_589_697
+const MID_I128: i128 = -1_267_650_826_901_820_579_239_673_462_783
+const MID_U128: u128 = 170_141_193_601_674_033_557_522_515_689_509_748_737
+const F32_I64 = MID_I64 as f32
+const F32_U64 = MID_U64 as f32
+const F32_I128 = MID_I128 as f32
+const F32_U128 = MID_U128 as f32
+
+fn narrow_pair(x: f64, y: f64) -> (u8, i8) { (x as u8, y as i8) }
+
+fn round_trip(x: i64) -> f64 { (x as f32) as f64 }
+
+fn midpoint_bits(a: i64, b: u64, c: i128, d: u128) -> [u32; 4] {
+    [(a as f32).to_bits(), (b as f32).to_bits(), (c as f32).to_bits(), (d as f32).to_bits()]
+}
+
+const INTERP_NARROW = narrow_pair(300.0, -200.0)
+const INTERP_ROUND_TRIP = round_trip(16777217)
+const INTERP_MIDPOINTS = midpoint_bits(MID_I64, MID_U64, MID_I128, MID_U128)
+
+// Keep the runtime operands opaque to optimization.
+fn runtime(comptime T: type, x: T) -> T {
+    var v = x
+    unsafe { read_volatile(&v) }
+}
+
+fn main() {
+    let narrow: (u8, i8) = (255, -128)
+    assert((CLAMP_U8, CLAMP_I8) == narrow, "direct constant saturation")
+    assert(INTERP_NARROW == narrow, "interpreted saturation")
+    assert(narrow_pair(runtime(300.0), runtime(-200.0)) == narrow, "runtime saturation")
+
+    assert(CLAMP_U16 == 65535 && CLAMP_I16 == 32767, "16-bit saturation")
+    assert(CLAMP_U32 == 4294967295 && CLAMP_I32 == -2147483648, "32-bit saturation")
+    assert(
+        CLAMP_U64 == 18446744073709551615 && CLAMP_I64 == 9223372036854775807,
+        "64-bit saturation"
+    )
+    assert(CLAMP_U128 == 340282366920938463463374607431768211455, "unsigned 128-bit saturation")
+    assert(CLAMP_I128 == -170141183460469231731687303715884105728, "signed 128-bit saturation")
+    assert(NAN_SIGNED == 0 && NAN_UNSIGNED == 0 && NEG_UNSIGNED == 0, "NaN and unsigned underflow")
+    assert(FRACTION == -127 && BELOW_U64_LIMIT == 18446744073709549568, "in-range truncation")
+    assert(FROM_F32 == 255, "saturation from f32")
+
+    assert(NESTED_F32 == 16777216.0, "direct f32 round trip")
+    assert(INTERP_ROUND_TRIP == 16777216.0, "interpreted f32 round trip")
+    assert(round_trip(runtime(16777217)) == 16777216.0, "runtime f32 round trip")
+
+    let midpoint_want: [u32; 4] = [0x5e800001, 0x5f000001, 0xf1800001, 0x7f000001]
+    let direct = [F32_I64.to_bits(), F32_U64.to_bits(), F32_I128.to_bits(), F32_U128.to_bits()]
+    assert(direct == midpoint_want, "direct constant midpoint rounding")
+    assert(INTERP_MIDPOINTS == midpoint_want, "interpreted midpoint rounding")
+    assert(
+        midpoint_bits(runtime(MID_I64), runtime(MID_U64), runtime(MID_I128), runtime(MID_U128)) ==
+            midpoint_want,
+        "runtime midpoint rounding"
+    )
+}
