@@ -529,6 +529,17 @@ pub fn ty_err(span: Span, msg: str) -> Diag {
     Diag.new(span, msg)
 }
 
+pub fn exact_int_float(magnitude: u128, negative: bool, ty: u32, span: Span) -> Result(f64, Diag) {
+    let wide = magnitude as f64
+    let f = if ty == types.F32 { wide as f32 as f64 } else { wide }
+    // Reject 2^128 before casting back, since the cast saturates to u128::MAX.
+    let two_128 = 18446744073709551616.0 * 18446744073709551616.0
+    if f >= two_128 || f as u128 != magnitude {
+        return Err(ty_err(span, "this integer is not exact as a float"))
+    }
+    Ok(if negative && magnitude != 0 { -f } else { f })
+}
+
 fn no_span() -> Span {
     Span.new(0, 0, 0)
 }
@@ -4018,7 +4029,10 @@ impl Sema {
             Comptime(inner) => self.const_expr(inner.deref(), env, exp)
             Int(v) => {
                 match exp_float {
-                    Some(t) => return Ok(TypedConst { c: Const.Float(v as f64, t), ty: t })
+                    Some(t) => {
+                        let f = exact_int_float(v, false, t, e.span)?
+                        return Ok(TypedConst { c: Const.Float(f, t), ty: t })
+                    }
                     None => {}
                 }
                 let t = exp_int.unwrap_or(types.I64)
@@ -4094,7 +4108,14 @@ impl Sema {
                 Neg => {
                     // `-128` is an `i8` although 128 is not, as in `let`.
                     match inner.kind {
-                        Int(v) => if exp_float.is_none() {
+                        Int(v) => {
+                            match exp_float {
+                                Some(t) => {
+                                    let f = exact_int_float(v, true, t, e.span)?
+                                    return Ok(TypedConst { c: Const.Float(f, t), ty: t })
+                                }
+                                None => {}
+                            }
                             let t = exp_int.unwrap_or(types.I64)
                             if self.neg_lit_fits(v, t) {
                                 let n = 0 -% (v as i128)

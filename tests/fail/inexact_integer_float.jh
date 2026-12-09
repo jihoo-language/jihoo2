@@ -1,0 +1,39 @@
+const INEXACT_F64: f64 = 9007199254740993
+const INEXACT_NEG_F32: f32 = -16777217
+
+fn constants_f64() -> f64 { INEXACT_F64 }
+fn constants_negative_f32() -> f32 { INEXACT_NEG_F32 }
+
+fn positive_f32() -> f32 { 16777217 }
+fn negative_f64() -> f64 { -9007199254740993 }
+fn overflow_f32() -> f32 { 340282356779733661637539395458142568448 }
+
+fn left_operand(x: f32) { let _ = 16777217 + x }
+fn right_operand(x: f32) { let _ = x + 16777217 }
+
+fn slot(comptime T: type, inout x: T) -> inout T { x }
+
+fn assign() {
+    var t: f32 = 0.0
+    slot(f32, &t) = -16777217
+}
+
+fn assign_sum() {
+    var t: f32 = 0.0
+    slot(f32, &t) += 16777217
+}
+
+#[adjoint(scale_vjp)]
+fn scale(x: f32) -> f32 { x * -16777217 }
+
+fn main() {}
+// error: inexact_integer_float.jh:1:26: this integer is not exact as a float
+// error: inexact_integer_float.jh:2:30: this integer is not exact as a float
+// error: inexact_integer_float.jh:7:28: this integer is not exact as a float
+// error: inexact_integer_float.jh:8:28: this integer is not exact as a float
+// error: inexact_integer_float.jh:9:28: this integer is not exact as a float
+// error: inexact_integer_float.jh:11:35: this integer is not exact as a float
+// error: inexact_integer_float.jh:12:40: this integer is not exact as a float
+// error: inexact_integer_float.jh:18:21: this integer is not exact as a float
+// error: inexact_integer_float.jh:23:22: this integer is not exact as a float
+// error: inexact_integer_float.jh:27:31: this integer is not exact as a float

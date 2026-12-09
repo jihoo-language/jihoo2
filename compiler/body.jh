@@ -136,7 +136,7 @@ impl Clone for VK {
     }
 }
 
-// Provenance is produced only at the typed lowering sites that need it.
+// Extent proofs are tracked only at the typed lowering sites that need them.
 enum ExtentMode { Normal, Leaf, Shape, Condition }
 
 impl Eq for ExtentMode {
@@ -164,7 +164,9 @@ struct ExtentShape {
 
 pub enum ExtentValue {
     None
-    Literal
+    // An integer literal, with a separate case for those used in extent proofs.
+    IntLiteral(Span)
+    ExtentLiteral(Span)
     Scalar(u64)
     Length(u64)
     Widened(u64)
@@ -184,6 +186,18 @@ pub struct Val {
 impl Clone for Val {
     fn clone(self) -> Val {
         Val { vk: self.vk.clone(), ty: self.ty, temp: self.temp, extent: self.extent }
+    }
+}
+
+impl Val {
+    // The target type can become known after lowering an integer literal.
+    fn int_float(self, n: i128, ty: u32) -> Result(f64, Diag) {
+        let at = match self.extent {
+            IntLiteral(at) | ExtentLiteral(at) => at
+            _ => return Ok(n as f64)
+        }
+        let magnitude = if n < 0 { 0 -% n as u128 } else { n as u128 }
+        sema.exact_int_float(magnitude, n < 0, ty, at)
     }
 }
 
@@ -495,7 +509,7 @@ fn extent_leaf(v: Val) -> Option(extent.Leaf) {
     if v.ty != types.U64 { return None }
     match v.extent {
         Scalar(a) => Some(extent.Leaf.Atom(a))
-        Literal => match v.vk {
+        ExtentLiteral(_) => match v.vk {
             Op(Operand.Const(Const.Int(n, _))) => Some(extent.Leaf.Literal(n as u128))
             _ => None
         }
@@ -606,7 +620,7 @@ impl sema.Sema {
                 let id = fb.extents.node(extent.Expr.Value(extent.Leaf.Atom(a)))
                 Some(ExtentShape { node: id, max: max, depth: 1, steps: 1 })
             }
-            Literal if v.ty == types.U128 => match v.vk {
+            ExtentLiteral(_) if v.ty == types.U128 => match v.vk {
                 Op(Operand.Const(Const.Int(n, _))) => {
                     let id = fb.extents.node(extent.Expr.Value(extent.Leaf.Literal(n as u128)))
                     Some(ExtentShape { node: id, max: n as u128, depth: 1, steps: 1 })
@@ -2113,9 +2127,11 @@ impl sema.Sema {
                             self.int_fits(x, to) {
                             return Ok(val_op(int_const(x, to), to))
                         }
-                        if self.types.is_float(to) && self.types.is_int(from) &&
-                            (x as f64) as i128 == x {
-                            return Ok(val_op(Operand.Const(Const.Float(x as f64, to)), to))
+                        if self.types.is_float(to) && self.types.is_int(from) {
+                            let f = v.int_float(x, to)?
+                            if f as i128 == x {
+                                return Ok(val_op(Operand.Const(Const.Float(f, to)), to))
+                            }
                         }
                     }
                     _ => {}
@@ -2895,13 +2911,7 @@ impl sema.Sema {
                         if self.types.is_int(x) {
                             t = x
                         } else if self.types.is_float(x) {
-                            let f = v as f64
-                            // `as u128` saturates, so 2^128 - 1 rounds to
-                            // 2^128, a float no `u128` is.
-                            let two_128 = 18446744073709551616.0 * 18446744073709551616.0
-                            if f >= two_128 || f as u128 != v {
-                                return Err(err(span, "this integer is not exact as a float"))
-                            }
+                            let f = sema.exact_int_float(v, false, x, span)?
                             return Ok(val_op(Operand.Const(Const.Float(f, x)), x))
                         }
                     }
@@ -2916,7 +2926,9 @@ impl sema.Sema {
                     return Err(err(span, m.as_str()))
                 }
                 var val = val_op(int_const(v as i128, t), t)
-                if mode != ExtentMode.Normal { val.extent = ExtentValue.Literal }
+                val.extent = if mode == ExtentMode.Normal {
+                    ExtentValue.IntLiteral(span)
+                } else { ExtentValue.ExtentLiteral(span) }
                 Ok(val)
             }
             Char(c) => {
@@ -4188,7 +4200,8 @@ impl sema.Sema {
                             None => {}
                         }
                         if self.types.is_float(t) {
-                            return Ok(val_op(Operand.Const(Const.Float(0.0 - v as f64, t)), t))
+                            let f = sema.exact_int_float(v, true, t, span)?
+                            return Ok(val_op(Operand.Const(Const.Float(f, t)), t))
                         }
                         // -2^127 is the one magnitude that wraps.
                         let n = 0 -% (v as i128)
@@ -4200,7 +4213,9 @@ impl sema.Sema {
                             m.push('`')
                             return Err(err(span, m.as_str()))
                         }
-                        return Ok(val_op(int_const(n, t), t))
+                        var val = val_op(int_const(n, t), t)
+                        val.extent = ExtentValue.IntLiteral(span)
+                        return Ok(val)
                     }
                     _ => {}
                 }
@@ -4371,7 +4386,8 @@ impl sema.Sema {
                             if self.types.is_int(at) && self.int_fits(v, at) {
                                 bv = val_op(int_const(v, at), at)
                             } else if self.types.is_float(at) {
-                                bv = val_op(Operand.Const(Const.Float(v as f64, at)), at)
+                                let f = bv.int_float(v, at)?
+                                bv = val_op(Operand.Const(Const.Float(f, at)), at)
                             }
                         }
                         _ => {}
@@ -10899,23 +10915,7 @@ impl sema.Sema {
                 ops.push(adjoint.AdOp.FloatConst(id, val, ty, e.span))
                 Ok((id, ty))
             }
-            Int(v) => {
-                let Some(ty) = exp else {
-                    return Err(err(e.span, "expected a float expression in `#[adjoint]`"))
-                }
-                if !adjoint.is_float_ty(ty) {
-                    return Err(err(e.span, "expected a float expression in `#[adjoint]`"))
-                }
-                let f = v as f64
-                let two_128 = 18446744073709551616.0 * 18446744073709551616.0
-                if f >= two_128 || f as u128 != v {
-                    return Err(err(e.span, "this integer is not exact as a float"))
-                }
-                let val = if ty == types.F32 { f as f32 as f64 } else { f }
-                let id = b.new_val(ty)
-                ops.push(adjoint.AdOp.FloatConst(id, val, ty, e.span))
-                Ok((id, ty))
-            }
+            Int(v) => b.int_literal(v, false, exp, e.span, &ops),
             Name(n) => match b.lookup(n.as_str()) {
                 Some(vid) => {
                     let v_float = b.vars[vid].is_float
@@ -10955,6 +10955,10 @@ impl sema.Sema {
             }
             Unary(op, inner) => match op {
                 Neg => {
+                    match inner.kind {
+                        Int(v) => return b.int_literal(v, true, exp, e.span, &ops)
+                        _ => {}
+                    }
                     let (aid, ty) = self.ad_float_expr(&b, inner.deref(), exp, in_loop, &ops)?
                     let id = b.new_val(ty)
                     ops.push(adjoint.AdOp.Neg(id, aid, ty, e.span))
@@ -11204,6 +11208,26 @@ struct AdBuilder {
 }
 
 impl AdBuilder {
+    fn int_literal(
+        inout self,
+        magnitude: u128,
+        negative: bool,
+        exp: Option(u32),
+        span: Span,
+        inout ops: Vec(adjoint.AdOp)
+    ) -> Result((i64, u32), Diag) {
+        let Some(ty) = exp else {
+            return Err(err(span, "expected a float expression in `#[adjoint]`"))
+        }
+        if !adjoint.is_float_ty(ty) {
+            return Err(err(span, "expected a float expression in `#[adjoint]`"))
+        }
+        let f = sema.exact_int_float(magnitude, negative, ty, span)?
+        let id = self.new_val(ty)
+        ops.push(adjoint.AdOp.FloatConst(id, f, ty, span))
+        Ok((id, ty))
+    }
+
     fn push_scope(inout self) {
         self.scopes.push(Vec((String, i64)).new())
     }

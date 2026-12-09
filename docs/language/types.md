@@ -49,6 +49,12 @@ float type, with ties to even. The default type is `f64`. A conversion with
 `as` uses the operand's type, so `1.25 as f32` converts the default `f64`
 value to `f32`.
 
+An integer literal in a float context must be exactly representable in
+that type. `let x: f32 = 16_777_216` works, while `16_777_217` needs an
+explicit conversion such as `16_777_217 as f32` to round. The integer
+spelling `-0` gives positive zero in a float context. The float spelling
+`-0.0` gives negative zero.
+
 `+ - * /` and `%` (C's `fmod`) follow IEEE 754. A freestanding program
 gets `fmod`, and `floor`, `ceil`, `trunc` and `round` where the machine has
 no instruction for them, from the standard library (`std/rt.jh`), a native
