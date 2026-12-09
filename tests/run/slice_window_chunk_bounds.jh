@@ -1,0 +1,21 @@
+// run-release
+
+struct Empty {}
+
+const MAX_LEN: i64 = 9223372036854775807
+
+fn main() {
+    // Zero-sized elements let the slice reach the maximum length without allocating.
+    let xs: [Empty] = [Empty {}; MAX_LEN]
+
+    var windows = xs.windows(MAX_LEN)
+    assert(windows.next().unwrap().len == MAX_LEN, "one full window")
+    assert(windows.next().is_none(), "windows exhausted")
+    assert(windows.next().is_none(), "windows stay exhausted")
+
+    var chunks = xs.chunks(MAX_LEN - 1)
+    assert(chunks.next().unwrap().len == MAX_LEN - 1, "first chunk")
+    assert(chunks.next().unwrap().len == 1, "last partial chunk")
+    assert(chunks.next().is_none(), "chunks exhausted")
+    assert(chunks.next().is_none(), "chunks stay exhausted")
+}

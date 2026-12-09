@@ -411,7 +411,7 @@ impl(T: type) Iterator for Windows(T) {
     type Item = [T]
 
     fn next(inout self) -> Option([T]) {
-        if self.at + self.n > self.xs.len {
+        if self.n > self.xs.len - self.at {
             return None
         }
         let i = self.at
@@ -435,10 +435,7 @@ impl(T: type) Iterator for Chunks(T) {
             return None
         }
         let i = self.at
-        var end = i + self.n
-        if end > self.xs.len {
-            end = self.xs.len
-        }
+        let end = i + min(self.n, self.xs.len - i)
         self.at = end
         Some(self.xs[i..end])
     }
