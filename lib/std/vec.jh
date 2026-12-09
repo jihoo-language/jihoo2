@@ -46,7 +46,8 @@ impl(T: type) Vec(T) {
         // of two numbers that are not negative wraps below the first.
         let need = self.len +% more
         if need < self.len { panic("capacity overflow") }
-        var c = if self.cap == 0 { 4 } else { self.cap * 2 }
+        // If doubling wraps, it is negative and falls back to the needed capacity.
+        var c = if self.cap == 0 { 4 } else { self.cap *% 2 }
         if c < need {
             c = need
         }
