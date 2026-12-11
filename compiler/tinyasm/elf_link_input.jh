@@ -25,7 +25,6 @@ pub struct Section {
     pub name: String
     pub kind: u32
     pub flags: u64
-    pub address: u64
     pub offset: i64
     pub size: i64
     pub link: i64
@@ -129,15 +128,16 @@ pub fn parse(
     for i in 0..count {
         let h = start + i * 64
         let kind = read(bytes, h + 4, 4) as u32
+        let alignment = read(bytes, h + 48, 8)
         let sh = Section {
             name: name(strings, read(bytes, h, 4) as i64)?, kind: kind,
-            flags: read(bytes, h + 8, 8), address: read(bytes, h + 16, 8),
+            flags: read(bytes, h + 8, 8),
             offset: read(bytes, h + 24, 8) as i64, size: read(bytes, h + 32, 8) as i64,
             link: read(bytes, h + 40, 4) as i64, info: read(bytes, h + 44, 4) as i64,
-            align: max(1, read(bytes, h + 48, 8) as i64), entsize: read(bytes, h + 56, 8) as i64,
+            align: max(1, alignment as i64), entsize: read(bytes, h + 56, 8) as i64,
         }
         if sh.size < 0 || (kind != NOBITS && !fits(bytes, sh.offset, sh.size)) ||
-            sh.align & (sh.align - 1) != 0 || sh.align > 0x20_0000 {
+            sh.align & (sh.align - 1) != 0 || alignment > 0x20_0000 {
             return Err("invalid ELF section " + sh.name.as_str())
         }
         if kind == (if shared { DYNSYM } else { SYMTAB }) {
@@ -160,6 +160,10 @@ pub fn parse(
         let sec = read(bytes, s + 6, 2) as i64
         if sec >= count && sec != ABS && sec != COMMON {
             return Err("unsupported ELF symbol section index".to_string())
+        }
+        let info = bytes[s + 4]
+        if info & 15 == 6 && sec != UNDEF && (sec >= count || sections[sec].flags & TLS == 0) {
+            return Err("invalid ELF thread-local symbol section".to_string())
         }
         symbols.push(Symbol {
             name: name(symnames, read(bytes, s, 4) as i64)?, info: bytes[s + 4],

@@ -130,6 +130,12 @@ pub fn absolute(machine: elf.Machine, kind: u32) -> bool {
     kind == (if machine == elf.Machine.Aarch64 { 257 } else { 1 })
 }
 
+pub fn direct_data(machine: elf.Machine, kind: u32) -> bool {
+    if machine == elf.Machine.Aarch64 {
+        kind == 258 || kind >= 274 && kind <= 278 || kind >= 284 && kind <= 286 || kind == 299
+    } else { kind == 2 || kind == 10 || kind == 11 }
+}
+
 pub fn glob_dat(machine: elf.Machine) -> u32 {
     if machine == elf.Machine.Aarch64 { 1025 } else { 6 }
 }

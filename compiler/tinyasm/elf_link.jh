@@ -69,6 +69,7 @@ struct Import {
     symbol: input.Symbol
     library: i64
     version: String
+    alignment: i64
 }
 
 struct Linker {
@@ -86,6 +87,7 @@ struct Linker {
     exports: Map(String, Definition)
     needed: Vec(String)
     stubs: Map(Definition, i64)
+    copies: Map(Definition, Location)
     runtime: Vec(DynamicRelocation)
     dynamic: Option(DynamicSections)
 }
@@ -147,6 +149,7 @@ impl Linker {
             tls: Tls { start: 0, file_end: 0, memory_end: 0, alignment: 1 },
             shared: Vec(Import).new(), exports: Map(String, Definition).new(),
             needed: Vec(String).new(), stubs: Map(Definition, i64).new(),
+            copies: Map(Definition, Location).new(),
             runtime: Vec(DynamicRelocation).new(), dynamic: None,
         }
     }
@@ -241,7 +244,13 @@ impl Linker {
                 }
             }
             if add {
-                self.shared.push(Import { symbol: sym.clone(), library: library, version: name })
+                var alignment = if sym.section < file.sections.len() {
+                    file.sections[sym.section].align
+                } else { 1 }
+                while sym.value & (alignment - 1) as u64 != 0 { alignment /= 2 }
+                self.shared.push(Import {
+                    symbol: sym.clone(), library: library, version: name, alignment: alignment,
+                })
             }
         }
         Ok(())
@@ -406,7 +415,14 @@ impl Linker {
 
     fn position(self, definition: Definition) -> Result((u64, i64), String) {
         let (file, number) = definition
-        if file < 0 { return Ok((0, input.UNDEF)) }
+        if file < 0 {
+            match self.copies.get(definition) {
+                Some(at) => return Ok(
+                    (self.sections[at.section].address + at.offset as u64, at.section + 1)
+                )
+                None => return Ok((0, input.UNDEF)),
+            }
+        }
         let object = self.files[file]
         let sym = object.file.symbols[number]
         if sym.section == input.UNDEF { return Ok((0, input.UNDEF)) }
@@ -499,8 +515,29 @@ impl Linker {
             })
             return Ok(())
         }
+        if dynamic.direct_data(self.machine, r.kind) && self.shared[def.1].symbol.kind() == 1 {
+            return self.copy_data(def)
+        }
         Err("unsupported ELF relocation " + r.kind.to_string().as_str() + " for shared symbol " +
             self.shared[def.1].symbol.name.as_str() + " (compile C inputs with -fPIC)")
+    }
+
+    fn copy_data(inout self, def: Definition) -> Result((), String) {
+        if self.copies.contains(def) { return Ok(()) }
+        let entry = self.shared[def.1]
+        if entry.symbol.visibility & 3 != 0 || entry.symbol.size == 0 ||
+            entry.symbol.size > 0x7FFF_FFFF {
+            return Err("cannot copy shared data symbol " + entry.symbol.name.as_str() +
+                " (compile C inputs with -fPIC)")
+        }
+        let alignment = entry.alignment
+        let size = entry.symbol.size as i64
+        let bss = self.section(".bss", input.NOBITS, input.ALLOC | input.WRITE, alignment, 0)
+        let at = self.append(bss, alignment, size, [])
+        self.copies.insert(def, at)
+        let kind: u32 = if self.machine == elf.Machine.Aarch64 { 1024 } else { 5 }
+        self.runtime.push(DynamicRelocation { at: at, def: def, kind: kind, addend: 0 })
+        Ok(())
     }
 
     fn relocate(inout self) -> Result((), String) {
@@ -732,7 +769,7 @@ impl Linker {
                 var sym = self.shared[def.1].symbol.clone()
                 sym.info = 16 | (if sym.kind() == 10 { 2 } else { sym.kind() })
                 sym.visibility = 0
-                sym.size = 0
+                if sh == input.UNDEF { sym.size = 0 }
                 symbol(&symbols, offset, sym, address, sh)
             } else {
                 let sym = self.files[def.0].file.symbols[def.1]

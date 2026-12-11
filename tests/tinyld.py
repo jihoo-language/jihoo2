@@ -140,6 +140,20 @@ def native(compile, directory, env):
     compile("build", source, "-L" + str(directory), "-lcfixture", dso, "-o", exe)
     run([exe])
 
+    # A non-PIC object uses a direct reference. A copy relocation makes the
+    # executable and the library refer to the same copy of shared_number.
+    direct = directory / "direct.c"
+    direct.write_text(
+        "extern int shared_number;\n"
+        "extern int shared_call(void);\n"
+        "int calculate(void) { shared_number = 8; return shared_call() + shared_number; }\n"
+    )
+    direct_object = direct.with_suffix(".o")
+    run([cc, "-fno-pic", "-fno-pie", "-c", direct, "-o", direct_object])
+    compile("build", source, direct_object, dso, "-o", exe)
+    assert b"_COPY" in run(["readelf", "-Wr", exe]).stdout
+    run([exe])
+
 
 def versions(compile, directory, env):
     cc = env.get("JIHOO_CC", "cc")
