@@ -10,12 +10,17 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 ROW = re.compile(r"^(\S+(?: \S+)?) +(\d+\.\d{3})s +(\d+\.\d{3})s +(\d+\.\d) MiB$")
 FRONT = ["load", "sema", "elaboration", "effects", "borrows", "attributes"]
-BACK = ["IR generation", "LLVM parse", "LLVM optimize", "LLVM emit"]
+BACK = ["tinyasm object"]
 
 
-def run(compiler, *args):
+def run(compiler, *args, llvm=False):
     env = dict(os.environ)
     env.pop("JIHOO_CACHE_DIR", None)
+    env.pop("JIHOO_BACKEND", None)
+    if llvm:
+        env["JIHOO_BACKEND"] = "llvm"
+    else:
+        env["JIHOO_LLVM"] = "/no-libllvm.so"
     return subprocess.run([str(compiler), *map(str, args)], env=env, cwd=ROOT,
                           capture_output=True, timeout=120)
 
@@ -74,6 +79,12 @@ def main():
         result = run(compiler, "build", source, "-o", exe, "--time-passes")
         assert result.returncode == 0 and not result.stdout, result.stderr
         assert phases(result.stderr.decode()) == (FRONT + BACK + ["link"], "")
+
+        if Path(os.environ.get("JIHOO_LLVM", "")).is_file():
+            result = run(compiler, "build", source, "-o", exe, "--time-passes", llvm=True)
+            assert result.returncode == 0, result.stderr
+            llvm_phases = ["IR generation", "LLVM parse", "LLVM optimize", "LLVM emit", "link"]
+            assert phases(result.stderr.decode()) == (FRONT + llvm_phases, "")
 
         # The program's output and status are its own; the phases end before it runs.
         program = tmp / "exit.jh"

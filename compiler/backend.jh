@@ -318,7 +318,7 @@ fn object_key(
 // runtime and linker. A recipe change must advance the corresponding key.
 pub fn build_key(ir: str, opt: str, tgt: target.Target, profile: target.Profile,
     sanitize: target.Sanitizer) -> Option(String) {
-        if env.get("JIHOO_BACKEND").unwrap_or("llvm") != "llvm" { return None }
+        if env.get("JIHOO_BACKEND") != Some("llvm") { return None }
         let llvm = cache.llvm_identity()?
         let objects = object_key(
             ir,

@@ -86,17 +86,22 @@ fn environment(inout h: sha256.Sha256) {
 }
 
 fn toolchain(inout h: sha256.Sha256) -> bool {
-    if env.get("JIHOO_BACKEND").unwrap_or("llvm") != "llvm" { return false }
-    let Some(llvm) = env.get("JIHOO_LLVM") else { return false }
-    if !llvm.contains("/") { return false }
+    let backend = env.get("JIHOO_BACKEND").unwrap_or("tinyasm")
+    if backend == "llvm" {
+        let Some(llvm) = env.get("JIHOO_LLVM") else { return false }
+        if !llvm.contains("/") { return false }
+        let lib = cold_exec("stat", ["-L", "-c", "%n %d %i %s %y %z", "--", llvm])
+        if !lib.status.success() { return false }
+        field(&h, lib.stdout.as_str())
+    } else if backend != "tinyasm" { return false }
     let cc_setting = env.get("JIHOO_CC").unwrap_or("cc")
-    let ld_setting = env.get("JIHOO_LD").unwrap_or("ld.lld")
+    let ld_setting = env.get("JIHOO_LD").unwrap_or(if backend == "llvm" { "ld.lld" } else { "ld" })
     let Some(cc) = process.find(cc_setting) else { return false }
     let Some(ld) = process.find(ld_setting) else { return false }
     let shell = process.find("ld").unwrap_or(ld.clone())
     let o = cold_exec(
         "stat",
-        ["-L", "-c", "%n %d %i %s %y %z", "--", llvm, cc.as_str(), ld.as_str(), shell.as_str()]
+        ["-L", "-c", "%n %d %i %s %y %z", "--", cc.as_str(), ld.as_str(), shell.as_str()]
     )
     if !o.status.success() { return false }
     field(&h, o.stdout.as_str())

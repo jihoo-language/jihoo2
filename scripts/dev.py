@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a local compiler with the graft seed and optionally run exact cases."""
+"""Build a local compiler with a seed and optionally run exact cases."""
 
 import argparse
 import fcntl
@@ -28,8 +28,10 @@ FIXTURES = frozenset("diagnostics fail ffi format run selfhost test uefi".split(
 def arguments():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Run in graft develop. With no cases, only build or reuse out/dev-jihoo. "
-        f"Private seed builds use {' '.join(BUILD)} with the {BUILD_BACKEND} backend. "
+        epilog="With no cases, only build or reuse out/dev-jihoo. "
+        f"Private builds use {' '.join(BUILD)} with the graft seed's {BUILD_BACKEND} backend. "
+        "To work without LLVM or graft, set JIHOO_DEV_SEED to the absolute path "
+        "of a tinyasm-capable jihoo executable. Host tools default to cc and ld. "
         "The new compiler checks selected cases with its ordinary backend. "
         "Name files in tests/{run,test,fail}, examples/, or lib/ (with #[test]) "
         "relative to the checkout. JIHOO_THREADS overrides the one-CPU default.",
@@ -84,21 +86,28 @@ def resolve_tool(key, value):
 def environment(threads):
     # Do not use a `jihoo` found on PATH, or inherit alternate import roots,
     # backend switches, linker overrides (LIBRARY_PATH, etc.) or cache knobs.
-    if os.environ.get("GRAFT_ENV") != "1":
-        raise ValueError("run this helper inside graft develop")
     env = {"PATH": SYSTEM_PATH, "LC_ALL": "C", "JIHOO_PATH": str(ROOT / "lib"),
            "JIHOO_THREADS": threads}
-    for key in ("INPUT_JIHOO_SEED", "JIHOO_LLVM"):
-        path = Path(os.environ.get(key, ""))
-        if not path.is_absolute():
-            raise ValueError(f"expected an absolute {key} from graft develop")
-        env[key] = str(path)
-    for key in ("JIHOO_CC", "JIHOO_LD"):
-        env[key] = str(resolve_tool(key, os.environ.get(key, "")))
-    seed = Path(env.pop("INPUT_JIHOO_SEED")) / "bin/jihoo"
+    if "JIHOO_DEV_SEED" in os.environ:
+        seed = Path(os.environ["JIHOO_DEV_SEED"])
+        if not seed.is_absolute():
+            raise ValueError("JIHOO_DEV_SEED must be an absolute path")
+        if seed.resolve() in (ROOT / "out/dev-jihoo", ROOT / "out/dev-runner"):
+            raise ValueError("JIHOO_DEV_SEED must be separate from the dev outputs")
+        backend = "tinyasm"
+    else:
+        if os.environ.get("GRAFT_ENV") != "1":
+            raise ValueError("run this helper inside graft develop or set JIHOO_DEV_SEED")
+        root = Path(os.environ.get("INPUT_JIHOO_SEED", ""))
+        if not root.is_absolute():
+            raise ValueError("expected an absolute INPUT_JIHOO_SEED from graft develop")
+        seed = root / "bin/jihoo"
+        backend = BUILD_BACKEND
+    for key, default in (("JIHOO_CC", "cc"), ("JIHOO_LD", "ld")):
+        env[key] = str(resolve_tool(key, os.environ.get(key, default)))
     if not executable(seed):
-        raise ValueError(f"graft seed is not executable: {seed}")
-    return seed, env
+        raise ValueError(f"seed is not executable: {seed}")
+    return seed, backend, env
 
 
 def digest(path):
@@ -138,8 +147,7 @@ def fallback(seed):
 
 
 def tool_identity(path):
-    # Graft pins system packages in graft.lock and mounts them read-only.
-    # Check selected files too, without re-reading hundreds of MB of LLVM.
+    # Check the selected files without re-reading the compiler and linker.
     real = path.resolve(strict=True)
     info = real.stat()
     if not stat.S_ISREG(info.st_mode):
@@ -152,12 +160,14 @@ def fingerprint(parts):
 
 
 def signatures(seed, env, cases):
-    config = [Path("graft.graft"), Path("graft.lock"),
-              Path("bootstrap/VERSION"), Path("bootstrap/SHA256SUMS"),
-              Path(f"bootstrap/jihoo-{os.uname().machine}-linux.tar.gz"), seed]
+    config = [seed]
+    if "JIHOO_DEV_SEED" not in os.environ:
+        config.extend([Path("graft.graft"), Path("graft.lock"), Path("bootstrap/VERSION"),
+                       Path("bootstrap/SHA256SUMS"),
+                       Path(f"bootstrap/jihoo-{os.uname().machine}-linux.tar.gz")])
     # CPU count affects scheduling, not build semantics.
     settings = {k: v for k, v in env.items() if k != "JIHOO_THREADS"}
-    tools = [Path(env[k]) for k in ("JIHOO_CC", "JIHOO_LD", "JIHOO_LLVM")]
+    tools = [Path(env[k]) for k in ("JIHOO_CC", "JIHOO_LD")]
     common = fingerprint([BUILD_RECIPE, BUILD, settings, [(str(p), digest(p)) for p in config],
                           [tool_identity(p) for p in [*tools, Path("/usr/bin/ld")]],
                           list(sources(Path("lib"))), fallback(seed)])
@@ -176,7 +186,7 @@ def ensure(name, source, key, seed, env, lock, check_inputs):
         if stamp.read_text(encoding="ascii", errors="replace") == f"{key} {digest(target)}\n":
             print(f"reuse {target}", flush=True)
             return
-    print(f"build {target} from {source} (seed, {BUILD_BACKEND}, {' '.join(BUILD[1:])})", flush=True)
+    print(f"build {target} from {source} (seed, {env['JIHOO_BACKEND']}, {' '.join(BUILD[1:])})", flush=True)
     with tempfile.TemporaryDirectory(prefix="build-", dir=STATE) as staging:
         staged = Path(staging) / name
         subprocess.run([seed, *BUILD, source, "-o", staged], env=env, check=True, pass_fds=(lock,))
@@ -194,8 +204,8 @@ def main():
     cases = arguments()
     try:
         os.chdir(ROOT)
-        seed, env = environment(cpu_budget())
-        build_env = dict(env, JIHOO_BACKEND=BUILD_BACKEND)
+        seed, backend, env = environment(cpu_budget())
+        build_env = dict(env, JIHOO_BACKEND=backend)
         test_opt = os.environ.get("JIHOO_TEST_OPT", "-O0")
         if cases and test_opt not in {"-O0", "-O1", "-O2", "-O3"}:
             raise ValueError("JIHOO_TEST_OPT must be -O0, -O1, -O2 or -O3")

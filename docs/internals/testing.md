@@ -13,9 +13,22 @@ graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
 python3 scripts/dev.py tests/run/basics.jh
 ```
 
+Outside Graft, use a trusted tinyasm-capable seed such as the Linux
+v0.5.0 release's `bin/jihoo-tinyasm`. This path uses Python 3.11+, the
+system C toolchain (`cc`, `ld` and libc development files) and the checkout
+library. It needs no Clang, lld or libLLVM. The seed must be an absolute
+path separate from both dev outputs.
+
+```sh
+export JIHOO_DEV_SEED="$HOME/jihoo-v0.5.0-$(uname -m)-linux/bin/jihoo-tinyasm"
+python3 scripts/dev.py tests/run/basics.jh
+out/dev-jihoo run examples/hello.jh
+```
+
 The task builds `out/dev-jihoo` from the seed when needed, and builds
 `out/dev-runner` only if tests are requested. Both builds use `-O0`
-and the seed's single-unit clang backend. Selected cases use the new compiler's
+with tinyasm for `JIHOO_DEV_SEED` or clang for Graft's 0.4.1 seed.
+Selected cases use the new compiler's default tinyasm backend and its
 ordinary runtime checks, ownership checks and effect attributes.
 
 Name exact paths relative to the checkout: direct
@@ -182,8 +195,8 @@ files are hashed, including the aggregate C fixture's header.
 
 Execution is eligible for skipping only for cases listed in
 `tests/cache-pure.txt`, with identified toolchain paths. Keep that list
-limited to programs with known build and runtime inputs. For listed
-`run` and `examples` cases without extra link inputs, a matching build key can
+limited to programs with known build and runtime inputs. With `JIHOO_BACKEND=llvm`, listed
+`run` and `examples` cases without extra link inputs can use a matching build key to
 reuse a previous pass even when the compiler executable has changed.
 That key depends on the fresh LLVM IR and build recipe. The runner also
 keys the prior result by the expected outputs, arguments and environment.

@@ -272,7 +272,7 @@ fn drive() {
         emit_syntax(file, cmd == "emit-ast", json_errors)
         return
     }
-    let selected = selected_backend(args[0])
+    let selected = selected_backend()
     let tinyasm = selected == "tinyasm" &&
         (cmd == "build" || cmd == "run" || cmd == "emit-obj" || cmd == "test")
     var sources = diag.Sources.new()
@@ -603,10 +603,7 @@ fn name_start(path: str) -> i64 {
     start
 }
 
-fn selected_backend(executable: str) -> str {
-    let basename = executable[name_start(executable)..executable.len]
-    env.get("JIHOO_BACKEND").unwrap_or(if basename == "jihoo-tinyasm" { "tinyasm" } else { "llvm" })
-}
+fn selected_backend() -> str { env.get("JIHOO_BACKEND").unwrap_or("tinyasm") }
 
 // The file name without its directory and extension (Rust's `file_stem`).
 fn file_stem(path: str) -> str {
@@ -840,7 +837,12 @@ fn link_objects(
 ) -> Result((), String) {
     let freestanding = profile.bare()
     let uefi = match profile { Uefi => true, _ => false }
-    if env.get("JIHOO_LINKER") == Some("tinyasm") {
+    let linker = env.get("JIHOO_LINKER")
+    // A plain freestanding ELF build needs no external linker. Respect a
+    // configured toolchain and keep UEFI on the COFF linker.
+    let builtin = freestanding && !uefi && linker.is_none() && env.get("JIHOO_LD").is_none() &&
+        selected_backend() == "tinyasm"
+    if builtin || linker == Some("tinyasm") {
         if uefi { return Err("the tinyasm linker requires a Linux program".to_string()) }
         if sanitize.name().len > 0 {
             return Err("sanitizer runtimes require the system linker".to_string())

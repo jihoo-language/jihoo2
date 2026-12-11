@@ -55,6 +55,31 @@ def static(compile, directory, env):
     run([exe])
     data = exe.read_bytes()
 
+    # Stripped startup fragments can have allocatable sections but no symbols.
+    fragment = directory / "fragment.s"
+    fragment.write_text('.section .rodata\n.ascii "stripped startup fragment"\n')
+    stripped = fragment.with_suffix(".o")
+    run([cc, "-c", fragment, "-o", stripped])
+    run(["objcopy", "--strip-all", stripped])
+    assert b".symtab" not in run(["readelf", "-WS", stripped]).stdout
+    with_fragment = directory / "with-fragment"
+    compile("build", source, obj, stripped, "-o", with_fragment)
+    assert b"stripped startup fragment" in with_fragment.read_bytes()
+    run([with_fragment])
+
+    # Relocations still require a symbol table. Hide the helper's SHT_SYMTAB.
+    broken = bytearray(obj.read_bytes())
+    start = int.from_bytes(broken[40:48], "little")
+    count = int.from_bytes(broken[60:62], "little")
+    for section in range(start, start + count * 64, 64):
+        if int.from_bytes(broken[section + 4:section + 8], "little") == 2:
+            broken[section + 4:section + 8] = bytes(4)
+    missing = directory / "missing-symtab.o"
+    missing.write_bytes(broken)
+    result = compile("build", source, missing, "-o", exe, status=1)
+    assert b"no symbol table" in result.stderr
+    assert exe.read_bytes() == data
+
     # The helper comes before the member that needs it. An unused member
     # contains an unresolved symbol and would make the link fail if loaded.
     archive = directory / "libupdates.a"

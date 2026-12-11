@@ -21,6 +21,8 @@ def call(compiler, *args, cwd=ROOT, **settings):
     env = dict(os.environ)
     for var in ["JIHOO_CACHE_DIR", "JIHOO_BACKEND", "JIHOO_TEST_CACHE", "JIHOO_TEST"]:
         env.pop(var, None)
+    # Object caching and the IR cutoff belong to the LLVM backend.
+    env["JIHOO_BACKEND"] = "llvm"
     env.update({k: str(v) for k, v in settings.items()})
     env.setdefault("JIHOO_PATH", str(ROOT / "lib"))
     return subprocess.run([str(compiler), *map(str, args)], env=env, cwd=cwd,

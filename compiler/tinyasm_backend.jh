@@ -599,6 +599,8 @@ fn object_file(
     var rodata = Vec(u8).new()
     for i, bytes in code.literals {
         file.blob(elf.Section.ReadOnly, &rodata, bytes.as_slice(), literal_label(i), 16)
+        // Match LLVM literal storage, including empty and already aligned C strings.
+        rodata.push(0)
     }
     file.data = file.symbols.len()
     var data = Vec(u8).new()

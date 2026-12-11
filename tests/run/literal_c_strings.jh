@@ -1,0 +1,13 @@
+// Empty and exactly aligned literals still need their own C terminator.
+import std.libc
+
+fn main() {
+    unsafe {
+        println(libc.strlen("".ptr))
+        println(libc.strlen("0123456789abcdef".ptr))
+        println(libc.strlen("next".ptr))
+    }
+}
+//> 0
+//> 16
+//> 4

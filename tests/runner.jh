@@ -377,7 +377,7 @@ impl Tests {
     ) -> Result(Option((String, String)), String) {
         var slot = String.new()
         var previous = String.new()
-        if eligible && directives(src, "// link:").is_empty() {
+        if eligible && env.get("JIHOO_BACKEND") == Some("llvm") && directives(src, "// link:").is_empty() {
             var expected = Vec(str).new()
             for prefix in ["//>", "// exit:", "// args:"] {
                 expected.push(prefix)
@@ -866,7 +866,7 @@ impl Tests {
             want.push('\n')
         }
         let exe = self.temp("ffi")
-        for backend in ["JIHOO_BACKEND=llvm", "JIHOO_BACKEND=clang"] {
+        for backend in ["JIHOO_BACKEND=tinyasm", "JIHOO_BACKEND=llvm", "JIHOO_BACKEND=clang"] {
             for opt in ["-O0", "-O1", "-O2", "-O3"] {
                 var a = Vec(str).new()
                 a.push(backend)
@@ -916,6 +916,7 @@ impl Tests {
             }
             for opt in ["-O0", "-O2"] {
                 var a = Vec(str).new()
+                a.push("JIHOO_BACKEND=llvm")
                 a.push("JIHOO_CODEGEN_UNITS=3")
                 a.push(self.compiler.as_str())
                 a.push("build")
@@ -1071,22 +1072,22 @@ impl Tests {
     // sanitizer; a freestanding program is refused.
     fn sanitizers(self) -> Result((), String) {
         let c = self.compiler.as_str()
-        let ir = exec(c, ["emit-llvm", "--sanitize=thread", "tests/ffi/sanitize_race.jh"])
+        let ir = exec("env", ["JIHOO_BACKEND=llvm", c, "emit-llvm", "--sanitize=thread", "tests/ffi/sanitize_race.jh"])
         if !ir.status.success() || !ir.stdout.as_str().contains(" sanitize_thread ") {
             return Err("no sanitize_thread in the IR:\n" + ir.stderr.as_str())
         }
         // A race is a matter of timing; ThreadSanitizer reports it nearly
         // always, but once of three runs is enough here.
-        var race = exec(c, ["run", "--sanitize=thread", "tests/ffi/sanitize_race.jh"])
+        var race = exec("env", ["JIHOO_BACKEND=llvm", c, "run", "--sanitize=thread", "tests/ffi/sanitize_race.jh"])
         for _ in 0..2 {
             if race.stderr.as_str().contains("WARNING: ThreadSanitizer: data race") { break }
-            race = exec(c, ["run", "--sanitize=thread", "tests/ffi/sanitize_race.jh"])
+            race = exec("env", ["JIHOO_BACKEND=llvm", c, "run", "--sanitize=thread", "tests/ffi/sanitize_race.jh"])
         }
         if !race.stderr.as_str().contains("WARNING: ThreadSanitizer: data race") {
             return Err("ThreadSanitizer did not report the race (exit " + status(race).to_string() + "):\n" +
                 race.stdout.as_str() + race.stderr.as_str())
         }
-        let freed = exec(c, ["run", "--sanitize=address", "tests/ffi/sanitize_use_after_free.jh"])
+        let freed = exec("env", ["JIHOO_BACKEND=llvm", c, "run", "--sanitize=address", "tests/ffi/sanitize_use_after_free.jh"])
         if !freed.stderr.as_str().contains("ERROR: AddressSanitizer: heap-use-after-free") {
             return Err("AddressSanitizer did not report the use after free:\n" +
                 freed.stderr.as_str())
@@ -1098,14 +1099,14 @@ impl Tests {
             ("--sanitize=address", "tests/run/maps.jh"),
             ("--sanitize=address", "tests/run/closures.jh")
         ] {
-            let plain = exec(c, ["run", file])
-            let checked = exec(c, ["run", mode, file])
+            let plain = exec("env", ["JIHOO_BACKEND=llvm", c, "run", file])
+            let checked = exec("env", ["JIHOO_BACKEND=llvm", c, "run", mode, file])
             if !checked.status.success() || checked.stdout != plain.stdout ||
                 checked.stderr.as_str().contains("Sanitizer") {
                 return Err(file + " under " + mode + ":\n" + checked.stderr.as_str())
             }
         }
-        let bare = exec(c, ["run", "--sanitize=address", "tests/run/freestanding.jh"])
+        let bare = exec("env", ["JIHOO_BACKEND=llvm", c, "run", "--sanitize=address", "tests/run/freestanding.jh"])
         if bare.status.success() || !bare.stderr.as_str().contains("--sanitize needs a native program") {
             return Err("a freestanding program was not refused:\n" + bare.stderr.as_str())
         }
@@ -1411,13 +1412,13 @@ impl Tests {
         Ok(())
     }
 
-    // Without LLVM, building fails and names the library; emit-llvm needs
-    // no LLVM.
+    // Only an explicit request for LLVM should load the missing library.
     fn missing_llvm(self) -> Result((), String) {
         let exe = self.temp("no-llvm")
         let lib = self.temp("no-library.so")
         let var_ = "JIHOO_LLVM=" + lib.as_str()
         var a = Vec(str).new()
+        a.push("JIHOO_BACKEND=llvm")
         a.push(var_.as_str())
         a.push(self.compiler.as_str())
         a.push("build")
@@ -1429,6 +1430,20 @@ impl Tests {
             exe.as_str()
         ).is_ok() {
             return Err("building without LLVM says\n" + o.stderr.as_str())
+        }
+        let native = exec("env", ["-u", "JIHOO_BACKEND", var_.as_str(),
+            self.compiler.as_str(), "run", "examples/hello.jh"])
+        if !native.status.success() || native.stdout != "Hello, jihoo!\n" {
+            return Err("default build without LLVM fails:\n" + native.stderr.as_str())
+        }
+        let Some(compiler) = process.find(self.compiler.as_str()) else {
+            return Err("cannot locate the compiler".to_string())
+        }
+        let bare = exec("env", ["-u", "JIHOO_BACKEND", "-u", "JIHOO_LINKER", "-u", "JIHOO_LD",
+            var_.as_str(), "JIHOO_CC=/no-cc", "PATH=/no-tools", compiler.as_str(),
+            "run", "examples/freestanding.jh"])
+        if !bare.status.success() || bare.stdout != "5050\n" {
+            return Err("freestanding build without external tools fails:\n" + bare.stderr.as_str())
         }
         var b = Vec(str).new()
         b.push("JIHOO_LLVM=/no-library.so")
@@ -1512,8 +1527,10 @@ impl Tests {
         if tinyasm {
             a.push("JIHOO_BACKEND=tinyasm")
             a.push("JIHOO_LLVM=/no-libllvm.so")
-            a.push(self.compiler.as_str())
+        } else {
+            a.push("JIHOO_BACKEND=llvm")
         }
+        a.push(self.compiler.as_str())
         a.push("build")
         a.push("-O1")
         a.push("--target")
@@ -1556,11 +1573,9 @@ impl Tests {
         for o in objs { a.push(o.as_str()) }
         a.push("-o")
         a.push(out)
-        let built = if tinyasm {
-            exec("env", a.as_slice())
-        } else if example {
-            self.exec(self.compiler.as_str(), a.as_slice())
-        } else { exec(self.compiler.as_str(), a.as_slice()) }
+        let built = if example {
+            self.exec("env", a.as_slice())
+        } else { exec("env", a.as_slice()) }
         if !built.status.success() {
             return Err("does not compile for " + target + ":\n" + built.stderr.as_str())
         }

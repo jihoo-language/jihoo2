@@ -14,7 +14,7 @@ of it.
   compiler sees all of them and needs no annotations.
 - **No hidden costs.** No GC, no reference counting, no implicit copies of
   anything that owns memory: those move, and `.clone()` copies them.
-- **Native code through LLVM.** jihoo emits objects for x86_64 and aarch64.
+- **Native code through tinyasm.** jihoo emits x86_64 and aarch64 objects directly.
   The [C benchmarks](benchmarks/versus-c/README.md) include historical timings.
 - **Generics at compile time**, as in Zig: `comptime T: type` parameters,
   inferred at calls, with traits as bounds.
@@ -67,13 +67,34 @@ fn main() {
 Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
 compiler for x86_64 and aarch64 Linux with its standard library. Both
 `bin/jihoo` and `bin/jihoo-tinyasm` need glibc 2.38 or later.
-`jihoo` uses LLVM 23 by default. `jihoo-tinyasm` is built with tinyasm
-and uses it for code generation by default. Native programs use a C
-linker driver, and freestanding and UEFI programs use lld.
+Compilers built from this checkout default to tinyasm. In the v0.5.0
+release, use `bin/jihoo-tinyasm` for LLVM-free development. Native programs
+need a C linker driver such as GCC and libc development files. UEFI needs
+lld's COFF linker.
 
 ## Build from source
 
-jihoo is written in jihoo. Everything comes from `graft.graft`, pinned by
+### Without LLVM
+
+On Linux with Python 3.11+, GCC, binutils and libc development files,
+point the helper at a trusted tinyasm-capable compiler. For example,
+after unpacking the v0.5.0 release for your architecture, run the following
+from the checkout, adjusting the installation path.
+
+```sh
+export JIHOO_DEV_SEED="$HOME/jihoo-v0.5.0-$(uname -m)-linux/bin/jihoo-tinyasm"
+python3 scripts/dev.py tests/run/basics.jh
+out/dev-jihoo run examples/hello.jh
+out/dev-jihoo build compiler/main.jh -o out/jihoo
+```
+
+The helper builds the checkout compiler and test runner using tinyasm.
+The final command builds an optimized compiler with the new default.
+The bundled 0.4.1 seed predates tinyasm.
+
+### With the pinned toolchain
+
+jihoo is written in jihoo. The full development environment comes from `graft.graft`, pinned by
 `graft.lock` ([graft](https://github.com/graft-os/graft): Debian forky packages,
 LLVM 23 among them, and the seed: the compiler of the latest selected
 release, bundled in `bootstrap/` with pinned hashes). Building does not
@@ -99,7 +120,7 @@ both stages must write the same IR.
 
 | path | what |
 |------|------|
-| `compiler` | the compiler, in jihoo: parser, type checker, MIR, borrow checker, LLVM IR writer |
+| `compiler` | the compiler, in jihoo: parser, type checker, MIR, borrow checker, tinyasm and LLVM backends |
 | `lib/std` | the standard library, in jihoo |
 | `lib/gpu` | opt-in Vulkan compute and SPIR-V for quantum circuits on Linux |
 | `bootstrap` | checksum-pinned release archives used as the self-hosting seed |
@@ -134,7 +155,7 @@ freestanding (no libc, static) programs for x86_64 and aarch64 Linux, and
 [UEFI applications](docs/language/profiles.md#uefi) (PE32+ images) for
 both machines.
 
-Local builds can reuse LLVM objects with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
+Builds using `JIHOO_BACKEND=llvm` can reuse objects with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
 `tests/runner.jh --cache` to reuse eligible passing tests.
 [Compiler options](docs/reference/command-line.md#compiler-caches) ·
 [Incremental tests](docs/internals/testing.md#incremental-local-runs)
@@ -318,10 +339,11 @@ stored.
 are inferred, and compile-time closures can be named, captured and forwarded.
 Supported pipelines also run in the compile-time interpreter.
 
-LLVM 23's C API optimizes and emits objects directly, with loop and SLP
-vectorization at `-O2`/`-O3`. Native linking uses a C driver; freestanding
-linking uses lld, and UEFI linking lld's COFF linker. `JIHOO_BACKEND=clang` selects the previous backend for
-comparison. [Backend benchmarks](docs/internals/testing.md#backend-performance)
+Tinyasm emits native objects without loading LLVM. Freestanding Linux
+builds use the in-process ELF linker unless a linker is configured.
+`JIHOO_BACKEND=llvm` selects LLVM 23's C API, with loop and SLP
+vectorization at `-O2`/`-O3`. `JIHOO_BACKEND=clang` selects the IR-file
+pipeline. [Backend benchmarks](docs/internals/testing.md#backend-performance)
 compare compilation time and generated program speed.
 [Compilation baselines](docs/internals/testing.md#compilation-time-and-memory)
 measure checking and full compilation of the compiler and compile-time

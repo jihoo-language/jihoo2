@@ -7,6 +7,7 @@ pub const SYMTAB: u32 = 2
 pub const STRTAB: u32 = 3
 pub const RELA: u32 = 4
 pub const NOBITS: u32 = 8
+pub const REL: u32 = 9
 pub const DYNSYM: u32 = 11
 pub const INIT_ARRAY: u32 = 14
 pub const FINI_ARRAY: u32 = 15
@@ -146,7 +147,20 @@ pub fn parse(
         }
         sections.push(sh)
     }
-    if symbol_table < 0 { return Err("ELF input has no symbol table".to_string()) }
+    if symbol_table < 0 {
+        // Stripped startup objects such as glibc's crtn.o can contribute
+        // section contents without defining symbols or needing relocations.
+        if shared { return Err("ELF input has no symbol table".to_string()) }
+        for section in sections {
+            if section.kind == RELA || section.kind == REL || section.kind == GROUP {
+                return Err("ELF input has no symbol table".to_string())
+            }
+        }
+        return Ok(File {
+            path: path.to_string(), bytes: buf, sections: sections, symbols: Vec(Symbol).new(),
+            relocations: Vec(Relocation).new(),
+        })
+    }
     let table = sections[symbol_table]
     if table.entsize != 24 || table.size % 24 != 0 || table.link >= count ||
         sections[table.link].kind != STRTAB {
@@ -192,7 +206,7 @@ fn relocations(
 ) -> Result(Vec(Relocation), String) {
     var result = Vec(Relocation).new()
     for sht in sections {
-        if sht.kind == 9 { return Err("ELF REL relocations need explicit addends".to_string()) }
+        if sht.kind == REL { return Err("ELF REL relocations need explicit addends".to_string()) }
         if sht.kind != RELA { continue }
         if sht.entsize != 24 || sht.size % 24 != 0 || sht.link != symtab ||
             sht.info <= 0 || sht.info >= sections.len() {

@@ -140,6 +140,9 @@ jobs:
           env -i HOME="$PWD" PATH=/usr/bin:/bin /bin/bash -euo pipefail -c '
             test "$("$1" --version)" = "jihoo $2"
             "$1" check hello.jh
+            export JIHOO_LLVM=/no-libllvm.so
+            test "$("$1" run hello.jh)" = "Hello, jihoo!"
+            test "$("$1" run freestanding.jh)" = "Hello, jihoo!"
           ' smoke "../$name/bin/jihoo" "$EXPECTED_VERSION"
           # Code generation, with LLVM 23 from the dev shell; the archive's
           # modules, found above its binary, not the checkout's.
@@ -148,6 +151,7 @@ jobs:
           graft develop --locked -q -c bash -euo pipefail -c '
             cd "$1"
             unset JIHOO_PATH
+            export JIHOO_BACKEND=llvm
             compiler=../$2/bin/jihoo
             test "$("$compiler" --version)" = "jihoo $3"
             printf "Hello, jihoo!\n" > expected.out

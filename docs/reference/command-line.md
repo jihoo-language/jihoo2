@@ -35,7 +35,7 @@ once the program has none.
 
 | option | |
 |--------|---|
-| `-O0` … `-O3` | LLVM optimization (default `-O2`) |
+| `-O0` … `-O3` | optimization level (default `-O2`) |
 | `-g` | [line tables](#debug-information) for debuggers and profilers (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
 | `--release` | integer overflow wraps instead of trapping |
 | `--no-cache` | disable reads and writes for the [compiler caches](#compiler-caches) |
@@ -290,7 +290,7 @@ are replaced; a loaded source file cannot be used as the report destination.
 ## Phase timings
 
 ```sh
-jihoo build compiler/main.jh --time-passes -o out/jihoo
+JIHOO_BACKEND=llvm jihoo build compiler/main.jh --time-passes -o out/jihoo
 ```
 
 ```text
@@ -308,6 +308,9 @@ LLVM emit           1.962s    9.492s  373.5 MiB
 link                0.216s    0.214s  373.5 MiB
 total              15.831s   23.280s  373.5 MiB
 ```
+
+The default backend reports `tinyasm object` after `attributes` and
+`link` for executables. The example above selects LLVM 23 explicitly.
 
 `--time-passes` measures each phase inside the compiler and writes a table
 on standard error when compilation ends: `load` (reading and parsing every
@@ -647,15 +650,15 @@ stores, bulk memory operations, atomic operations and fences.
 |----------|---|
 | `JIHOO_LLVM` | path to LLVM 23's shared library; otherwise search `libLLVM-23.so`, `libLLVM.so.23.1`, `libLLVM.so` |
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
-| `JIHOO_LD` | freestanding and UEFI linker (default `ld.lld`; UEFI images use its COFF linker, `-flavor link`) |
-| `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for Linux. By default the compiler uses the system toolchain. |
-| `JIHOO_BACKEND` | `llvm` (the default for `jihoo`), `clang` for the LLVM IR-file pipeline, or `tinyasm` (the default for `jihoo-tinyasm`) |
-| `JIHOO_CODEGEN_UNITS` | override the number of code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
+| `JIHOO_LD` | external freestanding and UEFI linker. UEFI defaults to `ld.lld -flavor link` |
+| `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for Linux. Native builds default to the system C driver. |
+| `JIHOO_BACKEND` | `tinyasm` (default), `llvm` for the LLVM 23 C API, or `clang` for the IR-file pipeline |
+| `JIHOO_CODEGEN_UNITS` | override the number of LLVM code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
 | `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
 | `JIHOO_CACHE_DIR` | optional local [compiler cache](#compiler-caches) directory |
 | `JIHOO_PATH` | more directories to find modules in, separated by `:` |
 
-The compiler builds LLVM IR in memory, parses and verifies it through LLVM
+With `JIHOO_BACKEND=llvm`, the compiler builds LLVM IR in memory, parses and verifies it through LLVM
 23's C API, runs `default<O0>` through `default<O3>`, and emits an object
 with a target machine. Loop and SLP vectorization are enabled at `-O2`
 and `-O3`. It uses portable `x86-64`/`generic` CPUs and PIC code.
@@ -677,13 +680,12 @@ and borrow checking. Linkers and compiled programs manage
 their own workers.
 
 Native objects are linked by `JIHOO_CC`, including libc startup code, libm
-and libdl. Freestanding objects are linked directly with `JIHOO_LD`,
-statically, with unused function sections removed. UEFI programs are COFF
+and libdl. The LLVM path links freestanding objects statically with
+`JIHOO_LD` (default `ld.lld`), removing unused function sections. UEFI programs are COFF
 objects that `JIHOO_LD -flavor link` links into an EFI application
 (`/subsystem:efi_application /entry:efi_main`); `build` names the image
 `<file>.efi` unless `-o` says otherwise, and `JIHOO_BACKEND=clang` does not
-build them. `emit-obj` needs only
-libLLVM and can cross-compile without a linker or target libc. Native
+build them. `emit-obj` can cross-compile without a linker or target libc. Native
 cross linking additionally needs a suitable linker driver and target
 libraries; a GCC cross driver supplied in `JIHOO_CC` selects its own target.
 
@@ -697,7 +699,7 @@ in that mode); the compiler does not silently fall back when LLVM is missing.
 
 ### The tinyasm backend
 
-`JIHOO_BACKEND=tinyasm` selects the experimental backend for `build`, `run`,
+Tinyasm is the default backend for `build`, `run`,
 `test` and `emit-obj` on x86-64 and AArch64 Linux with the native or
 freestanding profile. It also supports `build` and `emit-obj` for UEFI
 applications on both architectures.
@@ -719,14 +721,15 @@ fn main() -> i32 {
 ```
 
 ```sh
-JIHOO_BACKEND=tinyasm jihoo run program.jh
-JIHOO_BACKEND=tinyasm jihoo emit-obj program.jh -o program.o
-JIHOO_BACKEND=tinyasm jihoo build --target aarch64 examples/freestanding.jh -o sum-arm
-JIHOO_BACKEND=tinyasm jihoo build --target aarch64 examples/uefi.jh -o hello-arm.efi
+jihoo run program.jh
+jihoo emit-obj program.jh -o program.o
+jihoo build --target aarch64 examples/freestanding.jh -o sum-arm
+jihoo build --target aarch64 examples/uefi.jh -o hello-arm.efi
 ```
 
-For freestanding x86-64 and AArch64 Linux, set `JIHOO_LINKER=tinyasm` to link
-ELF objects within the compiler. The linker creates a static executable with
+For freestanding x86-64 and AArch64 Linux, tinyasm links ELF objects
+within the compiler when `JIHOO_LINKER` and `JIHOO_LD` are unset. Set
+`JIHOO_LINKER=tinyasm` to use this linker even with `JIHOO_LD` configured. The linker creates a static executable with
 `_start` as its entry point and accepts additional relocatable `.o` inputs
 and `.a` archives. Use `-Ldir -lname` to find `libname.a`.
 
@@ -764,9 +767,8 @@ follow the ordinary language rules. Unsupported MIR produces a backend
 diagnostic.
 
 Tinyasm emits an ELF object for Linux or a COFF object for UEFI without
-loading libLLVM. The native profile links with `JIHOO_CC`. Freestanding
-and UEFI programs link with `JIHOO_LD`, which needs to support lld's COFF
-mode for UEFI. C calls and callbacks use System V on x86-64 Linux, the
+loading libLLVM. The native profile links with `JIHOO_CC`. UEFI requires
+a linker with lld's COFF mode. C calls and callbacks use System V on x86-64 Linux, the
 Microsoft x64 ABI on x86-64 UEFI, and AAPCS64 on AArch64, with Windows
 ARM64 variadic argument rules for UEFI. `-g` includes DWARF line and column
 tables and typed stack variables.

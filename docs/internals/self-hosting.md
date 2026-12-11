@@ -20,6 +20,12 @@ Stage 1 is the current compiler built by an older one; stage 2 is the
 current compiler built by itself. jihoo is self-hosted when the two agree:
 for `compiler/main.jh`, stages 1 and 2 write the same IR, a fixed point.
 
+For local development without LLVM, start with a tinyasm-capable release
+and follow [focused local feedback](testing.md#focused-local-feedback).
+The pinned Graft bootstrap below still uses LLVM 23 for stage 1. Stage 1
+uses tinyasm by default for stage 2. Comparing textual IR does not load
+the LLVM shared library.
+
 ## Bootstrap and packaging
 
 `graft build` (and, into `out/`, `graft task bootstrap`) makes the compiler
@@ -120,7 +126,7 @@ are in `tests/selfhost/elab/`.
 
 The code generator (step 6) is compared by `emit-llvm`, on the host target
 and on aarch64, and the driver by building and running the test programs
-with each compiler. Both drivers now load LLVM 21's shared library through
+with each compiler. At that stage both drivers loaded LLVM 21's shared library through
 the C API to verify, optimize and emit objects. Native linking uses a C
 driver through `std.process`, and freestanding linking uses lld directly.
 The previous clang pipeline is available with `JIHOO_BACKEND=clang` for
