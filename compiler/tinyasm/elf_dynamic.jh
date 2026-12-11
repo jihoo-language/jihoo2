@@ -1,0 +1,98 @@
+// Metadata shared with the Linux runtime loader.
+import elf
+import elf_link_input as input
+
+pub const DYNAMIC: u32 = 6
+pub const HASH: u32 = 5
+
+pub fn interpreter(machine: elf.Machine) -> str {
+    if machine == elf.Machine.Aarch64 { "/lib/ld-linux-aarch64.so.1" }
+    else { "/lib64/ld-linux-x86-64.so.2" }
+}
+
+pub fn library_name(file: input.File) -> Result(String, String) {
+    for section in file.sections {
+        if section.kind != DYNAMIC { continue }
+        if section.link >= file.sections.len() || section.size % 16 != 0 {
+            return Err("invalid dynamic table in " + file.path.as_str())
+        }
+        let strings = file.sections[section.link]
+        if strings.kind != input.STRTAB {
+            return Err("invalid dynamic string table in " + file.path.as_str())
+        }
+        let bytes = file.bytes.as_slice()
+        for i in 0..section.size / 16 {
+            let at = section.offset + i * 16
+            let kind = input.read(bytes, at, 8)
+            if kind == 0 { break }
+            if kind == 14 { // DT_SONAME
+                return input.name(bytes[strings.offset..strings.offset + strings.size],
+                    input.read(bytes, at + 8, 8) as i64)
+            }
+        }
+    }
+    // A path with a slash tells the loader to use the supplied file directly.
+    Ok(file.path.clone())
+}
+
+pub fn export_symbol(sym: input.Symbol) -> bool {
+    sym.section != input.UNDEF && sym.binding() != 0 &&
+        sym.visibility & 3 != 1 && sym.visibility & 3 != 2 &&
+        !sym.name.is_empty()
+}
+
+pub fn default_version(file: input.File, section: i64, symbol: i64) -> bool {
+    if section < 0 { return true }
+    let versions = file.sections[section]
+    if symbol >= versions.size / 2 { return false }
+    input.read(file.bytes.as_slice(), versions.offset + symbol * 2, 2) & 0x8000 == 0
+}
+
+pub fn call(machine: elf.Machine, kind: u32, sym: input.Symbol) -> bool {
+    if machine == elf.Machine.Aarch64 { kind == 282 || kind == 283 }
+    else { kind == 4 || (kind == 2 && (sym.kind() == 2 || sym.kind() == 10)) }
+}
+
+pub fn absolute(machine: elf.Machine, kind: u32) -> bool {
+    kind == (if machine == elf.Machine.Aarch64 { 257 } else { 1 })
+}
+
+pub fn glob_dat(machine: elf.Machine) -> u32 {
+    if machine == elf.Machine.Aarch64 { 1025 } else { 6 }
+}
+
+pub fn rela(inout table: Vec(u8), address: u64, symbol: i64, kind: u32, addend: i64) {
+    input.append(&table, address, 8)
+    input.append(&table, (symbol as u64) << 32 | kind as u64, 8)
+    input.append(&table, addend as u64, 8)
+}
+
+pub fn tag(inout table: Vec(u8), kind: u64, value: u64) {
+    input.append(&table, kind, 8)
+    input.append(&table, value, 8)
+}
+
+fn elf_hash(name: str) -> u32 {
+    var hash: u32 = 0
+    for byte in name.as_bytes() {
+        hash = (hash << 4) + byte as u32
+        hash = (hash ^ ((hash & 0xF0000000) >> 24)) & 0x0FFFFFFF
+    }
+    hash
+}
+
+pub fn hash_table(names: Vec(String)) -> Vec(u8) {
+    let buckets = max(1, names.len() / 2)
+    let chains = names.len()
+    var result = Vec(u8).new()
+    input.append(&result, buckets as u64, 4)
+    input.append(&result, chains as u64, 4)
+    result.resize((2 + buckets + chains) * 4, 0)
+    for i in 1..chains {
+        let bucket = 8 + (elf_hash(names[i].as_str()) as i64 % buckets) * 4
+        let next = input.read(result.as_slice(), bucket, 4)
+        input.patch(&result, (2 + buckets + i) * 4, next, 4)
+        input.patch(&result, bucket, i as u64, 4)
+    }
+    result
+}

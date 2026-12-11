@@ -1,0 +1,140 @@
+// Discover the target C library with a compiler driver. It is used for file
+// lookup and compiling C inputs, while ELF link editing stays in this process.
+import std.env
+import std.fs
+import os
+import std.process
+import tinyasm.elf
+import tinyasm.elf_link
+import target
+
+pub fn executable(
+    machine: elf.Machine, objects: Vec(String), args: Vec(str), opt: str,
+    tgt: target.Target
+) -> Result(Vec(u8), String) {
+    let cc = env.get("JIHOO_CC").unwrap_or(
+        if tgt.name() == target.Target.host().name() { "cc" } else { "clang" }
+    )
+    var flags = Vec(str).new()
+    if cc.contains("clang") {
+        flags.push("-target")
+        flags.push(tgt.triple())
+    }
+    let dir = os.make_temp_dir(os.temp_dir().as_str(), "jihoo-link-")?
+    var temporary = Vec(String).new()
+    let image = link(machine, objects, args, opt, cc, flags, dir.as_str(), &temporary)
+    for path in temporary { os.remove(path.as_str()) }
+    fs.remove_dir(dir.as_str())
+    image
+}
+
+fn link(
+    machine: elf.Machine, objects: Vec(String), args: Vec(str), opt: str,
+    cc: str, flags: Vec(str), temp: str, inout temporary: Vec(String)
+) -> Result(Vec(u8), String) {
+    var inputs = Vec(String).new()
+    for name in ["crt1.o", "crti.o", "crtbegin.o"] {
+        inputs.push(find(cc, flags, name)?)
+    }
+    for obj in objects { inputs.push(obj.clone()) }
+    var search = Vec(String).new()
+    for arg in args {
+        if arg.starts_with("-L") && arg.len > 2 {
+            let dir = arg[2..arg.len]
+            add_search(&search, dir)?
+        }
+    }
+    for i, arg in args {
+        if arg.starts_with("-L") && arg.len > 2 { continue }
+        if arg.starts_with("-l") && arg.len > 2 {
+            inputs.push(library(cc, flags, search, arg[2..arg.len])?)
+        } else if arg.starts_with("-") {
+            return Err("unsupported ELF linker option " + arg)
+        } else if arg.ends_with(".c") {
+            let path = os.join(temp, (i.to_string() + ".o").as_str())
+            temporary.push(path.clone())
+            var cmd = flags.clone()
+            for flag in [opt, "-fPIC", "-c", arg, "-o", path.as_str()] { cmd.push(flag) }
+            command(cc, cmd)?
+            inputs.push(path.clone())
+        } else {
+            let path = os.canonical(arg).unwrap_or(arg.to_string())
+            let basename = path.as_str()
+            let slash = basename.rfind("/").unwrap_or(-1)
+            let leaf = basename[slash + 1..basename.len]
+            if slash > 0 && (leaf.ends_with(".so") || leaf.contains(".so.")) {
+                add_search(&search, basename[0..slash])?
+            }
+            inputs.push(path.clone())
+        }
+    }
+    for soname in ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] {
+        inputs.push(find(cc, flags, soname)?)
+    }
+    for name in ["crtend.o", "crtn.o"] { inputs.push(find(cc, flags, name)?) }
+    let mut_runpath = join_paths(search)
+    elf_link.native(machine, inputs, mut_runpath.as_str())
+}
+
+fn add_search(inout search: Vec(String), path: str) -> Result((), String) {
+    let dir = os.canonical(path).unwrap_or(path.to_string())
+    if dir.as_str().contains(":") { return Err("invalid library search path " + path) }
+    for old in search {
+        if old == dir { return Ok(()) }
+    }
+    search.push(dir)
+    Ok(())
+}
+
+fn join_paths(paths: Vec(String)) -> String {
+    var result = String.new()
+    for path in paths {
+        if !result.is_empty() { result.push(':') }
+        result.push_str(path.as_str())
+    }
+    result
+}
+
+fn library(cc: str, flags: Vec(str), paths: Vec(String), name: str) -> Result(String, String) {
+    // On glibc systems these development .so files can be linker scripts.
+    let default = match name {
+        "m" => "libm.so.6"
+        "c" => "libc.so.6"
+        "dl" => "libc.so.6"
+        "pthread" => "libc.so.6"
+        "gcc_s" => "libgcc_s.so.1"
+        _ => "",
+    }
+    let filename = if name.starts_with(":") { name[1..name.len].to_string() }
+    else { "lib" + name + ".so" }
+    for dir in paths {
+        let path = os.join(dir.as_str(), filename.as_str())
+        if os.exists(path.as_str()) { return Ok(path) }
+    }
+    find(cc, flags, if default.len > 0 { default } else { filename.as_str() })
+}
+
+fn find(cc: str, flags: Vec(str), name: str) -> Result(String, String) {
+    let arg = "-print-file-name=" + name
+    var cmd = flags.clone()
+    cmd.push(arg.as_str())
+    let result = command(cc, cmd)?
+    let path = result.trim()
+    if path.len == 0 || path == name || !os.exists(path) {
+        return Err(
+            "cannot find " + name + " for Linux ELF linking (set JIHOO_CC to a target C compiler)"
+        )
+    }
+    Ok(path.to_string())
+}
+
+fn command(cc: str, args: Vec(str)) -> Result(String, String) {
+    let result = match process.output(cc, args.as_slice()) {
+        Ok(output) => output
+        Err(e) => return Err("cannot run " + cc + ": " + e.to_string().as_str()),
+    }
+    if !result.status.success() {
+        return Err(cc + " failed:\n" + result.stderr.as_str())
+    }
+    Ok(result.stdout.clone())
+}

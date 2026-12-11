@@ -46,6 +46,13 @@ pub struct Symbol {
 impl Symbol {
     pub fn binding(self) -> u8 { self.info >> 4 }
     pub fn kind(self) -> u8 { self.info & 15 }
+
+    pub fn clone(self) -> Symbol {
+        Symbol {
+            name: self.name.clone(), info: self.info, visibility: self.visibility,
+            section: self.section, value: self.value, size: self.size,
+        }
+    }
 }
 
 pub struct Relocation {

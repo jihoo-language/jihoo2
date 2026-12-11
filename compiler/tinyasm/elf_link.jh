@@ -1,7 +1,9 @@
 // Linux ELF link editing. Input sections are placed before relocations are
 // applied, so symbols in different objects use the same address space.
 import std.fs
+import std.sort
 import elf
+import elf_dynamic as dynamic
 import elf_link_input as input
 import elf_reloc
 
@@ -25,6 +27,8 @@ struct OutputSection {
     size: i64
     offset: i64
     address: u64
+    link: i64
+    info: i64
 }
 
 struct Object {
@@ -33,6 +37,30 @@ struct Object {
 }
 
 type Definition = (i64, i64)
+
+struct DynamicSections {
+    interp: i64
+    plt: i64
+    names: i64
+    symbols: i64
+    hash: i64
+    rela: i64
+    tags: i64
+}
+
+struct DynamicRelocation {
+    at: Location
+    def: Definition
+    kind: u32
+    addend: i64
+}
+
+struct DynamicTables {
+    entries: Vec((Definition, i64))
+    indices: Map(Definition, i64)
+    needed: Vec(i64)
+    runpath: i64
+}
 
 struct Linker {
     machine: elf.Machine
@@ -43,6 +71,12 @@ struct Linker {
     commons: Map(Definition, Location)
     slots: Map(Definition, i64)
     got: i64
+    shared: Vec(input.Symbol)
+    exports: Map(String, Definition)
+    needed: Vec(String)
+    stubs: Map(Definition, i64)
+    runtime: Vec(DynamicRelocation)
+    dynamic: Option(DynamicSections)
 }
 
 struct Layout {
@@ -62,16 +96,27 @@ fn align(n: i64, a: i64) -> i64 { (n + a - 1) & -a }
 pub fn executable(machine: elf.Machine, paths: Vec(str)) -> Result(Vec(u8), String) {
     var link = Linker.new(machine)
     for path in paths {
-        let bytes = match fs.read_bytes(path) {
-            Ok(b) => b
-            Err(e) => return Err(path + ": " + e.to_string().as_str())
-        }
-        match input.parse(path, bytes, machine, false) {
-            Ok(file) => link.add(file)?
-            Err(e) => return Err(path + ": " + e.as_str())
-        }
+        link.read(path, false)?
     }
-    link.finish()
+    link.finish("")
+}
+
+pub fn native(machine: elf.Machine, paths: Vec(String), runpath: str) -> Result(Vec(u8), String) {
+    var link = Linker.new(machine)
+    let interp = link.section(".interp", input.PROGBITS, input.ALLOC, 1, 0)
+    let loader = dynamic.interpreter(machine)
+    link.append(interp, 1, loader.len + 1, loader.as_bytes())
+    link.dynamic = Some(DynamicSections {
+        interp: interp,
+        plt: link.section(".plt", input.PROGBITS, input.ALLOC | input.EXEC, 16, 0),
+        names: link.section(".dynstr", input.STRTAB, input.ALLOC, 1, 0),
+        symbols: link.section(".dynsym", input.DYNSYM, input.ALLOC, 8, 24),
+        hash: link.section(".hash", dynamic.HASH, input.ALLOC, 4, 4),
+        rela: link.section(".rela.dyn", input.RELA, input.ALLOC, 8, 24),
+        tags: link.section(".dynamic", dynamic.DYNAMIC, input.ALLOC | input.WRITE, 8, 16),
+    })
+    for path in paths { link.read(path.as_str(), true)? }
+    link.finish(runpath)
 }
 
 impl Linker {
@@ -80,7 +125,42 @@ impl Linker {
             machine: machine, files: Vec(Object).new(), sections: Vec(OutputSection).new(),
             by_name: Map(String, i64).new(), definitions: Map(String, Definition).new(),
             commons: Map(Definition, Location).new(), slots: Map(Definition, i64).new(), got: -1,
+            shared: Vec(input.Symbol).new(), exports: Map(String, Definition).new(),
+            needed: Vec(String).new(), stubs: Map(Definition, i64).new(),
+            runtime: Vec(DynamicRelocation).new(), dynamic: None,
         }
+    }
+
+    fn read(inout self, path: str, native: bool) -> Result((), String) {
+        let bytes = match fs.read_bytes(path) {
+            Ok(b) => b
+            Err(e) => return Err(path + ": " + e.to_string().as_str())
+        }
+        let shared = native && bytes.len() >= 64 && input.read(bytes.as_slice(), 16, 2) == 3
+        let file = match input.parse(path, bytes, self.machine, shared) {
+            Ok(f) => f
+            Err(e) => return Err(path + ": " + e.as_str())
+        }
+        if shared { self.library(file) } else { self.add(file) }
+    }
+
+    fn library(inout self, sink file: input.File) -> Result((), String) {
+        let name = dynamic.library_name(file)?
+        for old in self.needed {
+            if old == name { return Ok(()) }
+        }
+        self.needed.push(name)
+        var version = -1
+        for i, sec in file.sections {
+            if sec.kind == 0x6FFF_FFFF { version = i } // SHT_GNU_versym
+        }
+        for i, sym in file.symbols {
+            if !dynamic.export_symbol(sym) || !dynamic.default_version(file, version, i) ||
+                self.exports.contains(sym.name) { continue }
+            self.exports.insert(sym.name.clone(), (-1, self.shared.len()))
+            self.shared.push(sym.clone())
+        }
+        Ok(())
     }
 
     fn section(
@@ -97,7 +177,7 @@ impl Linker {
                 self.by_name.insert(key.clone(), index)
                 self.sections.push(OutputSection {
                     name: key, kind: kind, flags: flags, alignment: alignment, entsize: entsize,
-                    bytes: Vec(u8).new(), size: 0, offset: 0, address: 0,
+                    bytes: Vec(u8).new(), size: 0, offset: 0, address: 0, link: 0, info: 0,
                 })
                 index
             }
@@ -136,6 +216,10 @@ impl Linker {
                 return Err(file.path.as_str() + ": compressed debug sections are not supported")
             }
             let flags = sh.flags & (input.ALLOC | input.WRITE | input.EXEC)
+            if initializer(sh.kind) &&
+                (sh.align > 8 || sh.size % 8 != 0 || flags != (input.ALLOC | input.WRITE)) {
+                return Err(file.path.as_str() + ": invalid ELF initializer section " + name)
+            }
             if flags & (input.WRITE | input.EXEC) == (input.WRITE | input.EXEC) {
                 return Err(file.path.as_str() + ": writable executable section " + name)
             }
@@ -213,6 +297,9 @@ impl Linker {
         match self.definitions.get(sym.name) {
             Some(found) => Ok(found)
             None => {
+                if sym.visibility & 3 == 0 {
+                    match self.exports.get(sym.name) { Some(found) => return Ok(found), None => {} }
+                }
                 if sym.binding() == 2 { return Ok(reference) }
                 Err(file.path.as_str() + ": undefined symbol " + sym.name.as_str())
             }
@@ -221,6 +308,7 @@ impl Linker {
 
     fn position(self, definition: Definition) -> Result((u64, i64), String) {
         let (file, number) = definition
+        if file < 0 { return Ok((0, input.UNDEF)) }
         let object = self.files[file]
         let sym = object.file.symbols[number]
         if sym.section == input.UNDEF { return Ok((0, input.UNDEF)) }
@@ -248,15 +336,57 @@ impl Linker {
             for j in 0..self.files[i].file.relocations.len() {
                 let r = self.files[i].file.relocations[j]
                 if self.files[i].placements[r.section].is_none() { continue }
-                if !elf_reloc.got(self.machine, r.kind) { continue }
+                if r.kind == 0 { continue }
                 let def = self.resolve((i, r.symbol))?
-                if !self.slots.contains(def) {
-                    let place = self.append(self.got, 8, 8, [])
-                    self.slots.insert(def, place.offset)
+                if def.0 < 0 && self.shared[def.1].kind() == 6 {
+                    return Err(
+                        "unsupported thread-local shared symbol " + self.shared[def.1].name.as_str()
+                    )
+                }
+                if elf_reloc.got(self.machine, r.kind) {
+                    self.got_slot(def)
+                } else if def.0 < 0 {
+                    let at = self.files[i].placements[r.section].unwrap()
+                    self.import_relocation(def, r, at)?
                 }
             }
         }
         Ok(())
+    }
+
+    fn got_slot(inout self, def: Definition) {
+        if self.slots.contains(def) { return }
+        let at = self.append(self.got, 8, 8, [])
+        self.slots.insert(def, at.offset)
+        if def.0 < 0 {
+            self.runtime.push(DynamicRelocation {
+                at: at, def: def, kind: dynamic.glob_dat(self.machine), addend: 0,
+            })
+        }
+    }
+
+    fn import_relocation(
+        inout self, def: Definition, r: input.Relocation, at: Location
+    ) -> Result((), String) {
+        if dynamic.call(self.machine, r.kind, self.shared[def.1]) {
+            if !self.stubs.contains(def) {
+                self.got_slot(def)
+                let plt = self.dynamic.unwrap().plt
+                let location = self.append(plt, 16, 16, [])
+                self.stubs.insert(def, location.offset)
+            }
+            return Ok(())
+        }
+        if dynamic.absolute(self.machine, r.kind) &&
+            self.sections[at.section].flags & input.WRITE != 0 {
+            self.runtime.push(DynamicRelocation {
+                at: Location { section: at.section, offset: at.offset + r.offset },
+                def: def, kind: r.kind, addend: r.addend,
+            })
+            return Ok(())
+        }
+        Err("unsupported ELF relocation " + r.kind.to_string().as_str() + " for shared symbol " +
+            self.shared[def.1].name.as_str() + " (compile C inputs with -fPIC)")
     }
 
     fn relocate(inout self) -> Result((), String) {
@@ -282,7 +412,13 @@ impl Linker {
                 }
                 let pc = self.sections[at.section].address + offset as u64
                 // A static AArch64 weak undefined call is a no-op.
-                let target = if self.machine == elf.Machine.Aarch64 && r.kind == 283 && sh == 0 {
+                let call = if def.0 < 0 { dynamic.call(self.machine, r.kind, self.shared[def.1]) }
+                else { false }
+                if def.0 < 0 && dynamic.absolute(self.machine, r.kind) { continue }
+                let target = if call {
+                    let offset: i64 = self.stubs.get(def).unwrap()
+                    self.sections[self.dynamic.unwrap().plt].address + offset as u64
+                } else if self.machine == elf.Machine.Aarch64 && r.kind == 283 && sh == 0 {
                     pc + 4
                 } else { value }
                 match elf_reloc.apply(
@@ -298,23 +434,213 @@ impl Linker {
         Ok(())
     }
 
+    fn write_stubs(inout self, sections: DynamicSections) -> Result((), String) {
+        let plt = sections.plt
+        let machine = self.machine
+        for (def, off) in self.stubs {
+            let pc = self.sections[plt].address + off as u64
+            let offset: i64 = self.slots.get(def).unwrap()
+            let slot = self.sections[self.got].address + offset as u64
+            if machine == elf.Machine.Aarch64 {
+                input.patch(&self.sections[plt].bytes, off, 0x90000010, 4) // adrp x16
+                input.patch(&self.sections[plt].bytes, off + 4, 0xF9400210, 4) // ldr x16, [x16]
+                input.patch(&self.sections[plt].bytes, off + 8, 0xD61F0200, 4) // br x16
+                elf_reloc.apply(machine, &self.sections[plt].bytes, off, 311, 0, 0, pc, slot)?
+                elf_reloc.apply(
+                    machine,
+                    &self.sections[plt].bytes,
+                    off + 4,
+                    312,
+                    0,
+                    0,
+                    pc + 4,
+                    slot
+                )?
+            } else {
+                input.patch(&self.sections[plt].bytes, off, 0x25FF, 2) // jmp *slot(%rip)
+                elf_reloc.apply(
+                    machine,
+                    &self.sections[plt].bytes,
+                    off + 2,
+                    9,
+                    0,
+                    -4,
+                    pc + 2,
+                    slot
+                )?
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_dynamic(
+        inout self, sections: DynamicSections, runpath: str
+    ) -> Result(DynamicTables, String) {
+        var entries = Vec((Definition, i64)).new()
+        var indices = Map(Definition, i64).new()
+        var names = Vec(String).new()
+        var strings = Vec(u8).new()
+        names.push(String.new())
+        strings.push(0)
+        for r in self.runtime {
+            if indices.contains(r.def) { continue }
+            let name = self.shared[r.def.1].name
+            indices.insert(r.def, names.len())
+            let offset = string(&strings, name.as_str())
+            entries.push((r.def, offset))
+            names.push(name.clone())
+        }
+        for i, obj in self.files {
+            for j, sym in obj.file.symbols {
+                if !dynamic.export_symbol(sym) { continue }
+                let def = (i, j)
+                if self.definitions.get(sym.name) != Some(def) ||
+                    (sym.section < obj.placements.len() && obj.placements[sym.section].is_none()) {
+                    continue
+                }
+                let offset = string(&strings, sym.name.as_str())
+                entries.push((def, offset))
+                names.push(sym.name.clone())
+            }
+        }
+        var needed = Vec(i64).new()
+        for name in self.needed { needed.push(string(&strings, name.as_str())) }
+        let path = string(&strings, runpath)
+        let hash = dynamic.hash_table(names)
+        self.append(sections.names, 1, strings.len(), strings.as_slice())
+        self.append(sections.hash, 4, hash.len(), hash.as_slice())
+        self.append(sections.symbols, 8, (entries.len() + 1) * 24, [])
+        self.append(sections.rela, 8, self.runtime.len() * 24, [])
+        var ntags = 10 + needed.len() + (if path > 0 { 1 } else { 0 })
+        for name in [".init", ".fini"] {
+            if self.by_name.contains(name.to_string()) { ntags += 1 }
+        }
+        for kind in [input.PREINIT_ARRAY, input.INIT_ARRAY, input.FINI_ARRAY] {
+            if self.array_size(kind) > 0 { ntags += 2 }
+        }
+        self.append(sections.tags, 8, ntags * 16, [])
+        self.sections[sections.symbols].link = sections.names + 1
+        self.sections[sections.symbols].info = 1
+        self.sections[sections.tags].link = sections.names + 1
+        self.sections[sections.hash].link = sections.symbols + 1
+        self.sections[sections.rela].link = sections.symbols + 1
+        Ok(DynamicTables { entries: entries, indices: indices, needed: needed, runpath: path })
+    }
+
+    fn write_dynamic(
+        inout self, sections: DynamicSections, tables: DynamicTables
+    ) -> Result((), String) {
+        var symbols = Vec(u8).new()
+        symbols.resize(24, 0)
+        for (def, offset) in tables.entries {
+            let (address, sh) = self.position(def)?
+            if def.0 < 0 {
+                // An imported IFUNC is resolved by its defining library.
+                var sym = self.shared[def.1].clone()
+                sym.info = 16 | (if sym.kind() == 10 { 2 } else { sym.kind() })
+                sym.visibility = 0
+                sym.size = 0
+                symbol(&symbols, offset, sym, address, sh)
+            } else {
+                symbol(&symbols, offset, self.files[def.0].file.symbols[def.1], address, sh)
+            }
+        }
+        var relocations = Vec(u8).new()
+        for r in self.runtime {
+            let address = self.sections[r.at.section].address + r.at.offset as u64
+            dynamic.rela(
+                &relocations,
+                address,
+                tables.indices.get(r.def).unwrap(),
+                r.kind,
+                r.addend
+            )
+        }
+        var tags = Vec(u8).new()
+        for needed in tables.needed { dynamic.tag(&tags, 1, needed as u64) } // DT_NEEDED
+        dynamic.tag(&tags, 4, self.sections[sections.hash].address)
+        dynamic.tag(&tags, 5, self.sections[sections.names].address)
+        dynamic.tag(&tags, 6, self.sections[sections.symbols].address)
+        dynamic.tag(&tags, 7, self.sections[sections.rela].address)
+        dynamic.tag(&tags, 8, relocations.len() as u64)
+        dynamic.tag(&tags, 9, 24) // DT_RELAENT
+        dynamic.tag(&tags, 10, self.sections[sections.names].size as u64)
+        dynamic.tag(&tags, 11, 24) // DT_SYMENT
+        for (name, tag) in [(".init", 12 as u64), (".fini", 13 as u64)] {
+            let key = name.to_string()
+            match self.by_name.get(key) {
+                Some(i) => dynamic.tag(&tags, tag, self.sections[i].address)
+                None => {}
+            }
+        }
+        dynamic.tag(&tags, 21, 0) // DT_DEBUG, written by the loader
+        if tables.runpath > 0 { dynamic.tag(&tags, 29, tables.runpath as u64) }
+        for (kind, tag, size) in [
+            (input.PREINIT_ARRAY, 32 as u64, 33 as u64),
+            (input.INIT_ARRAY, 25 as u64, 27 as u64),
+            (input.FINI_ARRAY, 26 as u64, 28 as u64)
+        ] {
+            let count = self.array_size(kind)
+            if count == 0 { continue }
+            var start: u64 = 0xFFFF_FFFF_FFFF_FFFF
+            for sec in self.sections {
+                if sec.kind == kind && sec.size > 0 { start = min(start, sec.address) }
+            }
+            dynamic.tag(&tags, tag, start)
+            dynamic.tag(&tags, size, count as u64)
+        }
+        dynamic.tag(&tags, 0, 0)
+        self.sections[sections.symbols].bytes = symbols
+        self.sections[sections.rela].bytes = relocations
+        self.sections[sections.tags].bytes = tags
+        Ok(())
+    }
+
+    fn array_size(self, kind: u32) -> i64 {
+        var size = 0
+        for sec in self.sections {
+            if sec.kind == kind { size += sec.size }
+        }
+        size
+    }
+
+    fn place_arrays(inout self, kind: u32, start: i64) -> i64 {
+        var order = Vec((i64, i64)).new()
+        for i, sec in self.sections {
+            if sec.kind == kind { order.push((array_priority(sec.name.as_str()), i)) }
+        }
+        sort.sort_by((i64, i64), &order, fn(a, b) { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 })
+        var offset = start
+        for (_, i) in order { offset = self.place_section(i, 2, offset) }
+        offset
+    }
+
+    fn place_section(inout self, i: i64, region: i64, start: i64) -> i64 {
+        let offset = align(start, self.sections[i].alignment)
+        self.sections[i].offset = offset
+        if region != 4 { self.sections[i].address = BASE + offset as u64 }
+        offset + self.sections[i].size
+    }
+
     fn place(inout self, region: i64, start: i64) -> i64 {
         var offset = start
         for i in 0..self.sections.len() {
             let sec = self.sections[i]
             if segment(sec.kind, sec.flags) != region { continue }
-            offset = align(offset, sec.alignment)
-            let size = sec.size
-            self.sections[i].offset = offset
-            if region != 4 { self.sections[i].address = BASE + offset as u64 }
-            offset += size
+            if initializer(sec.kind) { continue }
+            offset = self.place_section(i, region, offset)
+        }
+        if region == 2 {
+            for kind in [input.PREINIT_ARRAY, input.INIT_ARRAY, input.FINI_ARRAY] {
+                offset = self.place_arrays(kind, offset)
+            }
         }
         offset
     }
 
     fn layout(inout self) -> Layout {
         let page = if self.machine == elf.Machine.Aarch64 { 65536 } else { 4096 }
-        let count = 5
+        let count = if self.dynamic.is_some() { 7 } else { 5 }
         let read_end = self.place(0, ELF_HEADER + count * PROGRAM_HEADER)
         let execute_begin = align(read_end, page)
         let execute_end = self.place(1, execute_begin)
@@ -357,11 +683,23 @@ impl Linker {
         Ok(first_global)
     }
 
-    fn finish(inout self) -> Result(Vec(u8), String) {
+    fn finish(inout self, runpath: str) -> Result(Vec(u8), String) {
         self.symbols()?
         self.fixups()?
+        let tables = match self.dynamic {
+            Some(sections) => Some(self.reserve_dynamic(sections, runpath)?)
+            None => None
+        }
         let layout = self.layout()
         self.relocate()?
+        match tables {
+            Some(tables) => {
+                let sections = self.dynamic.unwrap()
+                self.write_stubs(sections)?
+                self.write_dynamic(sections, tables)?
+            }
+            None => {}
+        }
         let key = "_start".to_string()
         let Some(start) = self.definitions.get(key) else {
             return Err("ELF executable has no _start entry point".to_string())
@@ -398,7 +736,7 @@ impl Linker {
         let sym_index = self.sections.len() + 1
         for s in self.sections {
             shdr(&headers, string(&shstr, s.name.as_str()), s.kind, s.flags, s.address,
-                s.offset, s.size, 0, 0, s.alignment, s.entsize)
+                s.offset, s.size, s.link, s.info, s.alignment, s.entsize)
         }
         shdr(&headers, string(&shstr, ".symtab"), input.SYMTAB, 0, 0, sym_start, symbols.len(),
             sym_index + 1, global, 8, 24)
@@ -422,11 +760,25 @@ impl Linker {
         )
         let phsize = layout.count * PROGRAM_HEADER
         phdr(&head, 6, 4, ELF_HEADER, phsize, phsize, 8) // PT_PHDR
+        match self.dynamic {
+            Some(sections) => {
+                let s = self.sections[sections.interp]
+                phdr(&head, 3, 4, s.offset, s.size, s.size, 1) // PT_INTERP
+            }
+            None => {}
+        }
         phdr(&head, 1, 4, 0, layout.read_end, layout.read_end, layout.page)
         let exec = layout.execute_end - layout.execute_begin
         phdr(&head, 1, 5, layout.execute_begin, exec, exec, layout.page)
         phdr(&head, 1, 6, layout.write_begin, layout.write_end - layout.write_begin,
             layout.memory_end - layout.write_begin, layout.page)
+        match self.dynamic {
+            Some(sections) => {
+                let s = self.sections[sections.tags]
+                phdr(&head, 2, 6, s.offset, s.size, s.size, 8) // PT_DYNAMIC
+            }
+            None => {}
+        }
         phdr(&head, 0x6474_E551, 6, 0, 0, 0, 16) // non-executable GNU stack
         for i, b in head { out[i] = b }
         Ok(out)
@@ -436,7 +788,7 @@ impl Linker {
 fn output_name(name: str, kind: u32) -> str {
     // Keep separate initializer arrays so their priorities can be
     // represented in the layout. Merge ordinary split code/data sections.
-    if kind == input.INIT_ARRAY || kind == input.FINI_ARRAY || kind == input.PREINIT_ARRAY {
+    if initializer(kind) {
         return name
     }
     for prefix in [".text", ".rodata", ".data", ".bss"] {
@@ -445,6 +797,20 @@ fn output_name(name: str, kind: u32) -> str {
         }
     }
     name
+}
+
+fn initializer(kind: u32) -> bool {
+    kind == input.INIT_ARRAY || kind == input.FINI_ARRAY || kind == input.PREINIT_ARRAY
+}
+
+fn array_priority(name: str) -> i64 {
+    let dot = name.rfind(".").unwrap_or(0)
+    var priority = 0
+    for digit in name[dot + 1..name.len].as_bytes() {
+        if digit < '0' || digit > '9' || priority >= 65536 { return 65535 }
+        priority = priority * 10 + (digit - '0') as i64
+    }
+    priority
 }
 
 fn rank(sym: input.Symbol) -> i64 {

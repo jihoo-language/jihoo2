@@ -648,7 +648,7 @@ stores, bulk memory operations, atomic operations and fences.
 | `JIHOO_LLVM` | path to LLVM 23's shared library; otherwise search `libLLVM-23.so`, `libLLVM.so.23.1`, `libLLVM.so` |
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | freestanding and UEFI linker (default `ld.lld`; UEFI images use its COFF linker, `-flavor link`) |
-| `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for freestanding Linux. By default the compiler uses the system toolchain. |
+| `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for Linux. By default the compiler uses the system toolchain. |
 | `JIHOO_BACKEND` | `llvm` (the default for `jihoo`), `clang` for the LLVM IR-file pipeline, or `tinyasm` (the default for `jihoo-tinyasm`) |
 | `JIHOO_CODEGEN_UNITS` | override the number of code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
 | `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
@@ -731,6 +731,20 @@ ELF objects within the compiler. The linker creates a static executable with
 
 ```sh
 JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo build examples/freestanding.jh -o sum
+```
+
+The in-process linker also produces dynamically linked glibc programs for both
+Linux targets. It accepts ELF objects, C sources, shared libraries, and
+`-Ldir` and `-lname` options. The C compiler selected by `JIHOO_CC` compiles
+additional C sources and finds the target startup objects and glibc. For cross
+linking, point it at the target toolchain. Library directories supplied with
+`-Ldir` or a shared library path are recorded in the executable's RUNPATH.
+Use position-independent code (`-fPIC`) for C objects that access data in shared
+libraries. The linker emits non-PIE executables and eagerly resolves shared
+symbols. Sanitizer runtimes still use the system linker.
+
+```sh
+JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo run examples/hello.jh
 ```
 
 The backend supports integers through 128 bits, scalar floating point,

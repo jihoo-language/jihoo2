@@ -34,6 +34,7 @@ import timing
 import tinyasm_backend
 import tinyasm.elf
 import tinyasm.elf_link
+import linux_link
 
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.5.0"
@@ -469,7 +470,8 @@ fn drive() {
             timer.lap("IR generation")
             // The test runner supplies the key of a passing run. Status 3
             // returns that key and skips the object emitter and linker.
-            let fingerprint = if build_key.is_some() && out.is_some() && !keep_ll &&
+            let fingerprint = if env.get("JIHOO_LINKER") != Some("tinyasm") &&
+                build_key.is_some() && out.is_some() && !keep_ll &&
                 link.len() == 0 {
                 backend.build_key(ll.as_str(), opt, tgt, profile, codegen.sanitize)
             } else { None }
@@ -691,6 +693,9 @@ fn link_exe(
     if selected != "clang" {
         return Err(String.from("unknown JIHOO_BACKEND; use llvm, clang or tinyasm"))
     }
+    if env.get("JIHOO_LINKER") == Some("tinyasm") {
+        return Err("JIHOO_LINKER=tinyasm requires the llvm or tinyasm backend".to_string())
+    }
     let freestanding = match profile {
         Native => false
         Freestanding => true
@@ -827,14 +832,17 @@ fn link_objects(
     let freestanding = profile.bare()
     let uefi = match profile { Uefi => true, _ => false }
     if env.get("JIHOO_LINKER") == Some("tinyasm") {
-        if uefi || !freestanding {
-            return Err("the tinyasm linker requires a freestanding Linux program".to_string())
+        if uefi { return Err("the tinyasm linker requires a Linux program".to_string()) }
+        if sanitize.name().len > 0 {
+            return Err("sanitizer runtimes require the system linker".to_string())
         }
-        var paths = Vec(str).new()
-        for obj in objs { paths.push(obj.as_str()) }
-        for path in link { paths.push(path) }
         let machine = match tgt { X86_64 => elf.Machine.X86_64, Aarch64 => elf.Machine.Aarch64 }
-        let image = elf_link.executable(machine, paths)?
+        let image = if freestanding {
+            var paths = Vec(str).new()
+            for obj in objs { paths.push(obj.as_str()) }
+            for path in link { paths.push(path) }
+            elf_link.executable(machine, paths)?
+        } else { linux_link.executable(machine, objs, link, opt, tgt)? }
         if !cache.materialize_executable(exe, image.as_slice()) {
             return Err("cannot write ELF executable " + exe)
         }

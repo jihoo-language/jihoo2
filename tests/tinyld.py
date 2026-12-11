@@ -66,6 +66,46 @@ def static(compile, directory, env):
     assert exe.read_bytes() == data
 
 
+def native(compile, directory, env):
+    hello = directory / "hello"
+    compile("build", "examples/hello.jh", "-o", hello)
+    assert run([hello]).stdout == b"Hello, jihoo!\n"
+    assert b"INTERP" in run(["readelf", "-Wl", hello]).stdout
+    assert b"libc.so.6" in run(["readelf", "-Wd", hello]).stdout
+
+    cc = env.get("JIHOO_CC", "cc")
+    library = directory / "library.c"
+    library.write_text(
+        "extern int jihoo_callback(void);\n"
+        "int shared_number = 3;\n"
+        "int shared_call(void) { return jihoo_callback() + shared_number; }\n"
+    )
+    dso = directory / "libfixture.so"
+    run([cc, "-fPIC", "-shared", "-Wl,-soname,libfixture.so", library, "-o", dso])
+    helper = directory / "c_native.c"
+    helper.write_text(
+        "extern int shared_number;\n"
+        "extern int shared_call(void);\n"
+        "static int total;\n"
+        "__attribute__((constructor(150))) static void second(void) { total *= 2; }\n"
+        "__attribute__((constructor(110))) static void first(void) { total = 5; }\n"
+        "static int (*volatile callback)(void) = shared_call;\n"
+        "int calculate(void) { return total + callback() + shared_number; }\n"
+    )
+    source = directory / "native.jh"
+    source.write_text(
+        "extern fn calculate() -> i32\n"
+        "export fn jihoo_callback() -> i32 { 7 }\n"
+        "fn main() -> i32 { unsafe { calculate() - 23 } }\n"
+    )
+    exe = directory / "lib-program"
+    compile("build", source, helper, "-L" + str(directory), "-lfixture", "-o", exe)
+    assert b"libfixture.so" in run(["readelf", "-Wd", exe]).stdout
+    relocs = run(["readelf", "-Wr", exe]).stdout
+    assert b"shared_number" in relocs and b"shared_call" in relocs
+    run([exe])
+
+
 def test(compiler, directory):
     env = {
         **os.environ,
@@ -79,6 +119,7 @@ def test(compiler, directory):
         return run([compiler, *args], env=env, status=status)
 
     static(compile, directory, env)
+    native(compile, directory, env)
 
 
 def main():
