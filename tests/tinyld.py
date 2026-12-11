@@ -97,6 +97,7 @@ def static(compile, directory, env):
 def native(compile, directory, env):
     hello = directory / "hello"
     compile("build", "examples/hello.jh", "-o", hello)
+    assert int.from_bytes(hello.read_bytes()[16:18], "little") == 2
     assert run([hello]).stdout == b"Hello, jihoo!\n"
     assert b"INTERP" in run(["readelf", "-Wl", hello]).stdout
     assert b"libc.so.6" in run(["readelf", "-Wd", hello]).stdout
@@ -137,8 +138,9 @@ def native(compile, directory, env):
     run([cc, "-fPIC", "-c", helper, "-o", obj])
     archive = directory / "libcfixture.a"
     run(["ar", "rcs", archive, obj])
-    compile("build", source, "-L" + str(directory), "-lcfixture", dso, "-o", exe)
-    run([exe])
+    for options in [[], ["-pie"]]:
+        compile("build", *options, source, "-L" + str(directory), "-lcfixture", dso, "-o", exe)
+        run([exe])
 
     # A non-PIC object uses a direct reference. A copy relocation makes the
     # executable and the library refer to the same copy of shared_number.
@@ -182,10 +184,11 @@ def versions(compile, directory, env):
         "fn main() -> i32 { unsafe { explicit_version() * 10 + versioned_value() - 12 } }\n"
     )
     exe = directory / "use-versions"
-    compile("build", source, helper, dso, "-o", exe)
-    run([exe])
-    info = run(["readelf", "-WV", exe]).stdout
-    assert b"GLIBC_" in info and b"VALUE_1" in info and b"VALUE_2" in info
+    for options in [[], ["-pie"]]:
+        compile("build", *options, source, helper, dso, "-o", exe)
+        run([exe])
+        info = run(["readelf", "-WV", exe]).stdout
+        assert b"GLIBC_" in info and b"VALUE_1" in info and b"VALUE_2" in info
 
 
 def thread_local(compile, directory, env):
@@ -231,9 +234,54 @@ def thread_local(compile, directory, env):
         "fn main() -> i32 { unsafe { check_tls() } }\n"
     )
     exe = directory / "use-tls"
-    compile("build", source, helper, obj, dso, "-o", exe)
-    assert b" TLS " in run(["readelf", "-Wl", exe]).stdout
+    for options in [[], ["-pie"]]:
+        compile("build", *options, source, helper, obj, dso, "-o", exe)
+        assert b" TLS " in run(["readelf", "-Wl", exe]).stdout
+        run([exe])
+
+
+def pie(compile, directory, env):
+    cc = env.get("JIHOO_CC", "cc")
+    source = directory / "pie.jh"
+    source.write_text(
+        "static NAME: str = \"position independent\"\n"
+        "extern fn check_pointers() -> i32\n"
+        "export fn name_length() -> i32 { unsafe { NAME.len as i32 } }\n"
+        "fn main() -> i32 { unsafe { check_pointers() } }\n"
+    )
+    helper = directory / "pie.c"
+    helper.write_text(
+        "#include <stdint.h>\n"
+        "extern int name_length(void);\n"
+        "static const int values[] = {1, 2, 3};\n"
+        "static const int *volatile interior = values + 2;\n"
+        "static int (*volatile callback)(void) = name_length;\n"
+        "_Alignas(65536) static volatile int aligned;\n"
+        "int check_pointers(void) {\n"
+        "  return !(interior == values + 2 && *interior == 3 && callback() == 20\n"
+        "           && ((uintptr_t)&aligned & 65535) == 0);\n"
+        "}\n"
+    )
+    exe = directory / "pie"
+    compile("build", "-pie", "-g", source, helper, "-o", exe)
     run([exe])
+    assert int.from_bytes(exe.read_bytes()[16:18], "little") == 3
+    assert b"INTERP" in run(["readelf", "-Wl", exe]).stdout
+    tags = run(["readelf", "-Wd", exe]).stdout
+    assert b"Flags: PIE" in tags and b"TEXTREL" not in tags
+    relocs = run(["readelf", "-Wr", exe]).stdout
+    assert b"_RELATIVE" in relocs
+    assert b"pie.jh" in run(["readelf", "--debug-dump=decodedline", exe]).stdout
+
+    existing = exe.read_bytes()
+    assembly = directory / "absolute.s"
+    obj = assembly.with_suffix(".o")
+    for section, directive in [(".rodata", ".quad"), (".data", ".long")]:
+        assembly.write_text(f".section {section}\n{directive} name_length\n")
+        run([cc, "-c", assembly, "-o", obj])
+        result = compile("build", "-pie", source, helper, obj, "-o", exe, status=1)
+        assert b"is incompatible with -pie" in result.stderr
+        assert exe.read_bytes() == existing
 
 
 def test(compiler, directory):
@@ -252,6 +300,7 @@ def test(compiler, directory):
     native(compile, directory, env)
     versions(compile, directory, env)
     thread_local(compile, directory, env)
+    pie(compile, directory, env)
 
 
 def main():

@@ -140,6 +140,10 @@ pub fn glob_dat(machine: elf.Machine) -> u32 {
     if machine == elf.Machine.Aarch64 { 1025 } else { 6 }
 }
 
+pub fn relative(machine: elf.Machine) -> u32 {
+    if machine == elf.Machine.Aarch64 { 1027 } else { 8 }
+}
+
 pub fn rela(inout table: Vec(u8), address: u64, symbol: i64, kind: u32, addend: i64) {
     input.append(&table, address, 8)
     input.append(&table, (symbol as u64) << 32 | kind as u64, 8)

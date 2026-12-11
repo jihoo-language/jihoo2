@@ -74,6 +74,7 @@ struct Import {
 
 struct Linker {
     machine: elf.Machine
+    pie: bool
     files: Vec(Object)
     sections: Vec(OutputSection)
     by_name: Map(String, i64)
@@ -114,15 +115,17 @@ struct Layout {
 fn align(n: i64, a: i64) -> i64 { (n + a - 1) & -a }
 
 pub fn executable(machine: elf.Machine, paths: Vec(String)) -> Result(Vec(u8), String) {
-    var link = Linker.new(machine)
+    var link = Linker.new(machine, false)
     for path in paths {
         link.read(path.as_str(), false)?
     }
     link.finish("")
 }
 
-pub fn native(machine: elf.Machine, paths: Vec(String), runpath: str) -> Result(Vec(u8), String) {
-    var link = Linker.new(machine)
+pub fn native(
+    machine: elf.Machine, paths: Vec(String), runpath: str, pie: bool
+) -> Result(Vec(u8), String) {
+    var link = Linker.new(machine, pie)
     let interp = link.section(".interp", input.PROGBITS, input.ALLOC, 1, 0)
     let loader = dynamic.interpreter(machine)
     link.append(interp, 1, loader.len + 1, loader.as_bytes())
@@ -140,19 +143,30 @@ pub fn native(machine: elf.Machine, paths: Vec(String), runpath: str) -> Result(
 }
 
 impl Linker {
-    fn new(machine: elf.Machine) -> Linker {
+    fn new(machine: elf.Machine, pie: bool) -> Linker {
         Linker {
-            machine: machine, files: Vec(Object).new(), sections: Vec(OutputSection).new(),
-            by_name: Map(String, i64).new(), definitions: Map(String, Definition).new(),
-            commons: Map(Definition, Location).new(), slots: Map(Definition, i64).new(), got: -1,
+            machine: machine,
+            pie: pie,
+            files: Vec(Object).new(),
+            sections: Vec(OutputSection).new(),
+            by_name: Map(String, i64).new(),
+            definitions: Map(String, Definition).new(),
+            commons: Map(Definition, Location).new(),
+            slots: Map(Definition, i64).new(),
+            got: -1,
             tls_slots: Map(Definition, i64).new(),
             tls: Tls { start: 0, file_end: 0, memory_end: 0, alignment: 1 },
-            shared: Vec(Import).new(), exports: Map(String, Definition).new(),
-            needed: Vec(String).new(), stubs: Map(Definition, i64).new(),
+            shared: Vec(Import).new(),
+            exports: Map(String, Definition).new(),
+            needed: Vec(String).new(),
+            stubs: Map(Definition, i64).new(),
             copies: Map(Definition, Location).new(),
-            runtime: Vec(DynamicRelocation).new(), dynamic: None,
+            runtime: Vec(DynamicRelocation).new(),
+            dynamic: None,
         }
     }
+
+    fn base(self) -> u64 { if self.pie { 0 } else { BASE } }
 
     fn read(inout self, path: str, native: bool) -> Result((), String) {
         let bytes = match fs.read_bytes(path) {
@@ -449,7 +463,7 @@ impl Linker {
         for i in 0..self.files.len() {
             for j in 0..self.files[i].file.relocations.len() {
                 let r = self.files[i].file.relocations[j]
-                if self.files[i].placements[r.section].is_none() { continue }
+                let Some(at) = self.files[i].placements[r.section] else { continue }
                 if r.kind == 0 { continue }
                 let def = self.resolve((i, r.symbol))?
                 if elf_reloc.tls_got(self.machine, r.kind) {
@@ -457,12 +471,35 @@ impl Linker {
                 } else if elf_reloc.got(self.machine, r.kind) {
                     self.got_slot(def, false)
                 } else if def.0 < 0 {
-                    let at = self.files[i].placements[r.section].unwrap()
                     self.import_relocation(def, r, at)?
+                } else if self.rebase_pointer(at, def, r.kind) {
+                    let section = self.sections[at.section]
+                    if !dynamic.absolute(self.machine, r.kind) || section.flags & input.WRITE == 0 {
+                        let path = self.files[i].file.path
+                        return Err(path.as_str() + ": " + section.name.as_str() +
+                            ": absolute ELF relocation " + r.kind.to_string().as_str() +
+                            " is incompatible with -pie (compile the object with -fPIC or -fPIE)")
+                    }
+                    self.runtime.push(DynamicRelocation {
+                        at: Location { section: at.section, offset: at.offset + r.offset },
+                        def: def, kind: dynamic.relative(self.machine), addend: r.addend,
+                    })
                 }
             }
         }
         Ok(())
+    }
+
+    fn image_symbol(self, def: Definition) -> bool {
+        let file = self.files[def.0].file
+        let section = file.symbols[def.1].section
+        section == input.COMMON || (section > 0 && section < file.sections.len() &&
+            file.sections[section].flags & (input.ALLOC | input.TLS) == input.ALLOC)
+    }
+
+    fn rebase_pointer(self, at: Location, def: Definition, kind: u32) -> bool {
+        self.pie && def.0 >= 0 && self.sections[at.section].flags & input.ALLOC != 0 &&
+            elf_reloc.absolute_address(self.machine, kind) && self.image_symbol(def)
     }
 
     fn got_slot(inout self, def: Definition, tls: bool) {
@@ -474,11 +511,15 @@ impl Linker {
             let kind = if !tls { dynamic.glob_dat(self.machine) }
             else if self.machine == elf.Machine.Aarch64 { 1030 } else { 18 }
             self.runtime.push(DynamicRelocation { at: at, def: def, kind: kind, addend: 0 })
+        } else if self.pie && !tls && self.image_symbol(def) {
+            self.runtime.push(DynamicRelocation {
+                at: at, def: def, kind: dynamic.relative(self.machine), addend: 0,
+            })
         }
     }
 
     fn tls_offset(self, address: u64) -> u64 {
-        address - (BASE + self.tls.start as u64)
+        address - (self.base() + self.tls.start as u64)
     }
 
     fn tp_offset(self, address: u64) -> u64 {
@@ -515,7 +556,8 @@ impl Linker {
             })
             return Ok(())
         }
-        if dynamic.direct_data(self.machine, r.kind) && self.shared[def.1].symbol.kind() == 1 {
+        if dynamic.direct_data(self.machine, r.kind) && self.shared[def.1].symbol.kind() == 1 &&
+            (!self.pie || !elf_reloc.absolute_address(self.machine, r.kind)) {
             return self.copy_data(def)
         }
         Err("unsupported ELF relocation " + r.kind.to_string().as_str() + " for shared symbol " +
@@ -584,7 +626,8 @@ impl Linker {
                 else {
                     false
                 }
-                if def.0 < 0 && dynamic.absolute(self.machine, r.kind) { continue }
+                if (def.0 < 0 && dynamic.absolute(self.machine, r.kind)) ||
+                    self.rebase_pointer(at, def, r.kind) { continue }
                 let le = elf_reloc.tls_le(self.machine, r.kind)
                 let block = elf_reloc.tls_symbol_offset(self.machine, r.kind)
                 if (le || block) && (sh <= 0 || sh > self.sections.len() ||
@@ -662,7 +705,8 @@ impl Linker {
         names.push(String.new())
         strings.push(0)
         for r in self.runtime {
-            if indices.contains(r.def) { continue }
+            // A base-relative relocation has no dynamic symbol.
+            if r.def.0 >= 0 || indices.contains(r.def) { continue }
             let name = self.shared[r.def.1].symbol.name
             indices.insert(r.def, names.len())
             let offset = string(&strings, name.as_str())
@@ -692,6 +736,7 @@ impl Linker {
         self.append(sections.symbols, 8, (entries.len() + 1) * 24, [])
         self.append(sections.rela, 8, self.runtime.len() * 24, [])
         var ntags = 10 + needed.len() + (if path > 0 { 1 } else { 0 })
+        if self.pie { ntags += 1 }
         if versym >= 0 { ntags += 3 }
         for name in [".init", ".fini"] {
             if self.by_name.contains(name.to_string()) { ntags += 1 }
@@ -777,7 +822,17 @@ impl Linker {
             }
         }
         var relocations = Vec(u8).new()
+        // Apply the image's own pointers before resolving imports, whose
+        // IFUNC resolvers may run code that uses those pointers.
         for r in self.runtime {
+            if r.def.0 < 0 { continue }
+            let address = self.sections[r.at.section].address + r.at.offset as u64
+            let (target, _) = self.position(r.def)?
+            let addend = (target as i128 + r.addend as i128) as i64
+            dynamic.rela(&relocations, address, 0, r.kind, addend)
+        }
+        for r in self.runtime {
+            if r.def.0 >= 0 { continue }
             let address = self.sections[r.at.section].address + r.at.offset as u64
             dynamic.rela(
                 &relocations,
@@ -806,6 +861,7 @@ impl Linker {
         }
         dynamic.tag(&tags, 21, 0) // DT_DEBUG, written by the loader
         if tables.runpath > 0 { dynamic.tag(&tags, 29, tables.runpath as u64) }
+        if self.pie { dynamic.tag(&tags, 0x6FFF_FFFB, 0x0800_0000) } // DT_FLAGS_1 / DF_1_PIE
         if tables.versym >= 0 {
             dynamic.tag(&tags, 0x6FFF_FFF0, self.sections[tables.versym].address) // DT_VERSYM
             dynamic.tag(&tags, 0x6FFF_FFFE, self.sections[tables.verneed].address) // DT_VERNEED
@@ -854,7 +910,7 @@ impl Linker {
     fn place_section(inout self, i: i64, region: i64, start: i64) -> i64 {
         let offset = align(start, self.sections[i].alignment)
         self.sections[i].offset = offset
-        if region != 4 { self.sections[i].address = BASE + offset as u64 }
+        if region != 4 { self.sections[i].address = self.base() + offset as u64 }
         offset + self.sections[i].size
     }
 
@@ -875,10 +931,12 @@ impl Linker {
     }
 
     fn layout(inout self) -> Layout {
-        let page = if self.machine == elf.Machine.Aarch64 { 65536 } else { 4096 }
+        var page = if self.machine == elf.Machine.Aarch64 { 65536 } else { 4096 }
         var tls_align = 0
         for sec in self.sections {
             if sec.flags & input.TLS != 0 { tls_align = max(tls_align, sec.alignment) }
+            // The load bias must preserve the alignment of all loaded data.
+            if self.pie && sec.flags & input.ALLOC != 0 { page = max(page, sec.alignment) }
         }
         let count = (if self.dynamic.is_some() { 7 } else { 5 }) +
             (if tls_align > 0 { 1 } else { 0 })
@@ -1006,6 +1064,7 @@ impl Linker {
 
         var head = header(
             self.machine,
+            self.pie,
             entry,
             layout.count,
             shoff,
@@ -1013,31 +1072,32 @@ impl Linker {
             sym_index + 2
         )
         let phsize = layout.count * PROGRAM_HEADER
-        phdr(&head, 6, 4, ELF_HEADER, phsize, phsize, 8) // PT_PHDR
+        let base = self.base()
+        phdr(&head, base, 6, 4, ELF_HEADER, phsize, phsize, 8) // PT_PHDR
         match self.dynamic {
             Some(sections) => {
                 let s = self.sections[sections.interp]
-                phdr(&head, 3, 4, s.offset, s.size, s.size, 1) // PT_INTERP
+                phdr(&head, base, 3, 4, s.offset, s.size, s.size, 1) // PT_INTERP
             }
             None => {}
         }
         if self.tls.start > 0 {
-            phdr(&head, 7, 4, self.tls.start, self.tls.file_end - self.tls.start,
+            phdr(&head, base, 7, 4, self.tls.start, self.tls.file_end - self.tls.start,
                 self.tls.memory_end - self.tls.start, self.tls.alignment)
         }
-        phdr(&head, 1, 4, 0, layout.read_end, layout.read_end, layout.page)
+        phdr(&head, base, 1, 4, 0, layout.read_end, layout.read_end, layout.page)
         let exec = layout.execute_end - layout.execute_begin
-        phdr(&head, 1, 5, layout.execute_begin, exec, exec, layout.page)
-        phdr(&head, 1, 6, layout.write_begin, layout.write_end - layout.write_begin,
+        phdr(&head, base, 1, 5, layout.execute_begin, exec, exec, layout.page)
+        phdr(&head, base, 1, 6, layout.write_begin, layout.write_end - layout.write_begin,
             layout.memory_end - layout.write_begin, layout.page)
         match self.dynamic {
             Some(sections) => {
                 let s = self.sections[sections.tags]
-                phdr(&head, 2, 6, s.offset, s.size, s.size, 8) // PT_DYNAMIC
+                phdr(&head, base, 2, 6, s.offset, s.size, s.size, 8) // PT_DYNAMIC
             }
             None => {}
         }
-        phdr(&head, 0x6474_E551, 6, 0, 0, 0, 16) // non-executable GNU stack
+        phdr(&head, 0, 0x6474_E551, 6, 0, 0, 0, 16) // non-executable GNU stack
         for i, b in head { out[i] = b }
         Ok(out)
     }
@@ -1122,12 +1182,12 @@ fn symbol(
 }
 
 fn header(
-    machine: elf.Machine, entry: u64, phnum: i64, shoff: i64, shnum: i64, shstr: i64
+    machine: elf.Machine, pie: bool, entry: u64, phnum: i64, shoff: i64, shnum: i64, shstr: i64
 ) -> Vec(u8) {
     var out = Vec(u8).new()
     out.extend_from_slice([0x7F, 'E', 'L', 'F', 2, 1, 1])
     out.resize(16, 0)
-    input.append(&out, 2, 2) // ET_EXEC
+    input.append(&out, if pie { 3 } else { 2 }, 2) // ET_DYN or ET_EXEC
     input.append(&out, input.machine_number(machine), 2)
     input.append(&out, 1, 4)
     input.append(&out, entry, 8)
@@ -1143,11 +1203,14 @@ fn header(
     out
 }
 
-fn phdr(inout bytes: Vec(u8), kind: u64, flags: u64, off: i64, file: i64, mem: i64, align: i64) {
+fn phdr(
+    inout bytes: Vec(u8), base: u64, kind: u64, flags: u64, off: i64, file: i64,
+    mem: i64, align: i64
+) {
     input.append(&bytes, kind, 4)
     input.append(&bytes, flags, 4)
     input.append(&bytes, off as u64, 8)
-    let address: u64 = if kind == 0x6474_E551 { 0 } else { BASE + off as u64 }
+    let address = base + off as u64
     input.append(&bytes, address, 8)
     input.append(&bytes, address, 8)
     input.append(&bytes, file as u64, 8)

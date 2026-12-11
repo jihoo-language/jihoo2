@@ -33,6 +33,10 @@ pub fn executable(
     machine: elf.Machine, objects: Vec(String), args: Vec(str), opt: str,
     tgt: target.Target
 ) -> Result(Vec(u8), String) {
+    var pie = false
+    for arg in args {
+        if arg == "-pie" { pie = true }
+    }
     let cc = env.get("JIHOO_CC").unwrap_or(
         if tgt.name() == target.Target.host().name() { "cc" } else { "clang" }
     )
@@ -43,7 +47,7 @@ pub fn executable(
     }
     let dir = os.make_temp_dir(os.temp_dir().as_str(), "jihoo-link-")?
     var temporary = Vec(String).new()
-    let image = link(machine, objects, args, opt, cc, flags, dir.as_str(), &temporary)
+    let image = link(machine, objects, args, opt, cc, flags, dir.as_str(), pie, &temporary)
     for path in temporary { os.remove(path.as_str()) }
     fs.remove_dir(dir.as_str())
     image
@@ -51,16 +55,16 @@ pub fn executable(
 
 fn link(
     machine: elf.Machine, objects: Vec(String), args: Vec(str), opt: str,
-    cc: str, flags: Vec(str), temp: str, inout temporary: Vec(String)
+    cc: str, flags: Vec(str), temp: str, pie: bool, inout temporary: Vec(String)
 ) -> Result(Vec(u8), String) {
     var inputs = Vec(String).new()
-    for name in ["crt1.o", "crti.o", "crtbegin.o"] {
-        inputs.push(find(cc, flags, name)?)
-    }
+    inputs.push(find(cc, flags, if pie { "Scrt1.o" } else { "crt1.o" })?)
+    inputs.push(find(cc, flags, "crti.o")?)
+    inputs.push(find(cc, flags, if pie { "crtbeginS.o" } else { "crtbegin.o" })?)
     for obj in objects { inputs.push(obj.clone()) }
     var search = library_paths(args)?
     for i, arg in args {
-        if arg.starts_with("-L") && arg.len > 2 { continue }
+        if arg == "-pie" || arg.starts_with("-L") && arg.len > 2 { continue }
         if arg.starts_with("-l") && arg.len > 2 {
             inputs.push(library(cc, flags, search, arg[2..arg.len])?)
         } else if arg.starts_with("-") {
@@ -88,9 +92,10 @@ fn link(
     for soname in ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] {
         inputs.push(find(cc, flags, soname)?)
     }
-    for name in ["crtend.o", "crtn.o"] { inputs.push(find(cc, flags, name)?) }
+    inputs.push(find(cc, flags, if pie { "crtendS.o" } else { "crtend.o" })?)
+    inputs.push(find(cc, flags, "crtn.o")?)
     let runpath = join_paths(search)
-    elf_link.native(machine, inputs, runpath.as_str())
+    elf_link.native(machine, inputs, runpath.as_str(), pie)
 }
 
 fn library_paths(args: Vec(str)) -> Result(Vec(String), String) {

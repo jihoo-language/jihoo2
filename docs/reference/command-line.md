@@ -740,7 +740,10 @@ Linux targets. It accepts ELF objects, C sources, archives, shared libraries, an
 additional C sources and finds the target startup objects and glibc. For cross
 linking, point it at the target toolchain. Library directories supplied with
 `-Ldir` or a shared library path are recorded in the executable's RUNPATH.
-The linker emits non-PIE executables and eagerly resolves shared symbols.
+The linker emits non-PIE executables by default and eagerly resolves shared
+symbols. Pass `-pie` to `build`, `run`, or `test` to produce a position-independent
+executable for the native Linux profile. Use `-fPIC` or `-fPIE` when compiling
+additional objects for PIE.
 Sanitizer runtimes still use the system linker.
 The linker extracts only the archive members required by inputs already read.
 For thread-local storage it uses the initial-exec model when compiling C input
@@ -748,6 +751,7 @@ and also accepts objects built for the local-exec model.
 
 ```sh
 JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo run examples/hello.jh
+JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo build -pie examples/hello.jh -o hello-pie
 ```
 
 The backend supports integers through 128 bits, scalar floating point,

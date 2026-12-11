@@ -8,6 +8,12 @@ pub fn got(machine: elf.Machine, kind: u32) -> bool {
     else { kind == 9 || kind == 41 || kind == 42 }
 }
 
+pub fn absolute_address(machine: elf.Machine, kind: u32) -> bool {
+    if machine == elf.Machine.Aarch64 {
+        (kind >= 257 && kind <= 259) || (kind >= 263 && kind <= 272)
+    } else { kind == 1 || kind == 10 || kind == 11 }
+}
+
 pub fn tls_got(machine: elf.Machine, kind: u32) -> bool {
     if machine == elf.Machine.Aarch64 { kind >= 541 && kind <= 543 }
     else { kind == 22 }
