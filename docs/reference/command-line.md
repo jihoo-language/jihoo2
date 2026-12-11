@@ -648,6 +648,7 @@ stores, bulk memory operations, atomic operations and fences.
 | `JIHOO_LLVM` | path to LLVM 23's shared library; otherwise search `libLLVM-23.so`, `libLLVM.so.23.1`, `libLLVM.so` |
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | freestanding and UEFI linker (default `ld.lld`; UEFI images use its COFF linker, `-flavor link`) |
+| `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for freestanding Linux. By default the compiler uses the system toolchain. |
 | `JIHOO_BACKEND` | `llvm` (the default for `jihoo`), `clang` for the LLVM IR-file pipeline, or `tinyasm` (the default for `jihoo-tinyasm`) |
 | `JIHOO_CODEGEN_UNITS` | override the number of code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
 | `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
@@ -722,6 +723,14 @@ JIHOO_BACKEND=tinyasm jihoo run program.jh
 JIHOO_BACKEND=tinyasm jihoo emit-obj program.jh -o program.o
 JIHOO_BACKEND=tinyasm jihoo build --target aarch64 examples/freestanding.jh -o sum-arm
 JIHOO_BACKEND=tinyasm jihoo build --target aarch64 examples/uefi.jh -o hello-arm.efi
+```
+
+For freestanding x86-64 and AArch64 Linux, set `JIHOO_LINKER=tinyasm` to link
+ELF objects within the compiler. The linker creates a static executable with
+`_start` as its entry point and accepts additional relocatable `.o` inputs.
+
+```sh
+JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo build examples/freestanding.jh -o sum
 ```
 
 The backend supports integers through 128 bits, scalar floating point,

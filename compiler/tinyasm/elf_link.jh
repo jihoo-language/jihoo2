@@ -1,0 +1,531 @@
+// Linux ELF link editing. Input sections are placed before relocations are
+// applied, so symbols in different objects use the same address space.
+import std.fs
+import elf
+import elf_link_input as input
+import elf_reloc
+
+const BASE: u64 = 0x400000
+const ELF_HEADER: i64 = 64
+const PROGRAM_HEADER: i64 = 56
+const SECTION_HEADER: i64 = 64
+
+struct Location {
+    section: i64
+    offset: i64
+}
+
+struct OutputSection {
+    name: String
+    kind: u32
+    flags: u64
+    alignment: i64
+    entsize: i64
+    bytes: Vec(u8)
+    size: i64
+    offset: i64
+    address: u64
+}
+
+struct Object {
+    file: input.File
+    placements: Vec(Option(Location))
+}
+
+type Definition = (i64, i64)
+
+struct Linker {
+    machine: elf.Machine
+    files: Vec(Object)
+    sections: Vec(OutputSection)
+    by_name: Map(String, i64)
+    definitions: Map(String, Definition)
+    commons: Map(Definition, Location)
+    slots: Map(Definition, i64)
+    got: i64
+}
+
+struct Layout {
+    count: i64
+    page: i64
+    read_end: i64
+    execute_begin: i64
+    execute_end: i64
+    write_begin: i64
+    write_end: i64
+    memory_end: i64
+    file_end: i64
+}
+
+fn align(n: i64, a: i64) -> i64 { (n + a - 1) & -a }
+
+pub fn executable(machine: elf.Machine, paths: Vec(str)) -> Result(Vec(u8), String) {
+    var link = Linker.new(machine)
+    for path in paths {
+        let bytes = match fs.read_bytes(path) {
+            Ok(b) => b
+            Err(e) => return Err(path + ": " + e.to_string().as_str())
+        }
+        match input.parse(path, bytes, machine, false) {
+            Ok(file) => link.add(file)?
+            Err(e) => return Err(path + ": " + e.as_str())
+        }
+    }
+    link.finish()
+}
+
+impl Linker {
+    fn new(machine: elf.Machine) -> Linker {
+        Linker {
+            machine: machine, files: Vec(Object).new(), sections: Vec(OutputSection).new(),
+            by_name: Map(String, i64).new(), definitions: Map(String, Definition).new(),
+            commons: Map(Definition, Location).new(), slots: Map(Definition, i64).new(), got: -1,
+        }
+    }
+
+    fn section(
+        inout self, name: str, kind: u32, flags: u64, alignment: i64, entsize: i64
+    ) -> i64 {
+        let key = name.to_string()
+        match self.by_name.get(key) {
+            Some(index) => {
+                self.sections[index].alignment = max(alignment, self.sections[index].alignment)
+                index
+            }
+            None => {
+                let index = self.sections.len()
+                self.by_name.insert(key.clone(), index)
+                self.sections.push(OutputSection {
+                    name: key, kind: kind, flags: flags, alignment: alignment, entsize: entsize,
+                    bytes: Vec(u8).new(), size: 0, offset: 0, address: 0,
+                })
+                index
+            }
+        }
+    }
+
+    fn append(
+        inout self, section: i64, alignment: i64, count: i64, bytes: [u8]
+    ) -> Location {
+        let at = align(self.sections[section].size, alignment)
+        if self.sections[section].kind != input.NOBITS {
+            self.sections[section].bytes.resize(at, 0)
+            self.sections[section].bytes.extend_from_slice(bytes)
+            self.sections[section].bytes.resize(at + count, 0)
+        }
+        self.sections[section].size = at + count
+        Location { section: section, offset: at }
+    }
+
+    fn add(inout self, sink file: input.File) -> Result((), String) {
+        var placements = Vec(Option(Location)).new()
+        for sh in file.sections {
+            let name = sh.name.as_str()
+            if sh.flags & input.TLS != 0 {
+                return Err(file.path.as_str() + ": thread-local ELF sections are not supported")
+            }
+            if sh.kind == input.GROUP {
+                return Err(file.path.as_str() + ": ELF section groups are not supported")
+            }
+            if sh.flags & input.ALLOC == 0 &&
+                !name.starts_with(".debug_") && !name.starts_with(".zdebug_") {
+                placements.push(None)
+                continue
+            }
+            if sh.flags & 0x800 != 0 || name.starts_with(".zdebug_") {
+                return Err(file.path.as_str() + ": compressed debug sections are not supported")
+            }
+            let flags = sh.flags & (input.ALLOC | input.WRITE | input.EXEC)
+            if flags & (input.WRITE | input.EXEC) == (input.WRITE | input.EXEC) {
+                return Err(file.path.as_str() + ": writable executable section " + name)
+            }
+            let name = output_name(name, sh.kind)
+            let target = self.section(name, sh.kind, flags, sh.align, sh.entsize)
+            if self.sections[target].kind != sh.kind || self.sections[target].flags != flags {
+                return Err(file.path.as_str() + ": incompatible sections named " + name)
+            }
+            let bytes = file.bytes.as_slice()
+            let contents = if sh.kind == input.NOBITS { bytes[0..0] }
+            else { bytes[sh.offset..sh.offset + sh.size] }
+            let at = self.append(target, sh.align, sh.size, contents)
+            placements.push(Some(at))
+        }
+        self.files.push(Object { file: file, placements: placements })
+        Ok(())
+    }
+
+    fn symbols(inout self) -> Result((), String) {
+        for i in 0..self.files.len() {
+            for j, symbol in self.files[i].file.symbols {
+                if symbol.binding() == 0 || symbol.section == input.UNDEF ||
+                    symbol.name.is_empty() {
+                    continue
+                }
+                let key = symbol.name.clone()
+                let definition = (i, j)
+                match self.definitions.get(key) {
+                    Some(old) => {
+                        let prior = self.files[old.0].file.symbols[old.1]
+                        let old_rank = rank(prior)
+                        let new_rank = rank(symbol)
+                        if old_rank == 3 && new_rank == 3 {
+                            return Err("duplicate ELF symbol " + key.as_str() + " in " +
+                                self.files[old.0].file.path.as_str() + " and " +
+                                self.files[i].file.path.as_str())
+                        }
+                        if new_rank > old_rank ||
+                            new_rank == 2 && old_rank == 2 && symbol.size > prior.size {
+                            self.definitions.insert(key.clone(), definition)
+                        }
+                    }
+                    None => { self.definitions.insert(key.clone(), definition) }
+                }
+            }
+        }
+        let mut_bss = self.section(".bss", input.NOBITS, input.ALLOC | input.WRITE, 1, 0)
+        // Use input order rather than map order for a reproducible layout.
+        for i in 0..self.files.len() {
+            for j in 0..self.files[i].file.symbols.len() {
+                let symbol = self.files[i].file.symbols[j]
+                let definition = (i, j)
+                if symbol.section != input.COMMON || self.definitions.get(symbol.name) != Some(
+                    definition
+                ) {
+                    continue
+                }
+                let a = max(1, symbol.value as i64)
+                if a > 0x20_0000 || a & (a - 1) != 0 || symbol.size > 0x7FFF_FFFF {
+                    return Err("invalid common ELF symbol " + symbol.name.as_str())
+                }
+                self.sections[mut_bss].alignment = max(a, self.sections[mut_bss].alignment)
+                let size = symbol.size as i64
+                let at = self.append(mut_bss, a, size, [])
+                self.commons.insert((i, j), at)
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(self, reference: Definition) -> Result(Definition, String) {
+        let file = self.files[reference.0].file
+        let sym = file.symbols[reference.1]
+        if sym.binding() == 0 { return Ok(reference) }
+        match self.definitions.get(sym.name) {
+            Some(found) => Ok(found)
+            None => {
+                if sym.binding() == 2 { return Ok(reference) }
+                Err(file.path.as_str() + ": undefined symbol " + sym.name.as_str())
+            }
+        }
+    }
+
+    fn position(self, definition: Definition) -> Result((u64, i64), String) {
+        let (file, number) = definition
+        let object = self.files[file]
+        let sym = object.file.symbols[number]
+        if sym.section == input.UNDEF { return Ok((0, input.UNDEF)) }
+        if sym.section == input.ABS { return Ok((sym.value, input.ABS)) }
+        let (at, value): (Location, u64) = if sym.section == input.COMMON {
+            let Some(at) = self.commons.get(definition) else {
+                return Err("unallocated common symbol " + sym.name.as_str())
+            }
+            (at, 0)
+        } else {
+            let Some(at) = object.placements[sym.section] else {
+                return Err("symbol points to a discarded ELF section: " + sym.name.as_str())
+            }
+            if sym.value > object.file.sections[sym.section].size as u64 {
+                return Err("symbol exceeds its ELF section: " + sym.name.as_str())
+            }
+            (at, sym.value)
+        }
+        Ok((self.sections[at.section].address + at.offset as u64 + value, at.section + 1))
+    }
+
+    fn fixups(inout self) -> Result((), String) {
+        self.got = self.section(".got", input.PROGBITS, input.ALLOC | input.WRITE, 8, 8)
+        for i in 0..self.files.len() {
+            for j in 0..self.files[i].file.relocations.len() {
+                let r = self.files[i].file.relocations[j]
+                if self.files[i].placements[r.section].is_none() { continue }
+                if !elf_reloc.got(self.machine, r.kind) { continue }
+                let def = self.resolve((i, r.symbol))?
+                if !self.slots.contains(def) {
+                    let place = self.append(self.got, 8, 8, [])
+                    self.slots.insert(def, place.offset)
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn relocate(inout self) -> Result((), String) {
+        for (def, offset) in self.slots {
+            let (value, _) = self.position(def)?
+            input.patch(&self.sections[self.got].bytes, offset, value, 8)
+        }
+        for i in 0..self.files.len() {
+            for r in self.files[i].file.relocations {
+                let Some(at) = self.files[i].placements[r.section] else { continue }
+                if r.kind == 0 { continue }
+                let width = elf_reloc.width(self.machine, r.kind)
+                let file = self.files[i].file
+                if r.offset > file.sections[r.section].size - width {
+                    return Err(file.path.as_str() + ": relocation exceeds its input section")
+                }
+                let offset = at.offset + r.offset
+                let def = self.resolve((i, r.symbol))?
+                let (value, sh) = self.position(def)?
+                let slot = match self.slots.get(def) {
+                    Some(o) => self.sections[self.got].address + o as u64
+                    None => 0
+                }
+                let pc = self.sections[at.section].address + offset as u64
+                // A static AArch64 weak undefined call is a no-op.
+                let target = if self.machine == elf.Machine.Aarch64 && r.kind == 283 && sh == 0 {
+                    pc + 4
+                } else { value }
+                match elf_reloc.apply(
+                    self.machine, &self.sections[at.section].bytes,
+                    offset, r.kind, target, r.addend, pc, slot
+                ) {
+                    Ok(_) => {}
+                    Err(e) => return Err(file.path.as_str() + ": " +
+                        file.sections[r.section].name.as_str() + ": " + e.as_str())
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn place(inout self, region: i64, start: i64) -> i64 {
+        var offset = start
+        for i in 0..self.sections.len() {
+            let sec = self.sections[i]
+            if segment(sec.kind, sec.flags) != region { continue }
+            offset = align(offset, sec.alignment)
+            let size = sec.size
+            self.sections[i].offset = offset
+            if region != 4 { self.sections[i].address = BASE + offset as u64 }
+            offset += size
+        }
+        offset
+    }
+
+    fn layout(inout self) -> Layout {
+        let page = if self.machine == elf.Machine.Aarch64 { 65536 } else { 4096 }
+        let count = 5
+        let read_end = self.place(0, ELF_HEADER + count * PROGRAM_HEADER)
+        let execute_begin = align(read_end, page)
+        let execute_end = self.place(1, execute_begin)
+        let write_begin = align(execute_end, page)
+        let write_end = self.place(2, write_begin)
+        let memory_end = self.place(3, write_end)
+        let file_end = self.place(4, write_end)
+        Layout {
+            count: count, page: page, read_end: read_end, execute_begin: execute_begin,
+            execute_end: execute_end, write_begin: write_begin, write_end: write_end,
+            memory_end: memory_end, file_end: file_end,
+        }
+    }
+
+    fn symtab(
+        self, inout symbols: Vec(u8), inout names: Vec(u8)
+    ) -> Result(i64, String) {
+        symbols.resize(24, 0)
+        names.push(0)
+        var first_global = 0
+        for local in [true, false] {
+            for i, object in self.files {
+                for j, sym in object.file.symbols {
+                    if sym.section == input.UNDEF || (sym.binding() == 0) != local ||
+                        sym.kind() == 4 {
+                        continue
+                    }
+                    let definition = (i, j)
+                    if !local && self.definitions.get(sym.name) != Some(definition) { continue }
+                    if sym.section < object.placements.len() &&
+                        object.placements[sym.section].is_none() {
+                        continue
+                    }
+                    let (address, sh) = self.position((i, j))?
+                    symbol(&symbols, string(&names, sym.name.as_str()), sym, address, sh)
+                }
+            }
+            if local { first_global = symbols.len() / 24 }
+        }
+        Ok(first_global)
+    }
+
+    fn finish(inout self) -> Result(Vec(u8), String) {
+        self.symbols()?
+        self.fixups()?
+        let layout = self.layout()
+        self.relocate()?
+        let key = "_start".to_string()
+        let Some(start) = self.definitions.get(key) else {
+            return Err("ELF executable has no _start entry point".to_string())
+        }
+        let (entry, section) = self.position(start)?
+        if section <= 0 || section > self.sections.len() ||
+            self.sections[section - 1].flags & input.EXEC == 0 {
+            return Err("_start is outside an executable ELF section".to_string())
+        }
+        self.image(layout, entry)
+    }
+
+    fn image(self, layout: Layout, entry: u64) -> Result(Vec(u8), String) {
+        var out = Vec(u8).new()
+        out.resize(layout.file_end, 0)
+        for s in self.sections {
+            if s.kind == input.NOBITS { continue }
+            for i, b in s.bytes { out[s.offset + i] = b }
+        }
+
+        var names = Vec(u8).new()
+        var symbols = Vec(u8).new()
+        let global = self.symtab(&symbols, &names)?
+        let sym_start = align(out.len(), 8)
+        out.resize(sym_start, 0)
+        out.extend_from_slice(symbols.as_slice())
+        let str_start = out.len()
+        out.extend_from_slice(names.as_slice())
+
+        var shstr = Vec(u8).new()
+        shstr.push(0)
+        var headers = Vec(u8).new()
+        headers.resize(64, 0)
+        let sym_index = self.sections.len() + 1
+        for s in self.sections {
+            shdr(&headers, string(&shstr, s.name.as_str()), s.kind, s.flags, s.address,
+                s.offset, s.size, 0, 0, s.alignment, s.entsize)
+        }
+        shdr(&headers, string(&shstr, ".symtab"), input.SYMTAB, 0, 0, sym_start, symbols.len(),
+            sym_index + 1, global, 8, 24)
+        shdr(&headers, string(&shstr, ".strtab"), input.STRTAB, 0, 0, str_start, names.len(),
+            0, 0, 1, 0)
+        let shstr_start = out.len()
+        let shstr_name = string(&shstr, ".shstrtab")
+        shdr(&headers, shstr_name, input.STRTAB, 0, 0, shstr_start, shstr.len(), 0, 0, 1, 0)
+        out.extend_from_slice(shstr.as_slice())
+        let shoff = align(out.len(), 8)
+        out.resize(shoff, 0)
+        out.extend_from_slice(headers.as_slice())
+
+        var head = header(
+            self.machine,
+            entry,
+            layout.count,
+            shoff,
+            headers.len() / 64,
+            sym_index + 2
+        )
+        let phsize = layout.count * PROGRAM_HEADER
+        phdr(&head, 6, 4, ELF_HEADER, phsize, phsize, 8) // PT_PHDR
+        phdr(&head, 1, 4, 0, layout.read_end, layout.read_end, layout.page)
+        let exec = layout.execute_end - layout.execute_begin
+        phdr(&head, 1, 5, layout.execute_begin, exec, exec, layout.page)
+        phdr(&head, 1, 6, layout.write_begin, layout.write_end - layout.write_begin,
+            layout.memory_end - layout.write_begin, layout.page)
+        phdr(&head, 0x6474_E551, 6, 0, 0, 0, 16) // non-executable GNU stack
+        for i, b in head { out[i] = b }
+        Ok(out)
+    }
+}
+
+fn output_name(name: str, kind: u32) -> str {
+    // Keep separate initializer arrays so their priorities can be
+    // represented in the layout. Merge ordinary split code/data sections.
+    if kind == input.INIT_ARRAY || kind == input.FINI_ARRAY || kind == input.PREINIT_ARRAY {
+        return name
+    }
+    for prefix in [".text", ".rodata", ".data", ".bss"] {
+        if name.starts_with(prefix) && name.len > prefix.len && name[prefix.len] == '.' {
+            return prefix
+        }
+    }
+    name
+}
+
+fn rank(sym: input.Symbol) -> i64 {
+    if sym.binding() == 2 { 1 }
+    else if sym.section == input.COMMON { 2 }
+    else { 3 }
+}
+
+fn segment(kind: u32, flags: u64) -> i64 {
+    if flags & input.ALLOC == 0 { 4 }
+    else if kind == input.NOBITS { 3 }
+    else if flags & input.WRITE != 0 { 2 }
+    else if flags & input.EXEC != 0 { 1 }
+    else { 0 }
+}
+
+fn string(inout table: Vec(u8), text: str) -> i64 {
+    let index = table.len()
+    if text.len == 0 { return 0 }
+    table.extend_from_slice(text.as_bytes())
+    table.push(0)
+    index
+}
+
+fn symbol(
+    inout bytes: Vec(u8), name: i64, sym: input.Symbol, address: u64, section: i64
+) {
+    input.append(&bytes, name as u64, 4)
+    bytes.push(sym.info)
+    bytes.push(sym.visibility)
+    input.append(&bytes, section as u64, 2)
+    input.append(&bytes, address, 8)
+    input.append(&bytes, sym.size, 8)
+}
+
+fn header(
+    machine: elf.Machine, entry: u64, phnum: i64, shoff: i64, shnum: i64, shstr: i64
+) -> Vec(u8) {
+    var out = Vec(u8).new()
+    out.extend_from_slice([0x7F, 'E', 'L', 'F', 2, 1, 1])
+    out.resize(16, 0)
+    input.append(&out, 2, 2) // ET_EXEC
+    input.append(&out, input.machine_number(machine), 2)
+    input.append(&out, 1, 4)
+    input.append(&out, entry, 8)
+    input.append(&out, ELF_HEADER as u64, 8)
+    input.append(&out, shoff as u64, 8)
+    input.append(&out, 0, 4)
+    input.append(&out, ELF_HEADER as u64, 2)
+    input.append(&out, PROGRAM_HEADER as u64, 2)
+    input.append(&out, phnum as u64, 2)
+    input.append(&out, SECTION_HEADER as u64, 2)
+    input.append(&out, shnum as u64, 2)
+    input.append(&out, shstr as u64, 2)
+    out
+}
+
+fn phdr(inout bytes: Vec(u8), kind: u64, flags: u64, off: i64, file: i64, mem: i64, align: i64) {
+    input.append(&bytes, kind, 4)
+    input.append(&bytes, flags, 4)
+    input.append(&bytes, off as u64, 8)
+    let address: u64 = if kind == 0x6474_E551 { 0 } else { BASE + off as u64 }
+    input.append(&bytes, address, 8)
+    input.append(&bytes, address, 8)
+    input.append(&bytes, file as u64, 8)
+    input.append(&bytes, mem as u64, 8)
+    input.append(&bytes, align as u64, 8)
+}
+
+fn shdr(
+    inout bytes: Vec(u8), name: i64, kind: u32, flags: u64, address: u64, offset: i64,
+    size: i64, link: i64, info: i64, alignment: i64, entsize: i64
+) {
+    input.append(&bytes, name as u64, 4)
+    input.append(&bytes, kind as u64, 4)
+    input.append(&bytes, flags, 8)
+    input.append(&bytes, address, 8)
+    input.append(&bytes, offset as u64, 8)
+    input.append(&bytes, size as u64, 8)
+    input.append(&bytes, link as u64, 4)
+    input.append(&bytes, info as u64, 4)
+    input.append(&bytes, alignment as u64, 8)
+    input.append(&bytes, entsize as u64, 8)
+}

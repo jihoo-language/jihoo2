@@ -1,0 +1,122 @@
+// ELF relocation calculations. All addresses are the final image's virtual
+// addresses, except offsets within non-loadable sections such as DWARF.
+import elf
+import elf_link_input as io
+
+pub fn got(machine: elf.Machine, kind: u32) -> bool {
+    if machine == elf.Machine.Aarch64 { kind == 311 || kind == 312 }
+    else { kind == 9 || kind == 41 || kind == 42 }
+}
+
+pub fn width(machine: elf.Machine, kind: u32) -> i64 {
+    if machine == elf.Machine.Aarch64 {
+        if kind == 257 || kind == 260 { return 8 }
+        if kind == 259 || kind == 262 { return 2 }
+    } else if kind == 1 || kind == 24 { return 8 }
+    if kind == 0 { 0 } else { 4 }
+}
+
+fn signed(value: i128, bits: i64) -> bool {
+    let limit = (1 as i128) << (bits - 1)
+    value >= -limit && value < limit
+}
+
+fn unsigned(value: i128, bits: i64) -> bool {
+    value >= 0 && value < (1 as i128) << bits
+}
+
+pub fn apply(
+    machine: elf.Machine, inout bytes: Vec(u8), offset: i64, kind: u32,
+    symbol: u64, addend: i64, pc: u64, slot: u64,
+) -> Result((), String) {
+    let n = width(machine, kind)
+    if n == 0 { return Ok(()) }
+    if !io.fits(bytes.as_slice(), offset, n) {
+        return Err("relocation exceeds its section".to_string())
+    }
+    let a = addend as i128
+    let s = symbol as i128
+    let p = pc as i128
+    if machine == elf.Machine.Aarch64 {
+        if kind >= 273 {
+            let old = io.read(bytes.as_slice(), offset, 4) as u32
+            let word = arm_instruction(kind, old, s + a, p, slot as i128 + a)?
+            io.patch(&bytes, offset, word as u64, 4)
+            return Ok(())
+        }
+        let value = match kind {
+            257 | 258 | 259 => s + a // ABS64, ABS32, ABS16
+            260 | 261 | 262 => s + a - p // PREL64, PREL32, PREL16
+            _ => return Err("unsupported AArch64 ELF relocation " + kind.to_string().as_str()),
+        }
+        let bits = n * 8
+        if !signed(value, bits) && !unsigned(value, bits) {
+            return Err("AArch64 data relocation overflow".to_string())
+        }
+        io.patch(&bytes, offset, value as u64, n)
+        return Ok(())
+    }
+    let value = match kind {
+        1 | 10 | 11 => s + a // 64, 32, 32S
+        2 | 4 | 24 => s + a - p // PC32, PLT32, PC64
+        9 | 41 | 42 => slot as i128 + a - p // GOTPCREL and relaxable variants
+        _ => return Err("unsupported x86-64 ELF relocation " + kind.to_string().as_str()),
+    }
+    if n == 4 && !(if kind == 10 { unsigned(value, 32) } else { signed(value, 32) }) {
+        return Err("x86-64 relocation overflow".to_string())
+    }
+    io.patch(&bytes, offset, value as u64, n)
+    Ok(())
+}
+
+fn branch(
+    old: u32, value: i128, bits: i64, shift: i64
+) -> Result(u32, String) {
+    if value & 3 != 0 || !signed(value >> 2, bits) {
+        return Err("AArch64 branch relocation out of range or unaligned".to_string())
+    }
+    let mask = ((1 as u32) << bits) - 1
+    Ok((old & !(mask << shift)) | ((value >> 2) as u32 & mask) << shift)
+}
+
+fn page(value: i128) -> i128 { value & -4096 }
+
+fn arm_instruction(kind: u32, old: u32, target: i128, pc: i128, got: i128) -> Result(u32, String) {
+    match kind {
+        273 | 280 => branch(old, target - pc, 19, 5) // LD_PREL_LO19, CONDBR19
+        279 => branch(old, target - pc, 14, 5) // TSTBR14
+        282 | 283 => branch(old, target - pc, 26, 0) // JUMP26, CALL26
+        274 | 275 | 276 | 311 => {
+            let offset = if kind == 274 { target - pc }
+            else { (page(if kind == 311 { got } else { target }) - page(pc)) >> 12 }
+            if kind != 276 && !signed(offset, 21) {
+                return Err("AArch64 address relocation out of range".to_string())
+            }
+            let bits = offset as u32
+            Ok((old & 0x9F00001F) | (bits & 3) << 29 | (bits & 0x1F_FFFC) << 3)
+        }
+        277 | 278 | 284 | 285 | 286 | 299 | 312 => {
+            let shift = match kind {
+                284 => 1
+                285 => 2
+                286 | 312 => 3
+                299 => 4
+                _ => 0
+            }
+            let low = (if kind == 312 { got } else { target }) as u32 & 4095
+            if low & (((1 as u32) << shift) - 1) != 0 {
+                return Err("unaligned AArch64 load/store relocation".to_string())
+            }
+            Ok((old & 0xFFC003FF) | (low >> shift) << 10)
+        }
+        263 | 264 | 265 | 266 | 267 | 268 | 269 => {
+            // Unsigned absolute addresses built with MOVZ/MOVK.
+            let group = (kind - 263) / 2
+            if (kind - 263) % 2 == 0 && !unsigned(target, (group as i64 + 1) * 16) {
+                return Err("AArch64 absolute MOV relocation overflow".to_string())
+            }
+            Ok((old & 0xFFE0001F) | (((target >> (group * 16)) as u32 & 0xFFFF) << 5))
+        }
+        _ => Err("unsupported AArch64 ELF relocation " + kind.to_string().as_str()),
+    }
+}

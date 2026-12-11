@@ -117,6 +117,18 @@ pub fn materialize(path: str, bytes: [u8]) -> bool {
     stage.commit(path)
 }
 
+pub fn materialize_executable(path: str, bytes: [u8]) -> bool {
+    if !ordinary_output(path) { return false }
+    let Some(stage) = Stage.new(os.parent(path)) else { return false }
+    let Ok(opened) = file.File.open_with(
+        stage.file.as_str(), file.WRITE | file.CREATE | file.EXCLUSIVE, 0o777
+    ) else { return false }
+    var out = opened
+    if out.write_all(bytes).is_err() { return false }
+    drop(out)
+    stage.commit(path)
+}
+
 pub fn read_bounded(path: str, limit: i64) -> Option(Vec(u8)) {
     if limit < 0 { return None }
     let opened = file.File.open_with(path, file.READ | file.NONBLOCK | 0x20000, 0).ok()?

@@ -1449,6 +1449,12 @@ impl Tests {
         } else { Err(tinyasm.stdout.as_str() + tinyasm.stderr.as_str()) }
         self.check("backend: tinyasm", tinyasm_result)
 
+        let tinyld = exec("python3", ["tests/tinyld.py", "--compiler", self.compiler.as_str()])
+        let tinyld_result: Result((), String) = if tinyld.status.success() {
+            Ok(())
+        } else { Err(tinyld.stdout.as_str() + tinyld.stderr.as_str()) }
+        self.check("backend: in-process ELF linker", tinyld_result)
+
         let caches = exec("python3", ["tests/cache.py", "--compiler", self.compiler.as_str()])
         let cache_result: Result((), String) = if caches.status.success() {
             Ok(())

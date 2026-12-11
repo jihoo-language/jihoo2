@@ -32,6 +32,8 @@ import os
 import pat
 import timing
 import tinyasm_backend
+import tinyasm.elf
+import tinyasm.elf_link
 
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.5.0"
@@ -824,6 +826,20 @@ fn link_objects(
 ) -> Result((), String) {
     let freestanding = profile.bare()
     let uefi = match profile { Uefi => true, _ => false }
+    if env.get("JIHOO_LINKER") == Some("tinyasm") {
+        if uefi || !freestanding {
+            return Err("the tinyasm linker requires a freestanding Linux program".to_string())
+        }
+        var paths = Vec(str).new()
+        for obj in objs { paths.push(obj.as_str()) }
+        for path in link { paths.push(path) }
+        let machine = match tgt { X86_64 => elf.Machine.X86_64, Aarch64 => elf.Machine.Aarch64 }
+        let image = elf_link.executable(machine, paths)?
+        if !cache.materialize_executable(exe, image.as_slice()) {
+            return Err("cannot write ELF executable " + exe)
+        }
+        return Ok(())
+    }
     let driver = if freestanding {
         match env.get("JIHOO_LD") {
             Some(s) => s

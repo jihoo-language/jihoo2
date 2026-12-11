@@ -1,0 +1,205 @@
+// Read little-endian ELF64 objects without borrowing data from unchecked
+// offsets. These representations also describe the tables of shared objects.
+import elf
+
+pub const PROGBITS: u32 = 1
+pub const SYMTAB: u32 = 2
+pub const STRTAB: u32 = 3
+pub const RELA: u32 = 4
+pub const NOBITS: u32 = 8
+pub const DYNSYM: u32 = 11
+pub const INIT_ARRAY: u32 = 14
+pub const FINI_ARRAY: u32 = 15
+pub const PREINIT_ARRAY: u32 = 16
+pub const GROUP: u32 = 17
+
+pub const WRITE: u64 = 1
+pub const ALLOC: u64 = 2
+pub const EXEC: u64 = 4
+pub const TLS: u64 = 0x400
+pub const UNDEF: i64 = 0
+pub const ABS: i64 = 0xFFF1
+pub const COMMON: i64 = 0xFFF2
+
+pub struct Section {
+    pub name: String
+    pub kind: u32
+    pub flags: u64
+    pub address: u64
+    pub offset: i64
+    pub size: i64
+    pub link: i64
+    pub info: i64
+    pub align: i64
+    pub entsize: i64
+}
+
+pub struct Symbol {
+    pub name: String
+    pub info: u8
+    pub visibility: u8
+    pub section: i64
+    pub value: u64
+    pub size: u64
+}
+
+impl Symbol {
+    pub fn binding(self) -> u8 { self.info >> 4 }
+    pub fn kind(self) -> u8 { self.info & 15 }
+}
+
+pub struct Relocation {
+    pub section: i64
+    pub offset: i64
+    pub kind: u32
+    pub symbol: i64
+    pub addend: i64
+}
+
+pub struct File {
+    pub path: String
+    pub bytes: Vec(u8)
+    pub sections: Vec(Section)
+    pub symbols: Vec(Symbol)
+    pub relocations: Vec(Relocation)
+}
+
+pub fn fits(bytes: [u8], at: i64, n: i64) -> bool {
+    at >= 0 && n >= 0 && at <= bytes.len && n <= bytes.len - at
+}
+
+pub fn read(bytes: [u8], offset: i64, width: i64) -> u64 {
+    var value: u64 = 0
+    for i in 0..width { value |= (bytes[offset + i] as u64) << (8 * i) }
+    value
+}
+
+pub fn append(inout bytes: Vec(u8), value: u64, width: i64) {
+    for i in 0..width { bytes.push((value >> (8 * i)) as u8) }
+}
+
+pub fn patch(inout bytes: Vec(u8), offset: i64, value: u64, width: i64) {
+    for i in 0..width { bytes[offset + i] = (value >> (8 * i)) as u8 }
+}
+
+pub fn name(table: [u8], offset: i64) -> Result(String, String) {
+    if offset < 0 || offset >= table.len { return Err("invalid ELF string offset".to_string()) }
+    var end = offset
+    while end < table.len && table[end] != 0 { end += 1 }
+    if end == table.len { return Err("unterminated ELF string".to_string()) }
+    let mut_name = unsafe { make_str(table.ptr + offset, end - offset) }
+    Ok(mut_name.to_string())
+}
+
+pub fn machine_number(machine: elf.Machine) -> u64 {
+    if machine == elf.Machine.Aarch64 { 183 } else { 62 }
+}
+
+pub fn parse(
+    path: str, sink buf: Vec(u8), machine: elf.Machine, shared: bool
+) -> Result(File, String) {
+    let bytes = buf.as_slice()
+    if bytes.len < 64 || bytes[0..7] != [0x7F, 'E', 'L', 'F', 2, 1, 1] {
+        return Err("expected a little-endian ELF64 file".to_string())
+    }
+    if read(bytes, 18, 2) != machine_number(machine) {
+        return Err("ELF input is for a different architecture".to_string())
+    }
+    if read(bytes, 16, 2) != (if shared { 3 } else { 1 }) {
+        return Err((if shared { "expected an ELF shared library" } else {
+            "expected a relocatable ELF object"
+        }).to_string())
+    }
+    let start = read(bytes, 40, 8) as i64
+    let count = read(bytes, 60, 2) as i64
+    let names = read(bytes, 62, 2) as i64
+    if read(bytes, 58, 2) != 64 || names <= 0 || names >= count || !fits(bytes, start, count * 64) {
+        return Err("invalid or extended ELF section table".to_string())
+    }
+    let strings = section_bytes(bytes, start + names * 64)?
+    var sections = Vec(Section).new()
+    var symbol_table = -1
+    for i in 0..count {
+        let h = start + i * 64
+        let kind = read(bytes, h + 4, 4) as u32
+        let sh = Section {
+            name: name(strings, read(bytes, h, 4) as i64)?, kind: kind,
+            flags: read(bytes, h + 8, 8), address: read(bytes, h + 16, 8),
+            offset: read(bytes, h + 24, 8) as i64, size: read(bytes, h + 32, 8) as i64,
+            link: read(bytes, h + 40, 4) as i64, info: read(bytes, h + 44, 4) as i64,
+            align: max(1, read(bytes, h + 48, 8) as i64), entsize: read(bytes, h + 56, 8) as i64,
+        }
+        if sh.size < 0 || (kind != NOBITS && !fits(bytes, sh.offset, sh.size)) ||
+            sh.align & (sh.align - 1) != 0 || sh.align > 0x20_0000 {
+            return Err("invalid ELF section " + sh.name.as_str())
+        }
+        if kind == (if shared { DYNSYM } else { SYMTAB }) {
+            if symbol_table >= 0 { return Err("multiple ELF symbol tables".to_string()) }
+            symbol_table = i
+        }
+        sections.push(sh)
+    }
+    if symbol_table < 0 { return Err("ELF input has no symbol table".to_string()) }
+    let table = sections[symbol_table]
+    if table.entsize != 24 || table.size % 24 != 0 || table.link >= count ||
+        sections[table.link].kind != STRTAB {
+        return Err("invalid ELF symbol table".to_string())
+    }
+    let strtab = sections[table.link]
+    let symnames = bytes[strtab.offset..strtab.offset + strtab.size]
+    var symbols = Vec(Symbol).new()
+    for i in 0..table.size / 24 {
+        let s = table.offset + i * 24
+        let sec = read(bytes, s + 6, 2) as i64
+        if sec >= count && sec != ABS && sec != COMMON {
+            return Err("unsupported ELF symbol section index".to_string())
+        }
+        symbols.push(Symbol {
+            name: name(symnames, read(bytes, s, 4) as i64)?, info: bytes[s + 4],
+            visibility: bytes[s + 5], section: sec, value: read(bytes, s + 8, 8),
+            size: read(bytes, s + 16, 8),
+        })
+    }
+    let mut_relocations = if shared { Vec(Relocation).new() } else {
+        relocations(bytes, sections, symbol_table, symbols.len())?
+    }
+    Ok(File {
+        path: path.to_string(), bytes: buf, sections: sections, symbols: symbols,
+        relocations: mut_relocations,
+    })
+}
+
+fn section_bytes(bytes: [u8], header: i64) -> Result([u8], String) {
+    let offset = read(bytes, header + 24, 8) as i64
+    let length = read(bytes, header + 32, 8) as i64
+    if !fits(bytes, offset, length) { return Err("truncated ELF section".to_string()) }
+    Ok(bytes[offset..offset + length])
+}
+
+fn relocations(
+    bytes: [u8], sections: Vec(Section), symtab: i64, symbols: i64
+) -> Result(Vec(Relocation), String) {
+    var result = Vec(Relocation).new()
+    for sht in sections {
+        if sht.kind == 9 { return Err("ELF REL relocations need explicit addends".to_string()) }
+        if sht.kind != RELA { continue }
+        if sht.entsize != 24 || sht.size % 24 != 0 || sht.link != symtab ||
+            sht.info <= 0 || sht.info >= sections.len() {
+            return Err("invalid ELF relocation table".to_string())
+        }
+        for i in 0..sht.size / 24 {
+            let r = sht.offset + i * 24
+            let info = read(bytes, r + 8, 8)
+            let symbol = (info >> 32) as i64
+            let offset = read(bytes, r, 8) as i64
+            if symbol >= symbols || offset < 0 || offset > sections[sht.info].size {
+                return Err("invalid ELF relocation".to_string())
+            }
+            result.push(Relocation {
+                section: sht.info, offset: offset, kind: info as u32, symbol: symbol,
+                addend: read(bytes, r + 16, 8) as i64,
+            })
+        }
+    }
+    Ok(result)
+}
