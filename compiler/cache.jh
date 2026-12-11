@@ -8,7 +8,6 @@ import std.os as file
 import std.sha256
 import os
 
-extern fn mkdtemp(path: *u8) -> *u8
 extern fn rename(from: *u8, to: *u8) -> i32
 extern fn fchmod(fd: i32, mode: u32) -> i32
 extern fn geteuid() -> u32
@@ -82,11 +81,7 @@ struct Stage {
 
 impl Stage {
     fn new(parent: str) -> Option(Stage) {
-        let name = os.join(parent, ".jihoo-XXXXXX")
-        let Ok(tmp) = ffi.c_string(name.as_str()) else { return None }
-        let path = unsafe { mkdtemp(tmp.as_str().ptr) }
-        if path == null { return None }
-        let dir = unsafe { ffi.copy_c_string(path) }
+        let dir = os.make_temp_dir(parent, ".jihoo-").ok()?
         let file = os.join(dir.as_str(), "data")
         Some(Stage { dir, file })
     }

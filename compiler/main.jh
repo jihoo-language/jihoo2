@@ -31,11 +31,12 @@ import cache
 import os
 import pat
 import timing
+import tinyasm_backend
 
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
-const VERSION = "0.4.1"
+const VERSION = "0.5.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-cache        disable the compiler caches\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --no-cache        disable the compiler caches\n  --target <t>      x86_64 or aarch64 (Linux, or UEFI with #![uefi])\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
 fn main() {
     // The parser and sema recurse once per level of nesting, and a frame
@@ -264,6 +265,9 @@ fn drive() {
         emit_syntax(file, cmd == "emit-ast", json_errors)
         return
     }
+    let selected = selected_backend(args[0])
+    let tinyasm = selected == "tinyasm" &&
+        (cmd == "build" || cmd == "run" || cmd == "emit-obj" || cmd == "test")
     var sources = diag.Sources.new()
     if cmd == "emit-program" {
         match load.load(file, load.default_search(search), tgt.name(), &sources, no_prelude) {
@@ -394,24 +398,28 @@ fn drive() {
             None => print(ll)
         }
     } else if cmd == "emit-obj" {
-        let profile = prog.profile
-        let ll = emit_ir(prog, sources, debug, opt)
-        timer.lap("IR generation")
         let output = match out {
             Some(o) => String.from(o)
             None => with_extension(file_stem(file), "o")
         }
-        match backend.object(
-            ll.as_str(),
-            output.as_str(),
-            opt,
-            tgt,
-            profile,
-            codegen.sanitize,
-            workers,
-            cache.Config.from_env(no_cache),
-            &timer
-        ) {
+        let emitted: Result((), String) = if tinyasm {
+            match tinyasm_object(&prog, sources, file, debug, opt != "-O0", &timer) {
+                Ok(bytes) => match fs.write_bytes(output.as_str(), bytes.as_slice()) {
+                    Ok(_) => Ok(())
+                    Err(e) => Err("cannot write " + output.as_str() + ": " + e.to_string().as_str())
+                }
+                Err(e) => Err(e)
+            }
+        } else {
+            let profile = prog.profile
+            let ll = emit_ir(prog, sources, debug, opt)
+            timer.lap("IR generation")
+            backend.object(
+                ll.as_str(), output.as_str(), opt, tgt, profile,
+                codegen.sanitize, workers, cache.Config.from_env(no_cache), &timer
+            )
+        }
+        match emitted {
             Ok(_) => {}
             Err(e) => {
                 report_times(timer, time_passes)
@@ -428,13 +436,11 @@ fn drive() {
                 "a UEFI program runs in firmware, not here; build it and boot the .efi file"
             )
         }
-        let ll = emit_ir(prog, sources, debug, opt)
         let tests = a.tests.clone()
-        // Nothing refers to the syntax trees any more; LLVM can use their
-        // memory.
+        // The backend needs only MIR, so release the syntax trees.
         drop(a)
-        timer.lap("IR generation")
         var exe = String.new()
+        var scratch: Option(String) = None
         match out {
             Some(o) => exe = String.from(o)
             None => {
@@ -442,42 +448,51 @@ fn drive() {
                     exe = String.from(file_stem(file))
                     if uefi { exe.push_str(".efi") }
                 } else {
-                    exe = os.join(os.temp_dir().as_str(), ("jihoo-run-" +
-                        fmt.n(os.pid() as i128).as_str()).as_str())
+                    let dir = match os.make_temp_dir(os.temp_dir().as_str(), "jihoo-run-") {
+                        Ok(path) => path
+                        Err(e) => failure(diag.Kind.Io, e.as_str())
+                    }
+                    exe = os.join(dir.as_str(), "program")
+                    scratch = Some(dir)
                 }
             }
         }
-        // The test runner supplies the key of a passing run. Status 3
-        // returns that key and skips the object emitter and linker.
-        let fingerprint = if build_key.is_some() && out.is_some() && !keep_ll && link.len() == 0 {
-            backend.build_key(ll.as_str(), opt, tgt, profile, codegen.sanitize)
-        } else { None }
-        match &fingerprint {
-            Some(key) => if build_key == Some(key.as_str()) {
-                report_times(timer, time_passes)
-                println(key)
-                sys.exit(3)
+        let (linked, fingerprint): (Result((), String), Option(String)) = if tinyasm {
+            (
+                link_tinyasm(prog, sources, file, debug, exe.as_str(), opt, link, keep_ll, &timer),
+                None
+            )
+        } else {
+            let ll = emit_ir(prog, sources, debug, opt)
+            timer.lap("IR generation")
+            // The test runner supplies the key of a passing run. Status 3
+            // returns that key and skips the object emitter and linker.
+            let fingerprint = if build_key.is_some() && out.is_some() && !keep_ll &&
+                link.len() == 0 {
+                backend.build_key(ll.as_str(), opt, tgt, profile, codegen.sanitize)
+            } else { None }
+            match &fingerprint {
+                Some(key) => if build_key == Some(key.as_str()) {
+                    report_times(timer, time_passes)
+                    println(key)
+                    sys.exit(3)
+                }
+                None => {}
             }
-            None => {}
+            let linked = link_exe(
+                selected, ll.as_str(), exe.as_str(), opt, tgt, profile, codegen.sanitize,
+                link, keep_ll, workers, cache.Config.from_env(no_cache), &timer
+            )
+            (linked, fingerprint)
         }
-        let linked = link_exe(
-            ll.as_str(),
-            exe.as_str(),
-            opt,
-            tgt,
-            profile,
-            codegen.sanitize,
-            link,
-            keep_ll,
-            workers,
-            cache.Config.from_env(no_cache),
-            &timer
-        )
         // The phases end before the program runs.
         report_times(timer, time_passes)
         match linked {
             Ok(_) => {}
-            Err(e) => failure(diag.Kind.Backend, e.as_str())
+            Err(e) => {
+                remove_temporary_executable(exe.as_str(), scratch)
+                failure(diag.Kind.Backend, e.as_str())
+            }
         }
         match &fingerprint {
             Some(key) => println(key)
@@ -485,16 +500,12 @@ fn drive() {
         }
         if cmd == "test" {
             let passed = run_tests(exe.as_str(), tests, prog_args)
-            if out.is_none() {
-                os.remove(exe.as_str())
-            }
+            remove_temporary_executable(exe.as_str(), scratch)
             sys.exit(if passed { 0 } else { 1 })
         }
         if cmd == "run" {
             let status = process.run(exe.as_str(), prog_args.as_slice())
-            if out.is_none() {
-                os.remove(exe.as_str())
-            }
+            remove_temporary_executable(exe.as_str(), scratch)
             match status {
                 Ok(s) => match s {
                     Code(c) => sys.exit(c)
@@ -507,6 +518,12 @@ fn drive() {
             }
         }
     }
+}
+
+fn remove_temporary_executable(exe: str, scratch: Option(String)) {
+    let Some(dir) = scratch else { return }
+    os.remove(exe)
+    fs.remove_dir(dir.as_str())
 }
 
 // Runs each test, or those whose names contain one of `filters`, in a
@@ -573,6 +590,11 @@ fn name_start(path: str) -> i64 {
     start
 }
 
+fn selected_backend(executable: str) -> str {
+    let basename = executable[name_start(executable)..executable.len]
+    env.get("JIHOO_BACKEND").unwrap_or(if basename == "jihoo-tinyasm" { "tinyasm" } else { "llvm" })
+}
+
 // The file name without its directory and extension (Rust's `file_stem`).
 fn file_stem(path: str) -> str {
     let name = path[name_start(path)..path.len]
@@ -590,9 +612,53 @@ fn with_extension(path: str, ext: str) -> String {
     path[0..name_start(path)] + file_stem(path) + "." + ext
 }
 
+fn tinyasm_object(
+    inout prog: mir.Program,
+    sources: diag.Sources,
+    root: str,
+    debug: bool,
+    optimize: bool,
+    inout timer: timing.Timer
+) -> Result(Vec(u8), String) {
+    let obj = tinyasm_backend.object(&prog, sources, root, debug, optimize)
+    timer.lap("tinyasm object")
+    obj
+}
+
+fn link_tinyasm(
+    sink prog: mir.Program, sources: diag.Sources, root: str, debug: bool,
+    exe: str, opt: str, link: Vec(str), keep: bool, inout timer: timing.Timer
+) -> Result((), String) {
+    var prog = prog
+    let target = prog.target
+    let profile = prog.profile
+    let sanitize = prog.codegen.sanitize
+    let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", &timer)?
+    if keep {
+        let ll = emit_ir(prog, sources, debug, opt)
+        timer.lap("IR generation")
+        keep_ir(exe, ll.as_str())?
+    }
+    let dir = os.make_temp_dir(os.temp_dir().as_str(), "jihoo-tinyasm-")?
+    let path = os.join(dir.as_str(), "program.o")
+    let linked = match fs.write_bytes(path.as_str(), obj.as_slice()) {
+        Ok(_) => {
+            var paths = Vec(String).new()
+            paths.push(path.clone())
+            link_objects(paths, exe, opt, target, profile, sanitize, link, debug)
+        }
+        Err(e) => Err("cannot write " + path.as_str() + ": " + e.to_string().as_str())
+    }
+    os.remove(path.as_str())
+    fs.remove_dir(dir.as_str())
+    timer.lap("link")
+    linked
+}
+
 // Writes the IR and has clang (`JIHOO_CC`) optimize and link it. If clang
 // fails, its messages, without warnings, are the error.
 fn link_exe(
+    selected: str,
     ll: str,
     exe: str,
     opt: str,
@@ -605,10 +671,6 @@ fn link_exe(
     storage: cache.Config,
     inout timer: timing.Timer
 ) -> Result((), String) {
-    let selected = match env.get("JIHOO_BACKEND") {
-        Some(s) => s
-        None => "llvm"
-    }
     if selected == "llvm" {
         return link_object(
             ll,
@@ -625,7 +687,7 @@ fn link_exe(
         )
     }
     if selected != "clang" {
-        return Err(String.from("unknown JIHOO_BACKEND; use llvm or clang"))
+        return Err(String.from("unknown JIHOO_BACKEND; use llvm, clang or tinyasm"))
     }
     let freestanding = match profile {
         Native => false
@@ -719,13 +781,7 @@ fn link_object(
     storage: cache.Config,
     inout timer: timing.Timer
 ) -> Result((), String) {
-    if keep {
-        let path = with_extension(exe, "ll")
-        match fs.write_file(path.as_str(), ll) {
-            Ok(_) => {}
-            Err(e) => return Err("cannot write " + path.as_str() + ": " + e.to_string().as_str())
-        }
-    }
+    if keep { keep_ir(exe, ll)? }
     let name = "jihoo-" + fmt.n(os.pid() as i128).as_str() + "-" +
         exe[name_start(exe)..exe.len] + "."
     let stem = os.join(os.temp_dir().as_str(), name.as_str())
@@ -740,12 +796,20 @@ fn link_object(
         storage,
         &timer
     )?
-    let r = link_objects(objs, exe, opt, tgt, profile, sanitize, link)
+    let r = link_objects(objs, exe, opt, tgt, profile, sanitize, link, false)
     for o in objs {
         os.remove(o.as_str())
     }
     timer.lap("link")
     r
+}
+
+fn keep_ir(exe: str, ll: str) -> Result((), String) {
+    let path = with_extension(exe, "ll")
+    match fs.write_file(path.as_str(), ll) {
+        Ok(_) => Ok(())
+        Err(e) => Err("cannot write " + path.as_str() + ": " + e.to_string().as_str())
+    }
 }
 
 fn link_objects(
@@ -755,7 +819,8 @@ fn link_objects(
     tgt: target.Target,
     profile: target.Profile,
     sanitize: target.Sanitizer,
-    link: Vec(str)
+    link: Vec(str),
+    uefi_dwarf: bool
 ) -> Result((), String) {
     let freestanding = profile.bare()
     let uefi = match profile { Uefi => true, _ => false }
@@ -785,6 +850,7 @@ fn link_objects(
         c.push("/nodefaultlib")
         c.push("/opt:ref")
         c.push(match tgt { X86_64 => "/machine:x64", Aarch64 => "/machine:arm64" })
+        if uefi_dwarf { c.push("/debug:dwarf") }
     } else if freestanding {
         c.push("-m")
         c.push(match tgt { X86_64 => "elf_x86_64", Aarch64 => "aarch64linux" })

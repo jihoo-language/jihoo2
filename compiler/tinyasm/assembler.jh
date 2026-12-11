@@ -1,0 +1,97 @@
+import encoder
+import aarch64
+import std.fmt
+
+pub struct Assembler {
+    instructions: Vec(encoder.Instruction)
+    debug: bool
+}
+
+pub struct Assembly {
+    pub bytes: Vec(u8)
+    pub labels: Map(String, i64)
+}
+
+struct BranchFixup {
+    target: String
+    next_ip: i64
+}
+
+impl Assembler {
+    pub fn new() -> Assembler {
+        Assembler { instructions: Vec(encoder.Instruction).new(), debug: false }
+    }
+
+    pub fn set_debug(inout self, enabled: bool) {
+        self.debug = enabled
+    }
+
+    pub fn add_instruction(inout self, sink instr: encoder.Instruction) {
+        self.instructions.push(instr)
+    }
+
+    pub fn assemble(self) -> Result(Vec(u8), encoder.EncodeError) {
+        let Assembly { bytes, .. } = self.assemble_with_labels()?
+        Ok(bytes)
+    }
+
+    pub fn assemble_aarch64(self) -> Result(Assembly, String) {
+        let (bytes, labels) = aarch64.assemble(self.instructions.as_slice())?
+        Ok(Assembly { bytes: bytes, labels: labels })
+    }
+
+    // Emit each instruction once, then fill in the reserved rel32 fields.
+    pub fn assemble_with_labels(self) -> Result(Assembly, encoder.EncodeError) {
+        var labels = Map(String, i64).new()
+        var branches = Vec(BranchFixup).new()
+        var bytes = Vec(u8).new()
+        for instr in self.instructions {
+            let offset = bytes.len()
+            match instr {
+                Label(name) => {
+                    if labels.insert(name.clone(), offset).is_some() {
+                        return Err(encoder.EncodeError.DuplicateLabel(name.clone()))
+                    }
+                }
+                JmpLabel(name) => emit_branch(&bytes, &branches, [0xE9], name)
+                CallLabel(name) => emit_branch(&bytes, &branches, [0xE8], name)
+                JccLabel(cond, name) => emit_branch(
+                    &bytes,
+                    &branches,
+                    [0x0F, cond.near_opcode()],
+                    name
+                )
+                _ => encoder.encode_into(&bytes, instr)?
+            }
+            if self.debug {
+                fmt.eprintln("{:#x} {}", (offset, instr.to_string()))
+            }
+        }
+        for branch in branches {
+            let Some(target) = labels.get(branch.target) else {
+                return Err(encoder.EncodeError.UndefinedLabel(branch.target.clone()))
+            }
+            let displacement = target - branch.next_ip
+            if displacement < -2147483648 || displacement > 2147483647 {
+                return Err(encoder.EncodeError.BranchOutOfRange(branch.target.clone()))
+            }
+            let start = branch.next_ip - 4
+            let bits = displacement as u32
+            for i in 0..4 {
+                bytes[start + i] = (bits >> (8 * i)) as u8
+            }
+        }
+        Ok(Assembly { bytes: bytes, labels: labels })
+    }
+}
+
+fn emit_branch(
+    inout bytes: Vec(u8),
+    inout branches: Vec(BranchFixup),
+    opcode: [u8],
+    target: String
+) {
+    bytes.extend_from_slice(opcode)
+    bytes.extend_from_slice([0, 0, 0, 0])
+    branches.push(BranchFixup { target: target.clone(), next_ip: bytes.len() })
+}

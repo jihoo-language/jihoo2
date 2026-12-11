@@ -1,0 +1,102 @@
+import std.libc
+
+extern fn mmap(addr: *u8, len: i64, prot: i32, flags: i32, fd: i32, offset: i64) -> *u8
+extern fn mprotect(addr: *u8, len: i64, prot: i32) -> i32
+extern fn munmap(addr: *u8, len: i64) -> i32
+extern fn getpagesize() -> i32
+
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const PROT_EXEC: i32 = 4
+const MAP_PRIVATE: i32 = 2
+const MAP_ANONYMOUS: i32 = 0x20
+
+#[derive(Eq, Show)]
+pub enum JitError {
+    InvalidSize
+    SizeOverflow
+    MapFailed(i32)
+    ProtectFailed(i32)
+    AlreadyExecutable
+    OutOfSpace
+    NotExecutable
+    Empty
+}
+
+pub struct JitMemory {
+    addr: *u8
+    len: i64
+    written: i64
+    executable: bool
+}
+
+impl JitMemory {
+    pub fn new(min_size: i64) -> Result(JitMemory, JitError) {
+        if min_size <= 0 {
+            return Err(JitError.InvalidSize)
+        }
+        let page_size = unsafe { getpagesize() } as i64
+        let (rounded, overflow) = overflowing_add(min_size, page_size - 1)
+        if overflow {
+            return Err(JitError.SizeOverflow)
+        }
+        let len = rounded / page_size * page_size
+        unsafe {
+            let addr = mmap(null, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+            if (addr as i64) == -1 {
+                return Err(JitError.MapFailed(*libc.__errno_location()))
+            }
+            Ok(JitMemory { addr: addr, len: len, written: 0, executable: false })
+        }
+    }
+
+    pub fn write(inout self, code: [u8]) -> Result((), JitError) {
+        if self.executable {
+            return Err(JitError.AlreadyExecutable)
+        }
+        if code.len > self.len - self.written {
+            return Err(JitError.OutOfSpace)
+        }
+        unsafe {
+            mem_copy(self.addr + self.written, code.ptr, code.len)
+        }
+        self.written += code.len
+        Ok(())
+    }
+
+    pub fn make_executable(inout self) -> Result((), JitError) {
+        if !self.executable {
+            unsafe {
+                if mprotect(self.addr, self.len, PROT_READ | PROT_EXEC) != 0 {
+                    return Err(JitError.ProtectFailed(*libc.__errno_location()))
+                }
+            }
+            self.executable = true
+        }
+        Ok(())
+    }
+
+    // Cast to a function pointer matching the generated System V ABI signature.
+    // The caller must keep this region alive whenever the resulting pointer is used.
+    pub unsafe fn entry_address(self) -> Result(*u8, JitError) {
+        if !self.executable {
+            return Err(JitError.NotExecutable)
+        }
+        if self.written == 0 {
+            return Err(JitError.Empty)
+        }
+        Ok(self.addr)
+    }
+
+    // The generated function must preserve callee-saved registers and return a u64 in RAX.
+    // Keep this region alive while using the returned function pointer.
+    pub unsafe fn as_fn(self) -> Result(fnptr() -> u64, JitError) {
+        Ok(self.entry_address()? as fnptr() -> u64)
+    }
+}
+
+impl Drop for JitMemory {
+    fn drop(inout self) {
+        unsafe { munmap(self.addr, self.len) }
+    }
+}

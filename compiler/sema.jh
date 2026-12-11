@@ -3601,7 +3601,7 @@ impl Sema {
                 symbol = decl.name.clone()
             }
             Export => {
-                linkage = mir.Linkage.Export
+                linkage = if mname == "std.rt" { mir.Linkage.Runtime } else { mir.Linkage.Export }
                 symbol = decl.name.clone()
             }
             Normal => {

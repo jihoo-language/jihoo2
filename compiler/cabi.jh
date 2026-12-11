@@ -207,7 +207,7 @@ fn eightbytes(inout ts: types.Types, t: u32, offset: u64, inout slots: Vec(Eight
 }
 
 // Flatten nested structs and arrays, including arrays of nested structs.
-fn hfa(ts: types.Types, t: u32) -> (u32, u32) {
+pub fn hfa(ts: types.Types, t: u32) -> (u32, u32) {
     match ts.kind(t) {
         Float(b) => (b, 1)
         Array(e, n) => {

@@ -1,0 +1,394 @@
+"""End-to-end tests for the tinyasm backend without libLLVM."""
+
+import argparse
+import os
+import platform
+from pathlib import Path
+import re
+import resource
+import shutil
+import subprocess
+import tempfile
+
+
+PROGRAM = """\
+extern fn putchar(c: i32) -> i32
+
+fn sum_to(n: i64) -> i64 {
+    var i = 0
+    var sum = 0
+    while i < n {
+        i += 1
+        sum += i
+    }
+    sum
+}
+
+fn last(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    a + b + c + d + e + f
+}
+
+fn greater(a: u64, b: u64) -> bool {
+    a > b
+}
+
+fn main() -> i32 {
+    unsafe { putchar(65) }
+    if sum_to(10) == 55 && last(1, 2, 3, 4, 5, 6) == 21 &&
+        greater(18446744073709551615, 1) { 7 } else { 1 }
+}
+"""
+
+
+LIBRARY = """\
+fn update(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+export fn product(a: i32, b: i32) -> i32 {
+    update(a, b)
+}
+
+export fn low(a: u64) -> u32 {
+    a as u32
+}
+
+export fn before(a: i64, b: i64) -> bool {
+    a < b
+}
+"""
+
+
+C_CLIENT = """\
+#include <stdbool.h>
+#include <stdint.h>
+
+extern int32_t product(int32_t a, int32_t b);
+extern uint32_t low(uint64_t a);
+extern bool before(int64_t a, int64_t b);
+
+int main(void) {
+    return product(-6, 7) == -42 && low(UINT64_C(0x12345678fedcba98)) == UINT32_C(0xfedcba98)
+        && before(-1, 2) && !before(2, -1) ? 0 : 1;
+}
+"""
+
+
+def run(command, *, env=None, status=0):
+    result = subprocess.run(command, env=env, capture_output=True, check=False)
+    assert result.returncode == status, (command, result)
+    return result
+
+
+def debug_info(compile, directory):
+    executable = directory / "debug"
+    source = "tests/ffi/debug_info.jh"
+    compile("build", "-g", "--keep-ll", source, "-o", executable)
+    assert executable.with_suffix(".ll").read_bytes() == compile("emit-llvm", "-g", source).stdout
+    assert run([executable]).stdout == b"42\n"
+    flags = ["--wide", "--debug-dump=info", "--debug-dump=decodedline"]
+    dump = run(["readelf", *flags, executable])
+    assert dump.stderr == b"", dump.stderr
+    assert re.search(rb"debug_info\.jh\s+7\s+0x[0-9a-f]+", dump.stdout), dump.stdout
+    for field in [b"twice", b"pair", b"DW_OP_fbreg", b"DW_TAG_variant_part", b"Nothing"]:
+        assert field in dump.stdout, field
+    assert b"gdb.inlined-script.jihoo" in executable.read_bytes()
+
+    library = directory / "debug_library.jh"
+    main = directory / "debug_client.jh"
+    obj = directory / "debug_library.o"
+    library.write_text("export fn identity(n: i32) -> i32 { n }\n")
+    main.write_text("extern fn identity(n: i32) -> i32\nfn main() -> i32 { unsafe { identity(0) } }\n")
+    compile("emit-obj", "--lib", "-g", library, "-o", obj)
+    compile("build", "-g", main, obj, "-o", executable)
+    run([executable])
+    dump = run(["readelf", *flags, executable])
+    assert dump.stderr == b"", dump.stderr
+    for path in [b"debug_library.jh", b"debug_client.jh"]:
+        assert re.search(path + rb"\s+\d+\s+0x[0-9a-f]+", dump.stdout), path
+
+
+def has_coff_linker(tool_env):
+    ld = tool_env.get("JIHOO_LD", "ld.lld")
+    try:
+        probe = subprocess.run([ld, "-flavor", "link", "/?"], capture_output=True, check=False)
+    except FileNotFoundError:
+        return False
+    return probe.returncode == 0
+
+
+def check_pe(image, machine):
+    image_bytes = image.read_bytes()
+    pe = int.from_bytes(image_bytes[60:64], "little")
+    assert image_bytes[:2] == b"MZ"
+    assert image_bytes[pe:pe + 6] == b"PE\0\0" + machine
+    assert image_bytes[pe + 24:pe + 26] == b"\x0b\x02"  # PE32+
+    assert image_bytes[pe + 92:pe + 94] == b"\x0a\x00"  # EFI application
+    assert int.from_bytes(image_bytes[pe + 180:pe + 184], "little") > 0  # base relocations
+
+
+def aarch64(compile, source, directory, tool_env):
+    obj = directory / "arm-linux.o"
+    compile("emit-obj", "--target", "aarch64", "-g", source, "-o", obj)
+    data = obj.read_bytes()
+    assert data[:7] == b"\x7fELF\x02\x01\x01"
+    assert data[16:20] == b"\x01\x00\xb7\x00"  # ET_REL, EM_AARCH64
+    relocs = run(["readelf", "--wide", "-r", obj]).stdout
+    assert b"R_AARCH64_CALL26" in relocs and b"putchar" in relocs
+    assert b"R_AARCH64_ADR_PREL_PG_HI21" in relocs
+    assert b"R_AARCH64_ADD_ABS_LO12_NC" in relocs
+    assert b"DW_OP_reg29" in run(["readelf", "--debug-dump=info", obj]).stdout
+
+    firmware = "tests/uefi/services.jh"
+    obj = directory / "arm-firmware.obj"
+    compile("emit-obj", "--target", "aarch64", "-g", firmware, "-o", obj)
+    assert obj.read_bytes()[:4] == b"\x64\xaa\x06\x00"  # ARM64, three code/data and three DWARF sections
+
+    if has_coff_linker(tool_env):
+        app = directory / "arm-firmware.efi"
+        compile("build", "--target", "aarch64", "-g", firmware, "-o", app)
+        check_pe(app, b"\x64\xaa")
+        exe = directory / "arm-freestanding"
+        compile("build", "--target", "aarch64", "examples/freestanding.jh", "-o", exe)
+        assert exe.read_bytes()[16:20] == b"\x02\x00\xb7\x00"
+        if platform.machine() == "aarch64":
+            assert run([exe]).stdout == b"5050\n"
+        elif qemu := shutil.which("qemu-aarch64"):
+            assert run([qemu, exe]).stdout == b"5050\n"
+
+
+def uefi(compile, directory, tool_env):
+    source = "tests/uefi/services.jh"
+    obj = directory / "services.obj"
+    compile("emit-obj", "--target", "x86_64", source, "-o", obj)
+    assert obj.read_bytes()[:4] == b"\x64\x86\x03\x00"  # AMD64, three sections
+    relocs = run(["objdump", "-r", obj]).stdout
+    assert b"IMAGE_REL_AMD64_REL32" in relocs
+    assert b"IMAGE_REL_AMD64_ADDR64" in relocs
+    compile("emit-obj", "-g", "--target", "x86_64", source, "-o", obj)
+    relocs = run(["objdump", "-r", obj]).stdout
+    assert b"IMAGE_REL_AMD64_SECREL  .debug_abbrev" in relocs
+
+    if not has_coff_linker(tool_env):
+        return
+    image = directory / "services.efi"
+    compile("build", "-g", "--keep-ll", "--target", "x86_64", source, "-o", image)
+    ir = compile("emit-llvm", "-g", "--target", "x86_64", source).stdout
+    assert image.with_suffix(".ll").read_bytes() == ir
+    check_pe(image, b"\x64\x86")
+    dump = run(["objdump", "--dwarf=info", "--dwarf=decodedline", image])
+    assert dump.stderr == b"", dump.stderr
+    assert re.search(rb"services\.jh\s+25\s+0x14[0-9a-f]+", dump.stdout)
+    assert b"DW_OP_fbreg" in dump.stdout
+
+    library = directory / "firmware_library.jh"
+    client = directory / "firmware_client.jh"
+    library.write_text("#![uefi]\nexport fn wide_div(n: u128, d: u128) -> i32 { (n / d) as i32 }\n")
+    client.write_text(
+        "#![uefi]\nextern fn wide_div(n: u128, d: u128) -> i32\n"
+        "fn main() -> i32 { unsafe { wide_div(18446744073709551616, 9223372036854775808) } - 2 }\n"
+    )
+    compile("emit-obj", "--lib", "-g", library, "-o", obj)
+    compile("build", "-g", client, obj, "-o", image)
+    dump = run(["objdump", "--dwarf=decodedline", image])
+    assert dump.stderr == b"", dump.stderr
+    for path in [b"firmware_library.jh", b"firmware_client.jh"]:
+        assert re.search(path + rb"\s+\d+\s+0x14[0-9a-f]+", dump.stdout), path
+
+
+def unused_functions(compile, directory):
+    source = directory / "unused.jh"
+    source.write_text(
+        "extern fn missing()\n"
+        "fn unused() { unsafe { missing() } }\n"
+        "export fn keep(n: i32) -> i32 { n + 1 }\n"
+        "fn main() -> i32 { keep(6) - 7 }\n"
+    )
+    executable = directory / "unused"
+    rejected = compile("build", "-O0", source, "-o", executable, status=1)
+    assert b"missing" in rejected.stderr
+    compile("build", "-O2", source, "-o", executable)
+    run([executable])
+    symbols = run(["nm", executable]).stdout
+    assert b" T keep\n" in symbols
+    assert not re.search(rb"\.unused\.\d+\b", symbols)
+
+
+def sanitizers(compiler, directory):
+    env = {**os.environ, "JIHOO_BACKEND": "tinyasm", "JIHOO_LLVM": "/no-libllvm.so"}
+    stack = directory / "stack.jh"
+    stack.write_text(
+        "fn main() {\n"
+        "    var bytes = [10 as u8, 20, 30]\n"
+        "    let p = &bytes[0] as *u8\n"
+        "    println(unsafe { p[3] })\n"
+        "}\n"
+    )
+    global_ = directory / "global.jh"
+    global_.write_text(
+        "static BYTES: [u8; 3] = [10, 20, 30]\n"
+        "fn main() {\n"
+        "    unsafe {\n"
+        "        let p = &BYTES[0] as *u8\n"
+        "        println(p[3])\n"
+        "    }\n"
+        "}\n"
+    )
+    for mode, source, diagnostic in [
+        ("address", "tests/ffi/sanitize_use_after_free.jh", b"AddressSanitizer: heap-use-after-free"),
+        ("address", stack, b"AddressSanitizer: use-after-poison"),
+        ("address", global_, b"AddressSanitizer: global-buffer-overflow"),
+        ("thread", "tests/ffi/sanitize_race.jh", b"ThreadSanitizer: data race"),
+    ]:
+        for _ in range(3 if mode == "thread" else 1):
+            result = subprocess.run(
+                [compiler, "run", "-g", f"--sanitize={mode}", source], env=env, capture_output=True,
+            )
+            if result.returncode and diagnostic in result.stderr:
+                break
+        else:
+            raise AssertionError((source, diagnostic, result))
+
+    for mode, source in [
+        ("address", "tests/run/maps.jh"),
+        ("address", "tests/run/closures.jh"),
+        ("thread", "tests/run/threads.jh"),
+        ("thread", "tests/run/channels.jh"),
+        ("thread", "tests/run/sync_stress.jh"),
+    ]:
+        plain = run([compiler, "run", source], env=env)
+        checked = run([compiler, "run", f"--sanitize={mode}", source], env=env)
+        assert checked.stdout == plain.stdout and b"Sanitizer" not in checked.stderr, checked
+
+    result = run(
+        [compiler, "build", "--sanitize=address", "examples/freestanding.jh"],
+        env=env, status=1,
+    )
+    assert b"--sanitize needs a native program" in result.stderr
+
+
+def test(compiler, directory):
+    scratch = directory / "scratch"
+    scratch.mkdir()
+    tool_env = {**os.environ, "JIHOO_BACKEND": "tinyasm", "JIHOO_LLVM": "/no-libllvm.so", "TMPDIR": str(scratch)}
+    cc = tool_env.get("JIHOO_CC", "cc")
+    source = directory / "program.jh"
+    source.write_text(PROGRAM)
+
+    def compile(*args, status=0):
+        return run([compiler, *args], env=tool_env, status=status)
+
+    obj = directory / "program.o"
+    another = directory / "another.o"
+    compile("emit-obj", source, "--target", "x86_64", "-o", obj)
+    compile("emit-obj", source, "--target", "x86_64", "-o", another)
+    data = obj.read_bytes()
+    assert data == another.read_bytes()
+    assert data[:7] == b"\x7fELF\x02\x01\x01"
+    assert data[16:20] == b"\x01\x00\x3e\x00"  # ET_REL, EM_X86_64
+
+    aarch64(compile, source, directory, tool_env)
+
+    machine = platform.machine()
+    if machine not in ("aarch64", "x86_64"):
+        return
+
+    if machine == "x86_64":
+        uefi(compile, directory, tool_env)
+    bare_source = directory / "memory_runtime.jh"
+    memory_obj = directory / "memory_runtime.o"
+    firmware_source = Path("tests/uefi/memory_runtime.jh").read_text()
+    bare_source.write_text(firmware_source.replace("#![uefi]", "#![freestanding]", 1))
+    run([cc, "-ffreestanding", "-fno-builtin", "-c", "tests/ffi/memory_runtime.c", "-o", memory_obj])
+    compile("run", bare_source, memory_obj)
+    exe = directory / "program"
+    compile("build", "--keep-ll", source, "-o", exe)
+    llvm_ir = exe.with_suffix(".ll")
+    assert llvm_ir.read_bytes() == compile("emit-llvm", source).stdout
+    assert run([exe], status=7).stdout == b"A"
+    assert compile("run", source, status=7).stdout == b"A"
+
+    library = directory / "library.jh"
+    library.write_text(LIBRARY)
+    client = directory / "client.c"
+    client.write_text(C_CLIENT)
+    compile("emit-obj", library, "--lib", "-o", obj)
+    run([cc, client, obj, "-o", exe], env=tool_env)
+    run([exe])
+
+    # Shells report SIGILL as 132. The runner surfaces that status for `run`.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for ty, expr, value, expected in [
+        ("i32", "a + 1", "2147483647", "-2147483648"),
+        ("i64", "a - 1", "-9223372036854775808", "9223372036854775807"),
+        ("u64", "a * 2", "9223372036854775808", "0"),
+        ("u32", "a + 1", "4294967295", "0"),
+    ]:
+        source.write_text(
+            f"fn f(a: {ty}) -> {ty} {{ {expr} }}\n"
+            f"fn main() -> i32 {{ if f({value}) == {expected} {{ 19 }} else {{ 21 }} }}\n"
+        )
+        checked = compile("run", source, status=132)
+        assert checked.stderr == b"panic: integer overflow\n"
+        wrapped = compile("run", source, "--release", status=19)
+        assert wrapped.stderr == b""
+
+    source.write_text(
+        "fn f(a: i32) -> i32 { a +% 1 }\n"
+        "fn main() -> i32 { if f(2147483647) == -2147483648 { 19 } else { 21 } }\n"
+    )
+    assert compile("run", source, status=19).stderr == b""
+
+    # Match patterns whose discriminants share the low 64 bits.
+    source.write_text(
+        "fn classify(x: u128) -> i32 { match x { 0 => 1, "
+        "18446744073709551616 => 2, _ => 3 } }\n"
+        "fn main() -> i32 { if classify(0) == 1 && classify(18446744073709551616) == 2 "
+        "&& classify(36893488147419103232) == 3 { 0 } else { 1 } }\n"
+    )
+    assert compile("run", source).stderr == b""
+
+    atomics = Path("tests/ffi/tinyasm_atomic128.jh").read_text()
+    wide_atomics = machine == "aarch64" or "cx16" in Path("/proc/cpuinfo").read_text().split()
+    for profile in ["", "#![freestanding]\n"]:
+        source.write_text(profile + atomics)
+        if wide_atomics:
+            result = compile("run", source)
+            assert result.stdout == b"wide atomics passed\n" and result.stderr == b"", result
+        else:
+            result = compile("run", source, status=132)
+            assert result.stderr == b"panic: 128-bit atomics require CMPXCHG16B\n"
+
+    for path, extra, output, status in [
+        ("examples/hello.jh", [], b"Hello, jihoo!\n", 0),
+        ("examples/freestanding.jh", [], b"5050\n", 0),
+        ("tests/run/numeric_casts.jh", [], b"", 0),
+        ("tests/run/int128_runtime_freestanding.jh", [], b"7398245854977381201\n", 0),
+        ("tests/run/panic_handler_overflow.jh", [], b"integer overflow\n", 5),
+        ("tests/run/dyn_threads_freestanding.jh", [], b"24\n", 0),
+        ("tests/run/ffi_aggregates.jh", ["tests/ffi/aggregates.c"], b"C aggregates passed\n", 0),
+    ]:
+        result = compile("run", path, *extra, status=status)
+        assert result.stdout == output and result.stderr == b"", result
+    if machine == "x86_64":
+        port_tests = compile("test", "compiler/tinyasm/tests.jh")
+        assert b"test result: ok." in port_tests.stdout
+    debug_info(compile, directory)
+    unused_functions(compile, directory)
+    assert not list(scratch.iterdir())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", required=True)
+    parser.add_argument("--sanitizers-only", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="jihoo-tinyasm-test-") as tmp:
+        if args.sanitizers_only:
+            sanitizers(args.compiler, Path(tmp))
+        else:
+            test(args.compiler, Path(tmp))
+
+
+if __name__ == "__main__":
+    main()

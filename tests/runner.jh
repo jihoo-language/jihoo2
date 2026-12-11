@@ -719,7 +719,7 @@ impl Tests {
     fn example_one(inout self, path: str, eligible: bool) -> Result((), String) {
         let src = read_file(path)?
         if src.as_str().starts_with("#![uefi]") {
-            return self.uefi_build(path, "x86_64", self.temp("example.efi").as_str(), true)
+            return self.uefi_build(path, "x86_64", self.temp("example.efi").as_str(), true, false)
         }
         let exe = self.temp(stem(path))
         var a = Vec(str).new()
@@ -1443,6 +1443,12 @@ impl Tests {
     }
 
     fn backend(inout self) {
+        let tinyasm = exec("python3", ["tests/tinyasm.py", "--compiler", self.compiler.as_str()])
+        let tinyasm_result: Result((), String) = if tinyasm.status.success() {
+            Ok(())
+        } else { Err(tinyasm.stdout.as_str() + tinyasm.stderr.as_str()) }
+        self.check("backend: tinyasm", tinyasm_result)
+
         let caches = exec("python3", ["tests/cache.py", "--compiler", self.compiler.as_str()])
         let cache_result: Result((), String) = if caches.status.success() {
             Ok(())
@@ -1471,6 +1477,11 @@ impl Tests {
         self.check("backend: gdb pretty printers", r)
         let r = self.sanitizers()
         self.check("backend: sanitizers", r)
+        let tinyasm_san = exec("python3", ["tests/tinyasm.py", "--sanitizers-only",
+            "--compiler", self.compiler.as_str()])
+        self.check("backend: tinyasm sanitizers", if tinyasm_san.status.success() {
+            Ok(())
+        } else { Err(tinyasm_san.stderr.clone()) })
         let r = self.missing_llvm()
         self.check("backend: missing LLVM", r)
     }
@@ -1480,11 +1491,23 @@ impl Tests {
     // `path` as a UEFI program for `target`, at `out`. A program of
     // tests/run gets the attribute in a copy, which finds its modules with
     // `-I`; C link inputs are compiled for the target first.
-    fn uefi_build(self, path: str, target: str, out: str, example: bool) -> Result((), String) {
+    fn uefi_build(
+        self,
+        path: str,
+        target: str,
+        out: str,
+        example: bool,
+        tinyasm: bool
+    ) -> Result((), String) {
         let src = read_file(path)?
         var file = String.from(path)
         var objs = Vec(String).new()
         var a = Vec(str).new()
+        if tinyasm {
+            a.push("JIHOO_BACKEND=tinyasm")
+            a.push("JIHOO_LLVM=/no-libllvm.so")
+            a.push(self.compiler.as_str())
+        }
         a.push("build")
         a.push("-O1")
         a.push("--target")
@@ -1527,7 +1550,9 @@ impl Tests {
         for o in objs { a.push(o.as_str()) }
         a.push("-o")
         a.push(out)
-        let built = if example {
+        let built = if tinyasm {
+            exec("env", a.as_slice())
+        } else if example {
             self.exec(self.compiler.as_str(), a.as_slice())
         } else { exec(self.compiler.as_str(), a.as_slice()) }
         if !built.status.success() {
@@ -1557,10 +1582,13 @@ impl Tests {
         for f in run {
             if runs_on_uefi(f.as_str()) { files.push(f.clone()) }
         }
-        for f in ["tests/uefi/services.jh", "tests/run/ffi_aggregates.jh"] {
+        for f in ["tests/uefi/services.jh", "tests/uefi/memory_runtime.jh", "tests/run/ffi_aggregates.jh"] {
             if self.selected(f) {
-                let r = self.uefi_build(f, "aarch64", self.temp("aarch64.efi").as_str(), false)
-                self.check(("uefi: aarch64 " + f).as_str(), r)
+                for tinyasm in [false, true] {
+                    let r = self.uefi_build(f, "aarch64", self.temp("aarch64.efi").as_str(), false, tinyasm)
+                    let label = if tinyasm { "uefi: tinyasm aarch64 " } else { "uefi: aarch64 " }
+                    self.check((label + f).as_str(), r)
+                }
             }
         }
         let esp = self.temp("esp")
@@ -1571,8 +1599,18 @@ impl Tests {
         // read-write crashes) and unpacked after QEMU exits.
         var script = String.from("@echo -off\r\nfs0:\r\n")
         var names = Vec(String).new()
-        var paths = Vec(String).new()
-        for f in files {
+        var paths = Vec((String, bool)).new()
+        var cases = Vec((String, bool)).new()
+        for f in files { cases.push((f.clone(), false)) }
+        for f in [
+            "tests/uefi/services.jh",
+            "tests/uefi/memory_runtime.jh",
+            "tests/run/ffi_aggregates.jh",
+            "tests/run/bounds.jh"
+        ] {
+            cases.push((f.to_string(), true))
+        }
+        for (f, tinyasm) in cases {
             if !self.selected(f.as_str()) { continue }
             let dir = "b" + (names.len() / 64).to_string().as_str()
             if names.len() % 64 == 0 {
@@ -1580,10 +1618,10 @@ impl Tests {
             }
             let name = dir + "/t" + names.len().to_string().as_str()
             let out = esp.as_str() + "/" + name.as_str() + ".efi"
-            match self.uefi_build(f.as_str(), "x86_64", out.as_str(), false) {
+            match self.uefi_build(f.as_str(), "x86_64", out.as_str(), false, tinyasm) {
                 Ok(_) => {}
                 Err(e) => {
-                    self.check(("uefi: " + f.as_str()).as_str(), Err(e))
+                    self.check(uefi_label(f.as_str(), tinyasm).as_str(), Err(e))
                     continue
                 }
             }
@@ -1592,7 +1630,7 @@ impl Tests {
             script.push_str(n + ".efi > " + n + ".out 2> " + n + ".err\r\n")
             script.push_str("echo %lasterror% > " + n + ".st\r\n")
             names.push(name)
-            paths.push(f.clone())
+            paths.push((f.clone(), tinyasm))
         }
         script.push_str("reset -s\r\n")
         let qemu = env.get("JIHOO_QEMU")
@@ -1634,12 +1672,13 @@ impl Tests {
             return
         }
         for i, name in names {
+            let (path, tinyasm) = paths[i]
             let r = self.uefi_result(
-                paths[i].as_str(),
+                path.as_str(),
                 (esp.as_str() + "/" + name.as_str()).as_str(),
                 console
             )
-            self.check(("uefi: " + paths[i].as_str()).as_str(), r)
+            self.check(uefi_label(path.as_str(), tinyasm).as_str(), r)
         }
     }
 
@@ -1818,6 +1857,10 @@ fn runs_on_uefi(path: str) -> bool {
         }
     }
     true
+}
+
+fn uefi_label(path: str, tinyasm: bool) -> String {
+    (if tinyasm { "uefi: tinyasm " } else { "uefi: " }) + path
 }
 
 // A text file the UEFI shell wrote: UTF-16LE after a byte order mark, as

@@ -1,0 +1,8 @@
+#![uefi]
+// link: tests/ffi/memory_runtime.c
+
+extern fn test_memory_runtime() -> i32
+
+fn main() -> i32 {
+    unsafe { test_memory_runtime() }
+}

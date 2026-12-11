@@ -65,8 +65,11 @@ fn main() {
 ## Install
 
 Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
-compiler for x86_64 and aarch64 Linux with its standard library; it needs
-glibc 2.38 or later and LLVM 23 (libLLVM, clang, lld).
+compiler for x86_64 and aarch64 Linux with its standard library. Both
+`bin/jihoo` and `bin/jihoo-tinyasm` need glibc 2.38 or later.
+`jihoo` uses LLVM 23 by default. `jihoo-tinyasm` is built with tinyasm
+and uses it for code generation by default. Native programs use a C
+linker driver, and freestanding and UEFI programs use lld.
 
 ## Build from source
 
@@ -109,7 +112,7 @@ both stages must write the same IR.
 ## Status
 
 The current jihoo2 release is
-[v0.4.1](https://github.com/jihoo-language/jihoo2/releases/tag/v0.4.1).
+[v0.5.0](https://github.com/jihoo-language/jihoo2/releases/tag/v0.5.0).
 
 jihoo2 continues jihoo's development line after 0.5.0 without the dependent
 core, with versions starting again at 0.1.0

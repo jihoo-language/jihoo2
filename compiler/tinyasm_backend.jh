@@ -1,0 +1,3750 @@
+// Checked MIR to machine code for Linux and UEFI.
+
+import cabi
+import debug_source
+import diag
+import lex
+import std.mem
+import std.env
+import std.float
+import mir
+import target
+import types
+import tinyasm.assembler
+import tinyasm.coff
+import tinyasm.elf
+import tinyasm.encoder
+import tinyasm_dwarf as dwarf
+
+type Instruction = encoder.Instruction
+type Operand = encoder.Operand
+type Register = encoder.Register
+type Condition = encoder.Condition
+type Xmm = encoder.XmmRegister
+type FloatOp = encoder.FloatOp
+type Op = lex.Op
+
+const A = Register.RAX
+const C = Register.RCX
+const D = Register.RDX
+const ADDRESS = Register.R10
+const INDEX = Register.R11
+const R10 = Operand.Reg(Register.R10)
+const R11 = Operand.Reg(Register.R11)
+const RDI = Operand.Reg(Register.RDI)
+const RSI = Operand.Reg(Register.RSI)
+const RDX = Operand.Reg(Register.RDX)
+const RBX = Operand.Reg(Register.RBX)
+const R8 = Operand.Reg(Register.R8)
+const R9 = Operand.Reg(Register.R9)
+const RAX = Operand.Reg(Register.RAX)
+const RCX = Operand.Reg(Register.RCX)
+const RBP = Operand.Reg(Register.RBP)
+const RSP = Operand.Reg(Register.RSP)
+const WIN_REGS = [Register.RCX, Register.RDX, Register.R8, Register.R9]
+const ARG_REGS = [Register.RDI, Register.RSI, Register.RDX, Register.RCX, Register.R8, Register.R9]
+const ARM_ARGS = [
+    Register.RDI, Register.RSI, Register.RDX, Register.RCX, Register.R8, Register.R9,
+    Register.R12, Register.R13,
+]
+const FP_REGS = [Xmm.XMM0, Xmm.XMM1, Xmm.XMM2, Xmm.XMM3, Xmm.XMM4, Xmm.XMM5, Xmm.XMM6, Xmm.XMM7]
+const OVERFLOW = "integer_overflow"
+const DIV_ZERO = "division_by_zero"
+const NO_CX16 = "no_cmpxchg16b"
+const EFI_TRAP = "efi_trap"
+const EFI_STACK_PROBE = "efi_stack_probe"
+const EFI_ERROR: i64 = -9223372036854775808
+const WIN_HOME: i64 = 32
+const WIN_SAVES: u64 = 48
+fn memory_functions() -> [str; 4] { ["memcpy", "memmove", "memset", "memcmp"] }
+
+enum SymbolRef {
+    Function(u32)
+    Runtime(String)
+    Literal(i64)
+    Data(i64)
+}
+
+struct TextReloc {
+    target: SymbolRef
+    kind: elf.RelocKind
+    displacement_offset: i64
+}
+
+struct DataPointer {
+    offset: i64
+    target: SymbolRef
+}
+
+struct DataDef {
+    name: String
+    bytes: Vec(u8)
+    pointers: Vec(DataPointer)
+}
+
+struct TraceLocation {
+    label: String
+    span: diag.Span
+}
+
+struct TraceFunction {
+    id: u32
+    locations: Vec(TraceLocation)
+    locals: Vec(dwarf.Local)
+}
+
+struct Code {
+    asm: assembler.Assembler
+    relocations: Vec(TextReloc)
+    overflow: bool
+    div_zero: bool
+    wide_atomics: bool
+    general_regs_only: bool
+    sanitize: target.Sanitizer
+    arm: bool
+    uefi: bool
+    efi_traps: bool
+    debug: bool
+    locations: Vec(TraceLocation)
+    traces: Vec(TraceFunction)
+    sequence: i64
+    literals: Vec(Vec(u8))
+    data: Vec(DataDef)
+    fn_types: Vec(u32)
+    fn_globals: Set(u32)
+    argc: i64
+    argv: i64
+    efi_image: i64
+    efi_table: i64
+    panic_handler: Option(u32)
+    drop_types: Vec(u32)
+    drop_seen: Set(u32)
+    types: types.Types
+}
+
+enum ArgLocation {
+    Gp(Register)
+    Fp(Xmm)
+    Stack(i32)
+}
+
+struct Arguments {
+    gp: i64
+    fp: i64
+    stack: i32
+}
+
+impl Arguments {
+    fn next(inout self, floating: bool) -> ArgLocation {
+        if floating && self.fp < 8 {
+            let result = ArgLocation.Fp(FP_REGS[self.fp])
+            self.fp += 1
+            return result
+        }
+        if !floating && self.gp < 6 {
+            let result = ArgLocation.Gp(ARG_REGS[self.gp])
+            self.gp += 1
+            return result
+        }
+        let result = ArgLocation.Stack(self.stack)
+        self.stack += 8
+        result
+    }
+}
+
+struct LocalSlot {
+    offset: i32
+    indirect: bool
+    redzone: i64
+}
+
+struct Frame {
+    slots: Vec(LocalSlot)
+    incoming: i32
+    indirect: i32
+    scratch: i32
+    outgoing: i32
+    size: i64
+    win64: bool
+}
+
+fn array_initializers(body: mir.Body) -> Map(u32, u32) {
+    var lifetimes = Vec(i64).new()
+    lifetimes.resize(body.locals.len(), 0)
+    for block in body.blocks {
+        for stmt in block.stmts {
+            let StorageLive(local) = stmt else { continue }
+            lifetimes[local as i64] += 1
+        }
+    }
+    // A repeated constant is built in a temporary, copied into the named
+    // variable and immediately killed. Neither slot can be observed during
+    // the other's lifetime, so initialize the variable's slot directly.
+    var aliases = Map(u32, u32).new()
+    for block in body.blocks {
+        for i in 0..block.stmts.len() - 4 {
+            let StorageLive(from) = block.stmts[i] else { continue }
+            let Assign(init, Repeat(Const(_), _), _) = block.stmts[i + 1] else { continue }
+            let StorageLive(to) = block.stmts[i + 2] else { continue }
+            let Assign(dst, Use(Copy(src) | Move(src)), _) = block.stmts[i + 3] else { continue }
+            let StorageDead(dead) = block.stmts[i + 4] else { continue }
+            if from == init.local && from == src.local && from == dead && to == dst.local &&
+                init.proj.is_empty() && src.proj.is_empty() && dst.proj.is_empty() &&
+                lifetimes[from as i64] == 1 &&
+                body.locals[from as i64].kind == mir.LocalKind.Temp &&
+                body.locals[to as i64].kind == mir.LocalKind.Var &&
+                body.locals[from as i64].ty == body.locals[to as i64].ty {
+                aliases.insert(from, to)
+            }
+        }
+    }
+    aliases
+}
+
+pub fn object(
+    inout p: mir.Program,
+    sources: diag.Sources,
+    root: str,
+    debug: bool,
+    optimize: bool
+) -> Result(Vec(u8), String) {
+    let arm = p.target.name() == "aarch64"
+    let uefi = p.profile.name() == "uefi"
+    var code = Code {
+        asm: assembler.Assembler.new(),
+        relocations: Vec(TextReloc).new(),
+        overflow: false,
+        div_zero: false,
+        wide_atomics: false,
+        sequence: 0,
+        literals: Vec(Vec(u8)).new(),
+        drop_types: Vec(u32).new(),
+        drop_seen: Set(u32).new(),
+        types: mem.replace(&p.types, types.Types.new()),
+        data: Vec(DataDef).new(),
+        fn_types: Vec(u32).new(),
+        fn_globals: Set(u32).new(),
+        argc: p.statics.len(),
+        argv: p.statics.len() + 1,
+        general_regs_only: p.codegen.general_regs_only,
+        sanitize: p.codegen.sanitize,
+        arm: arm,
+        uefi: uefi,
+        efi_traps: false,
+        efi_image: p.statics.len() + 2,
+        efi_table: p.statics.len() + 3,
+        debug: debug,
+        locations: Vec(TraceLocation).new(),
+        traces: Vec(TraceFunction).new(),
+        panic_handler: p.panic_handler,
+    }
+    let result = encode(p, &code, sources, root, optimize)
+    p.types = mem.replace(&code.types, types.Types.new())
+    result
+}
+
+fn encode(
+    p: mir.Program,
+    inout code: Code,
+    sources: diag.Sources,
+    root: str,
+    optimize: bool
+) -> Result(Vec(u8), String) {
+    for init in p.statics { code.static_def(init)? }
+    code.data.push(empty_data(String.from(".Ltinyasm.argc"), 8))
+    code.data.push(empty_data(String.from(".Ltinyasm.argv"), 8))
+    if code.uefi {
+        code.data.push(empty_data(String.from(".Ltinyasm.efi_image"), 8))
+        code.data.push(empty_data(String.from(".Ltinyasm.efi_table"), 8))
+    }
+    for i, f in p.fns {
+        // The LLVM backend lowers std.rt's exports as LLVM libcalls.
+        // This backend calls those symbols with the machine's C ABI.
+        var sig = f.sig.clone()
+        sig.c_abi = sig.c_abi || is_export(f.linkage)
+        code.fn_types.push(code.types.intern(types.TyKind.FnPtr(sig)))
+        if f.body.is_none() || is_export(f.linkage) && p.entry != Some(i as u32) {
+            code.fn_globals.insert(i as u32)
+        }
+    }
+    encode_functions(p, &code, optimize)?
+    match p.entry {
+        Some(main) => {
+            if code.uefi {
+                code.efi_entry(main)
+            } else if p.profile.bare() {
+                code.freestanding_entry(main)
+                code.clone_wrapper()
+            } else {
+                code.entry(main)
+            }
+            if p.profile.bare() { code.memory_runtime() }
+        }
+        None => {}
+    }
+    if code.overflow {
+        code.mark(String.from(OVERFLOW))
+        code.panic_message("integer overflow")
+    }
+    if code.div_zero {
+        code.mark(String.from(DIV_ZERO))
+        code.panic_message("division by zero")
+    }
+    if code.wide_atomics {
+        code.mark(String.from(NO_CX16))
+        code.panic_message("128-bit atomics require CMPXCHG16B")
+    }
+    if code.efi_traps { code.efi_exit() }
+    if code.uefi {
+        code.efi_stack_probe()
+        if code.arm && p.entry.is_some() { code.arm_chkstk() }
+    }
+    code.sanitizer_runtime(p, root)
+    let result = if code.arm { code.asm.assemble_aarch64()? } else {
+        match code.asm.assemble_with_labels() {
+            Ok(a) => a
+            Err(e) => return Err("tinyasm assembly: " + e.to_string().as_str())
+        }
+    }
+    var extra = if code.debug {
+        var info = debug_source.open(sources, env.get("PWD").unwrap_or("."), false)
+        if code.uefi { info.gdb_script = String.new() }
+        let ranges = traces(p, code, result)
+        dwarf.sections(
+            &code.types,
+            info,
+            root,
+            ranges,
+            result.bytes.len(),
+            if code.arm { 29 } else { 6 }
+        )
+    } else { Vec(elf.ExtraSection).new() }
+    for sec in sanitizer_sections(result).into_iter() { extra.push(sec) }
+    object_file(p, code, result, extra.as_slice())
+}
+
+struct Functions {
+    queued: Set(u32)
+    pending: Vec(u32)
+}
+
+impl Functions {
+    fn add(inout self, p: mir.Program, id: u32) {
+        if p.fns[id as i64].body.is_some() && self.queued.insert(id) { self.pending.push(id) }
+    }
+
+    fn reference(inout self, p: mir.Program, target: SymbolRef) {
+        match target {
+            Function(id) => self.add(p, id)
+            _ => {}
+        }
+    }
+}
+
+fn encode_functions(p: mir.Program, inout code: Code, optimize: bool) -> Result((), String) {
+    var work = Functions { queued: Set(u32).new(), pending: Vec(u32).new() }
+    for i, f in p.fns {
+        if !optimize || is_export(f.linkage) { work.add(p, i as u32) }
+    }
+    match p.entry { Some(id) => work.add(p, id), None => {} }
+    match p.panic_handler { Some(id) => work.add(p, id), None => {} }
+    var next_function = 0
+    var next_drop = 0
+    var next_reloc = 0
+    var next_data = 0
+    loop {
+        // Function addresses can appear in static data, vtables, and
+        // relocations from generated destructors as well as direct calls.
+        if optimize {
+            for i in next_reloc..code.relocations.len() {
+                work.reference(p, code.relocations[i].target)
+            }
+            next_reloc = code.relocations.len()
+            for i in next_data..code.data.len() {
+                for pointer in code.data[i].pointers { work.reference(p, pointer.target) }
+            }
+            next_data = code.data.len()
+        }
+        if next_function < work.pending.len() {
+            let id: u32 = work.pending[next_function]
+            let f = p.fns[id as i64]
+            let Some(body) = f.body else { panic("function work list contains a declaration") }
+            match code.function(p, f, body, id) {
+                Ok(_) => {}
+                Err(e) => return Err("tinyasm cannot lower " + f.name.as_str() + ": " + e.as_str())
+            }
+            next_function += 1
+        } else if next_drop < code.drop_types.len() {
+            let ty: u32 = code.drop_types[next_drop]
+            code.drop_glue(p, ty)
+            next_drop += 1
+        } else {
+            return Ok(())
+        }
+    }
+}
+
+struct ObjectFile {
+    symbols: Vec(elf.ObjectSymbol)
+    indices: Vec(i64)
+    runtime: Map(String, i64)
+    literals: i64
+    data: i64
+}
+
+impl ObjectFile {
+    fn symbol(inout self, target: SymbolRef) -> i64 {
+        match target {
+            Function(id) => self.indices[id as i64]
+            Literal(id) => self.literals + id
+            Data(id) => self.data + id
+            Runtime(name) => match self.runtime.get(name) {
+                Some(index) => index
+                None => {
+                    let index = self.symbols.len()
+                    self.runtime.insert(name.clone(), index)
+                    self.symbols.push(external_symbol(name))
+                    index
+                }
+            }
+        }
+    }
+
+    fn blob(
+        inout self,
+        section: elf.Section,
+        inout buf: Vec(u8),
+        bytes: [u8],
+        sink name: String,
+        align: u64
+    ) -> i64 {
+        let offset = types.round_up(buf.len() as u64, align) as i64
+        buf.resize(offset, 0)
+        buf.extend_from_slice(bytes)
+        self.symbols.push(elf.ObjectSymbol {
+            section: section,
+            symbol: elf.Symbol {
+                name: name,
+                binding: elf.Binding.Local,
+                start: offset,
+                size: bytes.len
+            },
+        })
+        offset
+    }
+}
+
+fn external_symbol(name: String) -> elf.ObjectSymbol {
+    elf.ObjectSymbol {
+        section: elf.Section.Text,
+        symbol: elf.Symbol { name: name.clone(), binding: elf.Binding.External, start: 0, size: 0 },
+    }
+}
+
+fn is_export(
+    linkage: mir.Linkage
+) -> bool { match linkage { Export | Runtime => true, _ => false } }
+
+fn reference(inout referenced: Set(u32), target: SymbolRef) {
+    match target {
+        Function(id) => { let _ = referenced.insert(id) }
+        _ => {}
+    }
+}
+
+fn object_file(
+    p: mir.Program, code: Code, result: assembler.Assembly, extra: [elf.ExtraSection]
+) -> Result(Vec(u8), String) {
+    var referenced = Set(u32).new()
+    for reloc in code.relocations { reference(&referenced, reloc.target) }
+    for data in code.data {
+        for ptr in data.pointers { reference(&referenced, ptr.target) }
+    }
+    var file = ObjectFile {
+        symbols: Vec(elf.ObjectSymbol).new(), indices: Vec(i64).new(),
+        runtime: Map(String, i64).new(), literals: 0, data: 0,
+    }
+    file.indices.resize(p.fns.len(), -1)
+    for i, f in p.fns {
+        let id = i as u32
+        if f.body.is_none() {
+            if !referenced.contains(id) { continue }
+            file.indices[i] = file.symbols.len()
+            file.symbols.push(external_symbol(f.symbol))
+            continue
+        }
+        let start = function_label(id)
+        if !result.labels.contains(start) { continue }
+        let binding = match f.linkage {
+            Runtime => {
+                // A library keeps its runtime helpers private. The executable
+                // supplies weak definitions for separately compiled C inputs.
+                file.runtime.insert(f.symbol.clone(), file.symbols.len())
+                if p.entry.is_some() { elf.Binding.Weak } else { elf.Binding.Local }
+            }
+            _ => if code.fn_globals.contains(id) { elf.Binding.Global } else { elf.Binding.Local }
+        }
+        file.indices[i] = file.symbols.len()
+        file.symbols.push(defined_symbol(
+            result,
+            f.symbol.clone(),
+            binding,
+            start,
+            function_end(id)
+        ))
+    }
+    if p.entry.is_some() {
+        let entry = if code.uefi {
+            "efi_main"
+        } else if p.profile.bare() {
+            "_start"
+        } else {
+            "main"
+        }
+        file.symbols.push(defined_symbol(
+            result,
+            String.from(entry),
+            elf.Binding.Global,
+            String.from("entry"),
+            String.from("entry_end"),
+        ))
+        if p.profile.bare() && !code.uefi {
+            file.symbols.push(defined_symbol(
+                result, String.from("jihoo_clone"), elf.Binding.Global,
+                String.from("clone"), String.from("clone_end"),
+            ))
+        }
+        if code.uefi {
+            let probe = if code.arm { "arm_chkstk" } else { EFI_STACK_PROBE }
+            file.symbols.push(defined_symbol(result, String.from("__chkstk"), elf.Binding.Global,
+                String.from(probe), probe + "_end"))
+            file.symbols.push(elf.ObjectSymbol {
+                section: elf.Section.Data,
+                symbol: elf.Symbol {
+                    name: String.from("_fltused"), binding: elf.Binding.Common, start: 4, size: 4,
+                },
+            })
+        }
+        if p.profile.bare() {
+            for name in memory_functions() {
+                file.symbols.push(defined_symbol(result, String.from(name), elf.Binding.Weak,
+                    "runtime_" + name, "runtime_end_" + name))
+            }
+        }
+    }
+    file.literals = file.symbols.len()
+    var rodata = Vec(u8).new()
+    for i, bytes in code.literals {
+        file.blob(elf.Section.ReadOnly, &rodata, bytes.as_slice(), literal_label(i), 16)
+    }
+    file.data = file.symbols.len()
+    var data = Vec(u8).new()
+    var offsets = Vec(i64).new()
+    for def in code.data {
+        let align: u64 = if code.address_sanitizer() { 32 } else { 16 }
+        offsets.push(file.blob(
+            elf.Section.Data,
+            &data,
+            def.bytes.as_slice(),
+            def.name.clone(),
+            align
+        ))
+    }
+    var relocations = Vec(elf.Relocation).new()
+    for i, reloc in code.relocations {
+        let label = relocation_label(i)
+        let start = result.labels.get(label).unwrap()
+        relocations.push(elf.Relocation {
+            section: elf.Section.Text, offset: start + reloc.displacement_offset,
+            symbol: file.symbol(reloc.target), kind: reloc.kind,
+        })
+    }
+    for i, def in code.data {
+        for ptr in def.pointers {
+            relocations.push(elf.Relocation {
+                section: elf.Section.Data, offset: offsets[i] + ptr.offset,
+                symbol: file.symbol(ptr.target), kind: elf.RelocKind.Absolute,
+            })
+        }
+    }
+    let machine = if code.arm { elf.Machine.Aarch64 } else { elf.Machine.X86_64 }
+    if code.uefi {
+        return coff.object(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
+            file.symbols.as_slice(), relocations.as_slice(), extra)
+    }
+    elf.object_for(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
+        file.symbols.as_slice(), relocations.as_slice(), extra)
+}
+
+fn traces(p: mir.Program, code: Code, result: assembler.Assembly) -> Vec(dwarf.Function) {
+    var funcs = Vec(dwarf.Function).new()
+    for trace in code.traces {
+        let f = p.fns[trace.id as i64]
+        let start = function_label(trace.id)
+        let end = function_end(trace.id)
+        var lines = Vec(dwarf.Line).new()
+        for location in trace.locations {
+            let pc = result.labels.get(location.label).unwrap()
+            let line = dwarf.Line { pc: pc, span: location.span }
+            if !lines.is_empty() && lines[lines.len() - 1].pc == pc {
+                lines[lines.len() - 1] = line
+            } else {
+                lines.push(line)
+            }
+        }
+        funcs.push(dwarf.Function {
+            name: f.name.clone(), result: f.sig.ret,
+            start: result.labels.get(start).unwrap(), end: result.labels.get(end).unwrap(),
+            decl: f.span, lines: lines, locals: trace.locals.clone(),
+        })
+    }
+    funcs
+}
+
+fn defined_symbol(
+    a: assembler.Assembly, sink name: String, binding: elf.Binding, start: String, end: String,
+) -> elf.ObjectSymbol {
+    let offset = a.labels.get(start).unwrap()
+    let size = a.labels.get(end).unwrap() - offset
+    elf.ObjectSymbol {
+        section: elf.Section.Text,
+        symbol: elf.Symbol { name: name, binding: binding, start: offset, size: size },
+    }
+}
+
+fn function_label(id: u32) -> String { "function_" + id.to_string().as_str() }
+fn function_end(id: u32) -> String { "end_" + id.to_string().as_str() }
+fn block_label(id: u32, block: u32) -> String {
+    function_label(id) + "_block_" + block.to_string().as_str()
+}
+fn relocation_label(i: i64) -> String { "reloc_" + i.to_string().as_str() }
+
+fn literal_label(i: i64) -> String { ".Ltinyasm.literal." + i.to_string().as_str() }
+fn drop_label(ty: u32) -> String { "drop_" + ty.to_string().as_str() }
+
+fn reg(r: Register) -> Operand { Operand.Reg(r) }
+fn base(r: Register, displacement: i32) -> encoder.MemoryAddr {
+    encoder.MemoryAddr.base_disp(r, displacement)
+}
+fn stack(displacement: i32) -> Operand { Operand.Mem(base(Register.RBP, displacement)) }
+
+fn reserve(inout size: u64, bytes: u64, align: u64) -> Result(i32, String) {
+    if bytes > 2147483632 - size {
+        return Err(String.from("stack frame is too large"))
+    }
+    size = types.round_up(size + bytes, align)
+    if size > 2147483632 {
+        return Err(String.from("stack frame is too large"))
+    }
+    Ok(-(size as i32))
+}
+
+fn imm(value: i64) -> Operand {
+    if value >= -2147483648 && value <= 2147483647 {
+        Operand.Imm32(value as i32)
+    } else {
+        Operand.Imm64(value as u64)
+    }
+}
+
+fn condition(op: Op, is_signed: bool) -> Condition {
+    match op {
+        Eq => Condition.Equal
+        Ne => Condition.NotEqual
+        Lt => if is_signed { Condition.Less } else { Condition.Below }
+        Le => if is_signed { Condition.LessOrEqual } else { Condition.BelowOrEqual }
+        Gt => if is_signed { Condition.Greater } else { Condition.Above }
+        Ge => if is_signed { Condition.GreaterOrEqual } else { Condition.AboveOrEqual }
+        _ => panic("expected comparison")
+    }
+}
+
+impl Code {
+    fn put(inout self, sink ins: Instruction) {
+        self.asm.add_instruction(ins)
+    }
+
+    fn mov(inout self, dst: Operand, src: Operand) { self.put(Instruction.Mov(dst, src)) }
+
+    fn mark(inout self, sink label: String) { self.put(Instruction.Label(label)) }
+
+    fn jump(inout self, sink label: String) { self.put(Instruction.JmpLabel(label)) }
+
+    fn branch(inout self, cond: Condition, sink label: String) {
+        self.put(Instruction.JccLabel(cond, label))
+    }
+
+    fn relocate(inout self, sink target: SymbolRef, kind: elf.RelocKind, displacement: i64) {
+        self.mark(relocation_label(self.relocations.len()))
+        self.relocations.push(TextReloc {
+            target: target,
+            kind: kind,
+            displacement_offset: if self.arm { 0 } else { displacement }
+        })
+    }
+
+    fn call(inout self, id: u32) {
+        self.relocate(SymbolRef.Function(id), elf.RelocKind.Call, 1)
+        self.put(Instruction.CallRel32(0))
+    }
+
+    fn runtime_call(inout self, name: str) {
+        if self.win64() { self.put(Instruction.Sub(RSP, imm(WIN_HOME))) }
+        self.relocate(SymbolRef.Runtime(String.from(name)), elf.RelocKind.Call, 1)
+        self.put(Instruction.CallRel32(0))
+        if self.win64() { self.put(Instruction.Add(RSP, imm(WIN_HOME))) }
+    }
+
+    fn win64(self) -> bool { self.uefi && !self.arm }
+
+    fn symbol_address(inout self, dst: Register, sink target: SymbolRef, got: bool) {
+        if got && !self.uefi {
+            self.relocate(target, elf.RelocKind.GotAddress, 3)
+            self.put(Instruction.MovRip(dst, 0))
+        } else {
+            self.relocate(target, elf.RelocKind.Address, 3)
+            self.put(Instruction.LeaRip(dst, 0))
+        }
+    }
+
+    fn prologue(inout self, size: i64) {
+        self.put(Instruction.Push(RBP))
+        self.mov(RBP, RSP)
+        self.reserve_stack(size)
+    }
+
+    fn ret(inout self) {
+        self.mov(RSP, RBP)
+        self.put(Instruction.Pop(RBP))
+        self.put(Instruction.Ret)
+    }
+
+    fn entry(inout self, main: u32) {
+        self.mark(String.from("entry"))
+        self.prologue(32)
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.argc), false)
+        self.put(Instruction.Movsxd(A, RDI))
+        self.mov(Operand.Mem(base(ADDRESS, 0)), RAX)
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.argv), false)
+        self.mov(Operand.Mem(base(ADDRESS, 0)), RSI)
+        self.ignore_sigpipe()
+        self.call(main)
+        if self.arm { self.mov(RDI, RAX) }
+        self.ret()
+        self.mark(String.from("entry_end"))
+    }
+
+    fn ignore_sigpipe(inout self) {
+        // rt_sigaction(SIGPIPE, { SIG_IGN }, NULL, 8), as in the LLVM entry.
+        for i in 0..4 {
+            let addr = Operand.Mem(encoder.MemoryAddr.base_disp(Register.RSP, (i * 8) as i32))
+            self.mov(RAX, imm(if i == 0 { 1 } else { 0 }))
+            self.mov(addr, RAX)
+        }
+        self.mov(RAX, imm(if self.arm { 134 } else { 13 }))
+        self.mov(Operand.Reg(Register.RDI), imm(13))
+        self.mov(Operand.Reg(Register.RSI), RSP)
+        self.mov(Operand.Reg(Register.RDX), imm(0))
+        self.mov(Operand.Reg(Register.R10), imm(8))
+        self.put(Instruction.Syscall)
+    }
+
+    fn freestanding_entry(inout self, main: u32) {
+        self.mark(String.from("entry"))
+        self.mov(RBP, imm(0))
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.argc), false)
+        self.mov(RAX, Operand.Mem(base(Register.RSP, 0)))
+        self.mov(Operand.Mem(base(ADDRESS, 0)), RAX)
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.argv), false)
+        self.lea(A, base(Register.RSP, 8))
+        self.mov(Operand.Mem(base(ADDRESS, 0)), RAX)
+        self.put(Instruction.And(RSP, imm(-16)))
+        self.put(Instruction.Sub(RSP, imm(32)))
+        self.ignore_sigpipe()
+        self.call(main)
+        self.mov(RDI, RAX)
+        self.mov(RAX, imm(if self.arm { 94 } else { 231 })) // exit_group
+        self.put(Instruction.Syscall)
+        self.put(Instruction.Ud2)
+        self.mark(String.from("entry_end"))
+    }
+
+    // Linux clone cannot return to the caller on the child's new stack.
+    // Stash the callback and argument there before making the syscall.
+    fn clone_wrapper(inout self) {
+        self.mark(String.from("clone"))
+        self.put(Instruction.And(RSI, imm(-16)))
+        self.put(Instruction.Sub(RSI, imm(16)))
+        self.mov(Operand.Mem(base(Register.RSI, 0)), R9)
+        self.mov(Operand.Mem(base(Register.RSI, 8)), R8)
+        self.mov(R10, if self.arm { imm(0) } else { RCX })
+        self.mov(R8, if self.arm { RCX } else { imm(0) })
+        self.mov(RAX, imm(if self.arm { 220 } else { 56 })) // clone
+        self.put(Instruction.Syscall)
+        self.put(Instruction.Test(RAX, RAX))
+        let parent = self.fresh()
+        self.branch(Condition.NotEqual, parent.clone())
+        self.mov(RBP, imm(0))
+        if self.arm {
+            self.mov(RDI, Operand.Mem(base(Register.RSP, 0)))
+            self.mov(RAX, Operand.Mem(base(Register.RSP, 8)))
+            self.put(Instruction.Add(RSP, imm(16)))
+        } else {
+            self.put(Instruction.Pop(RDI))
+            self.put(Instruction.Pop(RAX))
+        }
+        self.put(Instruction.Call(RAX))
+        self.mov(RDI, imm(0))
+        self.mov(RAX, imm(if self.arm { 93 } else { 60 })) // exit this thread
+        self.put(Instruction.Syscall)
+        self.put(Instruction.Ud2)
+        self.mark(parent)
+        if self.arm { self.mov(RDI, RAX) }
+        self.put(Instruction.Ret)
+        self.mark(String.from("clone_end"))
+    }
+
+    fn overflow_branch(inout self, cond: Condition) {
+        self.overflow = true
+        self.branch(cond, String.from(OVERFLOW))
+    }
+
+}
+
+impl Code {
+    fn fresh(inout self) -> String {
+        self.sequence += 1
+        "local_" + self.sequence.to_string().as_str()
+    }
+
+    fn literal(inout self, dst: Register, bytes: [u8]) {
+        let id = self.add_literal(bytes)
+        self.symbol_address(dst, SymbolRef.Literal(id), false)
+    }
+
+    fn panic_message(inout self, message: str) {
+        match self.panic_handler {
+            Some(handler) => {
+                self.put(Instruction.Sub(RSP, imm(16)))
+                self.literal(ADDRESS, message.as_bytes())
+                self.mov(Operand.Mem(base(Register.RSP, 0)), R10)
+                self.mov(RAX, imm(message.len))
+                self.mov(Operand.Mem(base(Register.RSP, 8)), RAX)
+                self.mov(RDI, RSP)
+                self.call(handler)
+                self.put(Instruction.Ud2)
+                return
+            }
+            None => {}
+        }
+        if self.uefi {
+            self.efi_panic(message)
+            return
+        }
+        let text = "panic: " + message + "\n"
+        self.literal(Register.RSI, text.as_str().as_bytes())
+        self.mov(RDI, imm(2))
+        self.mov(RDX, imm(text.len()))
+        self.mov(RAX, imm(if self.arm { 64 } else { 1 })) // write
+        self.put(Instruction.Syscall)
+        self.put(Instruction.Ud2)
+    }
+
+    fn width(self, ty: u32) -> u8 {
+        match self.types.kind(ty) {
+            Bool => 1
+            Float(bits) => (bits / 8) as u8
+            WorldId(_) => 4
+            Int(i) => if i.bits <= 64 { (i.bits / 8) as u8 } else { 0 }
+            Ptr(_) | FnPtr(_) | Ref(_) | RefMut(_) => 8
+            _ => 0
+        }
+    }
+
+    fn wide(self, ty: u32) -> bool {
+        let Some(info) = self.types.int(ty) else { return false }
+        info.bits == 128
+    }
+
+    fn supported_aggregate(self, ty: u32) -> bool {
+        // Internal i128 values use the same by-address convention as aggregates.
+        !self.types.is_scalar(ty) || self.wide(ty)
+    }
+
+    fn signed(self, ty: u32) -> bool {
+        let Some(info) = self.types.int(ty) else { return false }
+        info.signed
+    }
+
+    fn normalize(inout self, register: Register, ty: u32) {
+        let dst = reg(register)
+        let width = self.width(ty)
+        if ty == types.BOOL {
+            self.put(Instruction.And(dst, imm(1)))
+        } else if width > 0 && width < 8 {
+            if width == 4 && self.signed(ty) {
+                self.put(Instruction.Movsxd(register, dst))
+            } else {
+                let shift = imm(64 - width as i64 * 8)
+                self.put(Instruction.Shl(dst, shift))
+                if self.signed(ty) {
+                    self.put(Instruction.Sar(dst, shift))
+                } else {
+                    self.put(Instruction.Shr(dst, shift))
+                }
+            }
+        }
+    }
+
+    fn read(inout self, dst: Register, addr: encoder.MemoryAddr, ty: u32) {
+        self.put(Instruction.LoadInt(self.width(ty), self.signed(ty), dst, addr))
+    }
+
+    fn write(inout self, addr: encoder.MemoryAddr, src: Register, ty: u32) {
+        self.put(Instruction.StoreInt(self.width(ty), addr, src))
+    }
+
+    fn lea(inout self, dst: Register, addr: encoder.MemoryAddr) {
+        self.put(Instruction.Lea(dst, addr))
+    }
+
+    fn signature(inout self, sig: types.Sig) -> Result(bool, String) {
+        for ty in sig.params {
+            if self.width(ty) == 0 && self.types.layout(ty).size > 0 && !self.supported_aggregate(
+                ty
+            ) {
+                return Err("parameter type " + self.types.show(ty).as_str())
+            }
+        }
+        let ret = sig.ret
+        let sret = self.width(ret) == 0 && self.types.layout(ret).size > 0
+        if sret && !self.supported_aggregate(ret) {
+            return Err("return type " + self.types.show(ret).as_str())
+        }
+        Ok(sret)
+    }
+
+    fn frame(inout self, f: mir.Function, body: mir.Body, sret: bool) -> Result(Frame, String) {
+        let win64 = self.win64() && (f.sig.c_abi || is_export(f.linkage))
+        var size: u64 = if win64 { WIN_SAVES } else { 0 }
+        var slots = Vec(LocalSlot).new()
+        let aliases = if self.address_sanitizer() {
+            Map(u32, u32).new()
+        } else {
+            array_initializers(body)
+        }
+        for i, local in body.locals {
+            let indirect = i == 0 && sret
+            if !self.supported_aggregate(local.ty) && self.width(local.ty) == 0 {
+                return Err("local type " + self.types.show(local.ty).as_str())
+            }
+            let layout = self.types.layout(local.ty)
+            let redzone = if self.address_sanitizer() && !indirect && layout.size > 0 {
+                types.round_up(layout.size, 16) as i64 + 32
+            } else { 0 }
+            let off: i32 = if aliases.contains(i as u32) { 0 }
+            else if indirect { reserve(&size, 8, 8)? }
+            else if redzone > 0 { reserve(&size, redzone as u64, 16)? + 16 }
+            else { reserve(&size, max(1 as u64, layout.size), layout.align)? }
+            slots.push(LocalSlot { offset: off, indirect: indirect, redzone: redzone })
+        }
+        for (from, to) in aliases { slots[from as i64].offset = slots[to as i64].offset }
+        // The next call can need distinct temporary views for its literal arguments.
+        var max_args: i64 = 1
+        for b in body.blocks {
+            match b.term {
+                Call(_, args, _, _, _) => max_args = max(max_args, args.len())
+                _ => {}
+            }
+        }
+        let incoming = reserve(&size, (f.sig.params.len() as u64 + sret as u64) * 8, 8)?
+        let scratch = reserve(&size, max_args as u64 * 16, 16)?
+        let indirect = reserve(&size, 16, 8)?
+        let outgoing = reserve(&size, max_args as u64 * 8, 8)?
+        Ok(Frame { slots: slots, incoming: incoming, indirect: indirect, scratch: scratch,
+            outgoing: outgoing, size: types.round_up(size, 16) as i64, win64: win64 })
+    }
+
+    fn local_address(inout self, f: Frame, local: u32, dst: Register) {
+        let slot = f.slots[local as i64]
+        if slot.indirect {
+            self.mov(reg(dst), stack(slot.offset))
+        } else {
+            self.lea(dst, base(Register.RBP, slot.offset))
+        }
+    }
+
+    // Put a place's address in R10. R11 is available for dynamic array indices.
+    fn address(inout self, body: mir.Body, f: Frame, place: mir.Place) -> Result(u32, String) {
+        self.local_address(f, place.local, ADDRESS)
+        var ty = body.locals[place.local as i64].ty
+        var variant: Option(u32) = None
+        for proj in place.proj {
+            match proj {
+                Deref => {
+                    self.sanitize_access(ADDRESS, 8, false)
+                    self.mov(R10, Operand.Mem(base(ADDRESS, 0)))
+                    ty = self.types.pointee(ty).unwrap()
+                }
+                Variant(v) => variant = Some(v)
+                Field(i) => {
+                    let (off, field) = match variant {
+                        Some(v) => {
+                            let (_, el) = self.types.enum_layout(ty)
+                            let ft = self.types.variants(ty).unwrap()[v as i64].fields[i as i64]
+                            (el.fields[v as i64][i as i64] + 0, ft + 0)
+                        }
+                        None => {
+                            let offsets = self.types.field_offsets(ty)
+                            let ft = match self.types.kind(ty).clone() {
+                                Slice(e) => if i == 0 { self.types.ptr(e) } else { types.I64 }
+                                Str => if i == 0 { self.types.ptr(types.U8) } else { types.I64 }
+                                Closure(_) => types.BYTES
+                                _ => self.types.field_tys(ty)[i as i64] + 0
+                            }
+                            (offsets[i as i64] + 0, ft)
+                        }
+                    }
+                    self.add_offset(R10, off)
+                    ty = field
+                    variant = None
+                }
+                Index(i) => {
+                    let Array(elem, _) = self.types.kind(ty) else {
+                        panic("MIR index of non-array")
+                    }
+                    let e: u32 = elem
+                    self.index(body, f, i, e)
+                    ty = e
+                }
+                WorldBuffer => ty = self.types.world_storage(ty)
+                WorldElem(i) => {
+                    let elem = self.types.world_element(ty)
+                    self.sanitize_access(ADDRESS, 8, false)
+                    self.mov(R10, Operand.Mem(base(ADDRESS, 0)))
+                    self.index(body, f, i, elem)
+                    ty = elem
+                }
+            }
+        }
+        Ok(ty)
+    }
+
+    fn index(inout self, body: mir.Body, f: Frame, i: u32, elem: u32) {
+        let stride = self.types.layout(elem).size
+        if stride == 0 { return }
+        self.local_address(f, i, INDEX)
+        self.read(INDEX, base(INDEX, 0), body.locals[i as i64].ty)
+        if stride != 1 { self.put(Instruction.IMul(R11, imm(stride as i64))) }
+        self.put(Instruction.Add(R10, R11))
+    }
+
+    fn add_offset(inout self, dst: Operand, offset: u64) {
+        if offset > 0 {
+            if offset <= 2147483647 {
+                self.put(Instruction.Add(dst, imm(offset as i64)))
+            } else {
+                self.mov(R11, imm(offset as i64))
+                self.put(Instruction.Add(dst, R11))
+            }
+        }
+    }
+
+    fn store_value(inout self, ty: u32) {
+        // R10 is the destination, RAX is a scalar or the address of an aggregate.
+        let len = self.types.layout(ty).size as i64
+        self.sanitize_access(ADDRESS, len, true)
+        if self.width(ty) > 0 {
+            self.write(base(ADDRESS, 0), A, ty)
+        } else {
+            if len > 0 {
+                self.sanitize_access(A, len, false)
+                self.mov(RDI, R10)
+                self.mov(RSI, RAX)
+                self.mov(RCX, imm(len as i64))
+                self.put(Instruction.RepMovsb)
+            }
+        }
+    }
+
+    fn zero(inout self, ty: u32) {
+        let len = self.types.layout(ty).size
+        if len > 0 {
+            self.sanitize_access(ADDRESS, len as i64, true)
+            self.mov(RDI, R10)
+            self.mov(RAX, imm(0))
+            self.mov(RCX, imm(len as i64))
+            self.put(Instruction.RepStosb)
+        }
+    }
+
+    fn function(
+        inout self,
+        p: mir.Program,
+        f: mir.Function,
+        body: mir.Body,
+        id: u32
+    ) -> Result((), String) {
+        let plan: Option(CAbiPlan) = if f.sig.c_abi || is_export(f.linkage) {
+            Some(self.c_plan(f.sig, f.sig.params))
+        } else { None }
+        let abi_plan = plan
+        let sret = match abi_plan {
+            Some(abi) => cabi.indirect(abi.result)
+            None => self.signature(f.sig)?
+        }
+        let frame = self.frame(f, body, sret)?
+        self.mark(function_label(id))
+        self.prologue(frame.size)
+        if frame.win64 { self.save_win_regs() }
+        match abi_plan {
+            Some(abi) => self.c_entry(f.sig, frame, abi)
+            None => self.internal_entry(body, frame, sret)
+        }
+        self.sanitize_entry(body, frame)
+        self.debug_location(f.span)
+        for i in 0..body.blocks.len() {
+            let block = body.blocks[i]
+            self.mark(block_label(id, i as u32))
+            for stmt in block.stmts {
+                match stmt {
+                    Assign(dst, value, span) => {
+                        self.debug_location(span)
+                        self.assign(body, frame, p.checked, dst, value)?
+                    }
+                    Drop(place, span) => {
+                        self.debug_location(span)
+                        let ty = self.address(body, frame, place)?
+                        let size = self.types.layout(ty).size as i64
+                        self.sanitize_access(ADDRESS, size, false)
+                        self.emit_drop(ty, R10)
+                    }
+                    StorageLive(id) => self.sanitize_lifetime(body, frame, id, true)
+                    StorageDead(id) => self.sanitize_lifetime(body, frame, id, false)
+                    Forget(_) | Nop => {}
+                }
+            }
+            self.terminator(body, frame, f.sig.ret, plan, id, block.term)?
+        }
+        self.mark(function_end(id))
+        if self.debug { self.debug_function(id, body, frame) }
+        Ok(())
+    }
+
+    fn debug_location(inout self, span: diag.Span) {
+        if !self.debug || span.file == 0xFFFF_FFFF { return }
+        let label = self.fresh()
+        self.mark(label.clone())
+        self.locations.push(TraceLocation { label: label, span: span })
+    }
+
+    fn debug_function(inout self, id: u32, body: mir.Body, frame: Frame) {
+        var locals = Vec(dwarf.Local).new()
+        for i, local in body.locals {
+            if i == 0 { continue }
+            let Some(name) = local.name else { continue }
+            if local.kind == mir.LocalKind.Arg || local.kind == mir.LocalKind.Var {
+                locals.push(dwarf.Local {
+                    name: name.clone(), ty: local.ty, span: local.span, scope_end: local.scope_end,
+                    offset: frame.slots[i].offset, argument: local.kind == mir.LocalKind.Arg,
+                })
+            }
+        }
+        let locations = mem.replace(&self.locations, Vec(TraceLocation).new())
+        self.traces.push(TraceFunction { id: id, locations: locations, locals: locals })
+    }
+
+    fn internal_entry(inout self, body: mir.Body, frame: Frame, sret: bool) {
+        // Spill incoming arguments before aggregate copies clobber argument registers.
+        var incoming = Arguments { gp: sret as i64, fp: 0, stack: 0 }
+        if sret {
+            self.mov(stack(frame.slots[0].offset), RDI)
+        }
+        for i in 0..body.arg_count {
+            let ty = body.locals[i + 1].ty
+            let home = stack(frame.incoming + (i * 8) as i32)
+            match incoming.next(self.types.is_float(ty)) {
+                Gp(r) => self.mov(home, reg(r))
+                Fp(r) => {
+                    self.put(Instruction.FloatToBits(ty == types.F32, A, r))
+                    self.mov(home, RAX)
+                }
+                Stack(off) => {
+                    self.mov(RAX, stack(16 + off))
+                    self.mov(home, RAX)
+                }
+            }
+        }
+        for i in 0..body.arg_count {
+            let local = (i + 1) as u32
+            let ty = body.locals[local as i64].ty
+            if self.types.layout(ty).size == 0 { continue }
+            self.mov(RAX, stack(frame.incoming + (i * 8) as i32))
+            self.local_address(frame, local, ADDRESS)
+            if ty == types.BOOL { self.normalize(A, ty) }
+            self.store_value(ty)
+        }
+    }
+
+    fn view(inout self, f: Frame, bytes: [u8], len: i64, dst: Register, scratch: i64) {
+        let slot = f.scratch + (scratch * 16) as i32
+        self.literal(INDEX, bytes)
+        self.mov(stack(slot), R11)
+        self.mov(R11, imm(len))
+        self.mov(stack(slot + 8), R11)
+        self.lea(dst, base(Register.RBP, slot))
+    }
+
+    fn load(
+        inout self, body: mir.Body, f: Frame, value: mir.Operand, dst: Register, scratch: i64
+    ) -> Result(u32, String) {
+        match value {
+            Copy(place) | Move(place) => {
+                let ty = self.address(body, f, place)?
+                let size = self.types.layout(ty).size as i64
+                self.sanitize_access(ADDRESS, size, false)
+                if self.width(ty) > 0 {
+                    self.read(dst, base(ADDRESS, 0), ty)
+                } else {
+                    self.mov(reg(dst), R10)
+                }
+                Ok(ty)
+            }
+            Const(c) => match c {
+                Int(value, ty) => {
+                    if self.wide(ty) {
+                        let bytes = self.wide_constant(value)
+                        self.literal(dst, bytes)
+                    } else {
+                        self.mov(reg(dst), imm(value as i64))
+                        self.normalize(dst, ty)
+                    }
+                    Ok(ty)
+                }
+                Float(value, ty) => {
+                    self.mov(reg(dst), imm(float_bits(value, ty == types.F32) as i64))
+                    Ok(ty)
+                }
+                Bool(value) => {
+                    self.mov(reg(dst), imm(value as i64))
+                    Ok(types.BOOL)
+                }
+                Null(ty) | Zst(ty) => {
+                    self.mov(reg(dst), imm(0))
+                    Ok(ty)
+                }
+                Zeroed(ty) => {
+                    let size = self.types.layout(ty).size
+                    if self.width(ty) == 0 && size > 0 {
+                        var bytes = Vec(u8).new()
+                        bytes.resize(size as i64, 0)
+                        self.literal(dst, bytes.as_slice())
+                    } else {
+                        self.mov(reg(dst), imm(0))
+                    }
+                    Ok(ty)
+                }
+                Str(s) => {
+                    self.view(f, s.as_str().as_bytes(), s.len(), dst, scratch)
+                    Ok(types.STR)
+                }
+                Bytes(bytes, ty) => {
+                    self.literal(dst, bytes.as_slice())
+                    Ok(ty)
+                }
+                Slice(bytes, len, ty) => {
+                    self.view(f, bytes.as_slice(), len, dst, scratch)
+                    Ok(ty)
+                }
+                Fn(id) => {
+                    let got = self.fn_globals.contains(id)
+                    self.symbol_address(dst, SymbolRef.Function(id), got)
+                    Ok(self.fn_types[id as i64])
+                }
+                Static(id, ty) => {
+                    self.symbol_address(dst, SymbolRef.Data(id as i64), false)
+                    Ok(ty)
+                }
+                Vtable(ids) => {
+                    let id = self.vtable(ids)
+                    self.symbol_address(dst, SymbolRef.Data(id), false)
+                    Ok(types.BYTES)
+                }
+            }
+        }
+    }
+}
+
+impl Code {
+    fn assign(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        checked: bool,
+        dst: mir.Place,
+        value: mir.Rvalue
+    ) -> Result((), String) {
+        match value {
+            Use(Const(Zeroed(_))) => {
+                let ty = self.address(body, f, dst)?
+                self.zero(ty)
+                return Ok(())
+            }
+            Use(value) => {
+                match value {
+                    Copy(src) | Move(src) => {
+                        if src.proj.is_empty() && dst.proj.is_empty() &&
+                            f.slots[src.local as i64].offset == f.slots[dst.local as i64].offset {
+                            return Ok(())
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = self.load(body, f, value, A, 0)?
+            }
+            Bin(op, a, b) => {
+                let ty = self.load(body, f, a, A, 0)?
+                let rhs = self.load(body, f, b, C, 0)?
+                if self.types.is_float(ty) {
+                    self.float_bin(op, ty == types.F32)?
+                } else if self.wide(ty) {
+                    self.wide_bin(op, ty, self.wide(rhs), checked)?
+                    if !op.is_compare() { self.save_wide(f) }
+                } else {
+                    self.binary(op, ty, checked)?
+                }
+            }
+            Un(op, value) => {
+                let ty = self.load(body, f, value, A, 0)?
+                if self.types.is_float(ty) {
+                    match op {
+                        Neg => {
+                            let sign = if ty == types.F32 {
+                                0x8000_0000
+                            } else {
+                                -9223372036854775808
+                            }
+                            self.mov(RCX, imm(sign))
+                            self.put(Instruction.Xor(RAX, RCX))
+                        }
+                        _ => return Err(String.from("unsupported float unary operator")),
+                    }
+                    let ty = self.address(body, f, dst)?
+                    self.store_value(ty)
+                    return Ok(())
+                }
+                if self.wide(ty) {
+                    self.unpack_wide(A, D)
+                    match op {
+                        Not => {
+                            self.put(Instruction.Not(RAX))
+                            self.put(Instruction.Not(RDX))
+                        }
+                        Neg => self.negate_wide(),
+                    }
+                    self.save_wide(f)
+                    let result = self.address(body, f, dst)?
+                    self.store_value(result)
+                    return Ok(())
+                }
+                match op {
+                    Not => if ty == types.BOOL {
+                        self.put(Instruction.Xor(RAX, imm(1)))
+                    } else {
+                        self.put(Instruction.Not(RAX))
+                    }
+                    Neg => {
+                        self.mov(RCX, imm(0))
+                        self.put(Instruction.Sub(RCX, RAX))
+                        self.mov(RAX, RCX)
+                    }
+                }
+                self.normalize(A, ty)
+            }
+            Cast(value, ty, _) => {
+                let from = self.load(body, f, value, A, 0)?
+                self.cast(f, from, ty)?
+            }
+            Ref(place) | RefMut(place) | Addr(place) => {
+                self.address(body, f, place)?
+                self.mov(RAX, R10)
+            }
+            Aggregate(kind, ops) => {
+                let ty = self.address(body, f, dst)?
+                self.mov(RDX, R10)
+                return self.aggregate(body, f, kind, ops, ty)
+            }
+            Discriminant(place) => {
+                let ty = self.address(body, f, place)?
+                let (_, en) = self.types.enum_layout(ty)
+                self.sanitize_access(ADDRESS, (en.tag_bits / 8) as i64, false)
+                self.put(Instruction.LoadInt((en.tag_bits / 8) as u8, false, A, base(ADDRESS, 0)))
+            }
+            Offset(pointer, count) => {
+                let ty = self.load(body, f, pointer, A, 0)?
+                let size = self.types.layout(self.types.pointee(ty).unwrap()).size
+                if size > 0 {
+                    self.load(body, f, count, C, 0)?
+                    if size > 1 { self.put(Instruction.IMul(RCX, imm(size as i64))) }
+                    self.put(Instruction.Add(RAX, RCX))
+                }
+            }
+            Repeat(value, count) => {
+                let ty = self.address(body, f, dst)?
+                let Array(elem, _) = self.types.kind(ty) else { panic("MIR repeat of non-array") }
+                let elem: u32 = elem
+                let size = self.types.layout(elem).size
+                if count == 0 || size == 0 { return Ok(()) }
+                self.mov(RDX, R10)
+                self.load(body, f, value, A, 0)?
+                let counter = reg(Register.R8)
+                let again = self.fresh()
+                self.mov(counter, imm(count as i64))
+                self.mark(again.clone())
+                self.mov(R10, RDX)
+                self.store_value(elem)
+                self.add_offset(RDX, size)
+                self.put(Instruction.Sub(counter, imm(1)))
+                self.branch(Condition.NotEqual, again)
+                return Ok(())
+            }
+        }
+        let ty = self.address(body, f, dst)?
+        self.store_value(ty)
+        Ok(())
+    }
+
+    fn aggregate(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        kind: mir.Agg,
+        ops: Vec(mir.Operand),
+        ty: u32
+    ) -> Result((), String) {
+        // RDX holds the aggregate base throughout the field stores.
+        match kind {
+            Struct(_) => {
+                let offsets = self.types.field_offsets(ty)
+                let fields = self.types.field_tys(ty)
+                for i, op in ops {
+                    self.aggregate_field(body, f, op, offsets[i], fields[i])?
+                }
+            }
+            Variant(_, tag) => {
+                let (_, en) = self.types.enum_layout(ty)
+                self.mov(RAX, imm(tag as i64))
+                self.put(Instruction.StoreInt((en.tag_bits / 8) as u8, base(D, 0), A))
+                let fields = self.types.variants(ty).unwrap()[tag as i64].fields.clone()
+                for i, op in ops {
+                    self.aggregate_field(body, f, op, en.fields[tag as i64][i], fields[i])?
+                }
+            }
+            Array(_) => {
+                let Array(elem, _) = self.types.kind(ty) else { panic("MIR array of non-array") }
+                let elem: u32 = elem
+                let stride = self.types.layout(elem).size
+                for i, op in ops {
+                    self.aggregate_field(body, f, op, i as u64 * stride, elem)?
+                }
+            }
+            View(_) | Closure(_) => {
+                self.aggregate_field(body, f, ops[0], 0, types.U64)?
+                self.aggregate_field(body, f, ops[1], 8, types.U64)?
+            }
+        }
+        Ok(())
+    }
+
+    fn aggregate_field(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        v: mir.Operand,
+        off: u64,
+        ty: u32
+    ) -> Result((), String) {
+        match v {
+            Const(Zeroed(_)) => {
+                self.mov(R10, RDX)
+                self.add_offset(R10, off)
+                self.zero(ty)
+            }
+            _ => {
+                self.load(body, f, v, A, 0)?
+                self.mov(R10, RDX)
+                self.add_offset(R10, off)
+                self.store_value(ty)
+            }
+        }
+        Ok(())
+    }
+
+    fn binary(inout self, op: Op, ty: u32, checked: bool) -> Result((), String) {
+        if op.is_compare() {
+            self.put(Instruction.Cmp(RAX, RCX))
+            self.put(Instruction.Setcc(condition(op, self.signed(ty)), A))
+            self.normalize(A, types.BOOL)
+            return Ok(())
+        }
+        match op {
+            Add | Sub | Mul | AddWrap | SubWrap | MulWrap => {
+                let trap = checked && (op == Op.Add || op == Op.Sub || op == Op.Mul)
+                let overflow = self.arithmetic(op, ty, trap)
+                if trap { self.overflow_branch(overflow) }
+            }
+            And | LogAnd => self.put(Instruction.And(RAX, RCX))
+            Or | LogOr => self.put(Instruction.Or(RAX, RCX))
+            Xor => self.put(Instruction.Xor(RAX, RCX))
+            Shl | Shr => {
+                self.put(Instruction.And(RCX, imm(self.width(ty) as i64 * 8 - 1)))
+                if op == Op.Shl {
+                    self.put(Instruction.Shl(RAX, RCX))
+                    self.normalize(A, ty)
+                } else if self.signed(ty) {
+                    self.put(Instruction.Sar(RAX, RCX))
+                } else {
+                    self.put(Instruction.Shr(RAX, RCX))
+                }
+            }
+            Div | Rem => self.divide(ty, op == Op.Rem),
+            _ => return Err("operator " + op.text()),
+        }
+        Ok(())
+    }
+
+    fn arithmetic(inout self, op: Op, ty: u32, flags: bool) -> Condition {
+        let signed = self.signed(ty)
+        let narrow = self.width(ty) < 8
+        match op {
+            Add | AddWrap => self.put(Instruction.Add(RAX, RCX))
+            Sub | SubWrap => self.put(Instruction.Sub(RAX, RCX))
+            Mul | MulWrap => if !narrow && !signed && flags {
+                self.put(Instruction.Mul(RCX))
+            } else {
+                self.put(Instruction.IMul(RAX, RCX))
+            }
+            _ => panic("MIR arithmetic without overflow semantics")
+        }
+        if narrow {
+            if flags { self.mov(RCX, RAX) }
+            self.normalize(A, ty)
+            if flags { self.put(Instruction.Cmp(RAX, RCX)) }
+            Condition.NotEqual
+        } else {
+            if signed { Condition.Overflow } else { Condition.Below }
+        }
+    }
+
+    fn divide(inout self, ty: u32, remainder: bool) {
+        self.div_zero = true
+        self.put(Instruction.Cmp(RCX, imm(0)))
+        self.branch(Condition.Equal, String.from(DIV_ZERO))
+        if self.signed(ty) {
+            let normal = self.fresh()
+            let done = self.fresh()
+            self.put(Instruction.Cmp(RCX, imm(-1)))
+            self.branch(Condition.NotEqual, normal.clone())
+            // MIN / -1 wraps. Bypass IDIV, which would raise #DE for i64.
+            if remainder {
+                self.mov(RAX, imm(0))
+            } else {
+                self.mov(RDX, imm(0))
+                self.put(Instruction.Sub(RDX, RAX))
+                self.mov(RAX, RDX)
+            }
+            self.jump(done.clone())
+            self.mark(normal)
+            self.put(Instruction.Cqo)
+            self.put(Instruction.IDiv(RCX))
+            if remainder { self.mov(RAX, RDX) }
+            self.mark(done)
+        } else {
+            self.mov(RDX, imm(0))
+            self.put(Instruction.Div(RCX))
+            if remainder { self.mov(RAX, RDX) }
+        }
+        self.normalize(A, ty)
+    }
+}
+
+impl Code {
+    fn terminator(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        ret: u32,
+        abi: Option(CAbiPlan),
+        id: u32,
+        term: mir.Term
+    ) -> Result((), String) {
+        match term {
+            Goto(next) => self.jump(block_label(id, next))
+            Switch(value, targets, otherwise) => {
+                let ty = self.load(body, f, value, A, 0)?
+                let wide = self.wide(ty)
+                if wide { self.unpack_wide(A, D) }
+                for target in targets {
+                    let next = self.fresh()
+                    if wide {
+                        self.mov(RCX, imm((target.value >> 64) as i64))
+                        self.put(Instruction.Cmp(RDX, RCX))
+                        self.branch(Condition.NotEqual, next.clone())
+                    }
+                    self.mov(RCX, imm(target.value as i64))
+                    self.normalize(C, ty)
+                    self.put(Instruction.Cmp(RAX, RCX))
+                    self.branch(Condition.Equal, block_label(id, target.block))
+                    if wide { self.mark(next) }
+                }
+                self.jump(block_label(id, otherwise))
+            }
+            Return => {
+                if ret == types.NEVER {
+                    self.put(Instruction.Ud2)
+                } else {
+                    self.sanitize_exit(f)
+                    match abi {
+                        Some(c) => self.c_return(f, ret, c.result)
+                        None => {
+                            if self.width(ret) > 0 {
+                                self.local_address(f, mir.RET, ADDRESS)
+                                self.read(A, base(ADDRESS, 0), ret)
+                                if self.types.is_float(ret) {
+                                    self.put(Instruction.FloatFromBits(
+                                        ret == types.F32,
+                                        Xmm.XMM0,
+                                        A
+                                    ))
+                                }
+                            } else {
+                                self.mov(RAX, imm(0))
+                            }
+                        }
+                    }
+                    if f.win64 { self.restore_win_regs() }
+                    self.ret()
+                }
+            }
+            Unreachable | Pending => self.put(Instruction.Ud2)
+            Call(callee, args, dst, next, span) => {
+                self.debug_location(span)
+                match callee {
+                    Fn(target) => {
+                        let FnPtr(sig) = self.types.kind(self.fn_types[target as i64]).clone() else {
+                            panic("MIR direct call of a non-function")
+                        }
+                        self.call_function(body, f, sig, Some(target), false, args, dst)?
+                    }
+                    Ptr(pointer) | Closure(pointer) => {
+                        let ty = self.load(body, f, pointer, INDEX, 0)?
+                        let callee_type = self.types.kind(ty).clone()
+                        match callee_type {
+                            FnPtr(sig) => {
+                                self.mov(stack(f.indirect), R11)
+                                self.call_function(body, f, sig, None, false, args, dst)?
+                            }
+                            Closure(sig) => {
+                                self.mov(R10, Operand.Mem(base(INDEX, 0)))
+                                self.mov(stack(f.indirect), R10)
+                                self.mov(R10, Operand.Mem(base(INDEX, 8)))
+                                self.mov(stack(f.indirect + 8), R10)
+                                self.call_function(body, f, sig, None, true, args, dst)?
+                            }
+                            _ => return Err(String.from("invalid indirect callee")),
+                        }
+                    }
+                    Intrinsic(intrinsic) => self.intrinsic(body, f, intrinsic, args, dst)?
+                }
+                self.jump(block_label(id, next))
+            }
+            Assert(value, message, next, span) => {
+                self.debug_location(span)
+                self.load(body, f, value, A, 0)?
+                self.put(Instruction.Test(RAX, RAX))
+                self.branch(Condition.NotEqual, block_label(id, next))
+                self.panic_message(message.as_str())
+            }
+        }
+        Ok(())
+    }
+
+    fn call_function(
+        inout self, body: mir.Body, f: Frame, sig: types.Sig, target: Option(u32),
+        closure: bool, args: Vec(mir.Operand), dst: mir.Place
+    ) -> Result((), String) {
+        if sig.c_abi {
+            return self.c_call(body, f, sig, target, args, dst)
+        }
+        let sret = self.signature(sig)?
+        let start = sret as i64 + closure as i64
+        // Reserve enough space for every argument before loading any values.
+        // The ABI cursor packs only spilled arguments starting at RSP.
+        let stack_size = (args.len() + 1) / 2 * 16
+        if stack_size > 0 { self.put(Instruction.Sub(RSP, imm(stack_size))) }
+        if sret {
+            self.address(body, f, dst)?
+            self.mov(RDI, R10)
+        }
+        if closure {
+            self.mov(reg(ARG_REGS[sret as i64]), stack(f.indirect + 8))
+        }
+        var outgoing = Arguments { gp: start, fp: 0, stack: 0 }
+        for i, arg in args {
+            let ty = self.load(body, f, arg, A, i)?
+            match outgoing.next(self.types.is_float(ty)) {
+                Gp(r) => self.mov(reg(r), RAX)
+                Fp(r) => self.put(Instruction.FloatFromBits(ty == types.F32, r, A))
+                Stack(off) => self.mov(Operand.Mem(base(Register.RSP, off)), RAX)
+            }
+        }
+        if sig.variadic { self.mov(RAX, imm(outgoing.fp)) }
+        match target {
+            Some(id) => self.call(id)
+            None => self.put(Instruction.Call(stack(f.indirect)))
+        }
+        if stack_size > 0 { self.put(Instruction.Add(RSP, imm(stack_size))) }
+        if self.width(sig.ret) > 0 {
+            if self.types.is_float(sig.ret) {
+                self.put(Instruction.FloatToBits(sig.ret == types.F32, A, Xmm.XMM0))
+            }
+            if sig.ret == types.BOOL { self.normalize(A, sig.ret) }
+            let ty = self.address(body, f, dst)?
+            self.store_value(ty)
+        }
+        Ok(())
+    }
+
+    fn intrinsic(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        i: mir.Intrinsic,
+        args: Vec(mir.Operand),
+        dst: mir.Place
+    ) -> Result((), String) {
+        match i {
+            Trap => if self.uefi { self.efi_trap() } else { self.put(Instruction.Ud2) }
+            EfiImage | EfiSystemTable => {
+                if !self.uefi { return Err(String.from("UEFI intrinsic outside firmware")) }
+                let id = match i { EfiImage => self.efi_image, _ => self.efi_table }
+                self.symbol_address(ADDRESS, SymbolRef.Data(id), false)
+                self.mov(RAX, Operand.Mem(base(ADDRESS, 0)))
+                let ty = self.address(body, f, dst)?
+                self.store_value(ty)
+            }
+            Syscall => {
+                let regs = [A, Register.RDI, Register.RSI, D, ADDRESS, Register.R8, Register.R9]
+                for j, arg in args {
+                    // R10 is also the address scratch register. Load it last.
+                    if j != 4 { self.load(body, f, arg, regs[j], j)? }
+                }
+                if args.len() > 4 { self.load(body, f, args[4], ADDRESS, 4)? }
+                self.put(Instruction.Syscall)
+                let ty = self.address(body, f, dst)?
+                self.store_value(ty)
+            }
+            Argc | Argv => {
+                let slot = match i { Argc => self.argc, _ => self.argv }
+                self.symbol_address(ADDRESS, SymbolRef.Data(slot), false)
+                self.mov(RAX, Operand.Mem(base(ADDRESS, 0)))
+                let ty = self.address(body, f, dst)?
+                self.store_value(ty)
+            }
+            Copy(elem) => {
+                self.load(body, f, args[0], Register.RDI, 0)?
+                self.load(body, f, args[1], Register.RSI, 1)?
+                self.load(body, f, args[2], C, 2)?
+                let size = self.types.layout(elem).size
+                if size != 1 { self.put(Instruction.IMul(RCX, imm(size as i64))) }
+                match self.sanitize {
+                    Off => self.move_bytes()
+                    _ => {
+                        self.mov(RDX, RCX)
+                        self.runtime_call(if self.address_sanitizer() {
+                            "__asan_memmove"
+                        } else {
+                            "__tsan_memmove"
+                        })
+                    }
+                }
+            }
+            Fill => {
+                self.load(body, f, args[0], Register.RDI, 0)?
+                self.load(body, f, args[1], A, 1)?
+                self.load(body, f, args[2], C, 2)?
+                match self.sanitize {
+                    Off => self.put(Instruction.RepStosb)
+                    _ => {
+                        self.mov(RSI, RAX)
+                        self.mov(RDX, RCX)
+                        self.runtime_call(
+                            if self.address_sanitizer() { "__asan_memset" } else { "__tsan_memset" }
+                        )
+                    }
+                }
+            }
+            Sqrt(ty) => {
+                let single = ty == types.F32
+                self.load(body, f, args[0], A, 0)?
+                self.put(Instruction.FloatFromBits(single, Xmm.XMM0, A))
+                self.put(Instruction.FloatBinary(FloatOp.Sqrt, single, Xmm.XMM0, Xmm.XMM0))
+                self.put(Instruction.FloatToBits(single, A, Xmm.XMM0))
+                let result = self.address(body, f, dst)?
+                self.store_value(result)
+            }
+            Floor(ty) => self.math(body, f, args, dst, ty, "floor")?
+            Ceil(ty) => self.math(body, f, args, dst, ty, "ceil")?
+            Trunc(ty) => self.math(body, f, args, dst, ty, "trunc")?
+            Round(ty) => self.math(body, f, args, dst, ty, "round")?
+            Abs(ty) => {
+                self.load(body, f, args[0], A, 0)?
+                if self.types.is_float(ty) {
+                    self.mov(RCX, imm((!float_sign(ty == types.F32)) as i64))
+                    self.put(Instruction.And(RAX, RCX))
+                } else {
+                    self.integer_abs(f, ty)
+                }
+                let result = self.address(body, f, dst)?
+                self.store_value(result)
+            }
+            Copysign(ty) => {
+                let sign = float_sign(ty == types.F32)
+                self.load(body, f, args[0], A, 0)?
+                self.mov(R9, imm((!sign) as i64))
+                self.put(Instruction.And(RAX, R9))
+                self.load(body, f, args[1], C, 1)?
+                self.mov(R9, imm(sign as i64))
+                self.put(Instruction.And(RCX, R9))
+                self.put(Instruction.Or(RAX, RCX))
+                let result = self.address(body, f, dst)?
+                self.store_value(result)
+            }
+            Overflowing(op, ty) => {
+                self.load(body, f, args[0], A, 0)?
+                self.load(body, f, args[1], C, 1)?
+                let wide = self.wide(ty)
+                if wide {
+                    self.unpack_wide(A, D)
+                    self.unpack_wide(C, Register.R8)
+                    self.wide_arithmetic(op, self.signed(ty), true)
+                } else {
+                    let overflow = self.arithmetic(op, ty, true)
+                    self.put(Instruction.Setcc(overflow, Register.R8))
+                    self.normalize(Register.R8, types.BOOL)
+                }
+                let result_ty = self.address(body, f, dst)?
+                let offsets = self.types.field_offsets(result_ty)
+                if wide {
+                    self.mov(Operand.Mem(base(ADDRESS, 0)), RAX)
+                    self.mov(Operand.Mem(base(ADDRESS, 8)), RDX)
+                } else {
+                    self.write(base(ADDRESS, 0), A, ty)
+                }
+                self.add_offset(R10, offsets[1])
+                self.write(base(ADDRESS, 0), Register.R8, types.BOOL)
+            }
+            VolatileLoad(ty) => {
+                self.load(body, f, args[0], ADDRESS, 0)?
+                let size = self.types.layout(ty).size as i64
+                self.sanitize_access(ADDRESS, size, false)
+                if self.wide(ty) {
+                    if self.general_regs_only {
+                        return Err(String.from("128-bit volatile load needs vector registers"))
+                    }
+                    self.put(Instruction.Load128(Xmm.XMM0, base(ADDRESS, 0)))
+                    self.address(body, f, dst)?
+                    self.sanitize_access(ADDRESS, 16, true)
+                    self.put(Instruction.Store128(base(ADDRESS, 0), Xmm.XMM0))
+                } else {
+                    if self.width(ty) == 0 { return Err(String.from("volatile load type")) }
+                    self.read(A, base(ADDRESS, 0), ty)
+                    let result = self.address(body, f, dst)?
+                    self.store_value(result)
+                }
+            }
+            VolatileStore(ty) => {
+                self.load(body, f, args[1], A, 1)?
+                self.load(body, f, args[0], ADDRESS, 0)?
+                let size = self.types.layout(ty).size as i64
+                self.sanitize_access(ADDRESS, size, true)
+                if self.wide(ty) {
+                    if self.general_regs_only {
+                        return Err(String.from("128-bit volatile store needs vector registers"))
+                    }
+                    self.put(Instruction.Load128(Xmm.XMM0, base(A, 0)))
+                    self.put(Instruction.Store128(base(ADDRESS, 0), Xmm.XMM0))
+                } else {
+                    if self.width(ty) == 0 { return Err(String.from("volatile store type")) }
+                    self.write(base(ADDRESS, 0), A, ty)
+                }
+            }
+            AtomicLoad(ty) => {
+                if self.thread_sanitizer() {
+                    return self.tsan_atomic(body, f, args, dst, ty, "load")
+                }
+                let wide = self.wide(ty)
+                if wide {
+                    self.atomic_load128(body, f, args[0])?
+                } else {
+                    let width = self.atomic_width(ty)?
+                    self.load(body, f, args[0], ADDRESS, 0)?
+                    self.sanitize_atomic_access(ty, false)
+                    if self.arm {
+                        self.put(Instruction.AtomicAcquire(width, A, base(ADDRESS, 0)))
+                    } else {
+                        // Aligned loads are sequentially consistent with locked x86 stores.
+                        self.read(A, base(ADDRESS, 0), ty)
+                    }
+                }
+                let result = self.address(body, f, dst)?
+                if wide { self.store_wide() } else { self.store_value(result) }
+            }
+            AtomicStore(ty) => {
+                if self.thread_sanitizer() {
+                    return self.tsan_atomic(body, f, args, dst, ty, "store")
+                }
+                if self.wide(ty) {
+                    self.atomic_rmw128(body, f, args, "swap")?
+                } else {
+                    let width = self.atomic_width(ty)?
+                    self.load(body, f, args[1], A, 1)?
+                    self.load(body, f, args[0], ADDRESS, 0)?
+                    self.sanitize_atomic_access(ty, true)
+                    self.put(Instruction.AtomicExchange(width, base(ADDRESS, 0), A))
+                }
+            }
+            AtomicRmw(op, ty) => {
+                if self.thread_sanitizer() {
+                    let name = if op == "swap" {
+                        String.from("exchange")
+                    } else {
+                        "fetch_" + op.as_str()
+                    }
+                    return self.tsan_atomic(body, f, args, dst, ty, name.as_str())
+                }
+                let wide = self.wide(ty)
+                if wide { self.atomic_rmw128(body, f, args, op.as_str())? }
+                else { self.atomic_rmw(body, f, args, op.as_str(), ty)? }
+                let result = self.address(body, f, dst)?
+                if wide { self.store_wide() } else { self.store_value(result) }
+            }
+            AtomicCas(ty) => {
+                if self.thread_sanitizer() {
+                    return self.tsan_atomic(body, f, args, dst, ty, "compare_exchange_strong")
+                }
+                if self.wide(ty) {
+                    self.atomic_cas128(body, f, args)?
+                } else {
+                    let width = self.atomic_width(ty)?
+                    self.load(body, f, args[1], A, 1)?
+                    self.load(body, f, args[2], D, 2)?
+                    self.load(body, f, args[0], ADDRESS, 0)?
+                    self.sanitize_atomic_access(ty, true)
+                    self.put(Instruction.AtomicCompareExchange(width, base(ADDRESS, 0), D))
+                }
+                self.put(Instruction.Setcc(Condition.Equal, A))
+                self.normalize(A, types.BOOL)
+                let result = self.address(body, f, dst)?
+                self.store_value(result)
+            }
+            Fence => {
+                if self.thread_sanitizer() {
+                    self.mov(RDI, imm(5))
+                    self.runtime_call("__tsan_atomic_thread_fence")
+                } else {
+                    self.put(Instruction.Fence)
+                }
+            }
+            _ => return Err(String.from("unsupported intrinsic")),
+        }
+        Ok(())
+    }
+
+    fn move_bytes(inout self) {
+        let forward = self.fresh()
+        let done = self.fresh()
+        self.put(Instruction.Test(RCX, RCX))
+        self.branch(Condition.Equal, done.clone())
+        self.put(Instruction.Cmp(RDI, RSI))
+        self.branch(Condition.BelowOrEqual, forward.clone())
+        self.put(Instruction.Add(RDI, RCX))
+        self.put(Instruction.Add(RSI, RCX))
+        self.put(Instruction.Sub(RDI, imm(1)))
+        self.put(Instruction.Sub(RSI, imm(1)))
+        self.put(Instruction.SetDirection)
+        self.put(Instruction.RepMovsb)
+        self.put(Instruction.ClearDirection)
+        self.jump(done.clone())
+        self.mark(forward)
+        self.put(Instruction.RepMovsb)
+        self.mark(done)
+    }
+
+    fn memory_runtime(inout self) {
+        for name in memory_functions() {
+            self.mark("runtime_" + name)
+            if self.win64() {
+                self.put(Instruction.Push(RDI))
+                self.put(Instruction.Push(RSI))
+                self.mov(RDI, RCX)
+                self.mov(RSI, RDX)
+                self.mov(RCX, R8)
+            } else {
+                self.mov(RCX, RDX)
+            }
+            self.mov(RAX, RDI)
+            match name {
+                "memcpy" => self.put(Instruction.RepMovsb)
+                "memmove" => self.move_bytes()
+                "memset" => {
+                    self.mov(R9, RAX)
+                    self.mov(RAX, RSI)
+                    self.put(Instruction.RepStosb)
+                    self.mov(RAX, R9)
+                }
+                _ => self.compare_bytes()
+            }
+            if self.win64() {
+                self.put(Instruction.Pop(RSI))
+                self.put(Instruction.Pop(RDI))
+            }
+            if self.arm { self.mov(RDI, RAX) }
+            self.put(Instruction.Ret)
+            self.mark("runtime_end_" + name)
+        }
+    }
+
+    fn compare_bytes(inout self) {
+        let again = self.fresh()
+        let done = self.fresh()
+        self.mov(RAX, imm(0))
+        self.mark(again.clone())
+        self.put(Instruction.Test(RCX, RCX))
+        self.branch(Condition.Equal, done.clone())
+        self.read(A, base(Register.RDI, 0), types.U8)
+        self.read(D, base(Register.RSI, 0), types.U8)
+        self.put(Instruction.Sub(RAX, RDX))
+        self.branch(Condition.NotEqual, done.clone())
+        self.put(Instruction.Add(RDI, imm(1)))
+        self.put(Instruction.Add(RSI, imm(1)))
+        self.put(Instruction.Sub(RCX, imm(1)))
+        self.jump(again)
+        self.mark(done)
+    }
+}
+
+impl Code {
+    fn emit_drop(inout self, ty: u32, ptr: Operand) {
+        if !self.types.needs_drop(ty) { return }
+        if self.drop_seen.insert(ty) { self.drop_types.push(ty) }
+        self.mov(RDI, ptr)
+        self.put(Instruction.CallLabel(drop_label(ty)))
+    }
+
+    fn drop_field(inout self, ty: u32, off: u64) {
+        if !self.types.needs_drop(ty) { return }
+        self.mov(R10, stack(-8))
+        self.add_offset(R10, off)
+        self.emit_drop(ty, R10)
+    }
+
+    fn drop_glue(inout self, p: mir.Program, ty: u32) {
+        self.mark(drop_label(ty))
+        self.prologue(16)
+        self.mov(stack(-8), RDI)
+        match p.drop_impls.get(ty) {
+            Some(id) => self.call(id)
+            None => {}
+        }
+        match self.types.kind(ty).clone() {
+            Dyn(_) | DynFn(_) => {
+                self.mov(R10, stack(-8))
+                self.mov(RDI, Operand.Mem(base(ADDRESS, 0)))
+                self.mov(R10, Operand.Mem(base(ADDRESS, 8)))
+                self.put(Instruction.Call(Operand.Mem(base(ADDRESS, 0))))
+            }
+            Lambda(_, env, _) => self.drop_field(env, 0)
+            WorldArena(_, _, storage) => self.drop_field(storage, 0)
+            Array(elem, n) => {
+                if n > 0 && self.types.needs_drop(elem) {
+                    let stride = self.types.layout(elem).size
+                    let again = self.fresh()
+                    self.mov(RAX, imm(n as i64))
+                    self.mov(stack(-16), RAX)
+                    self.mark(again.clone())
+                    self.drop_field(elem, 0)
+                    self.mov(R10, stack(-8))
+                    self.add_offset(R10, stride)
+                    self.mov(stack(-8), R10)
+                    self.put(Instruction.Sub(stack(-16), imm(1)))
+                    self.branch(Condition.NotEqual, again)
+                }
+            }
+            Adt(_) | Tuple(_) => {
+                if self.types.variants(ty).is_some() {
+                    self.drop_enum(ty)
+                } else {
+                    let fields = self.types.field_tys(ty)
+                    let offsets = self.types.field_offsets(ty)
+                    for i, t in fields { self.drop_field(t, offsets[i]) }
+                }
+            }
+            _ => {}
+        }
+        self.ret()
+    }
+
+    fn drop_enum(inout self, ty: u32) {
+        let (_, layout) = self.types.enum_layout(ty)
+        let variants = self.types.variants(ty).unwrap().clone()
+        let done = self.fresh()
+        self.mov(R10, stack(-8))
+        self.put(Instruction.LoadInt((layout.tag_bits / 8) as u8, false, A, base(ADDRESS, 0)))
+        for i, v in variants {
+            let next = self.fresh()
+            self.put(Instruction.Cmp(RAX, imm(i)))
+            self.branch(Condition.NotEqual, next.clone())
+            for j, t in v.fields { self.drop_field(t, layout.fields[i][j]) }
+            self.jump(done.clone())
+            self.mark(next)
+        }
+        self.mark(done)
+    }
+}
+
+impl Code {
+    fn wide_constant(self, value: i128) -> [u8; 16] {
+        var bytes = [0 as u8; 16]
+        for i in 0..16 { bytes[i] = ((value as u128) >> (8 * i)) as u8 }
+        bytes
+    }
+
+    fn unpack_wide(inout self, lo: Register, hi: Register) {
+        self.mov(reg(hi), Operand.Mem(base(lo, 8)))
+        self.mov(reg(lo), Operand.Mem(base(lo, 0)))
+    }
+
+    fn save_wide(inout self, f: Frame) {
+        self.mov(stack(f.scratch), RAX)
+        self.mov(stack(f.scratch + 8), RDX)
+        self.lea(A, base(Register.RBP, f.scratch))
+    }
+
+    fn negate_wide(inout self) {
+        self.mov(R9, imm(0))
+        self.mov(R11, imm(0))
+        self.put(Instruction.Sub(R9, RAX))
+        self.put(Instruction.Sbb(R11, RDX))
+        self.mov(RAX, R9)
+        self.mov(RDX, R11)
+    }
+
+    // Operands arrive as addresses. After loading them the low/high register
+    // pairs are RAX/RDX and RCX/R8, also the result pair for non-comparisons.
+    fn wide_bin(inout self, op: Op, ty: u32, rhs_wide: bool, checked: bool) -> Result((), String) {
+        self.unpack_wide(A, D)
+        if rhs_wide { self.unpack_wide(C, Register.R8) }
+        let signed = self.signed(ty)
+        if op.is_compare() {
+            self.wide_compare(op, signed)
+            return Ok(())
+        }
+        match op {
+            Add | Sub | Mul | AddWrap | SubWrap | MulWrap => {
+                let need_flag = checked && (op == Op.Add || op == Op.Sub || op == Op.Mul)
+                self.wide_arithmetic(op, signed, need_flag)
+                if need_flag {
+                    self.put(Instruction.Test(R8, R8))
+                    self.overflow_branch(Condition.NotEqual)
+                }
+            }
+            Div | Rem => self.wide_divide(signed, op == Op.Rem)
+            Shl | Shr => self.wide_shift(op == Op.Shl, signed)
+            And => {
+                self.put(Instruction.And(RAX, RCX))
+                self.put(Instruction.And(RDX, R8))
+            }
+            Or => {
+                self.put(Instruction.Or(RAX, RCX))
+                self.put(Instruction.Or(RDX, R8))
+            }
+            Xor => {
+                self.put(Instruction.Xor(RAX, RCX))
+                self.put(Instruction.Xor(RDX, R8))
+            }
+            _ => return Err("wide integer operator " + op.text()),
+        }
+        Ok(())
+    }
+
+    fn wide_compare(inout self, op: Op, signed: bool) {
+        let different = self.fresh()
+        let done = self.fresh()
+        self.put(Instruction.Cmp(RDX, R8))
+        self.branch(Condition.NotEqual, different.clone())
+        self.put(Instruction.Cmp(RAX, RCX))
+        self.put(Instruction.Setcc(condition(op, false), A))
+        self.jump(done.clone())
+        self.mark(different)
+        self.put(Instruction.Setcc(condition(op, signed), A))
+        self.mark(done)
+        self.normalize(A, types.BOOL)
+    }
+
+    fn wide_shift(inout self, left: bool, signed: bool) {
+        let whole_word = self.fresh()
+        let done = self.fresh()
+        self.put(Instruction.And(RCX, imm(127)))
+        self.put(Instruction.Test(RCX, imm(64)))
+        self.branch(Condition.NotEqual, whole_word.clone())
+        if left {
+            self.put(Instruction.Shld(D, A))
+            self.put(Instruction.Shl(RAX, RCX))
+        } else {
+            self.put(Instruction.Shrd(A, D))
+            if signed { self.put(Instruction.Sar(RDX, RCX)) }
+            else { self.put(Instruction.Shr(RDX, RCX)) }
+        }
+        self.jump(done.clone())
+        self.mark(whole_word)
+        if left {
+            self.put(Instruction.Shl(RAX, RCX))
+            self.mov(RDX, RAX)
+            self.mov(RAX, imm(0))
+        } else if signed {
+            self.put(Instruction.Sar(RDX, RCX))
+            self.mov(RAX, RDX)
+            self.put(Instruction.Sar(RDX, imm(63)))
+        } else {
+            self.put(Instruction.Shr(RDX, RCX))
+            self.mov(RAX, RDX)
+            self.mov(RDX, imm(0))
+        }
+        self.mark(done)
+    }
+
+    fn wide_divide(inout self, signed: bool, remainder: bool) {
+        self.div_zero = true
+        self.mov(R11, RCX)
+        self.put(Instruction.Or(R11, R8))
+        self.branch(Condition.Equal, String.from(DIV_ZERO))
+        if signed {
+            let normal = self.fresh()
+            let done = self.fresh()
+            self.put(Instruction.Cmp(RCX, imm(-1)))
+            self.branch(Condition.NotEqual, normal.clone())
+            self.put(Instruction.Cmp(R8, imm(-1)))
+            self.branch(Condition.NotEqual, normal.clone())
+            if remainder {
+                self.mov(RAX, imm(0))
+                self.mov(RDX, imm(0))
+            } else {
+                self.negate_wide()
+            }
+            self.jump(done.clone())
+            self.mark(normal)
+            self.wide_division_call(if remainder { "__modti3" } else { "__divti3" })
+            self.mark(done)
+        } else {
+            self.wide_division_call(if remainder { "__umodti3" } else { "__udivti3" })
+        }
+    }
+
+    fn wide_division_call(inout self, name: str) {
+        if self.win64() {
+            self.put(Instruction.Sub(RSP, imm(32)))
+            self.mov(Operand.Mem(base(Register.RSP, 0)), RAX)
+            self.mov(Operand.Mem(base(Register.RSP, 8)), RDX)
+            self.mov(Operand.Mem(base(Register.RSP, 16)), RCX)
+            self.mov(Operand.Mem(base(Register.RSP, 24)), R8)
+            self.lea(C, base(Register.RSP, 0))
+            self.lea(D, base(Register.RSP, 16))
+            self.runtime_call(name)
+            self.win_wide_result()
+            self.put(Instruction.Add(RSP, imm(32)))
+        } else {
+            self.mov(RDI, RAX)
+            self.mov(RSI, RDX)
+            self.mov(RDX, RCX)
+            self.mov(RCX, R8)
+            self.runtime_call(name)
+            if self.arm { self.arm_wide_result() }
+        }
+    }
+
+    // For checked callers leave the normalized overflow flag in R8.
+    fn wide_arithmetic(inout self, op: Op, signed: bool, flags: bool) {
+        match op {
+            Add | AddWrap => {
+                self.put(Instruction.Add(RAX, RCX))
+                self.put(Instruction.Adc(RDX, R8))
+            }
+            Sub | SubWrap => {
+                self.put(Instruction.Sub(RAX, RCX))
+                self.put(Instruction.Sbb(RDX, R8))
+            }
+            Mul | MulWrap => {
+                self.wide_multiply(signed, flags)
+                return
+            }
+            _ => panic("MIR wide arithmetic without overflow semantics"),
+        }
+        if flags {
+            self.put(Instruction.Setcc(
+                if signed { Condition.Overflow } else { Condition.Below },
+                Register.R8
+            ))
+            self.normalize(Register.R8, types.BOOL)
+        }
+    }
+
+    fn wide_multiply(inout self, signed: bool, checked: bool) {
+        // Keep the left operand and wrapped result across the inverse check.
+        if checked {
+            self.put(Instruction.Sub(RSP, imm(32)))
+            self.mov(Operand.Mem(base(Register.RSP, 0)), RAX)
+            self.mov(Operand.Mem(base(Register.RSP, 8)), RDX)
+        }
+        self.mov(R9, RDX)
+        self.put(Instruction.IMul(R9, RCX))
+        self.mov(R11, RAX)
+        self.put(Instruction.IMul(R11, R8))
+        self.put(Instruction.Mul(RCX))
+        self.put(Instruction.Add(RDX, R9))
+        self.put(Instruction.Add(RDX, R11))
+        if !checked { return }
+
+        let exceeded = self.fresh()
+        let fits = self.fresh()
+        let restore = self.fresh()
+        self.mov(Operand.Mem(base(Register.RSP, 16)), RAX)
+        self.mov(Operand.Mem(base(Register.RSP, 24)), RDX)
+        self.mov(R11, RCX)
+        self.put(Instruction.Or(R11, R8))
+        self.branch(Condition.Equal, fits.clone())
+        if signed {
+            let divide = self.fresh()
+            self.put(Instruction.Cmp(RCX, imm(-1)))
+            self.branch(Condition.NotEqual, divide.clone())
+            self.put(Instruction.Cmp(R8, imm(-1)))
+            self.branch(Condition.NotEqual, divide.clone())
+            self.put(Instruction.Cmp(RAX, imm(0)))
+            self.branch(Condition.NotEqual, divide.clone())
+            self.mov(R11, imm(-9223372036854775808))
+            self.put(Instruction.Cmp(RDX, R11))
+            self.branch(Condition.Equal, exceeded.clone())
+            self.mark(divide)
+        }
+        self.wide_division_call(if signed { "__divti3" } else { "__udivti3" })
+        self.put(Instruction.Cmp(RAX, Operand.Mem(base(Register.RSP, 0))))
+        self.branch(Condition.NotEqual, exceeded.clone())
+        self.put(Instruction.Cmp(RDX, Operand.Mem(base(Register.RSP, 8))))
+        self.branch(Condition.NotEqual, exceeded.clone())
+
+        self.mark(fits)
+        self.mov(R8, imm(0))
+        self.jump(restore.clone())
+        self.mark(exceeded)
+        self.mov(R8, imm(1))
+        self.mark(restore)
+        self.mov(RAX, Operand.Mem(base(Register.RSP, 16)))
+        self.mov(RDX, Operand.Mem(base(Register.RSP, 24)))
+        self.put(Instruction.Add(RSP, imm(32)))
+    }
+}
+
+fn empty_data(sink name: String, size: i64) -> DataDef {
+    var bytes = Vec(u8).new()
+    bytes.resize(size, 0)
+    DataDef { name: name, bytes: bytes, pointers: Vec(DataPointer).new() }
+}
+
+fn data_integer(inout data: DataDef, offset: i64, width: i64, value: u128) {
+    for i in 0..width { data.bytes[offset + i] = (value >> (8 * i)) as u8 }
+}
+
+impl Code {
+    fn add_literal(inout self, bytes: [u8]) -> i64 {
+        let id = self.literals.len()
+        self.literals.push(bytes.to_vec())
+        id
+    }
+
+    fn static_def(inout self, init: mir.StaticDef) -> Result((), String) {
+        let name = if init.symbol.is_empty() {
+            ".Ltinyasm.unused." + self.data.len().to_string().as_str()
+        } else { init.symbol.clone() }
+        let size = self.types.layout(init.ty).size as i64
+        var def = empty_data(name, max(size, 1))
+        match init.value {
+            Zeroed(_) | Zst(_) | Null(_) => {}
+            Int(v, _) => data_integer(&def, 0, size, v as u128)
+            Bool(b) => data_integer(&def, 0, 1, b as u128)
+            Float(v, ty) => {
+                let bits = if ty == types.F32 {
+                    (v as f32).to_bits() as u128
+                } else {
+                    v.to_bits() as u128
+                }
+                data_integer(&def, 0, size, bits)
+            }
+            Bytes(bytes, _) => {
+                for i, byte in bytes { def.bytes[i] = byte }
+            }
+            Str(text) => self.init_static_view(&def, text.as_str().as_bytes(), text.len())
+            Slice(bytes, len, _) => self.init_static_view(&def, bytes.as_slice(), len)
+            _ => return Err("unsupported static initializer " + init.symbol.as_str()),
+        }
+        if self.address_sanitizer() && size > 0 {
+            def.bytes.resize(asan_global_size(size), 0)
+        }
+        self.data.push(def)
+        Ok(())
+    }
+
+    fn init_static_view(inout self, inout def: DataDef, bytes: [u8], len: i64) {
+        let literal = self.add_literal(bytes)
+        def.pointers.push(DataPointer { offset: 0, target: SymbolRef.Literal(literal) })
+        data_integer(&def, 8, 8, len as u128)
+    }
+
+    fn vtable(inout self, ids: Vec(u32)) -> i64 {
+        let id = self.data.len()
+        let name = ".Ltinyasm.vtable." + id.to_string().as_str()
+        var def = empty_data(name, ids.len() * 8)
+        for i, function in ids {
+            def.pointers.push(DataPointer { offset: i * 8, target: SymbolRef.Function(function) })
+        }
+        self.data.push(def)
+        id
+    }
+}
+
+fn float_bits(value: f64, single: bool) -> u64 {
+    if single { (value as f32).to_bits() as u64 } else { value.to_bits() }
+}
+
+fn float_power(bits: u32, single: bool) -> u64 {
+    if single {
+        (min(bits, 128 as u32) as u64 + 127) << 23
+    } else {
+        (bits as u64 + 1023) << 52
+    }
+}
+
+fn float_sign(single: bool) -> u64 {
+    if single { 0x8000_0000 } else { 0x8000_0000_0000_0000 }
+}
+
+impl Code {
+    fn cast(inout self, f: Frame, from: u32, to: u32) -> Result((), String) {
+        let from_float = self.types.is_float(from)
+        let to_float = self.types.is_float(to)
+        if from_float && to_float {
+            if from != to {
+                self.put(Instruction.FloatFromBits(from == types.F32, Xmm.XMM0, A))
+                self.put(Instruction.ConvertFloat(from == types.F32, Xmm.XMM0, Xmm.XMM0))
+                self.put(Instruction.FloatToBits(to == types.F32, A, Xmm.XMM0))
+            }
+            return Ok(())
+        }
+        if from_float {
+            let Some(int) = self.types.int(to) else {
+                return Err(String.from("unsupported float cast"))
+            }
+            self.float_to_int(from == types.F32, int)
+            if self.wide(to) { self.save_wide(f) } else { self.normalize(A, to) }
+            return Ok(())
+        }
+        if to_float {
+            self.int_to_float(from, to == types.F32)
+            return Ok(())
+        }
+
+        let wide_from = self.wide(from)
+        let wide_to = self.wide(to)
+        if (!wide_from && self.width(from) == 0) || (!wide_to && self.width(to) == 0) {
+            return Err(String.from("unsupported scalar cast"))
+        }
+        if wide_to && !wide_from {
+            if self.signed(from) {
+                self.mov(RDX, RAX)
+                self.put(Instruction.Sar(RDX, imm(63)))
+            } else {
+                self.mov(RDX, imm(0))
+            }
+            self.save_wide(f)
+        } else if !wide_to {
+            if wide_from { self.mov(RAX, Operand.Mem(base(A, 0))) }
+            self.normalize(A, to)
+        }
+        Ok(())
+    }
+
+    fn float_bin(inout self, op: Op, single: bool) -> Result((), String) {
+        self.put(Instruction.FloatFromBits(single, Xmm.XMM0, A))
+        self.put(Instruction.FloatFromBits(single, Xmm.XMM1, C))
+        if op.is_compare() {
+            self.put(Instruction.FloatBinary(FloatOp.Compare, single, Xmm.XMM0, Xmm.XMM1))
+            self.put(Instruction.Setcc(condition(op, false), A))
+            // UCOMIS sets CF, PF and ZF together for NaN. JE, JB and JBE
+            // must exclude unordered results, while JNE must include them.
+            match op {
+                Eq | Lt | Le => {
+                    self.put(Instruction.Setcc(Condition.NoParity, INDEX))
+                    self.put(Instruction.And(RAX, R11))
+                }
+                Ne => {
+                    self.put(Instruction.Setcc(Condition.Parity, INDEX))
+                    self.put(Instruction.Or(RAX, R11))
+                }
+                _ => {}
+            }
+            self.normalize(A, types.BOOL)
+            return Ok(())
+        }
+        if op == Op.Rem {
+            self.runtime_call(if single { "fmodf" } else { "fmod" })
+        } else {
+            let code = match op {
+                Add => FloatOp.Add
+                Sub => FloatOp.Sub
+                Mul => FloatOp.Mul
+                Div => FloatOp.Div
+                _ => return Err("float operator " + op.text()),
+            }
+            self.put(Instruction.FloatBinary(code, single, Xmm.XMM0, Xmm.XMM1))
+        }
+        self.put(Instruction.FloatToBits(single, A, Xmm.XMM0))
+        Ok(())
+    }
+
+    fn math(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        args: Vec(mir.Operand),
+        dst: mir.Place,
+        ty: u32,
+        symbol: str
+    ) -> Result((), String) {
+        let single = ty == types.F32
+        for i, arg in args {
+            self.load(body, f, arg, A, i)?
+            self.put(Instruction.FloatFromBits(single, FP_REGS[i], A))
+        }
+        let name = if single { symbol + "f" } else { String.from(symbol) }
+        self.runtime_call(name.as_str())
+        self.put(Instruction.FloatToBits(single, A, Xmm.XMM0))
+        let ty = self.address(body, f, dst)?
+        self.store_value(ty)
+        Ok(())
+    }
+
+    fn int_to_float(inout self, from: u32, single: bool) {
+        let signed = self.signed(from)
+        if self.wide(from) {
+            self.unpack_wide(A, D)
+            if self.win64() {
+                self.put(Instruction.Sub(RSP, imm(16)))
+                self.mov(Operand.Mem(base(Register.RSP, 0)), RAX)
+                self.mov(Operand.Mem(base(Register.RSP, 8)), RDX)
+                self.lea(C, base(Register.RSP, 0))
+            } else {
+                self.mov(RDI, RAX)
+                self.mov(RSI, RDX)
+            }
+            let name = if signed {
+                if single { "__floattisf" } else { "__floattidf" }
+            } else {
+                if single { "__floatuntisf" } else { "__floatuntidf" }
+            }
+            self.runtime_call(name)
+            if self.win64() { self.put(Instruction.Add(RSP, imm(16))) }
+        } else if !signed && self.width(from) == 8 {
+            let low = self.fresh()
+            let done = self.fresh()
+            self.put(Instruction.Test(RAX, RAX))
+            self.branch(Condition.GreaterOrEqual, low.clone())
+            // For u64 values with the top bit set, preserve a sticky low bit
+            // while halving before the signed conversion.
+            self.mov(R11, RAX)
+            self.put(Instruction.And(R11, imm(1)))
+            self.put(Instruction.Shr(RAX, imm(1)))
+            self.put(Instruction.Or(RAX, R11))
+            self.put(Instruction.ConvertSignedToFloat(single, Xmm.XMM0, A))
+            self.put(Instruction.FloatBinary(FloatOp.Add, single, Xmm.XMM0, Xmm.XMM0))
+            self.jump(done.clone())
+            self.mark(low)
+            self.put(Instruction.ConvertSignedToFloat(single, Xmm.XMM0, A))
+            self.mark(done)
+        } else {
+            self.put(Instruction.ConvertSignedToFloat(single, Xmm.XMM0, A))
+        }
+        self.put(Instruction.FloatToBits(single, A, Xmm.XMM0))
+    }
+
+    fn compare_float_constant(inout self, single: bool, bits: u64) {
+        self.mov(RAX, imm(bits as i64))
+        self.put(Instruction.FloatFromBits(single, Xmm.XMM1, A))
+        self.put(Instruction.FloatBinary(FloatOp.Compare, single, Xmm.XMM0, Xmm.XMM1))
+    }
+
+    // Check the open upper bound before truncation. The lower bound is
+    // exact in binary even when the largest in-range integer is not.
+    fn float_to_int(inout self, single: bool, int: types.IntTy) {
+        let max_label = self.fresh()
+        let min_label = self.fresh()
+        let nan_label = self.fresh()
+        let done = self.fresh()
+        let bound = float_power(int.bits - int.signed as u32, single)
+
+        self.put(Instruction.FloatFromBits(single, Xmm.XMM0, A))
+        self.compare_float_constant(single, bound)
+        self.branch(Condition.Parity, nan_label.clone())
+        self.branch(Condition.AboveOrEqual, max_label.clone())
+        self.compare_float_constant(single, if int.signed { bound | float_sign(single) } else { 0 })
+        self.branch(Condition.Below, min_label.clone())
+
+        if int.bits == 128 {
+            let name = if int.signed {
+                if single { "__fixsfti" } else { "__fixdfti" }
+            } else {
+                if single { "__fixunssfti" } else { "__fixunsdfti" }
+            }
+            if self.win64() { self.put(Instruction.Sub(RSP, imm(16))) }
+            self.runtime_call(name)
+            if self.win64() {
+                self.win_wide_result()
+                self.put(Instruction.Add(RSP, imm(16)))
+            }
+            if self.arm { self.arm_wide_result() }
+        } else if int.bits == 64 && !int.signed {
+            let normal = self.fresh()
+            self.compare_float_constant(single, float_power(63, single))
+            self.branch(Condition.Below, normal.clone())
+            self.put(Instruction.FloatBinary(FloatOp.Sub, single, Xmm.XMM0, Xmm.XMM1))
+            self.put(Instruction.TruncateFloatToSigned(single, A, Xmm.XMM0))
+            self.mov(R11, imm(-9223372036854775808))
+            self.put(Instruction.Or(RAX, R11))
+            self.jump(done.clone())
+            self.mark(normal)
+            self.put(Instruction.TruncateFloatToSigned(single, A, Xmm.XMM0))
+        } else {
+            self.put(Instruction.TruncateFloatToSigned(single, A, Xmm.XMM0))
+        }
+        self.jump(done.clone())
+
+        self.mark(max_label)
+        if int.bits == 128 {
+            self.mov(RAX, imm(-1))
+            self.mov(RDX, imm(if int.signed { 9223372036854775807 } else { -1 }))
+        } else {
+            let max = ((1 as u128) << (int.bits - int.signed as u32)) - 1
+            self.mov(RAX, imm(max as i64))
+        }
+        self.jump(done.clone())
+
+        self.mark(min_label)
+        if int.bits == 128 {
+            self.mov(RAX, imm(0))
+            self.mov(RDX, imm(if int.signed { -9223372036854775808 } else { 0 }))
+        } else {
+            let min = if int.signed { ((1 as u64) << (int.bits - 1)) as i64 } else { 0 }
+            self.mov(RAX, imm(min))
+        }
+        self.jump(done.clone())
+
+        self.mark(nan_label)
+        self.mov(RAX, imm(0))
+        if int.bits == 128 { self.mov(RDX, imm(0)) }
+        self.mark(done)
+    }
+}
+
+impl Code {
+    fn integer_abs(inout self, f: Frame, ty: u32) {
+        let done = self.fresh()
+        if self.wide(ty) {
+            self.unpack_wide(A, D)
+            self.put(Instruction.Test(RDX, RDX))
+            self.branch(Condition.GreaterOrEqual, done.clone())
+            self.negate_wide()
+            self.mark(done)
+            self.save_wide(f)
+        } else {
+            self.put(Instruction.Test(RAX, RAX))
+            self.branch(Condition.GreaterOrEqual, done.clone())
+            self.mov(RCX, imm(0))
+            self.put(Instruction.Sub(RCX, RAX))
+            self.mov(RAX, RCX)
+            self.mark(done)
+        }
+    }
+
+    fn atomic_width(self, ty: u32) -> Result(u8, String) {
+        let width = self.width(ty)
+        if width == 0 { return Err("atomic type " + self.types.show(ty).as_str()) }
+        Ok(width)
+    }
+
+    fn check_cx16(inout self) {
+        if self.arm { return }
+        self.wide_atomics = true
+        self.mov(R11, RBX)
+        self.mov(RAX, imm(1))
+        self.put(Instruction.Cpuid)
+        self.mov(RBX, R11)
+        self.put(Instruction.Test(RCX, imm(1 << 13)))
+        self.branch(Condition.Equal, String.from(NO_CX16))
+    }
+
+    fn store_wide(inout self) {
+        self.sanitize_access(ADDRESS, 16, true)
+        self.mov(Operand.Mem(base(ADDRESS, 0)), RAX)
+        self.mov(Operand.Mem(base(ADDRESS, 8)), RDX)
+    }
+
+    fn atomic_load128(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        ptr: mir.Operand
+    ) -> Result((), String) {
+        self.check_cx16()
+        self.load(body, f, ptr, ADDRESS, 0)?
+        self.sanitize_atomic_access(types.U128, false)
+        self.mov(R11, RBX)
+        self.mov(RBX, imm(0))
+        self.mov(RCX, imm(0))
+        self.mov(RAX, imm(0))
+        self.mov(RDX, imm(0))
+        // Compare zero with zero replacement. A mismatch loads the whole value
+        // atomically into RDX:RAX, while success already has zero in those registers.
+        self.put(Instruction.AtomicCompareExchange128(base(ADDRESS, 0)))
+        self.mov(RBX, R11)
+        Ok(())
+    }
+
+    fn atomic_cas128(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        args: Vec(mir.Operand)
+    ) -> Result((), String) {
+        self.check_cx16()
+        self.load(body, f, args[1], A, 1)?
+        self.unpack_wide(A, D)
+        self.load(body, f, args[2], Register.R8, 2)?
+        self.unpack_wide(Register.R8, Register.R9)
+        self.load(body, f, args[0], ADDRESS, 0)?
+        self.sanitize_atomic_access(types.U128, true)
+        self.mov(R11, RBX)
+        self.mov(RBX, R8)
+        self.mov(RCX, R9)
+        self.put(Instruction.AtomicCompareExchange128(base(ADDRESS, 0)))
+        self.mov(RBX, R11)
+        Ok(())
+    }
+
+    fn atomic_rmw128(
+        inout self, body: mir.Body, f: Frame, args: Vec(mir.Operand), op: str
+    ) -> Result((), String) {
+        self.check_cx16()
+        self.load(body, f, args[1], Register.R8, 1)?
+        self.unpack_wide(Register.R8, Register.R9)
+        self.load(body, f, args[0], ADDRESS, 0)?
+        self.sanitize_atomic_access(types.U128, true)
+        self.mov(R11, RBX)
+        self.mov(RAX, imm(0))
+        self.mov(RDX, imm(0))
+        let again = self.fresh()
+        self.mark(again.clone())
+        self.mov(RBX, R8)
+        self.mov(RCX, R9)
+        match op {
+            "swap" => {}
+            "add" => {
+                self.put(Instruction.Add(RBX, RAX))
+                self.put(Instruction.Adc(RCX, RDX))
+            }
+            "sub" => {
+                self.mov(RBX, RAX)
+                self.mov(RCX, RDX)
+                self.put(Instruction.Sub(RBX, R8))
+                self.put(Instruction.Sbb(RCX, R9))
+            }
+            "and" => {
+                self.put(Instruction.And(RBX, RAX))
+                self.put(Instruction.And(RCX, RDX))
+            }
+            "or" => {
+                self.put(Instruction.Or(RBX, RAX))
+                self.put(Instruction.Or(RCX, RDX))
+            }
+            "xor" => {
+                self.put(Instruction.Xor(RBX, RAX))
+                self.put(Instruction.Xor(RCX, RDX))
+            }
+            _ => return Err("atomic operation " + op),
+        }
+        // A failed comparison returns the new expected pair. Retry with that
+        // pair so the result is the value immediately before the winning store.
+        self.put(Instruction.AtomicCompareExchange128(base(ADDRESS, 0)))
+        self.branch(Condition.NotEqual, again)
+        self.mov(RBX, R11)
+        Ok(())
+    }
+
+    fn atomic_rmw(
+        inout self, body: mir.Body, f: Frame, args: Vec(mir.Operand), op: str, ty: u32
+    ) -> Result((), String) {
+        let width = self.atomic_width(ty)?
+        self.load(body, f, args[1], C, 1)?
+        self.load(body, f, args[0], ADDRESS, 0)?
+        self.sanitize_atomic_access(ty, true)
+        let addr = base(ADDRESS, 0)
+        if op == "swap" {
+            self.mov(RAX, RCX)
+            self.put(Instruction.AtomicExchange(width, addr, A))
+        } else {
+            self.read(A, addr, ty)
+            let again = self.fresh()
+            self.mark(again.clone())
+            self.mov(RDX, RAX)
+            match op {
+                "add" => self.put(Instruction.Add(RDX, RCX))
+                "sub" => self.put(Instruction.Sub(RDX, RCX))
+                "and" => self.put(Instruction.And(RDX, RCX))
+                "or" => self.put(Instruction.Or(RDX, RCX))
+                "xor" => self.put(Instruction.Xor(RDX, RCX))
+                _ => return Err("atomic operation " + op),
+            }
+            self.put(Instruction.AtomicCompareExchange(width, addr, D))
+            self.branch(Condition.NotEqual, again)
+        }
+        self.normalize(A, ty)
+        Ok(())
+    }
+}
+
+struct CPart {
+    offset: i32
+    width: u8
+    location: ArgLocation
+}
+
+enum CArg {
+    Ignore
+    Scalar(ArgLocation)
+    Parts(Vec(CPart))
+    CopyOnStack(i32)
+    Indirect(ArgLocation, i32)
+}
+
+struct CAbiPlan {
+    result: cabi.Mode
+    args: Vec(CArg)
+    stack_size: i64
+    fp_count: i64
+}
+
+fn fp_part(part: cabi.Part) -> bool {
+    part.ty == "float" || part.ty == "double" || part.ty == "<2 x float>" || part.ty == "<2 x i64>"
+}
+
+fn stack_argument(inout args: Arguments, l: types.Layout) -> i32 {
+    let start = types.round_up(args.stack as u64, max(8 as u64, l.align))
+    args.stack = (start + types.round_up(l.size, 8)) as i32
+    start as i32
+}
+
+fn arm_argument(inout args: Arguments, floating: bool) -> ArgLocation {
+    if floating && args.fp < 8 {
+        let position = args.fp
+        args.fp += 1
+        return ArgLocation.Fp(FP_REGS[position])
+    }
+    if !floating && args.gp < 8 {
+        let position = args.gp
+        args.gp += 1
+        return ArgLocation.Gp(ARM_ARGS[position])
+    }
+    let offset = args.stack
+    args.stack += 8
+    ArgLocation.Stack(offset)
+}
+
+fn win_location(position: i64, floating: bool) -> ArgLocation {
+    if position >= 4 {
+        ArgLocation.Stack((WIN_HOME + (position - 4) * 8) as i32)
+    } else if floating {
+        ArgLocation.Fp(FP_REGS[position])
+    } else {
+        ArgLocation.Gp(WIN_REGS[position])
+    }
+}
+
+fn win_ordinal(register: Xmm) -> i64 {
+    match register {
+        XMM0 => 0
+        XMM1 => 1
+        XMM2 => 2
+        XMM3 => 3
+        _ => panic("unexpected Win64 floating argument register"),
+    }
+}
+
+fn return_parts(parts: Vec(cabi.Part), arm: bool) -> Vec(CPart) {
+    var gp = 0
+    var fp = 0
+    let gp_regs = if arm { [Register.RDI, Register.RSI] } else { [A, D] }
+    var result = Vec(CPart).new()
+    for part in parts {
+        let location = if fp_part(part) {
+            let pos = ArgLocation.Fp(FP_REGS[fp])
+            fp += 1
+            pos
+        } else {
+            let pos = ArgLocation.Gp(gp_regs[gp])
+            gp += 1
+            pos
+        }
+        result.push(CPart {
+            offset: part.offset as i32,
+            width: part.size as u8,
+            location: location
+        })
+    }
+    result
+}
+
+impl Code {
+    fn c_plan(inout self, sig: types.Sig, actual: Vec(u32)) -> CAbiPlan {
+        if self.arm { return self.arm_plan(sig, actual) }
+        if self.win64() { return self.win_plan(sig, actual) }
+        let plan = cabi.plan(&self.types, cabi.Abi.SysV, sig, actual)
+        var cursor = Arguments { gp: cabi.indirect(plan.ret) as i64, fp: 0, stack: 0 }
+        var args = Vec(CArg).new()
+        for i, mode in plan.args {
+            let ty = actual[i]
+            let arg = match mode {
+                Ignore => CArg.Ignore
+                Scalar => CArg.Scalar(cursor.next(self.types.is_float(ty)))
+                Indirect => CArg.CopyOnStack(stack_argument(&cursor, self.types.layout(ty)))
+                Direct(parts) => {
+                    if parts.len() == 1 && parts[0].size == 16 {
+                        // An i128 whose two GPRs do not fit is a single aligned stack argument.
+                        CArg.CopyOnStack(stack_argument(&cursor, self.types.layout(ty)))
+                    } else {
+                        var split = Vec(CPart).new()
+                        for part in parts {
+                            split.push(CPart {
+                                offset: part.offset as i32, width: part.size as u8,
+                                location: cursor.next(fp_part(part)),
+                            })
+                        }
+                        CArg.Parts(split)
+                    }
+                }
+            }
+            args.push(arg)
+        }
+        CAbiPlan {
+            result: plan.ret.clone(), args: args,
+            stack_size: types.round_up(cursor.stack as u64, 16) as i64, fp_count: cursor.fp,
+        }
+    }
+
+    fn win_plan(inout self, sig: types.Sig, actual: Vec(u32)) -> CAbiPlan {
+        let plan = cabi.plan(&self.types, cabi.Abi.Win64, sig, actual)
+        var position = cabi.indirect(plan.ret) as i64
+        let total_positions = position + actual.len()
+        let homes = WIN_HOME + max(0, total_positions - 4) * 8
+        var copy_offset = types.round_up(homes as u64, 16) as i64
+        var args = Vec(CArg).new()
+        for i, mode in plan.args {
+            let ty = actual[i]
+            let location = win_location(position, self.types.is_float(ty))
+            let arg = match mode {
+                Ignore => CArg.Ignore
+                Scalar => CArg.Scalar(location)
+                Indirect => {
+                    let copy = copy_offset
+                    copy_offset += types.round_up(self.types.layout(ty).size, 16) as i64
+                    CArg.Indirect(location, copy as i32)
+                }
+                Direct(parts) => match location {
+                    Stack(off) => CArg.CopyOnStack(off)
+                    _ => {
+                        var split = Vec(CPart).new()
+                        let part = parts[0]
+                        split.push(CPart { offset: 0, width: part.size as u8, location: location })
+                        CArg.Parts(split)
+                    }
+                }
+            }
+            match mode { Ignore => {}, _ => position += 1 }
+            args.push(arg)
+        }
+        CAbiPlan { result: plan.ret.clone(), args: args, stack_size: copy_offset, fp_count: 0 }
+    }
+
+    fn arm_mode(inout self, ty: u32, allow_fp: bool) -> cabi.Mode {
+        let layout = self.types.layout(ty)
+        if layout.size == 0 { return cabi.Mode.Ignore }
+        if self.width(ty) > 0 { return cabi.Mode.Scalar }
+        var parts = Vec(cabi.Part).new()
+        let (bits, n) = cabi.hfa(self.types, ty)
+        if allow_fp && bits > 0 && n <= 4 {
+            let width = (bits / 8) as u64
+            let name = if bits == 32 { "float" } else { "double" }
+            for i in 0..n as i64 {
+                parts.push(cabi.Part {
+                    ty: name.to_string(),
+                    offset: i as u64 * width,
+                    size: width
+                })
+            }
+        } else {
+            if layout.size > 16 { return cabi.Mode.Indirect }
+            for i in 0..(layout.size as i64 + 7) / 8 {
+                let off = i as u64 * 8
+                parts.push(cabi.Part {
+                    ty: "i64".to_string(),
+                    offset: off,
+                    size: min(8 as u64, layout.size - off)
+                })
+            }
+        }
+        cabi.Mode.Direct(parts)
+    }
+
+    fn arm_plan(inout self, sig: types.Sig, actual: Vec(u32)) -> CAbiPlan {
+        var cursor = Arguments { gp: 0, fp: 0, stack: 0 }
+        var args = Vec(CArg).new()
+        let allow_fp = !(self.uefi && sig.variadic)
+        for ty in actual {
+            let layout = self.types.layout(ty)
+            let arg = match self.arm_mode(ty, allow_fp) {
+                Ignore => CArg.Ignore
+                Scalar => {
+                    let use_fp = allow_fp && self.types.is_float(ty)
+                    CArg.Scalar(arm_argument(&cursor, use_fp))
+                }
+                Indirect => CArg.Indirect(arm_argument(&cursor, false), 0)
+                Direct(parts) => {
+                    let use_fp = fp_part(parts[0])
+                    if !use_fp && layout.align == 16 { cursor.gp = (cursor.gp + 1) / 2 * 2 }
+                    let used = if use_fp { cursor.fp } else { cursor.gp }
+                    if used + parts.len() <= 8 {
+                        var split = Vec(CPart).new()
+                        for part in parts {
+                            split.push(CPart { offset: part.offset as i32, width: part.size as u8,
+                                location: arm_argument(&cursor, use_fp) })
+                        }
+                        CArg.Parts(split)
+                    } else {
+                        if use_fp { cursor.fp = 8 } else { cursor.gp = 8 }
+                        CArg.CopyOnStack(stack_argument(&cursor, layout))
+                    }
+                }
+            }
+            args.push(arg)
+        }
+        var end = types.round_up(cursor.stack as u64, 16)
+        for i in 0..args.len() {
+            let Indirect(location, _) = args[i] else { continue }
+            let size = self.types.layout(actual[i]).size
+            args[i] = CArg.Indirect(location, end as i32)
+            end += types.round_up(size, 16)
+        }
+        CAbiPlan {
+            result: self.arm_mode(sig.ret, true),
+            args: args,
+            stack_size: end as i64,
+            fp_count: 0
+        }
+    }
+
+    fn c_sret(self) -> Register {
+        if self.arm { Register.R14 } else if self.win64() { C } else { Register.RDI }
+    }
+
+    // ABI coercions may include three, five, six or seven bytes at the end
+    // of a struct. Read and write those bytes without touching its neighbors.
+    fn read_part(inout self, dst: Register, addr: Register, offset: i32, width: u8) {
+        if width == 1 || width == 2 || width == 4 || width == 8 {
+            self.put(Instruction.LoadInt(width, false, dst, base(addr, offset)))
+        } else {
+            self.mov(reg(dst), imm(0))
+            for i in 0..width as i64 {
+                self.put(Instruction.LoadInt(1, false, INDEX, base(addr, offset + i as i32)))
+                self.put(Instruction.Shl(R11, imm(i * 8)))
+                self.put(Instruction.Or(reg(dst), R11))
+            }
+        }
+    }
+
+    fn write_part(inout self, addr: Register, offset: i32, width: u8, src: Register) {
+        if width == 1 || width == 2 || width == 4 || width == 8 {
+            self.put(Instruction.StoreInt(width, base(addr, offset), src))
+        } else {
+            self.mov(R11, reg(src))
+            for i in 0..width as i64 {
+                self.put(Instruction.StoreInt(1, base(addr, offset + i as i32), INDEX))
+                self.put(Instruction.Shr(R11, imm(8)))
+            }
+        }
+    }
+
+    fn read_c_parts(inout self, parts: Vec(CPart)) {
+        for part in parts {
+            match part.location {
+                Gp(r) => self.read_part(r, ADDRESS, part.offset, part.width)
+                Fp(r) => {
+                    if part.width == 16 {
+                        self.put(Instruction.Load128(r, base(ADDRESS, part.offset)))
+                    } else {
+                        self.read_part(A, ADDRESS, part.offset, part.width)
+                        self.put(Instruction.FloatFromBits(part.width == 4, r, A))
+                    }
+                }
+                Stack(_) => panic("split C aggregate must fit in registers"),
+            }
+        }
+    }
+
+    fn write_c_parts(inout self, parts: Vec(CPart), scratch: Register) {
+        for part in parts {
+            match part.location {
+                Gp(r) => self.write_part(ADDRESS, part.offset, part.width, r)
+                Fp(r) => {
+                    if part.width == 16 {
+                        self.put(Instruction.Store128(base(ADDRESS, part.offset), r))
+                    } else {
+                        self.put(Instruction.FloatToBits(part.width == 4, scratch, r))
+                        self.write_part(ADDRESS, part.offset, part.width, scratch)
+                    }
+                }
+                Stack(_) => panic("split C aggregate must fit in registers"),
+            }
+        }
+    }
+
+    fn c_entry(inout self, sig: types.Sig, f: Frame, plan: CAbiPlan) {
+        if cabi.indirect(plan.result) {
+            self.mov(stack(f.slots[0].offset), reg(self.c_sret()))
+        }
+        // Save register arguments before string instructions clobber them.
+        for i, arg in plan.args {
+            let ty = sig.params[i]
+            self.local_address(f, (i + 1) as u32, ADDRESS)
+            match arg {
+                Scalar(Gp(r)) => {
+                    if ty == types.BOOL { self.normalize(r, ty) }
+                    self.write(base(ADDRESS, 0), r, ty)
+                }
+                Scalar(Fp(r)) => {
+                    self.put(Instruction.FloatToBits(ty == types.F32, A, r))
+                    self.write(base(ADDRESS, 0), A, ty)
+                }
+                Scalar(Stack(off)) => {
+                    self.mov(RAX, stack(16 + off))
+                    if ty == types.BOOL { self.normalize(A, ty) }
+                    self.write(base(ADDRESS, 0), A, ty)
+                }
+                Parts(parts) => self.write_c_parts(parts, A)
+                Indirect(loc, _) => {
+                    let incoming = stack(f.incoming + (i * 8) as i32)
+                    match loc {
+                        Gp(r) => self.mov(incoming, reg(r))
+                        Stack(off) => {
+                            self.mov(RAX, stack(16 + off))
+                            self.mov(incoming, RAX)
+                        }
+                        _ => panic("invalid by-reference C argument"),
+                    }
+                }
+                _ => {}
+            }
+        }
+        for i, arg in plan.args {
+            match arg {
+                CopyOnStack(off) => {
+                    self.lea(A, base(Register.RBP, 16 + off))
+                    self.local_address(f, (i + 1) as u32, ADDRESS)
+                    self.store_value(sig.params[i])
+                }
+                Indirect(_, _) => {
+                    self.mov(RAX, stack(f.incoming + (i * 8) as i32))
+                    self.local_address(f, (i + 1) as u32, ADDRESS)
+                    self.store_value(sig.params[i])
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn c_return(inout self, f: Frame, ty: u32, mode: cabi.Mode) {
+        match mode {
+            Ignore => {}
+            Scalar => {
+                self.local_address(f, mir.RET, ADDRESS)
+                self.read(A, base(ADDRESS, 0), ty)
+                if self.types.is_float(ty) {
+                    self.put(Instruction.FloatFromBits(ty == types.F32, Xmm.XMM0, A))
+                } else if self.arm {
+                    self.mov(RDI, RAX)
+                }
+            }
+            Direct(parts) => {
+                self.local_address(f, mir.RET, ADDRESS)
+                let location = return_parts(parts, self.arm)
+                // Keep RAX live for mixed GP/SSE results regardless of part order.
+                for part in location {
+                    match part.location {
+                        Gp(r) => self.read_part(r, ADDRESS, part.offset, part.width)
+                        Fp(r) => {
+                            if part.width == 16 {
+                                self.put(Instruction.Load128(r, base(ADDRESS, part.offset)))
+                            } else {
+                                self.read_part(C, ADDRESS, part.offset, part.width)
+                                self.put(Instruction.FloatFromBits(part.width == 4, r, C))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Indirect => self.local_address(f, mir.RET, A),
+        }
+    }
+
+    fn c_call(
+        inout self, body: mir.Body, f: Frame, sig: types.Sig, target: Option(u32),
+        args: Vec(mir.Operand), dst: mir.Place
+    ) -> Result((), String) {
+        var actual = Vec(u32).new()
+        for i, value in args {
+            let ty = self.load(body, f, value, A, i)?
+            actual.push(if i < sig.params.len() { sig.params[i] } else { ty })
+            self.mov(stack(f.outgoing + (i * 8) as i32), RAX)
+        }
+
+        let abi = self.c_plan(sig, actual)
+        self.reserve_stack(abi.stack_size)
+        for i, arg in abi.args {
+            match arg {
+                CopyOnStack(off) | Indirect(_, off) => {
+                    let size = self.types.layout(actual[i]).size
+                    self.mov(RSI, stack(f.outgoing + (i * 8) as i32))
+                    self.lea(Register.RDI, base(Register.RSP, off))
+                    self.mov(RCX, imm(size as i64))
+                    self.put(Instruction.RepMovsb)
+                }
+                _ => {}
+            }
+        }
+        if cabi.indirect(abi.result) {
+            self.address(body, f, dst)?
+            self.mov(reg(self.c_sret()), R10)
+        }
+        for i, arg in abi.args {
+            let source = stack(f.outgoing + (i * 8) as i32)
+            match arg {
+                Scalar(Gp(r)) => self.mov(reg(r), source)
+                Scalar(Fp(r)) => {
+                    self.mov(RAX, source)
+                    self.put(Instruction.FloatFromBits(actual[i] == types.F32, r, A))
+                    if self.win64() && sig.variadic {
+                        self.mov(reg(WIN_REGS[win_ordinal(r)]), RAX)
+                    }
+                }
+                Scalar(Stack(off)) => {
+                    self.mov(RAX, source)
+                    self.mov(Operand.Mem(base(Register.RSP, off)), RAX)
+                }
+                Parts(parts) => {
+                    self.mov(R10, source)
+                    self.read_c_parts(parts)
+                }
+                Indirect(location, copy) => match location {
+                    Gp(r) => self.lea(r, base(Register.RSP, copy))
+                    Stack(off) => {
+                        self.lea(A, base(Register.RSP, copy))
+                        self.mov(Operand.Mem(base(Register.RSP, off)), RAX)
+                    }
+                    _ => panic("invalid by-reference C argument"),
+                }
+                _ => {}
+            }
+        }
+        if sig.variadic && !self.uefi && !self.arm { self.mov(RAX, imm(abi.fp_count)) }
+        match target {
+            Some(id) => self.call(id)
+            None => self.put(Instruction.Call(stack(f.indirect)))
+        }
+        if abi.stack_size > 0 { self.put(Instruction.Add(RSP, imm(abi.stack_size))) }
+
+        match abi.result {
+            Scalar => {
+                let ret = sig.ret
+                if self.types.is_float(ret) {
+                    self.put(Instruction.FloatToBits(ret == types.F32, A, Xmm.XMM0))
+                } else {
+                    if self.arm { self.mov(RAX, RDI) }
+                    if ret == types.BOOL { self.normalize(A, ret) }
+                }
+                self.address(body, f, dst)?
+                self.store_value(ret)
+            }
+            Direct(parts) => {
+                self.address(body, f, dst)?
+                self.write_c_parts(return_parts(parts, self.arm), C)
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Code {
+    fn reserve_stack(inout self, size: i64) {
+        if size < 1 { return }
+        if self.uefi && size >= 4096 {
+            self.mov(RAX, imm(size))
+            self.put(Instruction.CallLabel(String.from(EFI_STACK_PROBE)))
+        }
+        self.put(Instruction.Sub(RSP, imm(size)))
+    }
+
+    fn save_win_regs(inout self) {
+        self.mov(stack(-8), RDI)
+        self.mov(stack(-16), RSI)
+        // Internal functions use the System V registers. XMM6 and XMM7
+        // are the only nonvolatile vector registers they can use.
+        if !self.general_regs_only {
+            self.put(Instruction.Store128(base(Register.RBP, -32), Xmm.XMM6))
+            self.put(Instruction.Store128(base(Register.RBP, -48), Xmm.XMM7))
+        }
+    }
+
+    fn restore_win_regs(inout self) {
+        self.mov(RDI, stack(-8))
+        self.mov(RSI, stack(-16))
+        if !self.general_regs_only {
+            self.put(Instruction.Load128(Xmm.XMM6, base(Register.RBP, -32)))
+            self.put(Instruction.Load128(Xmm.XMM7, base(Register.RBP, -48)))
+        }
+    }
+
+    fn efi_entry(inout self, main: u32) {
+        // Give the linker a base relocation even when the program's other
+        // references are all RIP-relative. Firmware can load the image at
+        // any suitable address and relocate this entry pointer.
+        let entry = self.data.len()
+        var pointer = empty_data(String.from(".Ltinyasm.efi_main"), 8)
+        pointer.pointers.push(DataPointer { offset: 0, target: SymbolRef.Function(main) })
+        self.data.push(pointer)
+        self.mark(String.from("entry"))
+        self.prologue(if self.win64() { WIN_SAVES as i64 } else { 0 })
+        if self.win64() { self.save_win_regs() }
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.efi_image), false)
+        self.mov(Operand.Mem(base(ADDRESS, 0)), if self.arm { RDI } else { RCX })
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.efi_table), false)
+        self.mov(Operand.Mem(base(ADDRESS, 0)), if self.arm { RSI } else { RDX })
+        self.symbol_address(ADDRESS, SymbolRef.Data(entry), false)
+        self.put(Instruction.Call(Operand.Mem(base(ADDRESS, 0))))
+        self.normalize(A, types.U32)
+        let success = self.fresh()
+        self.put(Instruction.Test(RAX, RAX))
+        self.branch(Condition.Equal, success.clone())
+        self.mov(RCX, imm(EFI_ERROR))
+        self.put(Instruction.Or(RAX, RCX))
+        self.mark(success)
+        if self.arm { self.mov(RDI, RAX) } else { self.restore_win_regs() }
+        self.ret()
+        self.mark(String.from("entry_end"))
+    }
+
+    fn efi_stack_probe(inout self) {
+        // The Windows stack helper receives the size in RAX and preserves
+        // it and the parameter registers. Probe from the caller's RSP.
+        self.mark(String.from(EFI_STACK_PROBE))
+        self.put(Instruction.Lea(ADDRESS, base(Register.RSP, if self.arm { 0 } else { 8 })))
+        self.mov(R11, RAX)
+        let again = self.fresh()
+        let tail = self.fresh()
+        self.mark(again.clone())
+        self.put(Instruction.Cmp(R11, imm(4096)))
+        self.branch(Condition.Below, tail.clone())
+        self.put(Instruction.Sub(R10, imm(4096)))
+        self.put(Instruction.Test(Operand.Mem(base(ADDRESS, 0)), R10))
+        self.put(Instruction.Sub(R11, imm(4096)))
+        self.jump(again)
+        self.mark(tail)
+        self.put(Instruction.Sub(R10, R11))
+        self.put(Instruction.Test(Operand.Mem(base(ADDRESS, 0)), R10))
+        self.put(Instruction.Ret)
+        self.mark(String.from("efi_stack_probe_end"))
+    }
+
+    fn arm_chkstk(inout self) {
+        // Windows ARM64 calls __chkstk with the size in 16-byte units in X15.
+        // X16 and X17 are the only scratch registers available to this helper.
+        self.mark(String.from("arm_chkstk"))
+        self.put(Instruction.ArmWord(0xD37CEDF0)) // LSL X16, X15, #4
+        self.put(Instruction.ArmWord(0x910003F1)) // MOV X17, SP
+        self.put(Instruction.ArmWord(0xD1400631)) // SUB X17, X17, #4096
+        self.put(Instruction.ArmWord(0xF1400610)) // SUBS X16, X16, #4096
+        self.put(Instruction.ArmWord(0xF940023F)) // LDR XZR, [X17]
+        self.put(Instruction.ArmWord(0x54FFFFAC)) // B.GT 3 instructions back
+        self.put(Instruction.Ret)
+        self.mark(String.from("arm_chkstk_end"))
+    }
+
+    fn efi_trap(inout self) {
+        self.efi_traps = true
+        self.put(Instruction.CallLabel(String.from(EFI_TRAP)))
+        self.put(Instruction.Ud2)
+    }
+
+    fn efi_panic(inout self, message: str) {
+        let text = "panic: " + message + "\n"
+        var utf16 = Vec(u8).new()
+        for byte in text.as_str() {
+            if byte & 0xC0 == 0x80 { continue }
+            if byte == '\n' { utf16.extend_from_slice([13, 0]) }
+            utf16.push(if byte < 128 { byte } else { '?' })
+            utf16.push(0)
+        }
+        utf16.extend_from_slice([0, 0])
+
+        let done = self.fresh()
+        let found = self.fresh()
+        let proto = if self.arm { Register.RDI } else { C }
+        let text = if self.arm { Register.RSI } else { D }
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.efi_table), false)
+        self.mov(R10, Operand.Mem(base(ADDRESS, 0)))
+        self.put(Instruction.Test(R10, R10))
+        self.branch(Condition.Equal, done.clone())
+        // Prefer StdErr, falling back to ConOut.
+        self.mov(reg(proto), Operand.Mem(base(ADDRESS, 80)))
+        self.put(Instruction.Test(reg(proto), reg(proto)))
+        self.branch(Condition.NotEqual, found.clone())
+        self.mov(reg(proto), Operand.Mem(base(ADDRESS, 64)))
+        self.put(Instruction.Test(reg(proto), reg(proto)))
+        self.branch(Condition.Equal, done.clone())
+        self.mark(found)
+        self.literal(text, utf16.as_slice())
+        if self.win64() { self.put(Instruction.Sub(RSP, imm(WIN_HOME))) }
+        self.put(Instruction.Call(Operand.Mem(base(proto, 8)))) // OutputString
+        if self.win64() { self.put(Instruction.Add(RSP, imm(WIN_HOME))) }
+        self.mark(done)
+        self.efi_trap()
+    }
+
+    fn efi_exit(inout self) {
+        self.mark(String.from(EFI_TRAP))
+        self.prologue(if self.win64() { WIN_HOME } else { 0 })
+        let halt = self.fresh()
+        self.symbol_address(ADDRESS, SymbolRef.Data(self.efi_table), false)
+        self.mov(R10, Operand.Mem(base(ADDRESS, 0)))
+        self.put(Instruction.Test(R10, R10))
+        self.branch(Condition.Equal, halt.clone())
+        self.mov(R10, Operand.Mem(base(ADDRESS, 96))) // BootServices
+        self.put(Instruction.Test(R10, R10))
+        self.branch(Condition.Equal, halt.clone())
+        let arg = if self.arm { [Register.RDI, Register.RSI, D, C] } else { WIN_REGS }
+        self.symbol_address(arg[0], SymbolRef.Data(self.efi_image), false)
+        self.mov(reg(arg[0]), Operand.Mem(base(arg[0], 0)))
+        self.mov(reg(arg[1]), imm(EFI_ERROR | 132))
+        self.mov(reg(arg[2]), imm(0))
+        self.mov(reg(arg[3]), imm(0))
+        self.put(Instruction.Call(Operand.Mem(base(ADDRESS, 216)))) // Exit
+        self.mark(halt)
+        self.put(Instruction.Ud2)
+    }
+
+    fn win_wide_result(inout self) {
+        self.put(Instruction.Store128(base(Register.RSP, 0), Xmm.XMM0))
+        self.mov(RAX, Operand.Mem(base(Register.RSP, 0)))
+        self.mov(RDX, Operand.Mem(base(Register.RSP, 8)))
+    }
+
+    fn arm_wide_result(inout self) {
+        self.mov(RAX, RDI)
+        self.mov(RDX, RSI)
+    }
+}
+
+// Native sanitizer runtimes expose calls for arbitrary-sized accesses.
+// Keep both emitters on their ordinary ABI and let the runtime own shadow
+// memory, allocator interception, and synchronization.
+const ASAN_READ = "__asan_loadN"
+const ASAN_WRITE = "__asan_storeN"
+const ASAN_POISON = "__asan_poison_memory_region"
+const ASAN_UNPOISON = "__asan_unpoison_memory_region"
+const TSAN_READ = "__tsan_read_range_pc"
+const TSAN_WRITE = "__tsan_write_range_pc"
+
+fn asan_global_size(size: i64) -> i64 { (size + 31) / 32 * 32 + 32 }
+
+fn sanitizer_sections(a: assembler.Assembly) -> Vec(elf.ExtraSection) {
+    var sections = Vec(elf.ExtraSection).new()
+    for (label, name, kind) in [
+        ("sanitizer_init", ".init_array", elf.ExtraKind.Init),
+        ("sanitizer_fini", ".fini_array", elf.ExtraKind.Fini),
+    ] {
+        let key = label.to_string()
+        let Some(offset) = a.labels.get(key) else { continue }
+        var bytes = Vec(u8).new()
+        bytes.resize(8, 0)
+        var relocations = Vec(elf.SectionRelocation).new()
+        relocations.push(elf.SectionRelocation {
+            offset: 0, width: 8, target: elf.SectionRef.Code, addend: offset,
+        })
+        sections.push(elf.ExtraSection {
+            name: name.to_string(), bytes: bytes, relocations: relocations, kind: kind,
+        })
+    }
+    sections
+}
+
+impl Code {
+    fn address_sanitizer(self) -> bool { match self.sanitize { Address => true, _ => false } }
+
+    fn thread_sanitizer(self) -> bool { match self.sanitize { Thread => true, _ => false } }
+
+    fn sanitize_access(inout self, ptr: Register, length: i64, write: bool) {
+        if length == 0 { return }
+        let name = match self.sanitize {
+            Address => if write { ASAN_WRITE } else { ASAN_READ }
+            Thread => if write { TSAN_WRITE } else { TSAN_READ }
+            Off => return,
+        }
+        self.sanitize_call(ptr, length, name)
+    }
+
+    fn sanitize_atomic_access(inout self, ty: u32, write: bool) {
+        if self.address_sanitizer() {
+            let size = self.types.layout(ty).size as i64
+            self.sanitize_access(ADDRESS, size, write)
+        }
+    }
+
+    fn tsan_atomic(
+        inout self, body: mir.Body, frame: Frame, args: Vec(mir.Operand), dst: mir.Place,
+        ty: u32, op: str
+    ) -> Result((), String) {
+        let width = self.types.layout(ty).size as i64
+        let wide = width == 16
+        let compare = op == "compare_exchange_strong"
+        let load = op == "load"
+        var order_register = 1
+        if compare {
+            // The runtime CAS takes a pointer to a private copy of the
+            // expected value, then the replacement value and two orders.
+            self.put(Instruction.Sub(RSP, imm(16)))
+            self.load(body, frame, args[1], A, 1)?
+            if wide {
+                self.unpack_wide(A, D)
+                self.mov(Operand.Mem(base(Register.RSP, 8)), RDX)
+            }
+            self.mov(Operand.Mem(base(Register.RSP, 0)), RAX)
+            self.lea(Register.RSI, base(Register.RSP, 0))
+        }
+        if !load {
+            let index = if compare { 2 } else { 1 }
+            let low = if compare || wide && self.arm { 2 } else { 1 }
+            self.load(body, frame, args[index], A, index)?
+            if wide {
+                self.unpack_wide(A, D)
+                self.mov(reg(ARG_REGS[low + 1]), RDX)
+            }
+            self.mov(reg(ARG_REGS[low]), RAX)
+            order_register = low + if wide { 2 } else { 1 }
+        }
+        self.load(body, frame, args[0], Register.RDI, 0)?
+        self.mov(reg(ARG_REGS[order_register]), imm(5)) // memory_order_seq_cst
+        if compare { self.mov(reg(ARG_REGS[order_register + 1]), imm(5)) }
+        let name = "__tsan_atomic" + (width * 8).to_string().as_str() + "_" + op
+        self.runtime_call(name.as_str())
+        if compare { self.put(Instruction.Add(RSP, imm(16))) }
+        if op != "store" {
+            if self.arm {
+                if wide && !compare { self.arm_wide_result() } else { self.mov(RAX, RDI) }
+            }
+            let result = self.address(body, frame, dst)?
+            if wide && !compare { self.store_wide() }
+            else {
+                if compare { self.normalize(A, types.BOOL) }
+                self.store_value(result)
+            }
+        }
+        Ok(())
+    }
+
+    // The check runs between arbitrary MIR operations. Its thunk restores
+    // the registers that may already hold operands or outgoing arguments.
+    fn sanitize_call(inout self, ptr: Register, size: i64, name: str) {
+        self.put(Instruction.Sub(RSP, imm(32)))
+        self.mov(Operand.Mem(base(Register.RSP, 0)), reg(ptr))
+        self.mov(Operand.Mem(base(Register.RSP, 16)), R11)
+        self.mov(R11, imm(size))
+        self.mov(Operand.Mem(base(Register.RSP, 8)), R11)
+        self.put(Instruction.CallLabel("sanitizer_" + name))
+        self.mov(R11, Operand.Mem(base(Register.RSP, 16)))
+        self.put(Instruction.Add(RSP, imm(32)))
+    }
+
+    fn sanitize_thunk(inout self, name: str) {
+        let regs = [A, C, D, Register.RDI, Register.RSI, Register.R8, Register.R9,
+            ADDRESS, INDEX, Register.R12, Register.R13, Register.R14, Register.R15]
+        let gp_size = 112
+        self.mark("sanitizer_" + name)
+        self.prologue(if self.general_regs_only { gp_size } else { gp_size + 128 })
+        for i, r in regs { self.mov(stack(-8 * (i + 1) as i32), reg(r)) }
+        if !self.general_regs_only {
+            for i, r in FP_REGS {
+                self.put(Instruction.Store128(
+                    base(Register.RBP, -(gp_size + (i + 1) * 16) as i32),
+                    r
+                ))
+            }
+        }
+        self.mov(RDI, stack(16))
+        self.mov(RSI, stack(24))
+        if self.thread_sanitizer() { self.mov(RDX, stack(8)) }
+        self.runtime_call(name)
+        if !self.general_regs_only {
+            for i, r in FP_REGS {
+                self.put(Instruction.Load128(
+                    r,
+                    base(Register.RBP, -(gp_size + (i + 1) * 16) as i32)
+                ))
+            }
+        }
+        for i, r in regs { self.mov(reg(r), stack(-8 * (i + 1) as i32)) }
+        self.ret()
+    }
+
+    fn sanitize_entry(inout self, body: mir.Body, frame: Frame) {
+        match self.sanitize {
+            Thread => {
+                self.mov(RDI, stack(8))
+                self.runtime_call("__tsan_func_entry")
+            }
+            Address => {
+                for i, local in body.locals {
+                    let slot = frame.slots[i]
+                    if slot.redzone == 0 { continue }
+                    let size = self.types.layout(local.ty).size as i64
+                    self.lea(ADDRESS, base(Register.RBP, slot.offset - 16))
+                    self.sanitize_call(ADDRESS, 16, ASAN_POISON)
+                    self.lea(ADDRESS, base(Register.RBP, slot.offset + size as i32))
+                    self.sanitize_call(ADDRESS, slot.redzone - 16 - size, ASAN_POISON)
+                }
+            }
+            Off => {}
+        }
+    }
+
+    fn sanitize_exit(inout self, frame: Frame) {
+        match self.sanitize {
+            Thread => self.runtime_call("__tsan_func_exit")
+            Address => {
+                self.lea(Register.RDI, base(Register.RBP, -frame.size as i32))
+                self.mov(RSI, imm(frame.size))
+                self.runtime_call(ASAN_UNPOISON)
+            }
+            Off => {}
+        }
+    }
+
+    fn sanitize_lifetime(inout self, body: mir.Body, frame: Frame, id: u32, live: bool) {
+        if !self.address_sanitizer() { return }
+        let slot = frame.slots[id as i64]
+        let local = body.locals[id as i64]
+        if slot.redzone == 0 || local.kind != mir.LocalKind.Var { return }
+        let size = self.types.layout(local.ty).size as i64
+        self.local_address(frame, id, ADDRESS)
+        let length = if live { size } else { (size + 7) / 8 * 8 }
+        self.sanitize_call(ADDRESS, length, if live { ASAN_UNPOISON } else { ASAN_POISON })
+    }
+
+    fn sanitizer_runtime(inout self, p: mir.Program, root: str) {
+        match self.sanitize {
+            Off => {}
+            Thread => {
+                self.mark(String.from("sanitizer_init"))
+                self.prologue(0)
+                self.runtime_call("__tsan_init")
+                self.ret()
+                for name in [TSAN_READ, TSAN_WRITE] { self.sanitize_thunk(name) }
+            }
+            Address => {
+                let globals = self.asan_globals(p, root)
+                let slots = self.data[globals].bytes.len() / 64
+                self.mark(String.from("sanitizer_init"))
+                self.prologue(0)
+                self.runtime_call("__asan_init")
+                self.runtime_call("__asan_version_mismatch_check_v8")
+                if slots > 0 {
+                    self.symbol_address(Register.RDI, SymbolRef.Data(globals), false)
+                    self.mov(RSI, imm(slots))
+                    self.runtime_call("__asan_register_globals")
+                }
+                self.ret()
+                if slots > 0 {
+                    self.mark(String.from("sanitizer_fini"))
+                    self.prologue(0)
+                    self.symbol_address(Register.RDI, SymbolRef.Data(globals), false)
+                    self.mov(RSI, imm(slots))
+                    self.runtime_call("__asan_unregister_globals")
+                    self.ret()
+                }
+                for name in [ASAN_READ, ASAN_WRITE, ASAN_POISON, ASAN_UNPOISON] {
+                    self.sanitize_thunk(name)
+                }
+            }
+        }
+    }
+
+    fn asan_globals(inout self, p: mir.Program, root: str) -> i64 {
+        let module = self.asan_name(root)
+        var table = empty_data(String.from(".Ltinyasm.asan_globals"), 0)
+        for i, global in p.statics {
+            let size = self.types.layout(global.ty).size as i64
+            if size == 0 || global.symbol.is_empty() { continue }
+            let offset = table.bytes.len()
+            table.bytes.resize(offset + 64, 0)
+            let name = self.asan_name(global.symbol.as_str())
+            // struct __asan_global in compiler-rt, with no dynamic
+            // initialization, source-location record or ODR indicator.
+            table.pointers.push(DataPointer { offset: offset, target: SymbolRef.Data(i) })
+            data_integer(&table, offset + 8, 8, size as u128)
+            data_integer(&table, offset + 16, 8, asan_global_size(size) as u128)
+            table.pointers.push(DataPointer {
+                offset: offset + 24,
+                target: SymbolRef.Literal(name)
+            })
+            table.pointers.push(DataPointer {
+                offset: offset + 32,
+                target: SymbolRef.Literal(module)
+            })
+            data_integer(&table, offset + 56, 8, 0xFFFF_FFFF_FFFF_FFFF)
+        }
+        let id = self.data.len()
+        self.data.push(table)
+        id
+    }
+
+    fn asan_name(inout self, name: str) -> i64 {
+        var bytes = name.as_bytes().to_vec()
+        bytes.push(0)
+        self.add_literal(bytes.as_slice())
+    }
+}

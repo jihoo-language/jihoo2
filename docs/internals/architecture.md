@@ -14,6 +14,19 @@ a C driver for libc startup files; freestanding linking calls `ld.lld`
 directly, and UEFI linking its COFF linker (`-flavor link`). The compiler needs no LLVM headers or C++ shim to build.
 `JIHOO_BACKEND=clang` retains the previous pipeline for comparisons.
 
+`JIHOO_BACKEND=tinyasm` takes checked MIR from the same frontend and emits
+an x86-64 or AArch64 ELF or COFF object directly. The backend uses the language's type
+layouts for stack slots, aggregate fields, and enum tags. It resolves
+local branches within the assembler and emits relocations for calls,
+function pointers, static storage, and constants. At C call boundaries
+it uses System V, Microsoft x64 or AAPCS64, depending on the target.
+The AArch64 encoder expands the shared register operations into ARMv8-A
+instructions and uses AArch64 relocations for calls and symbol addresses.
+
+`compiler/tinyasm/` contains the jihoo port of tinyasm, including its
+encoder, assembler, ELF and COFF writers, x86-64 Linux JIT, demo, and tests. It is
+part of the compiler source tree and builds with the bootstrap seed.
+
 The compiler is written in jihoo, in `compiler/`, and a released build of
 it bootstraps the next ([Self-hosting](self-hosting.md)).
 
@@ -30,6 +43,8 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `extent.jh` | exact shape and coordinate checks for certified slice access |
 | `llvm.jh` | MIR to LLVM IR text |
 | `backend.jh` | LLVM 23 C API: verification, optimization and object emission |
+| `tinyasm_backend.jh`, `tinyasm/` | x86-64 and AArch64 MIR lowering, instruction encoding and ELF or COFF emission |
+| `debug_source.jh`, `tinyasm_dwarf.jh` | shared source positions and tinyasm's DWARF line tables and stack variables |
 | `format.jh` | `jihoo fmt`: layout from tokens and parser list boundaries |
 | `lsp.jh`, `json.jh` | `jihoo lsp`: the language server and the JSON it reads and writes |
 | `main.jh` | the `jihoo` command |

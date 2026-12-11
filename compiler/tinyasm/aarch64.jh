@@ -1,0 +1,496 @@
+// Expand the compiler's register operations to little-endian ARMv8-A words.
+// The x86 encoder and this encoder consume the same operand representation.
+import encoder
+
+type Register = encoder.Register
+type Operand = encoder.Operand
+type Address = encoder.MemoryAddr
+type Instruction = encoder.Instruction
+type Condition = encoder.Condition
+type Xmm = encoder.XmmRegister
+
+const A: u32 = 9
+const C: u32 = 3
+const D: u32 = 2
+const SP: u32 = 31
+const ZR: u32 = 31
+const T0: u32 = 14
+const T1: u32 = 15
+const T2: u32 = 16
+const T3: u32 = 17
+
+fn gp(r: Register) -> u32 {
+    match r {
+        RDI => 0
+        RSI => 1
+        RDX => D
+        RCX => C
+        R8 => 4
+        R9 => 5
+        R12 => 6
+        R13 => 7
+        R14 => 8
+        RAX => A
+        R10 => 10
+        R11 => 11
+        RBX => 12
+        R15 => 13
+        RBP => 29
+        RSP => SP
+    }
+}
+
+fn fp(r: Xmm) -> u32 {
+    r as u32
+}
+
+// Subtraction uses the ARM no-borrow convention. The carry toggle after
+// addition lets both operations use the same unsigned branch conditions.
+fn cond(c: Condition) -> u32 {
+    match c {
+        Equal => 0
+        NotEqual => 1
+        AboveOrEqual => 2
+        Below => 3
+        Overflow | Parity => 6
+        NoParity => 7
+        Above => 8
+        BelowOrEqual => 9
+        GreaterOrEqual => 10
+        Less => 11
+        Greater => 12
+        LessOrEqual => 13
+    }
+}
+
+struct Fixup {
+    offset: i64
+    label: String
+}
+
+struct Encoder {
+    bytes: Vec(u8)
+    labels: Map(String, i64)
+    branches: Vec(Fixup)
+    backward: bool
+}
+
+pub fn assemble(instructions: [Instruction]) -> Result((Vec(u8), Map(String, i64)), String) {
+    var code = Encoder {
+        bytes: Vec(u8).new(), labels: Map(String, i64).new(), branches: Vec(Fixup).new(),
+        backward: false,
+    }
+    for instruction in instructions { code.instruction(instruction)? }
+    for fixup in code.branches {
+        let Some(target) = code.labels.get(fixup.label) else {
+            return Err("undefined AArch64 label " + fixup.label.as_str())
+        }
+        let words = (target - fixup.offset) / 4
+        if words < -(1 << 25) || words >= (1 << 25) {
+            return Err("AArch64 branch out of range to " + fixup.label.as_str())
+        }
+        let old = code.bytes[fixup.offset + 3]
+        let bits = (words as u32 & 0x03FF_FFFF) | (old as u32 << 24)
+        for i in 0..4 { code.bytes[fixup.offset + i] = (bits >> (i * 8)) as u8 }
+    }
+    match code { Encoder { bytes, labels, .. } => Ok((bytes, labels)) }
+}
+
+fn rrr(op: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    op | rm << 16 | rn << 5 | rd
+}
+
+fn size_bits(width: u8) -> u32 {
+    match width { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => panic("invalid ARM access width") }
+}
+
+impl Encoder {
+    fn word(inout self, word: u32) {
+        for i in 0..4 { self.bytes.push((word >> (i * 8)) as u8) }
+    }
+
+    fn binary(inout self, op: u32, rd: u32, rn: u32, rm: u32) {
+        self.word(rrr(op, rd, rn, rm))
+    }
+
+    fn imm(inout self, dst: u32, value: u64) {
+        self.word(0xD2800000 | (value as u32 & 0xFFFF) << 5 | dst)
+        for lane in 1..4 {
+            let chunk = (value >> (16 * lane)) as u32 & 0xFFFF
+            if chunk != 0 { self.word(0xF2800000 | (lane as u32) << 21 | chunk << 5 | dst) }
+        }
+    }
+
+    fn mov(inout self, dst: u32, src: u32) {
+        if dst == src { return }
+        if dst == SP || src == SP {
+            self.word(0x91000000 | src << 5 | dst)
+        } else {
+            self.binary(0xAA000000, dst, ZR, src)
+        }
+    }
+
+    fn add_offset(inout self, dst: u32, base: u32, offset: i64) {
+        if offset == 0 {
+            self.mov(dst, base)
+            return
+        }
+        let magnitude = if offset < 0 { 0 -% (offset as u64) } else { offset as u64 }
+        let opcode: u32 = if offset < 0 { 0xD1000000 } else { 0x91000000 }
+        if magnitude < 4096 {
+            self.word(opcode | (magnitude as u32) << 10 | base << 5 | dst)
+        } else if magnitude & 4095 == 0 && magnitude >> 12 < 4096 {
+            self.word(opcode | 1 << 22 | (magnitude >> 12) as u32 << 10 | base << 5 | dst)
+        } else {
+            self.imm(T3, offset as u64)
+            self.word(rrr(0x8B206000, dst, base, T3)) // ADD (extended register)
+        }
+    }
+
+    fn address(inout self, dst: u32, addr: Address) {
+        match (addr.base, addr.index) {
+            (Some(base), Some(index)) => {
+                let shift: u32 = match addr.scale { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => 0 }
+                self.binary(0x8B206000 | shift << 10, dst, gp(base), gp(index))
+                self.add_offset(dst, dst, addr.disp as i64)
+            }
+            (Some(base), None) => self.add_offset(dst, gp(base), addr.disp as i64)
+            (None, Some(index)) => {
+                let shift: u32 = match addr.scale { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => 0 }
+                self.binary(0x8B000000 | shift << 10, dst, ZR, gp(index))
+                self.add_offset(dst, dst, addr.disp as i64)
+            }
+            (None, None) => self.imm(dst, addr.disp as i64 as u64)
+        }
+    }
+
+    fn memory(inout self, load: bool, width: u8, reg: u32, addr: Address) {
+        let size: u32 = if width == 16 { 0 } else { size_bits(width) << 30 }
+        let vector: u32 = if width == 16 { 0x04800000 } else { 0 }
+        let access: u32 = if load { 0x00400000 } else { 0 }
+        if addr.index.is_none() && addr.base.is_some() {
+            let base = gp(addr.base.unwrap())
+            let off = addr.disp as i64
+            if off >= 0 && off % width as i64 == 0 && off / width as i64 < 4096 {
+                self.word(size | vector | access | 0x39000000 |
+                    (off / width as i64) as u32 << 10 | base << 5 | reg)
+                return
+            }
+            if off >= -256 && off <= 255 {
+                self.word(size | vector | access | 0x38000000 |
+                    (off as u32 & 511) << 12 | base << 5 | reg)
+                return
+            }
+        }
+        self.address(T2, addr)
+        self.word(size | vector | access | 0x39000000 | T2 << 5 | reg)
+    }
+
+    fn operand(inout self, op: Operand, scratch: u32) -> u32 {
+        match op {
+            Reg(r) => {
+                if r != Register.RSP { return gp(r) }
+                self.mov(scratch, SP)
+            }
+            Imm32(value) => self.imm(scratch, value as i64 as u64)
+            Imm64(value) => self.imm(scratch, value)
+            Mem(addr) => self.memory(true, 8, scratch, addr)
+            Xmm(_) => panic("unexpected floating register in integer operation"),
+        }
+        scratch
+    }
+
+    fn write(inout self, dst: Operand, src: u32) {
+        match dst {
+            Reg(r) => self.mov(gp(r), src)
+            Mem(addr) => self.memory(false, 8, src, addr)
+            _ => panic("invalid integer destination"),
+        }
+    }
+
+    fn branch(inout self, label: String, link: bool) {
+        self.branches.push(Fixup { offset: self.bytes.len(), label: label.clone() })
+        self.word(if link { 0x94000000 } else { 0x14000000 })
+    }
+
+    fn short_cond(inout self, c: u32, words: i64) {
+        self.word(0x54000000 | (words as u32 & 0x7FFFF) << 5 | c)
+    }
+
+    fn cb(inout self, nonzero: bool, wide: bool, r: u32, words: i64) {
+        self.word((if wide { 0xB4000000 } else { 0x34000000 }) |
+            nonzero as u32 << 24 | (words as u32 & 0x7FFFF) << 5 | r)
+    }
+
+    fn invert_carry(inout self) {
+        self.word(0xD53B4200 | T3) // MRS NZCV
+        self.word(0xD2630000 | T3 << 5 | T3) // EOR #0x20000000
+        self.word(0xD51B4200 | T3) // MSR NZCV
+    }
+
+    fn alu(inout self, op: u32, dst: Operand, src: Operand) {
+        let lhs = self.operand(dst, T0)
+        let rhs = self.operand(src, T1)
+        self.binary(op, T0, lhs, rhs)
+        self.write(dst, T0)
+    }
+
+    fn add_sub(inout self, subtract: bool, dst: Operand, src: Operand) {
+        match (dst, src) {
+            (Reg(RSP), Imm32(value)) => {
+                self.add_offset(SP, SP, if subtract { -(value as i64) } else { value as i64 })
+                return
+            }
+            _ => {}
+        }
+        self.alu(if subtract { 0xEB000000 } else { 0xAB000000 }, dst, src)
+        if !subtract { self.invert_carry() }
+    }
+
+    fn multiply_flags(inout self, high: u32, sign: u32) {
+        self.binary(0xEB000000, ZR, high, sign)
+        // x86 MUL/IMUL set OF and CF together. Others are undefined.
+        self.word(0xD2A40000 | T3) // MOVZ #0x2000, LSL #16
+        self.short_cond(0, 2)
+        self.word(0xD2A20000 | T3) // MOVZ #0x1000, LSL #16
+        self.word(0xD51B4200 | T3)
+    }
+
+    fn compare(inout self, test: bool, lhs: Operand, rhs: Operand) {
+        let a = self.operand(lhs, T0)
+        let b = self.operand(rhs, T1)
+        self.binary(if test { 0xEA000000 } else { 0xEB000000 }, ZR, a, b)
+    }
+
+    fn shift(inout self, op: u32, dst: Operand, amount: Operand) {
+        let source = self.operand(dst, T0)
+        let count = self.operand(amount, T1)
+        self.binary(op, T0, source, count)
+        self.write(dst, T0)
+    }
+
+    fn funnel(inout self, left: bool, dst: u32, src: u32) {
+        self.word(0x92401400 | C << 5 | T0) // AND #63
+        self.cb(false, true, T0, 5)
+        self.binary(0xCB000000, T1, ZR, T0)
+        self.binary(if left { 0x9AC02400 } else { 0x9AC02000 }, T1, src, T1)
+        self.binary(if left { 0x9AC02000 } else { 0x9AC02400 }, dst, dst, T0)
+        self.binary(0xAA000000, dst, dst, T1)
+    }
+
+    fn string_op(inout self, copy: bool) {
+        // The count and pointers have the same final values as their
+        // counterparts in the other encoder. The loops preserve flags.
+        let step: u32 = if self.backward { 511 } else { 1 }
+        let length = if copy { 5 } else { 4 }
+        self.cb(false, true, C, length)
+        if copy {
+            self.word(0x38400400 | step << 12 | 1 << 5 | T0) // LDRB post-index
+        }
+        self.word(0x38000400 | step << 12 | (if copy { T0 } else { A }))
+        self.word(0xD1000400 | C << 5 | C)
+        self.cb(true, true, C, -(length - 2))
+    }
+
+    fn float(inout self, op: encoder.FloatOp, single: bool, dst: u32, rhs: u32) {
+        let precision: u32 = if single { 0 } else { 1 << 22 }
+        match op {
+            Sqrt => self.word(0x1E21C000 | precision | rhs << 5 | dst)
+            Compare => {
+                self.word(rrr(0x1E202000 | precision, 0, dst, rhs))
+                self.short_cond(7, 3) // ordered: ARM already has the required flags
+                self.word(0xD2AA0000 | T3) // unordered: Z | V, no C
+                self.word(0xD51B4200 | T3)
+            }
+            _ => {
+                let opcode: u32 = match op {
+                    Add => 0x1E202800
+                    Sub => 0x1E203800
+                    Mul => 0x1E200800
+                    Div => 0x1E201800
+                    _ => panic("unexpected ARM float operation"),
+                }
+                self.binary(opcode | precision, dst, dst, rhs)
+            }
+        }
+    }
+
+    fn exchange(inout self, width: u8, addr: Address, value: u32, compare: bool) {
+        self.address(T2, addr)
+        let size = size_bits(width) << 30
+        let next = self.bytes.len()
+        self.word(size | 0x085FFC00 | T2 << 5 | T0) // LDAXR
+        if compare {
+            let bits = width as u32 * 8
+            let expected = if width == 8 { A } else { T1 }
+            if width < 8 { self.word(0xD3400000 | (bits - 1) << 10 | A << 5 | T1) }
+            self.binary(0xEB000000, ZR, T0, expected)
+            self.short_cond(1, 4)
+        }
+        self.word(rrr(size | 0x0800FC00, value, T2, T3)) // STLXR
+        self.cb(true, false, T3, (next - self.bytes.len()) / 4)
+        if compare { self.short_cond(0, 2) }
+        if compare { self.word(0xD5033F5F) } // CLREX on failed comparison
+        self.mov(if compare { A } else { value }, T0)
+        self.word(0xD5033BBF)
+    }
+
+    fn compare_exchange_pair(inout self, addr: Address) {
+        // The backend uses [R10] for CMPXCHG16B. Keep the address outside
+        // the four scratch registers used for the pair and retry status.
+        self.address(T3, addr)
+        let next = self.bytes.len()
+        self.word(0xC87F8000 | T1 << 10 | T3 << 5 | T0) // LDAXP
+        self.binary(0xEB000000, ZR, T0, A)
+        self.word(rrr(0xFA400000, 0, T1, D)) // CCMP if low words were equal
+        self.short_cond(1, 4)
+        self.word(0xC8208000 | T2 << 16 | 3 << 10 | T3 << 5 | 12) // STLXP RBX:RCX
+        self.cb(true, false, T2, (next - self.bytes.len()) / 4)
+        self.short_cond(0, 3)
+        // Completing the exclusive store makes the mismatch a consistent
+        // observation of both words, even on CPUs with split pair loads.
+        self.word(0xC8208000 | T2 << 16 | T1 << 10 | T3 << 5 | T0)
+        self.cb(true, false, T2, (next - self.bytes.len()) / 4)
+        self.mov(A, T0)
+        self.mov(D, T1)
+        self.word(0xD5033BBF)
+    }
+
+    fn instruction(inout self, ins: Instruction) -> Result((), String) {
+        match ins {
+            Label(name) => {
+                if self.labels.insert(name.clone(), self.bytes.len()).is_some() {
+                    return Err("duplicate AArch64 label " + name.as_str())
+                }
+            }
+            JmpLabel(name) => self.branch(name, false)
+            CallLabel(name) => self.branch(name, true)
+            JccLabel(c, name) => {
+                self.short_cond(cond(c) ^ 1, 2)
+                self.branch(name, false)
+            }
+            Mov(Reg(dst), Reg(src)) => self.mov(gp(dst), gp(src))
+            Mov(dst, src) => {
+                let r = self.operand(src, T0)
+                self.write(dst, r)
+            }
+            Lea(dst, addr) => self.address(gp(dst), addr)
+            LeaRip(dst, _) | MovRip(dst, _) => {
+                let r = gp(dst)
+                self.word(0x90000000 | r) // ADRP
+                let low: u32 = match ins { MovRip(_, _) => 0xF9400000, _ => 0x91000000 }
+                self.word(low | r << 5 | r)
+            }
+            LoadInt(width, signed, dst, addr) => {
+                let r = gp(dst)
+                self.memory(true, width, r, addr)
+                if signed && width < 8 {
+                    self.word(0x93400000 | (width as u32 * 8 - 1) << 10 | r << 5 | r)
+                }
+            }
+            StoreInt(width, addr, src) => self.memory(false, width, gp(src), addr)
+            Load128(dst, addr) => self.memory(true, 16, fp(dst), addr)
+            Store128(addr, src) => self.memory(false, 16, fp(src), addr)
+            Movsxd(dst, src) => {
+                let r = self.operand(src, T0)
+                self.word(0x93407C00 | r << 5 | gp(dst))
+            }
+            Push(Reg(RBP)) => self.word(0xA9BF7BFD) // STP FP, LR, [SP,#-16]!
+            Pop(Reg(RBP)) => self.word(0xA8C17BFD) // LDP FP, LR, [SP],#16
+            Push(Reg(r)) => self.word(0xF81F0FE0 | gp(r))
+            Pop(Reg(r)) => self.word(0xF84107E0 | gp(r))
+            Add(dst, src) => self.add_sub(false, dst, src)
+            Sub(dst, src) => self.add_sub(true, dst, src)
+            Adc(dst, src) => {
+                self.invert_carry()
+                self.alu(0xBA000000, dst, src)
+                self.invert_carry()
+            }
+            Sbb(dst, src) => self.alu(0xFA000000, dst, src)
+            And(dst, src) => self.alu(0xEA000000, dst, src)
+            Or(dst, src) | Xor(dst, src) => {
+                let opcode: u32 = match ins { Or(_, _) => 0xAA000000, _ => 0xCA000000 }
+                self.alu(opcode, dst, src)
+                self.compare(true, dst, dst)
+            }
+            Not(dst) => {
+                let a = self.operand(dst, T0)
+                self.binary(0xAA200000, T0, ZR, a)
+                self.write(dst, T0)
+            }
+            Mul(src) => {
+                let b = self.operand(src, T1)
+                self.binary(0x9BC07C00, D, A, b)
+                self.binary(0x9B007C00, A, A, b)
+                self.multiply_flags(D, ZR)
+            }
+            IMul(dst, src) => {
+                let a = self.operand(dst, T0)
+                let b = self.operand(src, T1)
+                self.binary(0x9B407C00, T3, a, b)
+                self.binary(0x9B007C00, T0, a, b)
+                self.word(0x937FFC00 | T0 << 5 | T1)
+                self.multiply_flags(T3, T1)
+                self.write(dst, T0)
+            }
+            Div(src) | IDiv(src) => {
+                let b = self.operand(src, T1)
+                let opcode: u32 = match ins { Div(_) => 0x9AC00800, _ => 0x9AC00C00 }
+                self.binary(opcode, T0, A, b)
+                self.binary(0x9B007C00, D, T0, b)
+                self.binary(0xCB000000, D, A, D)
+                self.mov(A, T0)
+            }
+            Cqo => {} // Division reads the single 64-bit dividend on AArch64.
+            Shl(dst, count) => self.shift(0x9AC02000, dst, count)
+            Shr(dst, count) => self.shift(0x9AC02400, dst, count)
+            Sar(dst, count) => self.shift(0x9AC02800, dst, count)
+            Shld(dst, src) => self.funnel(true, gp(dst), gp(src))
+            Shrd(dst, src) => self.funnel(false, gp(dst), gp(src))
+            Cmp(a, b) => self.compare(false, a, b)
+            Test(a, b) => self.compare(true, a, b)
+            Setcc(c, dst) => self.word(0x9A9F07E0 | (cond(c) ^ 1) << 12 | gp(dst))
+            Call(value) => {
+                let r = self.operand(value, T0)
+                self.word(0xD63F0000 | r << 5)
+            }
+            CallRel32(_) => self.word(0x94000000)
+            Ret => self.word(0xD65F03C0)
+            Syscall => {
+                self.mov(8, A)
+                self.mov(3, 10)
+                self.word(0xD4000001)
+                self.mov(A, 0)
+            }
+            Ud2 => self.word(0) // UDF #0
+            RepMovsb => self.string_op(true)
+            RepStosb => self.string_op(false)
+            SetDirection => self.backward = true
+            ClearDirection => self.backward = false
+            FloatBinary(op, single, dst, rhs) => self.float(op, single, fp(dst), fp(rhs))
+            FloatFromBits(single, dst, src) =>
+                self.word((if single { 0x1E270000 } else { 0x9E670000 }) | gp(src) << 5 | fp(dst))
+            FloatToBits(single, dst, src) =>
+                self.word((if single { 0x1E260000 } else { 0x9E660000 }) | fp(src) << 5 | gp(dst))
+            ConvertFloat(from_single, dst, src) =>
+                self.word(
+                (if from_single { 0x1E22C000 } else { 0x1E624000 }) | fp(src) << 5 | fp(dst)
+            )
+            ConvertSignedToFloat(single, dst, src) =>
+                self.word(0x9E220000 | ((!single) as u32) << 22 | gp(src) << 5 | fp(dst))
+            TruncateFloatToSigned(single, dst, src) =>
+                self.word(0x9E380000 | ((!single) as u32) << 22 | fp(src) << 5 | gp(dst))
+            AtomicExchange(width, addr, r) => self.exchange(width, addr, gp(r), false)
+            AtomicCompareExchange(width, addr, r) => self.exchange(width, addr, gp(r), true)
+            AtomicCompareExchange128(addr) => self.compare_exchange_pair(addr)
+            AtomicAcquire(width, dst, addr) => {
+                self.address(T2, addr)
+                self.word(size_bits(width) << 30 | 0x08DFFC00 | T2 << 5 | gp(dst))
+            }
+            Fence => self.word(0xD5033BBF)
+            ArmWord(word) => self.word(word)
+            _ => return Err("unsupported AArch64 instruction " + ins.to_string().as_str()),
+        }
+        Ok(())
+    }
+}

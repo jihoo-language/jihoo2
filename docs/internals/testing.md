@@ -141,7 +141,10 @@ the runner. Its suites:
   them all: the UEFI shell runs a `startup.nsh` that writes each program's
   standard output, standard error and `%lasterror%` to files, and the
   runner compares them with the `//>` lines and `// exit:`. Without those
-  variables the programs are only built.
+  variables the programs are only built. It also builds and runs the x86-64
+  firmware services, C aggregate ABI, C memory functions and bounds trap
+  cases with tinyasm. The AArch64 firmware services, C aggregate ABI and
+  C memory tests are cross-linked with both backends.
 
 On x86_64 the dev shell sets them (QEMU, OVMF and the UEFI shell from
 Debian):
@@ -313,7 +316,7 @@ scripts/banana_regression.py --banana ../banana --compiler out/jihoo
 
 ## Other machines
 
-`jihoo build --target aarch64` cross-compiles; freestanding programs run
+`jihoo build --target aarch64` cross-compiles with LLVM or tinyasm. Freestanding programs run
 under `qemu-aarch64` (`graft run debian#qemu-user -p qemu-aarch64 -- ./program`). The aggregate C ABI test can
 also run without libc on either target; the C oracle only needs Clang's
 freestanding headers:

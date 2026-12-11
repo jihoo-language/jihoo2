@@ -1,11 +1,12 @@
 # Package and smoke-test both native Linux archives before publishing either.
-# Archives require glibc and LLVM 23 (libLLVM-23.so, clang, ld.lld).
+# Archives contain the LLVM compiler and the compiler built with tinyasm.
 # Existing release assets are never replaced: bootstrap/SHA256SUMS pins the seed.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  create:
   workflow_dispatch:
     inputs:
       tag:
@@ -28,6 +29,7 @@ env:
 jobs:
   build:
     name: build and smoke (${{ matrix.arch }})
+    if: github.event_name != 'create' || startsWith(github.ref, 'refs/heads/release/v')
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +45,7 @@ jobs:
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       PUBLISH: ${{ inputs.publish }}
+      RELEASE_BRANCH: ${{ github.event_name == 'create' && github.ref_name || '' }}
     steps:
       - name: select immutable candidate or explicit tag
         id: source
@@ -53,6 +56,10 @@ jobs:
             [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
             echo "ref=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
             echo "TAG=candidate-$CANDIDATE_SHA" >> "$GITHUB_ENV"
+          elif [[ -n "$RELEASE_BRANCH" ]]; then
+            [[ "$RELEASE_BRANCH" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "TAG=${RELEASE_BRANCH#release/}" >> "$GITHUB_ENV"
           else
             [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
             echo "ref=refs/tags/$RELEASE_TAG" >> "$GITHUB_OUTPUT"
@@ -77,7 +84,7 @@ jobs:
           if [[ -n "$CANDIDATE_SHA" ]]; then
             version=$(sed -n 's/^const VERSION = "\(.*\)"$/\1/p' compiler/main.jh)
           else
-            version=${RELEASE_TAG#v}
+            version=${TAG#v}
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
           echo "EXPECTED_VERSION=$version" >> "$GITHUB_ENV"
@@ -85,11 +92,21 @@ jobs:
       # compiler is unpatched and uses the system loader.
       - name: graft build
         run: graft build --locked -o result
+      - name: bootstrap the tinyasm compiler
+        run: |
+          graft develop --locked -q -c bash -euo pipefail -c '
+            export JIHOO_BACKEND=tinyasm JIHOO_LLVM=/no-libllvm.so
+            mkdir -p out/release
+            result/bin/jihoo build --release compiler/main.jh -o out/release/tinyasm-stage1
+            out/release/tinyasm-stage1 build --release compiler/main.jh -o out/release/jihoo-tinyasm
+            cmp out/release/tinyasm-stage1 out/release/jihoo-tinyasm
+          '
       - name: package
         run: |
           name="jihoo-$TAG-${{ matrix.arch }}-linux"
           mkdir -p "$name/bin" "$name/share/jihoo"
           install -m755 result/bin/jihoo "$name/bin/jihoo"
+          install -m755 out/release/jihoo-tinyasm "$name/bin/jihoo-tinyasm"
           cp -r result/share/jihoo/lib "$name/share/jihoo/lib"
           chmod -R u+w "$name"
           cp LICENSE README.md "$name/"
@@ -142,7 +159,20 @@ jobs:
             "$compiler" build freestanding.jh -o freestanding
             ./freestanding > freestanding.out
             cmp expected.out freestanding.out
+            unset JIHOO_BACKEND
+            export JIHOO_LLVM=/no-libllvm.so
+            compiler=../$2/bin/jihoo-tinyasm
+            test "$("$compiler" --version)" = "jihoo $3"
+            "$compiler" run hello.jh > tinyasm.out
+            cmp expected.out tinyasm.out
+            "$compiler" build freestanding.jh -o tinyasm-freestanding
+            ./tinyasm-freestanding > tinyasm-freestanding.out
+            cmp expected.out tinyasm-freestanding.out
           ' smoke "out/smoke/work" "$name" "$EXPECTED_VERSION"
+          graft develop --locked -q -c bash -euo pipefail -c '
+            unset JIHOO_PATH
+            python3 tests/tinyasm.py --sanitizers-only --compiler "$PWD/out/smoke/$1/bin/jihoo-tinyasm"
+          ' smoke "$name"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.arch }}
@@ -154,6 +184,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'create' && startsWith(github.ref, 'refs/heads/release/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.tag != '' && inputs.candidate_sha == '')
     runs-on: ubuntu-latest
     permissions:
@@ -169,8 +200,15 @@ jobs:
       - name: upload tested archives
         run: |
           sha256sum -c jihoo-*.tar.gz.sha256
+          if [[ "$GITHUB_EVENT_NAME" == create ]]; then
+            TAG=${TAG#release/}
+            main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            test "$main_sha" = "$GITHUB_SHA"
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" > /dev/null
+          fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "jihoo $TAG" --notes "jihoo $TAG"
+              --title "jihoo $TAG" --notes "The Linux archives include bin/jihoo and bin/jihoo-tinyasm."
           # Deliberately no --clobber: seed archives are immutable.
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" jihoo-*.tar.gz*

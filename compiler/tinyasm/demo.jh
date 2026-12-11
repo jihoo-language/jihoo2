@@ -1,0 +1,27 @@
+import assembler
+import encoder
+import jit
+import std.fmt
+
+fn main() {
+    let rax = encoder.Operand.Reg(encoder.Register.RAX)
+    var asm = assembler.Assembler.new()
+    asm.set_debug(true)
+    asm.add_instruction(encoder.Instruction.Mov(rax, encoder.Operand.Imm32(0)))
+    asm.add_instruction(encoder.Instruction.Label(String.from("loop_start")))
+    asm.add_instruction(encoder.Instruction.Add(rax, encoder.Operand.Imm32(1)))
+    asm.add_instruction(encoder.Instruction.Cmp(rax, encoder.Operand.Imm32(5)))
+    asm.add_instruction(encoder.Instruction.JccLabel(
+        encoder.Condition.NotEqual,
+        String.from("loop_start")
+    ))
+    asm.add_instruction(encoder.Instruction.Ret)
+
+    let code = asm.assemble().unwrap()
+    fmt.println("Machine code ({} bytes): {}", (code.len(), code.as_slice()))
+    var region = jit.JitMemory.new(code.len()).unwrap()
+    region.write(code.as_slice()).unwrap()
+    region.make_executable().unwrap()
+    let count = unsafe { region.as_fn().unwrap() }
+    fmt.println("JIT result: {}", count())
+}

@@ -1,0 +1,241 @@
+// COFF objects for UEFI applications.
+import elf
+
+const HEADER_SIZE: i64 = 20
+const SECTION_HEADER_SIZE: i64 = 40
+const SECTION_COUNT: i64 = 3
+
+struct Section {
+    name: String
+    offset: i64
+    size: i64
+    relocs: Vec(u8)
+    reloc_offset: i64
+    flags: u32
+}
+
+fn le(inout bytes: Vec(u8), value: u64, width: i64) {
+    for i in 0..width { bytes.push((value >> (8 * i)) as u8) }
+}
+
+fn index(section: elf.Section) -> i64 {
+    match section {
+        Text => 0
+        ReadOnly => 1
+        Data => 2
+    }
+}
+
+fn section(inout out: Vec(u8), name: str, bytes: [u8], flags: u32) -> Section {
+    let offset = (out.len() + 3) / 4 * 4
+    out.resize(offset, 0)
+    out.extend_from_slice(bytes)
+    Section {
+        name: String.from(name), offset: offset, size: bytes.len, relocs: Vec(u8).new(),
+        reloc_offset: 0, flags: flags,
+    }
+}
+
+fn relocation(inout out: Vec(u8), offset: i64, symbol: i64, kind: u64) {
+    le(&out, offset as u64, 4)
+    le(&out, symbol as u64, 4)
+    le(&out, kind, 2)
+}
+
+fn short_name(inout out: Vec(u8), name: str) {
+    out.extend_from_slice(name.as_bytes())
+    out.resize(out.len() + 8 - name.len, 0)
+}
+
+fn symbol_name(inout out: Vec(u8), inout strings: Vec(u8), name: str) {
+    if name.len <= 8 {
+        short_name(&out, name)
+    } else {
+        le(&out, 0, 4)
+        le(&out, strings.len() as u64, 4)
+        strings.extend_from_slice(name.as_bytes())
+        strings.push(0)
+    }
+}
+
+fn weak_alias(inout out: Vec(u8), fallback: u64) {
+    le(&out, 0, 4) // value
+    le(&out, 0, 2) // undefined
+    le(&out, 0, 2) // no type
+    out.push(105) // IMAGE_SYM_CLASS_WEAK_EXTERNAL
+    out.push(1) // auxiliary symbol
+    le(&out, fallback, 4)
+    le(&out, 3, 4) // IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+    out.resize(out.len() + 10, 0)
+}
+
+fn header(inout out: Vec(u8), inout strings: Vec(u8), sec: Section) {
+    let name = sec.name.as_str()
+    if name.len <= 8 {
+        short_name(&out, name)
+    } else {
+        let reference = "/" + strings.len().to_string().as_str()
+        short_name(&out, reference.as_str())
+        strings.extend_from_slice(name.as_bytes())
+        strings.push(0)
+    }
+    le(&out, 0, 4) // physical address
+    le(&out, 0, 4) // virtual address
+    le(&out, sec.size as u64, 4)
+    le(&out, sec.offset as u64, 4)
+    le(&out, sec.reloc_offset as u64, 4)
+    le(&out, 0, 4) // line numbers
+    le(&out, min(sec.relocs.len() / 10, 0xFFFF) as u64, 2)
+    le(&out, 0, 2) // line count
+    le(&out, sec.flags as u64, 4)
+}
+
+fn section_symbol(inout out: Vec(u8), inout strings: Vec(u8), name: str, sec: i64) {
+    symbol_name(&out, &strings, name)
+    le(&out, 0, 4) // value
+    le(&out, (sec + 1) as u64, 2)
+    le(&out, 0, 2)
+    out.push(3) // IMAGE_SYM_CLASS_STATIC
+    out.push(0)
+}
+
+pub fn object(
+    machine: elf.Machine, text: [u8], rodata: [u8], data: [u8],
+    symbols: [elf.ObjectSymbol], relocs: [elf.Relocation],
+    extra: [elf.ExtraSection]
+) -> Result(Vec(u8), String) {
+    let arm = machine == elf.Machine.Aarch64
+    let absolute: u64 = if arm { 14 } else { 1 }
+    var out = Vec(u8).new()
+    let count = SECTION_COUNT + extra.len
+    out.resize(HEADER_SIZE + count * SECTION_HEADER_SIZE, 0)
+    var sections = Vec(Section).new()
+    sections.push(section(&out, ".text", text, 0x60500020)) // execute, read, code
+    sections.push(section(&out, ".rdata", rodata, 0x40500040)) // read, initialized data
+    sections.push(section(&out, ".data", data, 0xC0500040)) // read, write, initialized data
+    for debug in extra {
+        // Discardable, read, initialized data. Align contributions by one
+        // byte so a linked section can hold consecutive DWARF units.
+        sections.push(section(&out, debug.name.as_str(), debug.bytes.as_slice(), 0x42100040))
+    }
+    var indices = Vec(i64).new()
+    var symbol_count = 0
+    for entry in symbols {
+        indices.push(symbol_count)
+        symbol_count += match entry.symbol.binding { Weak => 3, _ => 1 }
+    }
+    for rel in relocs {
+        let i = index(rel.section)
+        let (kind, width): (u64, i64) = match rel.kind {
+            Call => (if arm { 3 } else { 4 }, 4)
+            Address => if arm { (4, 8) } else { (4, 4) }
+            Absolute => (absolute, 8)
+            GotAddress => return Err(String.from("COFF does not use GOT relocations")),
+        }
+        if rel.offset < 0 || rel.offset > sections[i].size - width ||
+            rel.symbol < 0 || rel.symbol >= symbols.len {
+            return Err(String.from("invalid COFF relocation"))
+        }
+        relocation(&sections[i].relocs, rel.offset, indices[rel.symbol], kind)
+        if arm {
+            match rel.kind {
+                Address => relocation(&sections[i].relocs, rel.offset + 4, indices[rel.symbol], 6)
+                _ => {}
+            }
+        }
+    }
+    for i, debug in extra {
+        let sec = SECTION_COUNT + i
+        for rel in debug.relocations {
+            let (target, kind): (i64, u64) = match (rel.target, rel.width) {
+                (Code, 8) => (symbol_count, absolute)
+                (Extra(other), 4) => {
+                    if other < 0 || other >= extra.len {
+                        return Err(String.from("invalid COFF debug relocation target"))
+                    }
+                    (symbol_count + 1 + other, if arm { 8 } else { 0xB }) // SECREL
+                }
+                _ => return Err(String.from("invalid COFF debug relocation")),
+            }
+            let width = rel.width as i64
+            if rel.offset < 0 || rel.offset > sections[sec].size - width {
+                return Err(String.from("COFF debug relocation lies outside its section"))
+            }
+            let start = sections[sec].offset + rel.offset
+            for j in 0..width { out[start + j] = ((rel.addend as u64) >> (j * 8)) as u8 }
+            relocation(&sections[sec].relocs, rel.offset, target, kind)
+        }
+    }
+    for i in 0..sections.len() {
+        if sections[i].relocs.is_empty() { continue }
+        sections[i].reloc_offset = out.len()
+        let count = sections[i].relocs.len() / 10
+        if count > 0xFFFF {
+            sections[i].flags |= 0x01000000 // IMAGE_SCN_LNK_NRELOC_OVFL
+            relocation(&out, count + 1, 0, 0)
+        }
+        out.extend_from_slice(sections[i].relocs.as_slice())
+    }
+    let symtab = out.len()
+    var strings = Vec(u8).new()
+    strings.resize(4, 0)
+    var headers = Vec(u8).new()
+    for sec in sections { header(&headers, &strings, sec) }
+    for i, entry in symbols {
+        let sym = entry.symbol
+        let sec = index(entry.section)
+        let size = sections[sec].size
+        let common = match sym.binding { Common => true, _ => false }
+        if sym.name.is_empty() || sym.start < 0 || sym.size < 0 ||
+            !common && (sym.start > size || sym.size > size - sym.start) ||
+            common && (sym.size == 0 || sym.size > 0xFFFF_FFFF) {
+            return Err("invalid COFF symbol " + sym.name.as_str())
+        }
+        let name = sym.name.as_str()
+        for byte in name {
+            if byte == 0 { return Err(String.from("COFF symbol name contains NUL")) }
+        }
+        symbol_name(&out, &strings, name)
+        match sym.binding {
+            Weak => {
+                weak_alias(&out, (indices[i] + 2) as u64)
+                let fallback = ".Ltinyasm.weak." + name
+                symbol_name(&out, &strings, fallback.as_str())
+            }
+            _ => {}
+        }
+        let (section_id, storage): (u64, u8) = match sym.binding {
+            Local | Weak => ((sec + 1) as u64, 3) // IMAGE_SYM_CLASS_STATIC
+            Global => ((sec + 1) as u64, 2) // IMAGE_SYM_CLASS_EXTERNAL
+            External => (0, 2)
+            Common => (0, 2) // the linker allocates zeroed storage of the specified size
+        }
+        le(&out, (if common { sym.size } else { sym.start }) as u64, 4)
+        le(&out, section_id, 2)
+        le(&out, if sec == 0 { 0x20 } else { 0 }, 2) // function or null
+        out.push(storage)
+        out.push(0) // auxiliary symbols
+    }
+    if extra.len > 0 {
+        section_symbol(&out, &strings, ".text", 0)
+        for i, debug in extra {
+            section_symbol(&out, &strings, debug.name.as_str(), SECTION_COUNT + i)
+        }
+        symbol_count += 1 + extra.len
+    }
+
+    var head = Vec(u8).new()
+    le(&head, if arm { 0xAA64 } else { 0x8664 }, 2)
+    le(&head, sections.len() as u64, 2)
+    le(&head, 0, 4) // timestamp
+    le(&head, symtab as u64, 4)
+    le(&head, symbol_count as u64, 4)
+    le(&head, 0, 2) // optional header size
+    le(&head, 0, 2) // file flags
+    head.extend_from_slice(headers.as_slice())
+    for i in 0..head.len() { out[i] = head[i] }
+    let string_length = strings.len()
+    for i in 0..4 { strings[i] = ((string_length as u64) >> (8 * i)) as u8 }
+    out.extend_from_slice(strings.as_slice())
+    Ok(out)
+}

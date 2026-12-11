@@ -373,6 +373,8 @@ pub enum Linkage {
     Internal
     // `export fn` and `main`: visible to the linker under its own name.
     Export
+    // A compiler runtime function exported by std.rt.
+    Runtime
     // `extern fn`: defined elsewhere, called with the C convention.
     Extern
 }
@@ -1008,6 +1010,7 @@ impl Clone for Linkage {
         match self {
             Internal => Linkage.Internal
             Export => Linkage.Export
+            Runtime => Linkage.Runtime
             Extern => Linkage.Extern
         }
     }

@@ -12,6 +12,7 @@ extern fn strerror(e: i32) -> *u8
 extern fn __errno_location() -> *i32
 extern fn getpid() -> i32
 extern fn unlink(path: *u8) -> i32
+extern fn mkdtemp(path: *u8) -> *u8
 extern fn pthread_attr_init(attr: *u64) -> i32
 extern fn pthread_attr_setstacksize(attr: *u64, n: i64) -> i32
 extern fn pthread_create(t: *u64, attr: *u64, f: fnptr(*u8) -> *u8, arg: *u8) -> i32
@@ -145,6 +146,18 @@ pub fn temp_dir() -> String {
         Some(d) => String.from(d)
         None => String.from("/tmp")
     }
+}
+
+pub fn make_temp_dir(parent: str, prefix: str) -> Result(String, String) {
+    let template = join(parent, (prefix + "XXXXXX").as_str())
+    let path = c_str(template.as_str())
+    let created = unsafe { mkdtemp(path.as_str().ptr) }
+    if created == null {
+        return Err(
+            "cannot create a temporary directory in " + parent + ": " + last_error().as_str()
+        )
+    }
+    Ok(unsafe { from_c(created) })
 }
 
 // Runs `f` on a thread with a stack of `size` bytes and waits for it; on

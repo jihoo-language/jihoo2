@@ -1,0 +1,54 @@
+// Exercised with the tinyasm backend in both Linux profiles.
+import std.sync
+import std.thread
+
+const HIGH: u128 = 1 << 64
+const LOW_MAX: u128 = HIGH - 1
+const TOP: u128 = 1 << 127
+
+fn updates() {
+    let cell = sync.Atomic(u128).new(0)
+    assert(cell.load() == 0, "zero load")
+    cell.store(LOW_MAX)
+    assert(cell.add(1) == LOW_MAX && cell.load() == HIGH, "add carries between words")
+    assert(cell.sub(1) == HIGH && cell.load() == LOW_MAX, "subtract borrows between words")
+    assert(!cell.compare_swap(LOW_MAX + HIGH, TOP), "CAS compares the high word")
+    assert(cell.compare_swap(LOW_MAX, TOP), "successful CAS")
+    assert(cell.swap(TOP + 1) == TOP && cell.load() == TOP + 1, "exchange")
+
+    var bits: u128 = TOP + LOW_MAX
+    unsafe {
+        assert(atomic_and(&bits, TOP) == TOP + LOW_MAX, "AND returns the old value")
+        assert(atomic_or(&bits, HIGH) == TOP, "OR sees the result of AND")
+        assert(atomic_xor(&bits, TOP + 1) == TOP + HIGH, "XOR sees the result of OR")
+        assert(atomic_load(&bits) == HIGH + 1, "boolean updates write both words")
+        fence()
+    }
+
+    let signed = sync.Atomic(i128).new(TOP as i128)
+    assert(signed.sub(1) == TOP as i128, "signed subtraction reports the old value")
+    assert(signed.load() == (TOP - 1) as i128, "signed subtraction wraps")
+}
+
+fn contention() {
+    let cell = sync.Atomic(u128).new(LOW_MAX)
+    thread.each_uneven(0, 1000, fn(_) { cell.add(HIGH + 1) })
+    assert(cell.load() == LOW_MAX + (HIGH + 1) * 1000, "concurrent updates accumulate both words")
+    let a: u128 = 0xfedcba98765432100123456789abcdef
+    let b: u128 = !a
+    cell.store(a)
+    thread.join(fn() {
+        for _ in 0..1000 { cell.store(b); cell.store(a) }
+    }, fn() {
+        for _ in 0..1000 {
+            let seen = cell.load()
+            assert(seen == a || seen == b, "load never tears between words")
+        }
+    })
+}
+
+fn main() {
+    updates()
+    contention()
+    println("wide atomics passed")
+}

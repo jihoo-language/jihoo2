@@ -1,0 +1,251 @@
+import assembler
+import elf
+import encoder
+import jit
+
+type Condition = encoder.Condition
+type Instruction = encoder.Instruction
+type Operand = encoder.Operand
+type Register = encoder.Register
+type XmmRegister = encoder.XmmRegister
+
+fn check_bytes(instruction: Instruction, expected: [u8]) {
+    let actual = encoder.encode_instruction(instruction).unwrap()
+    assert(actual.as_slice() == expected, "instruction bytes")
+}
+
+#[test]
+fn native_backend_instruction_encodings() {
+    check_bytes(Instruction.Cpuid, [0x0F, 0xA2])
+    let addr = encoder.MemoryAddr.base_disp(Register.R10, 0)
+    check_bytes(Instruction.AtomicCompareExchange128(addr), [0xF0, 0x49, 0x0F, 0xC7, 0x0A])
+    check_bytes(Instruction.Movsxd(Register.R10, Operand.Reg(Register.R9)), [0x4D, 0x63, 0xD1])
+    check_bytes(Instruction.Setcc(Condition.BelowOrEqual, Register.RSP), [0x40, 0x0F, 0x96, 0xC4])
+    check_bytes(Instruction.Setcc(Condition.AboveOrEqual, Register.R12), [0x41, 0x0F, 0x93, 0xC4])
+    check_bytes(Instruction.CallRel32(-5), [0xE8, 0xFB, 0xFF, 0xFF, 0xFF])
+    check_bytes(Instruction.Ud2, [0x0F, 0x0B])
+}
+
+#[test]
+fn aarch64_instruction_encodings() {
+    var code = assembler.Assembler.new()
+    code.add_instruction(Instruction.Label(String.from("entry")))
+    code.add_instruction(Instruction.Push(Operand.Reg(Register.RBP)))
+    code.add_instruction(Instruction.ConvertFloat(true, XmmRegister.XMM0, XmmRegister.XMM1))
+    code.add_instruction(Instruction.ConvertFloat(false, XmmRegister.XMM0, XmmRegister.XMM1))
+    let addr = encoder.MemoryAddr.base_disp(Register.R10, 0)
+    code.add_instruction(Instruction.AtomicAcquire(8, Register.RAX, addr))
+    code.add_instruction(Instruction.JccLabel(Condition.Equal, String.from("entry")))
+    code.add_instruction(Instruction.Pop(Operand.Reg(Register.RBP)))
+    code.add_instruction(Instruction.Ret)
+    let result = code.assemble_aarch64().unwrap()
+    assert(result.bytes.as_slice() == [
+        0xFD, 0x7B, 0xBF, 0xA9, // stp x29, x30, [sp, #-16]!
+        0x20, 0xC0, 0x22, 0x1E, // fcvt d0, s1
+        0x20, 0x40, 0x62, 0x1E, // fcvt s0, d1
+        0xF0, 0x03, 0x0A, 0xAA, // mov x16, x10
+        0x09, 0xFE, 0xDF, 0xC8, // ldar x9, [x16]
+        0x41, 0x00, 0x00, 0x54, // b.ne over the unconditional branch
+        0xFA, 0xFF, 0xFF, 0x17, // b entry
+        0xFD, 0x7B, 0xC1, 0xA8, // ldp x29, x30, [sp], #16
+        0xC0, 0x03, 0x5F, 0xD6, // ret
+    ], "AArch64 instruction words")
+}
+
+#[test]
+fn elf_rejects_invalid_call_relocations() {
+    let symbols = [elf.Symbol {
+        name: String.from("target"),
+        binding: elf.Binding.External,
+        start: 0,
+        size: 0
+    }]
+    let text: [u8; 5] = [0xE8, 0, 0, 0, 0]
+    let bad_offset = [elf.CallRelocation { offset: 2, symbol: 0 }]
+    assert(elf.object(text, symbols, bad_offset).is_err(), "out of range relocation")
+    let bad_symbol = [elf.CallRelocation { offset: 1, symbol: 1 }]
+    assert(elf.object(text, symbols, bad_symbol).is_err(), "out of range symbol")
+    let good = [elf.CallRelocation { offset: 1, symbol: 0 }]
+    assert(elf.object(text, symbols, good).is_ok(), "valid relocation")
+}
+
+#[test]
+fn integer_immediates() {
+    let rax = Operand.Reg(Register.RAX)
+    let r10 = Operand.Reg(Register.R10)
+    check_bytes(Instruction.Mov(r10, Operand.Imm64(0x123456789ABCDEF0)),
+        [0x49, 0xBA, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12])
+    check_bytes(Instruction.Add(rax, Operand.Imm32(127)), [0x48, 0x83, 0xC0, 0x7F])
+    check_bytes(Instruction.Add(rax, Operand.Imm32(128)), [0x48, 0x81, 0xC0, 0x80, 0, 0, 0])
+    check_bytes(Instruction.Sub(r10, Operand.Imm32(-128)), [0x49, 0x83, 0xEA, 0x80])
+    check_bytes(
+        Instruction.Sub(r10, Operand.Imm32(-129)),
+        [0x49, 0x81, 0xEA, 0x7F, 0xFF, 0xFF, 0xFF]
+    )
+    // Both ModR/M fields refer to R10 for the immediate self-multiply.
+    check_bytes(Instruction.IMul(r10, Operand.Imm32(-3)), [0x4D, 0x6B, 0xD2, 0xFD])
+    check_bytes(Instruction.IMul(r10, Operand.Imm32(128)), [0x4D, 0x69, 0xD2, 0x80, 0, 0, 0])
+}
+
+#[test]
+fn memory_addressing() {
+    let dst = Operand.Reg(Register.R10)
+    let rsp = encoder.MemoryAddr.base_disp(Register.RSP, 0)
+    check_bytes(Instruction.Mov(dst, Operand.Mem(rsp)), [0x4C, 0x8B, 0x14, 0x24])
+    let r13 = encoder.MemoryAddr.base_disp(Register.R13, 0)
+    check_bytes(Instruction.Mov(dst, Operand.Mem(r13)), [0x4D, 0x8B, 0x55, 0])
+    let indexed = encoder.MemoryAddr {
+        base: Some(Register.R12), index: Some(Register.R9), scale: 8, disp: 0x1234,
+    }
+    check_bytes(
+        Instruction.Mov(dst, Operand.Mem(indexed)),
+        [0x4F, 0x8B, 0x94, 0xCC, 0x34, 0x12, 0, 0]
+    )
+    let index_only = encoder.MemoryAddr { base: None, index: Some(Register.R12), scale: 2, disp: 0 }
+    check_bytes(Instruction.Mov(dst, Operand.Mem(index_only)), [0x4E, 0x8B, 0x14, 0x65, 0, 0, 0, 0])
+    let absolute = encoder.MemoryAddr { base: None, index: None, scale: 3, disp: -1 }
+    check_bytes(
+        Instruction.Mov(dst, Operand.Mem(absolute)),
+        [0x4C, 0x8B, 0x14, 0x25, 0xFF, 0xFF, 0xFF, 0xFF]
+    )
+}
+
+#[test]
+fn rejects_invalid_operands_without_appending() {
+    let dst = Operand.Reg(Register.RAX)
+    let rsp = encoder.MemoryAddr { base: None, index: Some(Register.RSP), scale: 2, disp: 0 }
+    let bad_scale = encoder.MemoryAddr { base: None, index: Some(Register.R12), scale: 3, disp: 0 }
+    var out = Vec(u8).new()
+    encoder.encode_into(&out, Instruction.Ret).unwrap()
+    assert(
+        encoder.encode_into(&out, Instruction.Mov(dst, Operand.Mem(rsp))) == Err(
+            encoder.EncodeError.RspAsIndex
+        ),
+        "RSP index"
+    )
+    assert(
+        encoder.encode_into(&out, Instruction.Mov(dst, Operand.Mem(bad_scale))) ==
+            Err(encoder.EncodeError.InvalidScale(
+            3
+        )),
+        "invalid scale"
+    )
+    assert(
+        encoder.encode_into(&out, Instruction.Addsd(dst, dst)) == Err(
+            encoder.EncodeError.UnsupportedOperand
+        ),
+        "invalid SSE2 operands"
+    )
+    assert(
+        encoder.encode_into(&out, Instruction.JmpLabel(String.from("next"))) == Err(
+            encoder.EncodeError.UnresolvedLabel
+        ),
+        "label requires assembler"
+    )
+    assert(out.as_slice() == [0xC3 as u8], "output preserved")
+}
+
+#[test]
+fn scalar_sse2_uses_prefix_before_rex() {
+    let xmm8 = Operand.Xmm(XmmRegister.XMM8)
+    let xmm9 = Operand.Xmm(XmmRegister.XMM9)
+    check_bytes(Instruction.Movsd(xmm8, xmm9), [0xF2, 0x45, 0x0F, 0x10, 0xC1])
+    check_bytes(Instruction.Addsd(xmm8, xmm9), [0xF2, 0x45, 0x0F, 0x58, 0xC1])
+    check_bytes(Instruction.Subsd(xmm8, xmm9), [0xF2, 0x45, 0x0F, 0x5C, 0xC1])
+    check_bytes(Instruction.Mulsd(xmm8, xmm9), [0xF2, 0x45, 0x0F, 0x59, 0xC1])
+    check_bytes(Instruction.Divsd(xmm8, xmm9), [0xF2, 0x45, 0x0F, 0x5E, 0xC1])
+    check_bytes(Instruction.Ucomisd(xmm8, xmm9), [0x66, 0x45, 0x0F, 0x2E, 0xC1])
+    let addr = Operand.Mem(encoder.MemoryAddr.base_disp(Register.R13, 0))
+    check_bytes(Instruction.Movsd(addr, xmm8), [0xF2, 0x45, 0x0F, 0x11, 0x45, 0])
+}
+
+#[test]
+fn patches_forward_and_backward_branches() {
+    var asm = assembler.Assembler.new()
+    asm.add_instruction(Instruction.Label(String.from("start")))
+    asm.add_instruction(Instruction.JmpLabel(String.from("done")))
+    asm.add_instruction(Instruction.JccLabel(Condition.NotEqual, String.from("start")))
+    asm.add_instruction(Instruction.Label(String.from("done")))
+    asm.add_instruction(Instruction.Ret)
+    let bytes = asm.assemble().unwrap()
+    let expected: [u8; 12] = [0xE9, 6, 0, 0, 0, 0x0F, 0x85, 0xF5, 0xFF, 0xFF, 0xFF, 0xC3]
+    assert(bytes.as_slice() == expected, "relative to each next instruction")
+    assert(asm.assemble().unwrap() == bytes, "repeatable assembly")
+}
+
+#[test]
+fn rejects_bad_labels_and_can_retry() {
+    var asm = assembler.Assembler.new()
+    asm.add_instruction(Instruction.JmpLabel(String.from("done")))
+    assert(
+        asm.assemble() == Err(encoder.EncodeError.UndefinedLabel(String.from("done"))),
+        "missing label"
+    )
+    asm.add_instruction(Instruction.Label(String.from("done")))
+    assert(asm.assemble().is_ok(), "resolved on retry")
+    asm.add_instruction(Instruction.Label(String.from("done")))
+    assert(
+        asm.assemble() == Err(encoder.EncodeError.DuplicateLabel(String.from("done"))),
+        "duplicate label"
+    )
+}
+
+#[test]
+fn jit_memory_protection_and_writes() {
+    assert(jit.JitMemory.new(0).is_err(), "zero-sized region")
+    assert(jit.JitMemory.new(0x7FFF_FFFF_FFFF_FFFF).is_err(), "rounding overflow")
+    var region = jit.JitMemory.new(1).unwrap()
+    assert(unsafe { region.entry_address().is_err() }, "still writable")
+    var oversized = Vec(u8).new()
+    oversized.resize(65536, 0)
+    assert(region.write(oversized.as_slice()) == Err(jit.JitError.OutOfSpace), "write past region")
+    region.write([0xB8, 42, 0]).unwrap()
+    region.write([0, 0, 0xC3]).unwrap()
+    region.make_executable().unwrap()
+    region.make_executable().unwrap()
+    assert(region.write([0xC3]) == Err(jit.JitError.AlreadyExecutable), "write after sealing")
+    let f = unsafe { region.as_fn().unwrap() }
+    assert(f() == 42, "incremental writes")
+    var empty = jit.JitMemory.new(1).unwrap()
+    empty.make_executable().unwrap()
+    assert(unsafe { empty.entry_address().is_err() }, "empty executable region")
+}
+
+#[test]
+fn jit_calls_typed_sse2_function() {
+    var asm = assembler.Assembler.new()
+    asm.add_instruction(Instruction.Addsd(
+        Operand.Xmm(XmmRegister.XMM0),
+        Operand.Xmm(XmmRegister.XMM1)
+    ))
+    asm.add_instruction(Instruction.Ret)
+    let code = asm.assemble().unwrap()
+    var region = jit.JitMemory.new(code.len()).unwrap()
+    region.write(code.as_slice()).unwrap()
+    region.make_executable().unwrap()
+    let add = unsafe { region.entry_address().unwrap() as fnptr(f64, f64) -> f64 }
+    assert(add(1.5, 2.25) == 3.75, "System V floating-point call")
+}
+
+#[test]
+fn jit_branches_on_unordered_float_comparison() {
+    var asm = assembler.Assembler.new()
+    let rax = Operand.Reg(Register.RAX)
+    asm.add_instruction(Instruction.Ucomisd(
+        Operand.Xmm(XmmRegister.XMM0),
+        Operand.Xmm(XmmRegister.XMM1)
+    ))
+    asm.add_instruction(Instruction.JccLabel(Condition.Parity, String.from("unordered")))
+    asm.add_instruction(Instruction.Mov(rax, Operand.Imm32(0)))
+    asm.add_instruction(Instruction.Ret)
+    asm.add_instruction(Instruction.Label(String.from("unordered")))
+    asm.add_instruction(Instruction.Mov(rax, Operand.Imm32(1)))
+    asm.add_instruction(Instruction.Ret)
+    let code = asm.assemble().unwrap()
+    var region = jit.JitMemory.new(code.len()).unwrap()
+    region.write(code.as_slice()).unwrap()
+    region.make_executable().unwrap()
+    let unordered = unsafe { region.entry_address().unwrap() as fnptr(f64, f64) -> u64 }
+    assert(unordered(1.0, 2.0) == 0, "ordered")
+    assert(unordered(0.0 / 0.0, 2.0) == 1, "NaN")
+}

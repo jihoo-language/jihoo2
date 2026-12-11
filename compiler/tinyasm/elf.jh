@@ -1,0 +1,452 @@
+// Little-endian ELF64 relocatable objects.
+
+#[derive(Eq)]
+pub enum Machine {
+    X86_64
+    Aarch64
+}
+
+pub enum Binding {
+    Local
+    Global
+    Weak
+    External
+    Common
+}
+
+pub struct Symbol {
+    pub name: String
+    pub binding: Binding
+    // Section offset. Undefined symbols use zero. Common symbols use an alignment.
+    pub start: i64
+    pub size: i64
+}
+
+pub struct CallRelocation {
+    // The displacement field, immediately after the E8 opcode.
+    pub offset: i64
+    // Index in the caller's symbol list.
+    pub symbol: i64
+}
+
+pub enum Section {
+    Text
+    ReadOnly
+    Data
+}
+
+pub struct ObjectSymbol {
+    pub symbol: Symbol
+    pub section: Section
+}
+
+pub enum RelocKind {
+    Call
+    Address
+    GotAddress
+    Absolute
+}
+
+pub struct Relocation {
+    pub section: Section
+    pub offset: i64
+    pub symbol: i64
+    pub kind: RelocKind
+}
+
+// Additional sections such as DWARF and initializer arrays. They can refer to
+// offsets in code or to each other even after separate objects are linked.
+pub enum SectionRef {
+    Code
+    Extra(i64)
+}
+
+pub struct SectionRelocation {
+    pub offset: i64
+    pub width: u8
+    pub target: SectionRef
+    pub addend: i64
+}
+
+pub struct ExtraSection {
+    pub name: String
+    pub bytes: Vec(u8)
+    pub relocations: Vec(SectionRelocation)
+    pub kind: ExtraKind
+}
+
+pub enum ExtraKind { Debug, Init, Fini }
+
+struct ExtraLayout {
+    name: u32
+    contents: (u64, u64)
+    relocations_name: Option(u32)
+    relocations: (u64, u64)
+    kind: ExtraKind
+}
+
+const TEXT: u32 = 1
+const RODATA: u32 = 2
+const DATA: u32 = 3
+const SYMTAB: u32 = 6
+const STRTAB: u32 = 7
+const SHSTRTAB: u32 = 8
+const SECTION_COUNT: u64 = 10
+
+fn section_index(sec: Section) -> u32 {
+    match sec {
+        Text => TEXT
+        ReadOnly => RODATA
+        Data => DATA
+    }
+}
+
+fn le(inout out: Vec(u8), value: u64, size: i64) {
+    for i in 0..size {
+        out.push((value >> (8 * i)) as u8)
+    }
+}
+
+fn add_name(inout table: Vec(u8), name: str) -> u32 {
+    let start = table.len()
+    table.extend_from_slice(name.as_bytes())
+    table.push(0)
+    start as u32
+}
+
+fn section(inout out: Vec(u8), bytes: [u8], align: i64) -> (u64, u64) {
+    let pad = (align - out.len() % align) % align
+    out.resize(out.len() + pad, 0)
+    let offset = out.len()
+    out.extend_from_slice(bytes)
+    (offset as u64, bytes.len as u64)
+}
+
+fn section_header(
+    inout out: Vec(u8), name: u32, kind: u64, flags: u64, data: (u64, u64),
+    link: u32, info: u32, align: u64, entsize: u64,
+) {
+    le(&out, name as u64, 4)
+    le(&out, kind, 4)
+    le(&out, flags, 8)
+    le(&out, 0, 8) // sh_addr
+    le(&out, data.0, 8)
+    le(&out, data.1, 8)
+    le(&out, link as u64, 4)
+    le(&out, info as u64, 4)
+    le(&out, align, 8)
+    le(&out, entsize, 8)
+}
+
+fn header(machine: Machine, section_offset: u64, count: u64) -> Vec(u8) {
+    var bytes = Vec(u8).new()
+    bytes.extend_from_slice([0x7F, 'E', 'L', 'F', 2, 1, 1]) // ELF64, little-endian, version 1
+    bytes.resize(16, 0)
+    le(&bytes, 1, 2) // ET_REL
+    le(&bytes, if machine == Machine.Aarch64 { 183 } else { 62 }, 2)
+    le(&bytes, 1, 4) // EV_CURRENT
+    le(&bytes, 0, 8) // e_entry
+    le(&bytes, 0, 8) // e_phoff
+    le(&bytes, section_offset, 8)
+    le(&bytes, 0, 4) // e_flags
+    le(&bytes, 64, 2) // e_ehsize
+    le(&bytes, 0, 2) // e_phentsize
+    le(&bytes, 0, 2) // e_phnum
+    le(&bytes, 64, 2) // e_shentsize
+    le(&bytes, count, 2)
+    le(&bytes, SHSTRTAB as u64, 2)
+    bytes
+}
+
+fn symbol_entry(inout out: Vec(u8), name: u32, sym: Symbol, section: Section) {
+    let kind: u8 = if section_index(section) == TEXT { 2 } else { 1 }
+    let (info, index): (u8, u32) = match sym.binding {
+        Local => (kind, section_index(section)) // STB_LOCAL | STT_FUNC
+        Global => (0x10 | kind, section_index(section)) // STB_GLOBAL | STT_FUNC
+        Weak => (0x20 | kind, section_index(section)) // STB_WEAK
+        External => (0x10, 0) // STB_GLOBAL | STT_NOTYPE, SHN_UNDEF
+        Common => (0x15, 0xFFF2) // STB_GLOBAL | STT_COMMON, SHN_COMMON
+    }
+    le(&out, name as u64, 4)
+    out.push(info)
+    out.push(0) // STV_DEFAULT
+    le(&out, index as u64, 2)
+    le(&out, sym.start as u64, 8)
+    le(&out, sym.size as u64, 8)
+}
+
+fn is_local(binding: Binding) -> bool {
+    match binding { Local => true, _ => false }
+}
+
+pub fn object(
+    text: [u8],
+    symbols: [Symbol],
+    relocations: [CallRelocation]
+) -> Result(Vec(u8), String) {
+    var converted = Vec(ObjectSymbol).new()
+    for sym in symbols {
+        converted.push(ObjectSymbol {
+            section: Section.Text,
+            symbol: Symbol {
+                name: sym.name.clone(),
+                binding: sym.binding,
+                start: sym.start,
+                size: sym.size
+            },
+        })
+    }
+    var relocs = Vec(Relocation).new()
+    for rel in relocations {
+        relocs.push(Relocation {
+            section: Section.Text, offset: rel.offset, symbol: rel.symbol, kind: RelocKind.Call,
+        })
+    }
+    object_sections(text, [], [], converted.as_slice(), relocs.as_slice())
+}
+
+pub fn object_sections(
+    text: [u8], rodata: [u8], data: [u8], symbols: [ObjectSymbol], relocations: [Relocation]
+) -> Result(Vec(u8), String) {
+    object_extra(text, rodata, data, symbols, relocations, [])
+}
+
+pub fn object_extra(
+    text: [u8], rodata: [u8], data: [u8], symbols: [ObjectSymbol], relocations: [Relocation],
+    extra: [ExtraSection]
+) -> Result(Vec(u8), String) {
+    object_for(Machine.X86_64, text, rodata, data, symbols, relocations, extra)
+}
+
+pub fn object_for(
+    machine: Machine, text: [u8], rodata: [u8], data: [u8], symbols: [ObjectSymbol],
+    relocations: [Relocation], extra: [ExtraSection]
+) -> Result(Vec(u8), String) {
+    let arm = machine == Machine.Aarch64
+    let absolute: u64 = if arm { 257 } else { 1 }
+    if SECTION_COUNT as i64 + 2 * extra.len >= 0xFF00 {
+        return Err(String.from("too many ELF sections"))
+    }
+    var names = Vec(u8).new()
+    names.push(0)
+    var symtab = Vec(u8).new()
+    symtab.resize(24, 0) // STN_UNDEF
+    if extra.len > 0 {
+        section_symbol(&symtab, TEXT)
+        for i in 0..extra.len { section_symbol(&symtab, SECTION_COUNT as u32 + i as u32) }
+    }
+    var indices = Vec(u32).new()
+    indices.resize(symbols.len, 0)
+    var first_global: u32 = 0
+    for local in [true, false] {
+        for i in 0..symbols.len {
+            let entry = symbols[i]
+            let sym = entry.symbol
+            if is_local(sym.binding) != local { continue }
+            let size = match entry.section {
+                Text => text.len
+                ReadOnly => rodata.len
+                Data => data.len
+            }
+            let common = match sym.binding { Common => true, _ => false }
+            if sym.name.is_empty() || sym.start < 0 || sym.size < 0 ||
+                !common && (sym.start > size || sym.size > size - sym.start) ||
+                common && (sym.start == 0 || sym.start & (sym.start - 1) != 0 || sym.size == 0) {
+                return Err("invalid ELF symbol " + sym.name.as_str())
+            }
+            for byte in sym.name.as_str() {
+                if byte == 0 { return Err(String.from("ELF symbol name contains NUL")) }
+            }
+            match sym.binding {
+                External => if sym.start != 0 || sym.size != 0 {
+                    return Err("undefined ELF symbol has a definition: " + sym.name.as_str())
+                }
+                _ => {}
+            }
+            if names.len() > 0xFFFF_FFFF - sym.name.len() - 1 ||
+                symtab.len() / 24 >= 0xFFFF_FFFF {
+                return Err(String.from("ELF symbol or string table is too large"))
+            }
+            indices[i] = (symtab.len() / 24) as u32
+            let name = add_name(&names, sym.name.as_str())
+            symbol_entry(&symtab, name, sym, entry.section)
+        }
+        if local { first_global = (symtab.len() / 24) as u32 }
+    }
+
+    var text_relocs = Vec(u8).new()
+    var data_relocs = Vec(u8).new()
+    for rel in relocations {
+        if rel.symbol < 0 || rel.symbol >= symbols.len {
+            return Err(String.from("invalid ELF relocation symbol"))
+        }
+        let local = is_local(symbols[rel.symbol].symbol.binding)
+        match (rel.section, rel.kind) {
+            (Text, Call) => {
+                if arm {
+                    if rel.offset < 0 || rel.offset > text.len - 4 || rel.offset % 4 != 0 {
+                        return Err(String.from("invalid AArch64 ELF call relocation"))
+                    }
+                    relocation(&text_relocs, rel.offset, indices[rel.symbol], 283, 0)
+                    continue
+                }
+                if rel.offset < 1 || rel.offset > text.len - 4 || text[rel.offset - 1] != 0xE8 {
+                    return Err(String.from("invalid ELF call relocation"))
+                }
+                // R_X86_64_PC32 for local calls, R_X86_64_PLT32 otherwise.
+                relocation(
+                    &text_relocs,
+                    rel.offset,
+                    indices[rel.symbol],
+                    if local { 2 } else { 4 },
+                    -4
+                )
+            }
+            (Text, Address | GotAddress) => {
+                if arm {
+                    if rel.offset < 0 || rel.offset > text.len - 8 || rel.offset % 4 != 0 {
+                        return Err(String.from("invalid AArch64 ELF address relocation"))
+                    }
+                    let got = match rel.kind { GotAddress => true, _ => false }
+                    let symbol = indices[rel.symbol]
+                    relocation(&text_relocs, rel.offset, symbol, if got { 311 } else { 275 }, 0)
+                    relocation(&text_relocs, rel.offset + 4, symbol, if got { 312 } else { 277 }, 0)
+                    continue
+                }
+                if rel.offset < 0 || rel.offset > text.len - 4 {
+                    return Err(String.from("invalid ELF address relocation"))
+                }
+                let kind: u64 = match rel.kind { GotAddress => 9, _ => 2 }
+                relocation(&text_relocs, rel.offset, indices[rel.symbol], kind, -4)
+            }
+            (Data, Absolute) => {
+                if rel.offset < 0 || rel.offset > data.len - 8 {
+                    return Err(String.from("invalid ELF data relocation"))
+                }
+                relocation(&data_relocs, rel.offset, indices[rel.symbol], absolute, 0)
+            }
+            _ => return Err(String.from("invalid ELF relocation section")),
+        }
+    }
+
+    var section_names = Vec(u8).new()
+    section_names.push(0)
+    let text_name = add_name(&section_names, ".text")
+    let rodata_name = add_name(&section_names, ".rodata")
+    let data_name = add_name(&section_names, ".data")
+    let text_rela_name = add_name(&section_names, ".rela.text")
+    let data_rela_name = add_name(&section_names, ".rela.data")
+    let symtab_name = add_name(&section_names, ".symtab")
+    let strtab_name = add_name(&section_names, ".strtab")
+    let shstrtab_name = add_name(&section_names, ".shstrtab")
+    let stack_name = add_name(&section_names, ".note.GNU-stack")
+
+    var out = Vec(u8).new()
+    out.resize(64, 0)
+    let code = section(&out, text, 16)
+    let read_only = section(&out, rodata, 16)
+    let writable = section(&out, data, 32)
+    let code_relocs = section(&out, text_relocs.as_slice(), 8)
+    let writable_relocs = section(&out, data_relocs.as_slice(), 8)
+    let sym = section(&out, symtab.as_slice(), 8)
+    let str = section(&out, names.as_slice(), 1)
+    var sections = Vec(ExtraLayout).new()
+    for sec in extra {
+        let name = add_name(&section_names, sec.name.as_str())
+        let align = match sec.kind { Debug => 1, _ => 8 }
+        let contents = section(&out, sec.bytes.as_slice(), align)
+        let relocation_name: Option(u32) = if sec.relocations.is_empty() {
+            None
+        } else {
+            let rel_name = ".rela" + sec.name.as_str()
+            Some(add_name(&section_names, rel_name.as_str()))
+        }
+        var rels = Vec(u8).new()
+        for r in sec.relocations {
+            if (r.width != 4 && r.width != 8) || r.offset < 0 ||
+                r.offset > sec.bytes.len() - r.width as i64 {
+                return Err(String.from("invalid ELF section relocation offset"))
+            }
+            // Section symbols follow the null symbol, in text/extra order.
+            let target: u32 = match r.target {
+                Code => 1
+                Extra(i) => {
+                    if i < 0 || i >= extra.len {
+                        return Err(String.from("invalid ELF relocation section index"))
+                    }
+                    (i + 2) as u32
+                }
+            }
+            let kind = if r.width == 8 { absolute } else if arm { 258 } else { 10 }
+            relocation(&rels, r.offset, target, kind, r.addend)
+        }
+        let relocations = section(&out, rels.as_slice(), 8)
+        sections.push(ExtraLayout {
+            name: name,
+            contents: contents,
+            relocations_name: relocation_name,
+            relocations: relocations,
+            kind: sec.kind,
+        })
+    }
+    let shstr = section(&out, section_names.as_slice(), 1)
+    let (offset, _) = section(&out, [], 8)
+    out.resize(out.len() + 64, 0) // SHT_NULL
+    section_header(&out, text_name, 1, 6, code, 0, 0, 16, 0) // ALLOC | EXECINSTR
+    section_header(&out, rodata_name, 1, 2, read_only, 0, 0, 16, 0) // ALLOC
+    section_header(&out, data_name, 1, 3, writable, 0, 0, 32, 0) // WRITE | ALLOC
+    section_header(&out, text_rela_name, 4, 0x40, code_relocs, SYMTAB, TEXT, 8, 24)
+    section_header(&out, data_rela_name, 4, 0x40, writable_relocs, SYMTAB, DATA, 8, 24)
+    section_header(&out, symtab_name, 2, 0, sym, STRTAB, first_global, 8, 24)
+    section_header(&out, strtab_name, 3, 0, str, 0, 0, 1, 0)
+    section_header(&out, shstrtab_name, 3, 0, shstr, 0, 0, 1, 0)
+    section_header(&out, stack_name, 1, 0, (offset, 0), 0, 0, 1, 0)
+
+    for sec in sections {
+        let (kind, flags, align, entsize): (u64, u64, u64, u64) = match sec.kind {
+            Debug => (1, 0, 1, 0)
+            Init => (14, 3, 8, 8)
+            Fini => (15, 3, 8, 8)
+        }
+        section_header(&out, sec.name, kind, flags, sec.contents, 0, 0, align, entsize)
+    }
+    var count = SECTION_COUNT + extra.len as u64
+    for i, sec in sections {
+        match sec.relocations_name {
+            Some(name) => {
+                section_header(
+                    &out,
+                    name,
+                    4,
+                    0x40,
+                    sec.relocations,
+                    SYMTAB,
+                    SECTION_COUNT as u32 + i as u32,
+                    8,
+                    24
+                )
+                count += 1
+            }
+            None => {}
+        }
+    }
+
+    let h = header(machine, offset, count)
+    for i in 0..h.len() { out[i] = h[i] }
+    Ok(out)
+}
+
+fn section_symbol(inout out: Vec(u8), index: u32) {
+    le(&out, 0, 4) // no name
+    out.push(3) // STT_SECTION
+    out.push(0)
+    le(&out, index as u64, 2)
+    le(&out, 0, 8)
+    le(&out, 0, 8)
+}
+
+fn relocation(inout bytes: Vec(u8), off: i64, symbol: u32, kind: u64, addend: i64) {
+    le(&bytes, off as u64, 8)
+    le(&bytes, ((symbol as u64) << 32) | kind, 8)
+    le(&bytes, addend as u64, 8)
+}

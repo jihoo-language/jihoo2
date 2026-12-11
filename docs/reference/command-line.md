@@ -11,7 +11,7 @@ jihoo build <file.jh> [-o out] [link inputs]  compile a program
 jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions
 jihoo emit-mir <file.jh>                      print the compiler's MIR
 jihoo emit-llvm <file.jh> [-o out]            print LLVM IR
-jihoo emit-obj <file.jh> [-o out.o]           emit an object with LLVM
+jihoo emit-obj <file.jh> [-o out.o]           emit an object file
 jihoo emit-tokens <file.jh>                   print the tokens of one file
 jihoo emit-ast <file.jh>                      print the syntax tree of one file
 jihoo emit-program <file.jh>                  print every module a program loads
@@ -538,7 +538,8 @@ and `exit`, and 1 when its input ends or `exit` comes first.
 
 ## Debug information
 
-`-g` writes DWARF 5 debug information: the line and column of the
+`-g` writes DWARF 5 debug information with LLVM and DWARF 4 with tinyasm.
+The information records the line and column of the
 statement, call or check every instruction comes from, and every named
 variable and parameter with its type, so that gdb and lldb show values as
 well as places, and perf and valgrind name source lines:
@@ -602,18 +603,18 @@ an earlier one, or an inner block's `x` an outer one, `print x` shows the
 one in scope there (`info locals` lists the hidden ones too, as for C). At
 `-O2` the optimizer keeps what it can: inlined
 functions and variables in registers may be gone. Native and freestanding
-executables keep the information; UEFI images do not (lld's COFF linker
-would put it in a PDB). Without `-g` the IR is unchanged, so `-g` does not
-affect self-hosting comparisons. Paths relative to the working directory
-are recorded with it (`$PWD`).
+executables keep the information. Tinyasm also keeps DWARF in UEFI images
+by linking them with lld's `/debug:dwarf`. Without `-g` the IR is unchanged,
+so `-g` does not affect self-hosting comparisons. Paths relative to the
+working directory are recorded with it (`$PWD`).
 
 ## Sanitizers
 
-`--sanitize=address` and `--sanitize=thread` build a native program with
-LLVM's AddressSanitizer or ThreadSanitizer: every function the compiler
-writes gets the attribute (`sanitize_address`, `sanitize_thread`), the
-instrumentation runs after the optimizations, and clang links the runtime
-(`-fsanitize=...`; `cc` is not used then, since the runtime must be LLVM's).
+`--sanitize=address` and `--sanitize=thread` build native x86-64 and
+AArch64 Linux programs with AddressSanitizer or ThreadSanitizer. The
+LLVM backend runs the instrumenting pass after optimization. Tinyasm
+inserts calls to the runtime as it emits machine code. Clang links
+compiler-rt with `-fsanitize=...` in both cases.
 The program then stops with a report at the first memory error (a use
 after free, an access out of bounds, a double free; leaks when it exits)
 or data race.
@@ -633,6 +634,13 @@ Freestanding and UEFI programs are refused, since the runtimes are built on
 libc. At `-O2` LLVM may remove an access it can prove out of bounds before
 the instrumentation sees it, as it may for C; `-O0` keeps every access.
 
+Tinyasm's AddressSanitizer checks heap accesses, registers static data
+with compiler-rt, and poisons stack redzones and named locals at the end
+of their storage lifetime. Stack violations can report
+`use-after-poison`. Detecting stack use after a function returns remains
+an LLVM backend feature. Tinyasm's ThreadSanitizer instruments loads,
+stores, bulk memory operations, atomic operations and fences.
+
 ## Environment
 
 | variable | |
@@ -640,7 +648,7 @@ the instrumentation sees it, as it may for C; `-O0` keeps every access.
 | `JIHOO_LLVM` | path to LLVM 23's shared library; otherwise search `libLLVM-23.so`, `libLLVM.so.23.1`, `libLLVM.so` |
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | freestanding and UEFI linker (default `ld.lld`; UEFI images use its COFF linker, `-flavor link`) |
-| `JIHOO_BACKEND` | `llvm` (default), or `clang` for comparison with the previous backend |
+| `JIHOO_BACKEND` | `llvm` (the default for `jihoo`), `clang` for the LLVM IR-file pipeline, or `tinyasm` (the default for `jihoo-tinyasm`) |
 | `JIHOO_CODEGEN_UNITS` | override the number of code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
 | `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
 | `JIHOO_CACHE_DIR` | optional local [compiler cache](#compiler-caches) directory |
@@ -685,3 +693,55 @@ an archive with `ar`, or build a shared library with `cc -shared`.
 `--keep-ll` preserves that IR alongside an executable. `JIHOO_BACKEND=clang`
 uses the previous IR-file/clang pipeline (`JIHOO_CC` defaults to `clang`
 in that mode); the compiler does not silently fall back when LLVM is missing.
+
+### The tinyasm backend
+
+`JIHOO_BACKEND=tinyasm` selects the experimental backend for `build`, `run`,
+`test` and `emit-obj` on x86-64 and AArch64 Linux with the native or
+freestanding profile. It also supports `build` and `emit-obj` for UEFI
+applications on both architectures.
+
+```jihoo
+fn sum_to(n: i64) -> i64 {
+    var sum = 0
+    var i = 0
+    while i < n {
+        i += 1
+        sum += i
+    }
+    sum
+}
+
+fn main() -> i32 {
+    if sum_to(10) == 55 { 0 } else { 1 }
+}
+```
+
+```sh
+JIHOO_BACKEND=tinyasm jihoo run program.jh
+JIHOO_BACKEND=tinyasm jihoo emit-obj program.jh -o program.o
+JIHOO_BACKEND=tinyasm jihoo build --target aarch64 examples/freestanding.jh -o sum-arm
+JIHOO_BACKEND=tinyasm jihoo build --target aarch64 examples/uefi.jh -o hello-arm.efi
+```
+
+The backend supports integers through 128 bits, scalar floating point,
+aggregates, borrows and pointers, destructors, static storage, closures,
+trait objects, and atomics through 128 bits. On x86-64, 128-bit atomics
+require `CMPXCHG16B`. AArch64 uses ARMv8-A acquire and release exclusive
+instructions. Native C calls support variadic calls and aggregate
+arguments and results. Checked arithmetic, `--release`, and custom panic handlers
+follow the ordinary language rules. Unsupported MIR produces a backend
+diagnostic.
+
+Tinyasm emits an ELF object for Linux or a COFF object for UEFI without
+loading libLLVM. The native profile links with `JIHOO_CC`. Freestanding
+and UEFI programs link with `JIHOO_LD`, which needs to support lld's COFF
+mode for UEFI. C calls and callbacks use System V on x86-64 Linux, the
+Microsoft x64 ABI on x86-64 UEFI, and AAPCS64 on AArch64, with Windows
+ARM64 variadic argument rules for UEFI. `-g` includes DWARF line and column
+tables and typed stack variables.
+Linux executables also embed the standard library's gdb pretty printers.
+`--keep-ll` saves the textual LLVM IR alongside the executable. At `-O1`
+through `-O3`, tinyasm omits private functions that the executable cannot
+reach. The optimization level is also passed to the native C driver for
+linked C inputs.

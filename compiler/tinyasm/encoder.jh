@@ -1,0 +1,787 @@
+#[derive(Eq, Show)]
+pub enum Register {
+    RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
+    R8, R9, R10, R11, R12, R13, R14, R15,
+}
+
+impl Register {
+    fn code(self) -> u8 {
+        match self {
+            RAX | R8 => 0
+            RCX | R9 => 1
+            RDX | R10 => 2
+            RBX | R11 => 3
+            RSP | R12 => 4
+            RBP | R13 => 5
+            RSI | R14 => 6
+            RDI | R15 => 7
+        }
+    }
+
+    fn extended(self) -> bool {
+        match self {
+            R8 | R9 | R10 | R11 | R12 | R13 | R14 | R15 => true
+            _ => false
+        }
+    }
+}
+
+#[derive(Show)]
+pub enum XmmRegister {
+    XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+    XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14, XMM15,
+}
+
+impl XmmRegister {
+    fn code(self) -> u8 {
+        match self {
+            XMM0 | XMM8 => 0
+            XMM1 | XMM9 => 1
+            XMM2 | XMM10 => 2
+            XMM3 | XMM11 => 3
+            XMM4 | XMM12 => 4
+            XMM5 | XMM13 => 5
+            XMM6 | XMM14 => 6
+            XMM7 | XMM15 => 7
+        }
+    }
+
+    fn extended(self) -> bool {
+        match self {
+            XMM8 | XMM9 | XMM10 | XMM11 | XMM12 | XMM13 | XMM14 | XMM15 => true
+            _ => false
+        }
+    }
+}
+
+#[derive(Show)]
+pub struct MemoryAddr {
+    pub base: Option(Register)
+    pub index: Option(Register)
+    // The scale is ignored unless an index is present.
+    pub scale: u8
+    pub disp: i32
+}
+
+impl MemoryAddr {
+    pub fn base_disp(base: Register, disp: i32) -> MemoryAddr {
+        MemoryAddr { base: Some(base), index: None, scale: 1, disp: disp }
+    }
+}
+
+#[derive(Show)]
+pub enum Operand {
+    Reg(Register)
+    Imm64(u64)
+    Imm32(i32)
+    Mem(MemoryAddr)
+    Xmm(XmmRegister)
+}
+
+#[derive(Show)]
+pub enum Condition {
+    Overflow
+    Below
+    AboveOrEqual
+    Equal
+    NotEqual
+    BelowOrEqual
+    Less
+    LessOrEqual
+    GreaterOrEqual
+    Greater
+    Above
+    Parity
+    NoParity
+}
+
+impl Condition {
+    pub fn near_opcode(self) -> u8 {
+        match self {
+            Overflow => 0x80
+            Below => 0x82
+            AboveOrEqual => 0x83
+            Equal => 0x84
+            NotEqual => 0x85
+            BelowOrEqual => 0x86
+            Less => 0x8C
+            LessOrEqual => 0x8E
+            GreaterOrEqual => 0x8D
+            Greater => 0x8F
+            Above => 0x87
+            Parity => 0x8A
+            NoParity => 0x8B
+        }
+    }
+}
+
+#[derive(Show)]
+pub enum FloatOp {
+    Add
+    Sub
+    Mul
+    Div
+    Compare
+    Sqrt
+}
+
+#[derive(Show)]
+pub enum Instruction {
+    Mov(Operand, Operand)
+    LoadInt(u8, bool, Register, MemoryAddr)
+    StoreInt(u8, MemoryAddr, Register)
+    Load128(XmmRegister, MemoryAddr)
+    Store128(MemoryAddr, XmmRegister)
+    AtomicExchange(u8, MemoryAddr, Register)
+    AtomicCompareExchange(u8, MemoryAddr, Register)
+    AtomicCompareExchange128(MemoryAddr)
+    AtomicAcquire(u8, Register, MemoryAddr)
+    ArmWord(u32)
+    Cpuid
+    Fence
+    Lea(Register, MemoryAddr)
+    LeaRip(Register, i32)
+    MovRip(Register, i32)
+    Movsxd(Register, Operand)
+    Movsd(Operand, Operand)
+    Addsd(Operand, Operand)
+    Subsd(Operand, Operand)
+    Mulsd(Operand, Operand)
+    Divsd(Operand, Operand)
+    Ucomisd(Operand, Operand)
+    FloatBinary(FloatOp, bool, XmmRegister, XmmRegister)
+    FloatFromBits(bool, XmmRegister, Register)
+    FloatToBits(bool, Register, XmmRegister)
+    ConvertFloat(bool, XmmRegister, XmmRegister)
+    ConvertSignedToFloat(bool, XmmRegister, Register)
+    TruncateFloatToSigned(bool, Register, XmmRegister)
+    Push(Operand)
+    Pop(Operand)
+    Add(Operand, Operand)
+    Adc(Operand, Operand)
+    Sub(Operand, Operand)
+    Sbb(Operand, Operand)
+    IMul(Operand, Operand)
+    Mul(Operand)
+    Div(Operand)
+    IDiv(Operand)
+    Cqo
+    And(Operand, Operand)
+    Or(Operand, Operand)
+    Xor(Operand, Operand)
+    Not(Operand)
+    Shl(Operand, Operand)
+    Shr(Operand, Operand)
+    Sar(Operand, Operand)
+    Shld(Register, Register)
+    Shrd(Register, Register)
+    Cmp(Operand, Operand)
+    Test(Operand, Operand)
+    Setcc(Condition, Register)
+    Call(Operand)
+    CallRel32(i32)
+    Ret
+    Syscall
+    Ud2
+    RepMovsb
+    RepStosb
+    SetDirection
+    ClearDirection
+    CallLabel(String)
+    Label(String)
+    JmpLabel(String)
+    JccLabel(Condition, String)
+}
+
+#[derive(Eq, Show)]
+pub enum EncodeError {
+    UnsupportedOperand
+    InvalidScale(u8)
+    RspAsIndex
+    UnresolvedLabel
+    DuplicateLabel(String)
+    UndefinedLabel(String)
+    BranchOutOfRange(String)
+}
+
+struct RmEncoding {
+    modrm: u8
+    sib: Option(u8)
+    disp: i32
+    disp_size: i64
+    rex_x: bool
+    rex_b: bool
+}
+
+fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
+    0x40 | ((w as u8) << 3) | ((r as u8) << 2) | ((x as u8) << 1) | (b as u8)
+}
+
+// Both ModR/M and SIB use one 2-bit field and two 3-bit fields.
+fn pack_fields(high: u8, middle: u8, low: u8) -> u8 {
+    (high << 6) | (middle << 3) | low
+}
+
+fn fits_i8(value: i32) -> bool {
+    value >= -128 && value <= 127
+}
+
+fn emit_le(inout bytes: Vec(u8), value: u64, width: i64) {
+    for i in 0..width {
+        bytes.push((value >> (8 * i)) as u8)
+    }
+}
+
+fn encode_memory(reg: u8, addr: MemoryAddr) -> Result(RmEncoding, EncodeError) {
+    let (base, rex_b) = match addr.base {
+        Some(r) => (r.code(), r.extended())
+        None => (5, false)
+    }
+    let (index, rex_x, scale) = match addr.index {
+        Some(r) => {
+            if r == Register.RSP {
+                return Err(EncodeError.RspAsIndex)
+            }
+            let scale: u8 = match addr.scale {
+                1 => 0
+                2 => 1
+                4 => 2
+                8 => 3
+                other => return Err(EncodeError.InvalidScale(other))
+            }
+            (r.code(), r.extended(), scale)
+        }
+        None => (4, false, 0)
+    }
+    // A missing base requires disp32. RBP and R13 need at least disp8.
+    let (mode, disp_size): (u8, i64) = if addr.base.is_none() {
+        (0, 4)
+    } else if addr.disp == 0 && base != 5 {
+        (0, 0)
+    } else if fits_i8(addr.disp) {
+        (1, 1)
+    } else {
+        (2, 4)
+    }
+    let use_sib = addr.base.is_none() || addr.index.is_some() || base == 4
+    let rm: u8 = if use_sib { 4 } else { base }
+    let sib: Option(u8) = if use_sib { Some(pack_fields(scale, index, base)) } else { None }
+    Ok(RmEncoding {
+        modrm: pack_fields(mode, reg, rm),
+        sib: sib,
+        disp: addr.disp,
+        disp_size: disp_size,
+        rex_x: rex_x,
+        rex_b: rex_b,
+    })
+}
+
+fn register_rm(reg: u8, rm: u8, rex_b: bool) -> RmEncoding {
+    RmEncoding {
+        modrm: pack_fields(3, reg, rm),
+        sib: None,
+        disp: 0,
+        disp_size: 0,
+        rex_x: false,
+        rex_b: rex_b,
+    }
+}
+
+fn gpr_rm(reg: u8, operand: Operand) -> Result(RmEncoding, EncodeError) {
+    match operand {
+        Reg(r) => Ok(register_rm(reg, r.code(), r.extended()))
+        Mem(addr) => encode_memory(reg, addr)
+        _ => Err(EncodeError.UnsupportedOperand)
+    }
+}
+
+fn emit_rm(inout bytes: Vec(u8), rm: RmEncoding) {
+    bytes.push(rm.modrm)
+    match rm.sib {
+        Some(sib) => bytes.push(sib)
+        None => {}
+    }
+    emit_le(&bytes, rm.disp as u32 as u64, rm.disp_size)
+}
+
+fn emit_gpr(inout bytes: Vec(u8), opcode: [u8], r: bool, rm: RmEncoding) {
+    bytes.push(rex(true, r, rm.rex_x, rm.rex_b))
+    bytes.extend_from_slice(opcode)
+    emit_rm(&bytes, rm)
+}
+
+fn emit_sse2(inout bytes: Vec(u8), prefix: u8, opcode: u8, r: XmmRegister, rm: RmEncoding) {
+    if prefix != 0 { bytes.push(prefix) }
+    if r.extended() || rm.rex_x || rm.rex_b {
+        bytes.push(rex(false, r.extended(), rm.rex_x, rm.rex_b))
+    }
+    bytes.push(0x0F)
+    bytes.push(opcode)
+    emit_rm(&bytes, rm)
+}
+
+fn float_prefix(single: bool) -> u8 {
+    if single { 0xF3 } else { 0xF2 }
+}
+
+fn sse2_registers(
+    inout bytes: Vec(u8), prefix: u8, wide: bool, opcode: u8,
+    reg_code: u8, reg_extended: bool, rm_code: u8, rm_extended: bool
+) {
+    bytes.push(prefix)
+    if wide || reg_extended || rm_extended {
+        bytes.push(rex(wide, reg_extended, false, rm_extended))
+    }
+    bytes.push(0x0F)
+    bytes.push(opcode)
+    bytes.push(pack_fields(3, reg_code, rm_code))
+}
+
+fn emit_load_int(
+    inout bytes: Vec(u8), width: u8, signed: bool, dst: Register, addr: MemoryAddr
+) -> Result((), EncodeError) {
+    let rm = encode_memory(dst.code(), addr)?
+    let r = dst.extended()
+    match width {
+        1 => emit_gpr(&bytes, [0x0F, if signed { 0xBE } else { 0xB6 }], r, rm)
+        2 => emit_gpr(&bytes, [0x0F, if signed { 0xBF } else { 0xB7 }], r, rm)
+        4 => if signed {
+            emit_gpr(&bytes, [0x63], r, rm)
+        } else {
+            if r || rm.rex_x || rm.rex_b { bytes.push(rex(false, r, rm.rex_x, rm.rex_b)) }
+            bytes.push(0x8B)
+            emit_rm(&bytes, rm)
+        }
+        8 => emit_gpr(&bytes, [0x8B], r, rm)
+        _ => return Err(EncodeError.UnsupportedOperand)
+    }
+    Ok(())
+}
+
+fn emit_store_int(
+    inout bytes: Vec(u8), width: u8, addr: MemoryAddr, src: Register
+) -> Result((), EncodeError) {
+    if width != 1 && width != 2 && width != 4 && width != 8 {
+        return Err(EncodeError.UnsupportedOperand)
+    }
+    let rm = encode_memory(src.code(), addr)?
+    let r = src.extended()
+    if width == 2 { bytes.push(0x66) }
+    if width == 8 || r || rm.rex_x || rm.rex_b || (width == 1 && src.code() >= 4) {
+        bytes.push(rex(width == 8, r, rm.rex_x, rm.rex_b))
+    }
+    bytes.push(if width == 1 { 0x88 } else { 0x89 })
+    emit_rm(&bytes, rm)
+    Ok(())
+}
+
+fn emit_atomic(
+    inout bytes: Vec(u8), width: u8, addr: MemoryAddr, src: Register, compare: bool
+) -> Result((), EncodeError) {
+    if width != 1 && width != 2 && width != 4 && width != 8 {
+        return Err(EncodeError.UnsupportedOperand)
+    }
+    let rm = encode_memory(src.code(), addr)?
+    let r = src.extended()
+    if compare { bytes.push(0xF0) }
+    if width == 2 { bytes.push(0x66) }
+    if width == 8 || r || rm.rex_x || rm.rex_b || (width == 1 && src.code() >= 4) {
+        bytes.push(rex(width == 8, r, rm.rex_x, rm.rex_b))
+    }
+    if compare {
+        bytes.push(0x0F)
+        bytes.push(if width == 1 { 0xB0 } else { 0xB1 })
+    } else {
+        bytes.push(if width == 1 { 0x86 } else { 0x87 })
+    }
+    emit_rm(&bytes, rm)
+    Ok(())
+}
+
+fn encode_mov(inout bytes: Vec(u8), dst: Operand, src: Operand) -> Result((), EncodeError) {
+    match (dst, src) {
+        (Reg(r), Imm64(imm)) => {
+            bytes.push(rex(true, false, false, r.extended()))
+            bytes.push(0xB8 + r.code())
+            emit_le(&bytes, imm, 8)
+        }
+        (Reg(r), Imm32(imm)) => {
+            emit_gpr(&bytes, [0xC7], false, register_rm(0, r.code(), r.extended()))
+            emit_le(&bytes, imm as u32 as u64, 4)
+        }
+        (Reg(r), Mem(addr)) => {
+            let rm = encode_memory(r.code(), addr)?
+            emit_gpr(&bytes, [0x8B], r.extended(), rm)
+        }
+        (Reg(_) | Mem(_), Reg(r)) => {
+            let rm = gpr_rm(r.code(), dst)?
+            emit_gpr(&bytes, [0x89], r.extended(), rm)
+        }
+        _ => return Err(EncodeError.UnsupportedOperand)
+    }
+    Ok(())
+}
+
+fn encode_scalar(
+    inout bytes: Vec(u8), prefix: u8, opcode: u8, dst: Operand, src: Operand,
+) -> Result((), EncodeError) {
+    let Xmm(r) = dst else { return Err(EncodeError.UnsupportedOperand) }
+    let rm = match src {
+        Xmm(rm) => register_rm(r.code(), rm.code(), rm.extended())
+        Mem(addr) => encode_memory(r.code(), addr)?
+        _ => return Err(EncodeError.UnsupportedOperand)
+    }
+    emit_sse2(&bytes, prefix, opcode, r, rm)
+    Ok(())
+}
+
+fn encode_movsd(inout bytes: Vec(u8), dst: Operand, src: Operand) -> Result((), EncodeError) {
+    match (dst, src) {
+        (Mem(addr), Xmm(r)) => {
+            let rm = encode_memory(r.code(), addr)?
+            emit_sse2(&bytes, 0xF2, 0x11, r, rm)
+            Ok(())
+        }
+        _ => encode_scalar(&bytes, 0xF2, 0x10, dst, src)
+    }
+}
+
+fn encode_arithmetic(
+    inout bytes: Vec(u8), op_mr: u8, op_rm: u8, extension: u8, dst: Operand, src: Operand,
+) -> Result((), EncodeError) {
+    match (dst, src) {
+        (Reg(r), Mem(addr)) => {
+            let rm = encode_memory(r.code(), addr)?
+            emit_gpr(&bytes, [op_rm], r.extended(), rm)
+        }
+        (Reg(_) | Mem(_), Reg(r)) => {
+            let rm = gpr_rm(r.code(), dst)?
+            emit_gpr(&bytes, [op_mr], r.extended(), rm)
+        }
+        (_, Imm32(imm)) => {
+            let rm = gpr_rm(extension, dst)?
+            let (opcode, width): (u8, i64) = if fits_i8(imm) { (0x83, 1) } else { (0x81, 4) }
+            emit_gpr(&bytes, [opcode], false, rm)
+            emit_le(&bytes, imm as u32 as u64, width)
+        }
+        _ => return Err(EncodeError.UnsupportedOperand)
+    }
+    Ok(())
+}
+
+fn encode_imul(inout bytes: Vec(u8), dst: Operand, src: Operand) -> Result((), EncodeError) {
+    let Reg(r) = dst else { return Err(EncodeError.UnsupportedOperand) }
+    match src {
+        Imm32(imm) => {
+            let (opcode, width): (u8, i64) = if fits_i8(imm) { (0x6B, 1) } else { (0x69, 4) }
+            let rm = register_rm(r.code(), r.code(), r.extended())
+            emit_gpr(&bytes, [opcode], r.extended(), rm)
+            emit_le(&bytes, imm as u32 as u64, width)
+        }
+        _ => {
+            let rm = gpr_rm(r.code(), src)?
+            emit_gpr(&bytes, [0x0F, 0xAF], r.extended(), rm)
+        }
+    }
+    Ok(())
+}
+
+fn encode_test(inout bytes: Vec(u8), dst: Operand, src: Operand) -> Result((), EncodeError) {
+    match src {
+        Reg(s) => emit_gpr(
+            &bytes,
+            [0x85],
+            s.extended(),
+            gpr_rm(s.code(), dst)?
+        )
+        Imm32(imm) => {
+            emit_gpr(&bytes, [0xF7], false, gpr_rm(0, dst)?)
+            emit_le(&bytes, imm as u32 as u64, 4)
+        }
+        _ => return Err(EncodeError.UnsupportedOperand)
+    }
+    Ok(())
+}
+
+fn encode_shift(
+    inout bytes: Vec(u8), extension: u8, dst: Operand, count: Operand,
+) -> Result((), EncodeError) {
+    let (opcode, immediate): (u8, Option(u8)) = match count {
+        Reg(RCX) => (0xD3, None)
+        Imm32(1) => (0xD1, None)
+        Imm32(imm) => (0xC1, Some(imm as u8))
+        _ => return Err(EncodeError.UnsupportedOperand)
+    }
+    let rm = gpr_rm(extension, dst)?
+    emit_gpr(&bytes, [opcode], false, rm)
+    match immediate {
+        Some(byte) => bytes.push(byte)
+        None => {}
+    }
+    Ok(())
+}
+
+fn encode_unary(
+    inout bytes: Vec(u8), opcode: u8, extension: u8, op: Operand,
+) -> Result((), EncodeError) {
+    let rm = gpr_rm(extension, op)?
+    emit_gpr(&bytes, [opcode], false, rm)
+    Ok(())
+}
+
+fn encode_stack(
+    inout bytes: Vec(u8), reg_opcode: u8, mem_opcode: u8, extension: u8, op: Operand,
+) -> Result((), EncodeError) {
+    match op {
+        Reg(r) => {
+            if r.extended() {
+                bytes.push(0x41)
+            }
+            bytes.push(reg_opcode + r.code())
+            Ok(())
+        }
+        Mem(_) => encode_unary(&bytes, mem_opcode, extension, op)
+        _ => Err(EncodeError.UnsupportedOperand)
+    }
+}
+
+fn encode_push(inout bytes: Vec(u8), op: Operand) -> Result((), EncodeError) {
+    match op {
+        Imm32(imm) => {
+            if fits_i8(imm) {
+                bytes.push(0x6A)
+                bytes.push(imm as u8)
+            } else {
+                bytes.push(0x68)
+                emit_le(&bytes, imm as u32 as u64, 4)
+            }
+            Ok(())
+        }
+        _ => encode_stack(&bytes, 0x50, 0xFF, 6, op)
+    }
+}
+
+fn encode_call(inout bytes: Vec(u8), op: Operand) -> Result((), EncodeError) {
+    match op {
+        Reg(r) => {
+            if r.extended() {
+                bytes.push(0x41)
+            }
+            bytes.push(0xFF)
+            bytes.push(pack_fields(3, 2, r.code()))
+            Ok(())
+        }
+        Mem(_) => encode_unary(&bytes, 0xFF, 2, op)
+        _ => Err(EncodeError.UnsupportedOperand)
+    }
+}
+
+// Append a single instruction. On error the output buffer is untouched.
+pub fn encode_into(inout bytes: Vec(u8), instruction: Instruction) -> Result((), EncodeError) {
+    match instruction {
+        Mov(dst, src) => encode_mov(&bytes, dst, src)
+        LoadInt(width, signed, dst, addr) => emit_load_int(&bytes, width, signed, dst, addr)
+        StoreInt(width, addr, src) => emit_store_int(&bytes, width, addr, src)
+        Load128(dst, addr) => {
+            let rm = encode_memory(dst.code(), addr)?
+            emit_sse2(&bytes, 0xF3, 0x6F, dst, rm)
+            Ok(())
+        }
+        Store128(addr, src) => {
+            let rm = encode_memory(src.code(), addr)?
+            emit_sse2(&bytes, 0xF3, 0x7F, src, rm)
+            Ok(())
+        }
+        AtomicExchange(width, addr, src) => emit_atomic(&bytes, width, addr, src, false)
+        AtomicCompareExchange(width, addr, src) => emit_atomic(&bytes, width, addr, src, true)
+        AtomicCompareExchange128(addr) => {
+            let rm = encode_memory(1, addr)?
+            bytes.push(0xF0)
+            emit_gpr(&bytes, [0x0F, 0xC7], false, rm)
+            Ok(())
+        }
+        Cpuid => {
+            bytes.extend_from_slice([0x0F, 0xA2])
+            Ok(())
+        }
+        Fence => {
+            bytes.extend_from_slice([0x0F, 0xAE, 0xF0])
+            Ok(())
+        }
+        Lea(dst, addr) => {
+            let rm = encode_memory(dst.code(), addr)?
+            emit_gpr(&bytes, [0x8D], dst.extended(), rm)
+            Ok(())
+        }
+        LeaRip(dst, disp) => {
+            bytes.push(rex(true, dst.extended(), false, false))
+            bytes.push(0x8D)
+            bytes.push(pack_fields(0, dst.code(), 5))
+            emit_le(&bytes, disp as u32 as u64, 4)
+            Ok(())
+        }
+        MovRip(dst, disp) => {
+            bytes.push(rex(true, dst.extended(), false, false))
+            bytes.push(0x8B)
+            bytes.push(pack_fields(0, dst.code(), 5))
+            emit_le(&bytes, disp as u32 as u64, 4)
+            Ok(())
+        }
+        Movsxd(dst, src) => {
+            let rm = gpr_rm(dst.code(), src)?
+            emit_gpr(&bytes, [0x63], dst.extended(), rm)
+            Ok(())
+        }
+        Movsd(dst, src) => encode_movsd(&bytes, dst, src)
+        Addsd(dst, src) => encode_scalar(&bytes, 0xF2, 0x58, dst, src)
+        Subsd(dst, src) => encode_scalar(&bytes, 0xF2, 0x5C, dst, src)
+        Mulsd(dst, src) => encode_scalar(&bytes, 0xF2, 0x59, dst, src)
+        Divsd(dst, src) => encode_scalar(&bytes, 0xF2, 0x5E, dst, src)
+        Ucomisd(lhs, rhs) => encode_scalar(&bytes, 0x66, 0x2E, lhs, rhs)
+        FloatBinary(op, single, dst, src) => {
+            let (prefix, opcode): (u8, u8) = match op {
+                Add => (float_prefix(single), 0x58)
+                Sub => (float_prefix(single), 0x5C)
+                Mul => (float_prefix(single), 0x59)
+                Div => (float_prefix(single), 0x5E)
+                Compare => (if single { 0 } else { 0x66 }, 0x2E)
+                Sqrt => (float_prefix(single), 0x51)
+            }
+            emit_sse2(
+                &bytes,
+                prefix,
+                opcode,
+                dst,
+                register_rm(dst.code(), src.code(), src.extended())
+            )
+            Ok(())
+        }
+        FloatFromBits(single, dst, src) => {
+            sse2_registers(
+                &bytes,
+                0x66,
+                !single,
+                0x6E,
+                dst.code(),
+                dst.extended(),
+                src.code(),
+                src.extended()
+            )
+            Ok(())
+        }
+        FloatToBits(single, dst, src) => {
+            sse2_registers(
+                &bytes,
+                0x66,
+                !single,
+                0x7E,
+                src.code(),
+                src.extended(),
+                dst.code(),
+                dst.extended()
+            )
+            Ok(())
+        }
+        ConvertFloat(from_single, dst, src) => {
+            emit_sse2(&bytes, float_prefix(from_single), 0x5A, dst,
+                register_rm(dst.code(), src.code(), src.extended()))
+            Ok(())
+        }
+        ConvertSignedToFloat(single, dst, src) => {
+            sse2_registers(&bytes, float_prefix(single), true, 0x2A,
+                dst.code(), dst.extended(), src.code(), src.extended())
+            Ok(())
+        }
+        TruncateFloatToSigned(single, dst, src) => {
+            sse2_registers(&bytes, float_prefix(single), true, 0x2C,
+                dst.code(), dst.extended(), src.code(), src.extended())
+            Ok(())
+        }
+        Push(op) => encode_push(&bytes, op)
+        Pop(op) => encode_stack(&bytes, 0x58, 0x8F, 0, op)
+        Add(dst, src) => encode_arithmetic(&bytes, 0x01, 0x03, 0, dst, src)
+        Adc(dst, src) => encode_arithmetic(&bytes, 0x11, 0x13, 2, dst, src)
+        Sub(dst, src) => encode_arithmetic(&bytes, 0x29, 0x2B, 5, dst, src)
+        Sbb(dst, src) => encode_arithmetic(&bytes, 0x19, 0x1B, 3, dst, src)
+        IMul(dst, src) => encode_imul(&bytes, dst, src)
+        Mul(op) => encode_unary(&bytes, 0xF7, 4, op)
+        Div(op) => encode_unary(&bytes, 0xF7, 6, op)
+        IDiv(op) => encode_unary(&bytes, 0xF7, 7, op)
+        Cqo => {
+            bytes.extend_from_slice([0x48, 0x99])
+            Ok(())
+        }
+        And(dst, src) => encode_arithmetic(&bytes, 0x21, 0x23, 4, dst, src)
+        Or(dst, src) => encode_arithmetic(&bytes, 0x09, 0x0B, 1, dst, src)
+        Xor(dst, src) => encode_arithmetic(&bytes, 0x31, 0x33, 6, dst, src)
+        Not(op) => encode_unary(&bytes, 0xF7, 2, op)
+        Shl(dst, count) => encode_shift(&bytes, 4, dst, count)
+        Shr(dst, count) => encode_shift(&bytes, 5, dst, count)
+        Sar(dst, count) => encode_shift(&bytes, 7, dst, count)
+        Shld(dst, src) => {
+            emit_gpr(&bytes, [0x0F, 0xA5], src.extended(),
+                register_rm(src.code(), dst.code(), dst.extended()))
+            Ok(())
+        }
+        Shrd(dst, src) => {
+            emit_gpr(&bytes, [0x0F, 0xAD], src.extended(),
+                register_rm(src.code(), dst.code(), dst.extended()))
+            Ok(())
+        }
+        Cmp(dst, src) => encode_arithmetic(&bytes, 0x39, 0x3B, 7, dst, src)
+        Test(dst, src) => encode_test(&bytes, dst, src)
+        Setcc(cond, dst) => {
+            // A REX prefix selects SPL/BPL/SIL/DIL over AH/CH/DH/BH.
+            if dst.extended() || dst.code() >= 4 {
+                bytes.push(rex(false, false, false, dst.extended()))
+            }
+            bytes.push(0x0F)
+            bytes.push(cond.near_opcode() + 0x10)
+            bytes.push(pack_fields(3, 0, dst.code()))
+            Ok(())
+        }
+        Call(op) => encode_call(&bytes, op)
+        CallRel32(disp) => {
+            bytes.push(0xE8)
+            emit_le(&bytes, disp as u32 as u64, 4)
+            Ok(())
+        }
+        Ret => {
+            bytes.push(0xC3)
+            Ok(())
+        }
+        Syscall => {
+            bytes.extend_from_slice([0x0F, 0x05])
+            Ok(())
+        }
+        Ud2 => {
+            bytes.extend_from_slice([0x0F, 0x0B])
+            Ok(())
+        }
+        RepMovsb => {
+            bytes.extend_from_slice([0xF3, 0xA4])
+            Ok(())
+        }
+        RepStosb => {
+            bytes.extend_from_slice([0xF3, 0xAA])
+            Ok(())
+        }
+        SetDirection => {
+            bytes.push(0xFD)
+            Ok(())
+        }
+        ClearDirection => {
+            bytes.push(0xFC)
+            Ok(())
+        }
+        AtomicAcquire(_, _, _) | ArmWord(_) => Err(EncodeError.UnsupportedOperand)
+        Label(_) | JmpLabel(_) | JccLabel(_, _) | CallLabel(_) =>
+            Err(EncodeError.UnresolvedLabel)
+    }
+}
+
+pub fn encode_instruction(instruction: Instruction) -> Result(Vec(u8), EncodeError) {
+    var bytes = Vec(u8).new()
+    encode_into(&bytes, instruction)?
+    Ok(bytes)
+}

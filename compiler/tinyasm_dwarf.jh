@@ -1,0 +1,606 @@
+// DWARF 4 for the x86-64 backend's fixed stack slots and source positions.
+import debug_source
+import diag
+import std.mem
+import tinyasm.elf
+import types
+
+pub struct Line {
+    pub pc: i64
+    pub span: diag.Span
+}
+
+#[derive(Clone)]
+pub struct Local {
+    pub name: String
+    pub ty: u32
+    pub span: diag.Span
+    pub scope_end: u32
+    pub offset: i32
+    pub argument: bool
+}
+
+pub struct Function {
+    pub name: String
+    pub result: u32
+    pub start: i64
+    pub end: i64
+    pub decl: diag.Span
+    pub lines: Vec(Line)
+    pub locals: Vec(Local)
+}
+
+// Indices in the DWARF extension to the ELF section table.
+const LINE_SECTION = 0
+const ABBREV_SECTION = 1
+
+const CU = 1
+const FUNCTION = 2
+const PARAM = 3
+const VARIABLE = 4
+const BASE = 5
+const POINTER = 6
+const REFERENCE = 7
+const RECORD = 8
+const MEMBER = 9
+const ARRAY = 10
+const SUBRANGE = 11
+const VARIANT_PART = 12
+const VARIANT = 13
+const LEXICAL = 14
+const VOID_POINTER = 15
+const FUNCTION_RESULT = 16
+
+fn le(inout bytes: Vec(u8), value: u64, width: i64) {
+    for i in 0..width { bytes.push((value >> (8 * i)) as u8) }
+}
+
+fn patch32(inout bytes: Vec(u8), offset: i64, value: i64) {
+    for i in 0..4 { bytes[offset + i] = ((value as u64) >> (8 * i)) as u8 }
+}
+
+fn uleb(inout out: Vec(u8), n: u64) {
+    var n = n
+    while n >= 0x80 {
+        out.push(((n & 0x7F) | 0x80) as u8)
+        n >>= 7
+    }
+    out.push(n as u8)
+}
+
+fn sleb(inout out: Vec(u8), n: i64) {
+    var n = n
+    loop {
+        let byte = (n & 0x7F) as u8
+        n >>= 7
+        if (n == 0 && byte & 0x40 == 0) || (n == -1 && byte & 0x40 != 0) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80)
+    }
+}
+
+fn cstr(inout out: Vec(u8), text: str) {
+    out.extend_from_slice(text.as_bytes())
+    out.push(0)
+}
+
+fn append_reloc(
+    inout section: elf.ExtraSection, target: elf.SectionRef, width: u8, addend: i64
+) {
+    section.relocations.push(elf.SectionRelocation {
+        offset: section.bytes.len(), width: width, target: target, addend: addend,
+    })
+    le(&section.bytes, 0, width as i64)
+}
+
+fn blank(name: str) -> elf.ExtraSection {
+    elf.ExtraSection {
+        kind: elf.ExtraKind.Debug,
+        name: String.from(name),
+        bytes: Vec(u8).new(),
+        relocations: Vec(elf.SectionRelocation).new(),
+    }
+}
+
+fn line_table(info: debug_source.Info, fns: Vec(Function)) -> elf.ExtraSection {
+    var line = blank(".debug_line")
+    le(&line.bytes, 0, 4)
+    le(&line.bytes, 4, 2)
+    let header_length = line.bytes.len()
+    le(&line.bytes, 0, 4)
+    let header = line.bytes.len()
+    // Minimum instruction length, max ops per instruction, statement default,
+    // signed line base, line range, opcode base and standard operand counts.
+    line.bytes.extend_from_slice([1, 1, 1, 251, 14, 13])
+    line.bytes.extend_from_slice([0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1])
+    line.bytes.push(0) // paths are relative to DW_AT_comp_dir
+    for path in info.paths {
+        cstr(&line.bytes, path.as_str())
+        line.bytes.extend_from_slice([0, 0, 0]) // directory, timestamp, length
+    }
+    line.bytes.push(0)
+    patch32(&line.bytes, header_length, line.bytes.len() - header)
+
+    for f in fns {
+        if f.lines.is_empty() { continue }
+        if f.lines[0].pc >= f.end { continue }
+        line.bytes.extend_from_slice([0, 9, 2]) // DW_LNE_set_address
+        append_reloc(&line, elf.SectionRef.Code, 8, f.start)
+        var cursor = LineCursor { pc: f.start, file: 0, row: 1, col: 0 }
+        // Cover the entry address while leaving the first statement as the
+        // breakpoint after the prologue and argument spills.
+        let decl = if (f.decl.file as i64) < info.paths.len() { f.decl } else { f.lines[0].span }
+        line.bytes.push(6) // DW_LNS_negate_stmt
+        cursor.write_row(&line.bytes, info, f.start, decl)
+        line.bytes.push(6)
+        line.bytes.push(10) // DW_LNS_set_prologue_end
+        for mark in f.lines {
+            if mark.pc < f.end && (mark.span.file as i64) < info.paths.len() {
+                cursor.write_row(&line.bytes, info, mark.pc, mark.span)
+            }
+        }
+        advance_pc(&line.bytes, f.end - cursor.pc)
+        line.bytes.extend_from_slice([0, 1, 1]) // DW_LNE_end_sequence
+    }
+    patch32(&line.bytes, 0, line.bytes.len() - 4)
+    line
+}
+
+struct LineCursor {
+    pc: i64
+    file: u32
+    row: i64
+    col: i64
+}
+
+impl LineCursor {
+    fn write_row(
+        inout self, inout bytes: Vec(u8), info: debug_source.Info, pc: i64, span: diag.Span
+    ) {
+        if span.file != self.file {
+            self.file = span.file
+            bytes.push(4) // DW_LNS_set_file
+            uleb(&bytes, span.file as u64 + 1)
+        }
+        let (row, col) = info.line_col(span.file, span.lo)
+        if row != self.row {
+            bytes.push(3) // DW_LNS_advance_line
+            sleb(&bytes, row - self.row)
+            self.row = row
+        }
+        if col != self.col {
+            bytes.push(5) // DW_LNS_set_column
+            uleb(&bytes, col as u64)
+            self.col = col
+        }
+        advance_pc(&bytes, pc - self.pc)
+        self.pc = pc
+        bytes.push(1) // DW_LNS_copy
+    }
+}
+
+fn advance_pc(inout bytes: Vec(u8), delta: i64) {
+    if delta == 0 { return }
+    bytes.push(2) // DW_LNS_advance_pc
+    uleb(&bytes, delta as u64)
+}
+
+fn abbreviations() -> elf.ExtraSection {
+    var table = blank(".debug_abbrev")
+    // Pairs of DW_AT_* and their DW_FORM_* in DIE field order.
+    abbrev(&table.bytes, CU, 0x11, true,
+        [0x25, 8, 0x13, 5, 3, 8, 0x1B, 8, 0x10, 0x17, 0x11, 1, 0x12, 6])
+    abbrev(&table.bytes, FUNCTION, 0x2E, true,
+        [3, 8, 0x3A, 0x0F, 0x3B, 0x0F, 0x39, 0x0F, 0x11, 1, 0x12, 6, 0x40, 0x18])
+    abbrev(&table.bytes, FUNCTION_RESULT, 0x2E, true,
+        [3, 8, 0x3A, 0x0F, 0x3B, 0x0F, 0x39, 0x0F, 0x11, 1, 0x12, 6, 0x40, 0x18, 0x49, 0x13])
+    abbrev(&table.bytes, PARAM, 5, false, [3, 8, 0x49, 0x13, 2, 0x18])
+    abbrev(&table.bytes, VARIABLE, 0x34, false,
+        [3, 8, 0x49, 0x13, 0x3A, 0x0F, 0x3B, 0x0F, 0x39, 0x0F, 0x2C, 6, 2, 0x18])
+    abbrev(&table.bytes, BASE, 0x24, false, [3, 8, 0x3E, 0x0B, 0x0B, 0x0F])
+    abbrev(&table.bytes, POINTER, 0x0F, false, [0x0B, 0x0B, 0x49, 0x13])
+    abbrev(&table.bytes, REFERENCE, 0x10, false, [0x0B, 0x0B, 0x49, 0x13])
+    abbrev(&table.bytes, RECORD, 0x13, true, [3, 8, 0x0B, 0x0F])
+    abbrev(&table.bytes, MEMBER, 0x0D, false, [3, 8, 0x49, 0x13, 0x38, 0x0F])
+    abbrev(&table.bytes, ARRAY, 1, true, [0x49, 0x13])
+    abbrev(&table.bytes, SUBRANGE, 0x21, false, [0x49, 0x13, 0x37, 0x0F])
+    abbrev(&table.bytes, VARIANT_PART, 0x33, true, [0x15, 0x13])
+    abbrev(&table.bytes, VARIANT, 0x19, true, [0x16, 0x0F])
+    abbrev(&table.bytes, LEXICAL, 0x0B, true, [0x11, 1, 0x12, 6])
+    abbrev(&table.bytes, VOID_POINTER, 0x0F, false, [0x0B, 0x0B])
+    table.bytes.push(0)
+    table
+}
+
+fn abbrev(inout bytes: Vec(u8), code: u64, tag: u64, children: bool, attributes: [u64]) {
+    uleb(&bytes, code)
+    uleb(&bytes, tag)
+    bytes.push(children as u8)
+    for n in attributes { uleb(&bytes, n) }
+    bytes.extend_from_slice([0, 0])
+}
+
+struct TypeRef {
+    offset: i64
+    ty: u32
+}
+
+struct Unit {
+    section: elf.ExtraSection
+    frame_register: u8
+    type_offsets: Map(u32, i64)
+    references: Vec(TypeRef)
+    requested: Set(u32)
+    pending: Vec(u32)
+}
+
+impl Unit {
+    fn new(frame_register: u8) -> Unit {
+        Unit {
+            section: blank(".debug_info"), type_offsets: Map(u32, i64).new(),
+            frame_register: frame_register,
+            references: Vec(TypeRef).new(), requested: Set(u32).new(), pending: Vec(u32).new(),
+        }
+    }
+
+    fn code(inout self, n: u64) { uleb(&self.section.bytes, n) }
+
+    fn name(inout self, text: str) { cstr(&self.section.bytes, text) }
+
+    fn address(inout self, offset: i64) {
+        append_reloc(&self.section, elf.SectionRef.Code, 8, offset)
+    }
+
+    fn reference(inout self, ty: u32) {
+        self.references.push(TypeRef { offset: self.section.bytes.len(), ty: ty })
+        if self.requested.insert(ty) { self.pending.push(ty) }
+        le(&self.section.bytes, 0, 4)
+    }
+
+    fn location(inout self, offset: i32) {
+        var expr = Vec(u8).new()
+        expr.push(0x91) // DW_OP_fbreg
+        sleb(&expr, offset as i64)
+        self.code(expr.len() as u64)
+        self.section.bytes.extend_from_slice(expr.as_slice())
+    }
+
+    fn source_location(inout self, info: debug_source.Info, span: diag.Span) {
+        if (span.file as i64) < info.paths.len() {
+            let (row, col) = info.line_col(span.file, span.lo)
+            self.code(span.file as u64 + 1)
+            self.code(row as u64)
+            self.code(col as u64)
+        } else {
+            self.code(0)
+            self.code(0)
+            self.code(0)
+        }
+    }
+
+    fn range(inout self, start: i64, end: i64) {
+        self.address(start)
+        le(&self.section.bytes, (end - start) as u64, 4)
+    }
+
+    fn function(inout self, info: debug_source.Info, func: Function) {
+        let has_result = func.result != types.UNIT && func.result != types.NEVER
+        self.code(if has_result { FUNCTION_RESULT } else { FUNCTION })
+        self.name(func.name.as_str())
+        self.source_location(info, func.decl)
+        self.range(func.start, func.end)
+        self.section.bytes.extend_from_slice([1, 0x50 + self.frame_register]) // DW_OP_regN
+        if has_result { self.reference(func.result) }
+
+        for local in func.locals {
+            if local.argument {
+                self.code(PARAM)
+                self.name(local.name.as_str())
+                self.reference(local.ty)
+                self.location(local.offset)
+            }
+        }
+        let blocks = lexical_blocks(func)
+        self.block(info, func, blocks, 0)
+        self.code(0)
+    }
+
+    fn block(inout self, info: debug_source.Info, func: Function, blocks: Vec(Block), index: i64) {
+        let block = blocks[index]
+        if index != 0 {
+            self.code(LEXICAL)
+            self.range(block.start, block.end)
+        }
+        for local_index in block.locals {
+            let local = func.locals[local_index]
+            let start = scope(func, local).0
+            self.code(VARIABLE)
+            self.name(local.name.as_str())
+            self.reference(local.ty)
+            self.source_location(info, local.span)
+            le(&self.section.bytes, max(0, start - block.start) as u64, 4)
+            self.location(local.offset)
+        }
+        for child in block.children { self.block(info, func, blocks, child) }
+        if index != 0 { self.code(0) }
+    }
+
+    fn base_type(inout self, name: str, size: u64, encoding: u8) {
+        self.code(BASE)
+        self.name(name)
+        self.section.bytes.push(encoding)
+        self.code(size)
+    }
+
+    fn record(inout self, name: str, size: u64) {
+        self.code(RECORD)
+        self.name(name)
+        self.code(size)
+    }
+
+    fn member(inout self, name: str, ty: u32, offset: u64) {
+        self.code(MEMBER)
+        self.name(name)
+        self.reference(ty)
+        self.code(offset)
+    }
+
+    fn fields(inout self, inout ts: types.Types, names: Vec(String), ty: u32) {
+        let offsets = ts.field_offsets(ty)
+        for i, ft in ts.field_tys(ty) {
+            if i < names.len() {
+                self.member(names[i].as_str(), ft, offsets[i])
+            } else {
+                let name = "__" + i.to_string().as_str()
+                self.member(name.as_str(), ft, offsets[i])
+            }
+        }
+    }
+
+    fn variants(
+        inout self,
+        inout ts: types.Types,
+        ty: u32,
+        variants: Vec(types.VariantDef),
+        size: u64
+    ) {
+        let (_, layout) = ts.enum_layout(ty)
+        var payloads = Vec(i64).new()
+        for i, v in variants {
+            payloads.push(self.section.bytes.len())
+            self.record(v.name.as_str(), size)
+            for j, ft in v.fields {
+                let name = "__" + j.to_string().as_str()
+                self.member(name.as_str(), ft, layout.fields[i][j])
+            }
+            self.code(0)
+        }
+        let tag = self.section.bytes.len()
+        self.member("tag", if layout.tag_bits == 8 { types.U8 } else { types.U32 }, 0)
+        self.code(VARIANT_PART)
+        le(&self.section.bytes, tag as u64, 4)
+        for i, v in variants {
+            self.code(VARIANT)
+            self.code(i as u64)
+            self.code(MEMBER)
+            self.name(v.name.as_str())
+            le(&self.section.bytes, payloads[i] as u64, 4)
+            self.code(0) // member offset
+            self.code(0) // end variant children
+        }
+        self.code(0)
+    }
+
+    fn type_die(inout self, inout ts: types.Types, ty: u32) {
+        let name = ts.show(ty)
+        let size = ts.layout(ty).size
+        let ptr_width = ts.ptr_size as u8
+        let kind = ts.kind(ty).clone()
+        self.type_offsets.insert(ty, self.section.bytes.len())
+        match kind {
+            Bool => self.base_type(name.as_str(), size, 2)
+            WorldId(_) => self.base_type(name.as_str(), size, 7)
+            Int(i) => self.base_type(
+                name.as_str(),
+                size,
+                if i.signed { 5 } else if i.bits == 8 { 8 } else { 7 }
+            )
+            Float(_) => self.base_type(name.as_str(), size, 4)
+            Ptr(inner) => {
+                self.code(POINTER)
+                self.section.bytes.push(ptr_width)
+                self.reference(inner)
+            }
+            Ref(inner) | RefMut(inner) => {
+                self.code(REFERENCE)
+                self.section.bytes.push(ptr_width)
+                self.reference(inner)
+            }
+            FnPtr(_) => {
+                self.code(VOID_POINTER)
+                self.section.bytes.push(ptr_width)
+            }
+            Array(elem, count) => {
+                self.code(ARRAY)
+                self.reference(elem)
+                self.code(SUBRANGE)
+                self.reference(types.I64)
+                self.code(count)
+                self.code(0)
+            }
+            Str | Slice(_) => {
+                let elem = match ts.kind(ty) { Slice(e) => e, _ => types.U8 }
+                let ptr = ts.ptr(elem)
+                self.record(name.as_str(), size)
+                self.member("data_ptr", ptr, 0)
+                self.member("length", types.I64, ptr_width as u64)
+                self.code(0)
+            }
+            Closure(_) | Dyn(_) | DynFn(_) => {
+                self.record(name.as_str(), size)
+                self.member("code", types.BYTES, 0)
+                self.member("env", types.BYTES, ptr_width as u64)
+                self.code(0)
+            }
+            Adt(_) => {
+                self.record(name.as_str(), size)
+                if ts.variants(ty).is_some() {
+                    let variants = ts.variants(ty).unwrap().clone()
+                    self.variants(&ts, ty, variants, size)
+                } else {
+                    let names = ts.field_names(ty)
+                    self.fields(&ts, names, ty)
+                }
+                self.code(0)
+            }
+            Tuple(_) | Lambda(_, _, _) | WorldArena(_, _, _) | Never | Type => {
+                let fields = match ts.kind(ty) { WorldArena(_, _, storage) => storage, _ => ty }
+                self.record(name.as_str(), size)
+                self.fields(&ts, Vec(String).new(), fields)
+                self.code(0)
+            }
+        }
+    }
+
+    fn fill_types(inout self, inout ts: types.Types) {
+        var i = 0
+        while i < self.pending.len() {
+            let ty: u32 = self.pending[i]
+            self.type_die(&ts, ty)
+            i += 1
+        }
+        for fixup in self.references {
+            let offset = self.type_offsets.get(fixup.ty).unwrap()
+            patch32(&self.section.bytes, fixup.offset, offset)
+        }
+    }
+}
+
+struct Block {
+    start: i64
+    end: i64
+    locals: Vec(i64)
+    children: Vec(i64)
+}
+
+fn block(start: i64, end: i64) -> Block {
+    Block { start: start, end: end, locals: Vec(i64).new(), children: Vec(i64).new() }
+}
+
+fn lexical_blocks(func: Function) -> Vec(Block) {
+    var blocks = Vec(Block).new()
+    blocks.push(block(func.start, func.end))
+    var scopes = Map((u32, u32), i64).new()
+    for i, local in func.locals {
+        if local.argument { continue }
+        let (start, end) = scope(func, local)
+        if local.scope_end <= local.span.lo {
+            blocks[0].locals.push(i)
+            continue
+        }
+        let index = match scopes.get((local.span.file, local.scope_end)) {
+            Some(index) => index + 0
+            None => {
+                let index = blocks.len()
+                scopes.insert((local.span.file, local.scope_end), index)
+                blocks.push(block(start, end))
+                index
+            }
+        }
+        blocks[index].start = min(blocks[index].start, start)
+        blocks[index].end = max(blocks[index].end, end)
+        blocks[index].locals.push(i)
+    }
+
+    // Shadowing creates another binding in the remaining range of its scope.
+    let original_count = blocks.len()
+    for i in 0..original_count {
+        let end: i64 = blocks[i].end
+        let start: i64 = blocks[i].start
+        let locals = mem.replace(&blocks[i].locals, Vec(i64).new())
+        var names = Set(String).new()
+        for j in locals {
+            let local = func.locals[j]
+            let first = names.insert(local.name.clone())
+            let offset = scope(func, local).0
+            if !first && offset > start {
+                var shadow = block(offset, end)
+                shadow.locals.push(j)
+                blocks.push(shadow)
+            } else {
+                blocks[i].locals.push(j)
+            }
+        }
+    }
+
+    for i in 1..blocks.len() {
+        let start: i64 = blocks[i].start
+        let end: i64 = blocks[i].end
+        var parent = 0
+        for j in 1..blocks.len() {
+            let candidate = blocks[j]
+            let contains = candidate.start <= start && candidate.end >= end
+            let larger = candidate.start < start || candidate.end > end
+            if contains && larger &&
+                candidate.end - candidate.start < blocks[parent].end - blocks[parent].start {
+                parent = j
+            }
+        }
+        blocks[parent].children.push(i)
+    }
+    blocks
+}
+
+fn scope(func: Function, local: Local) -> (i64, i64) {
+    if local.scope_end <= local.span.lo { return (func.start, func.end) }
+    var start = func.end
+    var end = func.end
+    for mark in func.lines {
+        let span = mark.span
+        if span.file != local.span.file { continue }
+        if span.lo >= local.span.lo && span.lo < local.scope_end {
+            start = min(start, mark.pc)
+        } else if span.lo >= local.scope_end && mark.pc > start {
+            end = min(end, mark.pc)
+        }
+    }
+    if start >= end { return (func.start, func.end) }
+    (start, end)
+}
+
+pub fn sections(
+    inout ts: types.Types, info: debug_source.Info, root: str, fns: Vec(Function), size: i64,
+    frame_register: u8
+) -> Vec(elf.ExtraSection) {
+    var out = Vec(elf.ExtraSection).new()
+    out.push(line_table(info, fns))
+    out.push(abbreviations())
+    var unit = Unit.new(frame_register)
+    le(&unit.section.bytes, 0, 4)
+    le(&unit.section.bytes, 4, 2)
+    append_reloc(&unit.section, elf.SectionRef.Extra(ABBREV_SECTION), 4, 0)
+    unit.section.bytes.push(8) // pointer size
+    unit.code(CU)
+    unit.name("jihoo tinyasm")
+    le(&unit.section.bytes, 0x000C, 2) // DW_LANG_C99, as in LLVM's debug metadata
+    unit.name(root)
+    unit.name(info.dir.as_str())
+    append_reloc(&unit.section, elf.SectionRef.Extra(LINE_SECTION), 4, 0)
+    unit.range(0, size)
+    for f in fns { unit.function(info, f) }
+    unit.fill_types(&ts)
+    unit.code(0)
+    patch32(&unit.section.bytes, 0, unit.section.bytes.len() - 4)
+    match unit { Unit { section, .. } => out.push(section) }
+
+    if !info.gdb_script.is_empty() {
+        var scripts = blank(".debug_gdb_scripts")
+        scripts.bytes.push(4) // SECTION_SCRIPT_ID_PYTHON_TEXT
+        scripts.bytes.extend_from_slice("gdb.inlined-script.jihoo\n".as_bytes())
+        cstr(&scripts.bytes, info.gdb_script.as_str())
+        out.push(scripts)
+    }
+    out
+}

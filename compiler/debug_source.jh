@@ -1,0 +1,65 @@
+import diag
+import os
+
+// The sources of a program, for debug information (`-g`): each file's path
+// and the byte offsets where its lines start.
+pub struct Info {
+    pub paths: Vec(String)
+    pub starts: Vec(Vec(u32))
+    // The directory the paths are relative to.
+    pub dir: String
+    pub optimized: bool
+    // The library's gdb pretty printers (`gdb/jihoo.py` beside `std`),
+    // embedded in `.debug_gdb_scripts`; empty if not found.
+    pub gdb_script: String
+}
+
+pub fn open(sources: diag.Sources, dir: str, optimized: bool) -> Info {
+    var paths = Vec(String).new()
+    var starts = Vec(Vec(u32)).new()
+    for f in sources.files {
+        paths.push(f.path.clone())
+        var s = Vec(u32).new()
+        s.push(0)
+        var i: u32 = 0
+        for b in f.text.as_str() {
+            i += 1
+            if b == '\n' { s.push(i) }
+        }
+        starts.push(s)
+    }
+    // The library is where the prelude was loaded from.
+    var gdb_script = String.new()
+    for p in paths {
+        if p.as_str().ends_with("std/prelude.jh") {
+            let lib = p.as_str()[0..p.len() - "std/prelude.jh".len]
+            match os.read_file((lib + "gdb/jihoo.py").as_str()) {
+                Ok(t) => gdb_script = t
+                Err(_) => {}
+            }
+            break
+        }
+    }
+    Info {
+        paths: paths,
+        starts: starts,
+        dir: String.from(dir),
+        optimized: optimized,
+        gdb_script: gdb_script
+    }
+}
+
+impl Info {
+    // The 1-based line and column of a byte offset in a file.
+    pub fn line_col(self, file: u32, lo: u32) -> (i64, i64) {
+        let s = self.starts[file as i64].as_slice()
+        // The last line start at or before `lo`.
+        var a: i64 = 0
+        var b: i64 = s.len
+        while b - a > 1 {
+            let m = a + (b - a) / 2
+            if s[m] <= lo { a = m } else { b = m }
+        }
+        (a + 1, (lo - s[a]) as i64 + 1)
+    }
+}
