@@ -1,0 +1,80 @@
+// Read ordinary Unix archives, including GNU and BSD long member names.
+import elf
+import elf_link_input as input
+
+pub fn objects(path: str, bytes: [u8], machine: elf.Machine) -> Result(Vec(input.File), String) {
+    var files = Vec(input.File).new()
+    var names: [u8] = bytes[0..0]
+    var at = 8
+    while at < bytes.len {
+        if !input.fits(bytes, at, 60) || bytes[at + 58..at + 60] != ['`', '\n'] {
+            return Err(path + ": invalid archive member header")
+        }
+        let name = trim(bytes[at..at + 16])
+        let size = decimal(trim(bytes[at + 48..at + 58]))
+        let start = at + 60
+        if !input.fits(bytes, start, size) { return Err(path + ": invalid archive member size") }
+        let data = bytes[start..start + size]
+        at = start + size + (size & 1)
+        if name == "//".as_bytes() {
+            names = data
+        } else if name != "/".as_bytes() && name != "/SYM64/".as_bytes() {
+            let (member, contents) = member_data(name, names, data)?
+            if member.as_str().starts_with("__.SYMDEF") { continue }
+            let origin = path + "(" + member.as_str() + ")"
+            var object = Vec(u8).new()
+            object.extend_from_slice(contents)
+            let file = match input.parse(origin.as_str(), object, machine, false) {
+                Ok(f) => f
+                Err(e) => return Err(origin.as_str() + ": " + e.as_str()),
+            }
+            files.push(file)
+        }
+    }
+    Ok(files)
+}
+
+fn member_data(
+    name: [u8], names: [u8], bytes: [u8]
+) -> Result((String, [u8]), String) {
+    if name.len >= 3 && name[0..3] == "#1/".as_bytes() {
+        let size = decimal(name[3..name.len])
+        if size < 0 || size > bytes.len { return Err("invalid BSD archive name".to_string()) }
+        var end = 0
+        while end < size && bytes[end] != 0 { end += 1 }
+        return Ok((text(bytes[0..end]), bytes[size..bytes.len]))
+    }
+    if name.len > 1 && name[0] == '/' {
+        let start = decimal(name[1..name.len])
+        if start < 0 || start >= names.len { return Err("invalid GNU archive name".to_string()) }
+        var end = start
+        while end < names.len && names[end] != '\n' { end += 1 }
+        if end == names.len { return Err("unterminated GNU archive name".to_string()) }
+        return Ok((text(strip_slash(names[start..end])), bytes))
+    }
+    Ok((text(strip_slash(name)), bytes))
+}
+
+fn text(bytes: [u8]) -> String {
+    unsafe { make_str(bytes.ptr, bytes.len) }.to_string()
+}
+
+fn strip_slash(bytes: [u8]) -> [u8] {
+    if bytes.len > 0 && bytes[bytes.len - 1] == '/' { bytes[0..bytes.len - 1] } else { bytes }
+}
+
+fn trim(bytes: [u8]) -> [u8] {
+    var end = bytes.len
+    while end > 0 && bytes[end - 1] == ' ' { end -= 1 }
+    bytes[0..end]
+}
+
+fn decimal(bytes: [u8]) -> i64 {
+    if bytes.len == 0 { return -1 }
+    var value = 0
+    for byte in bytes {
+        if byte < '0' || byte > '9' || value > 0x7FFF_FFFF { return -1 }
+        value = value * 10 + (byte - '0') as i64
+    }
+    value
+}

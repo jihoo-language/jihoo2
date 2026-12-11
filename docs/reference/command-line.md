@@ -727,14 +727,15 @@ JIHOO_BACKEND=tinyasm jihoo build --target aarch64 examples/uefi.jh -o hello-arm
 
 For freestanding x86-64 and AArch64 Linux, set `JIHOO_LINKER=tinyasm` to link
 ELF objects within the compiler. The linker creates a static executable with
-`_start` as its entry point and accepts additional relocatable `.o` inputs.
+`_start` as its entry point and accepts additional relocatable `.o` inputs
+and `.a` archives. Use `-Ldir -lname` to find `libname.a`.
 
 ```sh
 JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo build examples/freestanding.jh -o sum
 ```
 
 The in-process linker also produces dynamically linked glibc programs for both
-Linux targets. It accepts ELF objects, C sources, shared libraries, and
+Linux targets. It accepts ELF objects, C sources, archives, shared libraries, and
 `-Ldir` and `-lname` options. The C compiler selected by `JIHOO_CC` compiles
 additional C sources and finds the target startup objects and glibc. For cross
 linking, point it at the target toolchain. Library directories supplied with
@@ -742,6 +743,7 @@ linking, point it at the target toolchain. Library directories supplied with
 Use position-independent code (`-fPIC`) for C objects that access data in shared
 libraries. The linker emits non-PIE executables and eagerly resolves shared
 symbols. Sanitizer runtimes still use the system linker.
+The linker extracts only the archive members required by inputs already read.
 
 ```sh
 JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo run examples/hello.jh

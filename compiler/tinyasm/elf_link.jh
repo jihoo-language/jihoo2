@@ -2,6 +2,7 @@
 // applied, so symbols in different objects use the same address space.
 import std.fs
 import std.sort
+import ar
 import elf
 import elf_dynamic as dynamic
 import elf_link_input as input
@@ -93,10 +94,10 @@ struct Layout {
 
 fn align(n: i64, a: i64) -> i64 { (n + a - 1) & -a }
 
-pub fn executable(machine: elf.Machine, paths: Vec(str)) -> Result(Vec(u8), String) {
+pub fn executable(machine: elf.Machine, paths: Vec(String)) -> Result(Vec(u8), String) {
     var link = Linker.new(machine)
     for path in paths {
-        link.read(path, false)?
+        link.read(path.as_str(), false)?
     }
     link.finish("")
 }
@@ -136,12 +137,53 @@ impl Linker {
             Ok(b) => b
             Err(e) => return Err(path + ": " + e.to_string().as_str())
         }
+        if bytes.len() >= 8 && bytes.as_slice()[0..8] == "!<arch>\n".as_bytes() {
+            return self.archive(ar.objects(path, bytes.as_slice(), self.machine)?)
+        }
+        if bytes.len() >= 8 && bytes.as_slice()[0..8] == "!<thin>\n".as_bytes() {
+            return Err(path + ": thin archives are not supported")
+        }
         let shared = native && bytes.len() >= 64 && input.read(bytes.as_slice(), 16, 2) == 3
         let file = match input.parse(path, bytes, self.machine, shared) {
             Ok(f) => f
             Err(e) => return Err(path + ": " + e.as_str())
         }
         if shared { self.library(file) } else { self.add(file) }
+    }
+
+    fn archive(inout self, sink members: Vec(input.File)) -> Result((), String) {
+        var members = members
+        var defined = Map(String, bool).new()
+        var unresolved = Map(String, bool).new()
+        for object in self.files {
+            archive_symbols(object.file, &defined, &unresolved)
+        }
+        // The archive may contain the dependency of a member extracted later
+        // in the same pass. Keep searching until no new member is needed.
+        loop {
+            var added = false
+            var i = 0
+            while i < members.len() {
+                var selected = false
+                for sym in members[i].symbols {
+                    if sym.binding() != 0 && sym.section != input.UNDEF &&
+                        unresolved.contains(sym.name) && !defined.contains(sym.name) &&
+                        !self.exports.contains(sym.name) {
+                        selected = true
+                        break
+                    }
+                }
+                if !selected {
+                    i += 1
+                    continue
+                }
+                let file = members.remove(i)
+                archive_symbols(file, &defined, &unresolved)
+                self.add(file)?
+                added = true
+            }
+            if !added { return Ok(()) }
+        }
     }
 
     fn library(inout self, sink file: input.File) -> Result((), String) {
@@ -801,6 +843,22 @@ fn output_name(name: str, kind: u32) -> str {
 
 fn initializer(kind: u32) -> bool {
     kind == input.INIT_ARRAY || kind == input.FINI_ARRAY || kind == input.PREINIT_ARRAY
+}
+
+fn archive_symbols(
+    file: input.File, inout defined: Map(String, bool), inout unresolved: Map(String, bool)
+) {
+    for sym in file.symbols {
+        if sym.binding() != 0 && sym.section != input.UNDEF {
+            defined.insert(sym.name.clone(), true)
+        }
+    }
+    for r in file.relocations {
+        let sym = file.symbols[r.symbol]
+        if r.kind != 0 && sym.binding() == 1 && sym.section == input.UNDEF {
+            unresolved.insert(sym.name.clone(), true)
+        }
+    }
 }
 
 fn array_priority(name: str) -> i64 {

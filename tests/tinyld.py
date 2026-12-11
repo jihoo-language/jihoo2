@@ -55,6 +55,34 @@ def static(compile, directory, env):
     run([exe])
     data = exe.read_bytes()
 
+    # The helper comes before the member that needs it. An unused member
+    # contains an unresolved symbol and would make the link fail if loaded.
+    archive = directory / "libupdates.a"
+    members = []
+    for name, code in [
+        ("dependency_with_a_long_archive_member_name",
+         "int step(void) { return 3; }\n"),
+        ("update", "extern int step(void); int update(void) { return step() + 1; }\n"),
+        ("unused", "extern int missing(void); int unused(void) { return missing(); }\n"),
+    ]:
+        c_path = directory / (name + ".c")
+        c_path.write_text(code)
+        object_path = c_path.with_suffix(".o")
+        run([cc, "-ffreestanding", "-fPIC", "-c", c_path, "-o", object_path])
+        members.append(object_path)
+    run(["ar", "rcs", archive, *members])
+    archive_source = directory / "archive.jh"
+    archive_source.write_text(
+        "#![freestanding]\n"
+        "extern fn update() -> i32\n"
+        "fn main() -> i32 { unsafe { update() - 4 } }\n"
+    )
+    linked_archive = directory / "archives"
+    compile("build", archive_source, "-L" + str(directory), "-lupdates", "-o", linked_archive)
+    run([linked_archive])
+    symbols = run(["readelf", "-Ws", linked_archive]).stdout
+    assert b" step" in symbols and b" unused" not in symbols
+
     bad = directory / "bad.o"
     bad.write_bytes(b"\x7fELF")
     result = compile("build", source, bad, "-o", exe, status=1)
@@ -103,6 +131,13 @@ def native(compile, directory, env):
     assert b"libfixture.so" in run(["readelf", "-Wd", exe]).stdout
     relocs = run(["readelf", "-Wr", exe]).stdout
     assert b"shared_number" in relocs and b"shared_call" in relocs
+    run([exe])
+
+    obj = directory / "c_native.o"
+    run([cc, "-fPIC", "-c", helper, "-o", obj])
+    archive = directory / "libcfixture.a"
+    run(["ar", "rcs", archive, obj])
+    compile("build", source, "-L" + str(directory), "-lcfixture", dso, "-o", exe)
     run([exe])
 
 

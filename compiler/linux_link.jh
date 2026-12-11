@@ -8,6 +8,27 @@ import tinyasm.elf
 import tinyasm.elf_link
 import target
 
+pub fn freestanding(
+    machine: elf.Machine, objects: Vec(String), args: Vec(str)
+) -> Result(Vec(u8), String) {
+    let search = library_paths(args)?
+    var paths = Vec(String).new()
+    for obj in objects { paths.push(obj.clone()) }
+    for arg in args {
+        if arg.starts_with("-L") && arg.len > 2 { continue }
+        if arg.starts_with("-l") && arg.len > 2 {
+            let file = archive_name(arg[2..arg.len])
+            let Some(path) = in_directories(search, file.as_str()) else {
+                return Err("cannot find freestanding archive " + file.as_str() + " (use -Ldir)")
+            }
+            paths.push(path)
+        } else if arg.starts_with("-") {
+            return Err("unsupported ELF linker option " + arg)
+        } else { paths.push(arg.to_string()) }
+    }
+    elf_link.executable(machine, paths)
+}
+
 pub fn executable(
     machine: elf.Machine, objects: Vec(String), args: Vec(str), opt: str,
     tgt: target.Target
@@ -37,13 +58,7 @@ fn link(
         inputs.push(find(cc, flags, name)?)
     }
     for obj in objects { inputs.push(obj.clone()) }
-    var search = Vec(String).new()
-    for arg in args {
-        if arg.starts_with("-L") && arg.len > 2 {
-            let dir = arg[2..arg.len]
-            add_search(&search, dir)?
-        }
-    }
+    var search = library_paths(args)?
     for i, arg in args {
         if arg.starts_with("-L") && arg.len > 2 { continue }
         if arg.starts_with("-l") && arg.len > 2 {
@@ -72,8 +87,18 @@ fn link(
         inputs.push(find(cc, flags, soname)?)
     }
     for name in ["crtend.o", "crtn.o"] { inputs.push(find(cc, flags, name)?) }
-    let mut_runpath = join_paths(search)
-    elf_link.native(machine, inputs, mut_runpath.as_str())
+    let runpath = join_paths(search)
+    elf_link.native(machine, inputs, runpath.as_str())
+}
+
+fn library_paths(args: Vec(str)) -> Result(Vec(String), String) {
+    var paths = Vec(String).new()
+    for arg in args {
+        if arg.starts_with("-L") && arg.len > 2 {
+            add_search(&paths, arg[2..arg.len])?
+        }
+    }
+    Ok(paths)
 }
 
 fn add_search(inout search: Vec(String), path: str) -> Result((), String) {
@@ -107,11 +132,31 @@ fn library(cc: str, flags: Vec(str), paths: Vec(String), name: str) -> Result(St
     }
     let filename = if name.starts_with(":") { name[1..name.len].to_string() }
     else { "lib" + name + ".so" }
+    let archive = archive_name(name)
     for dir in paths {
         let path = os.join(dir.as_str(), filename.as_str())
         if os.exists(path.as_str()) { return Ok(path) }
+        let path = os.join(dir.as_str(), archive.as_str())
+        if os.exists(path.as_str()) { return Ok(path) }
     }
-    find(cc, flags, if default.len > 0 { default } else { filename.as_str() })
+    let shared = if default.len > 0 { default } else { filename.as_str() }
+    match find(cc, flags, shared) {
+        Ok(path) => Ok(path)
+        Err(e) => if archive != filename { find(cc, flags, archive.as_str()) } else { Err(e) },
+    }
+}
+
+fn archive_name(name: str) -> String {
+    if name.starts_with(":") { name[1..name.len].to_string() }
+    else { "lib" + name + ".a" }
+}
+
+fn in_directories(paths: Vec(String), name: str) -> Option(String) {
+    for dir in paths {
+        let path = os.join(dir.as_str(), name)
+        if os.exists(path.as_str()) { return Some(path) }
+    }
+    None
 }
 
 fn find(cc: str, flags: Vec(str), name: str) -> Result(String, String) {
