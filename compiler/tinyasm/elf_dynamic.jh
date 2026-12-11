@@ -4,6 +4,47 @@ import elf_link_input as input
 
 pub const DYNAMIC: u32 = 6
 pub const HASH: u32 = 5
+pub const VERDEF: u32 = 0x6FFF_FFFD
+pub const VERNEED: u32 = 0x6FFF_FFFE
+pub const VERSYM: u32 = 0x6FFF_FFFF
+
+pub struct Requirement {
+    pub library: i64
+    pub index: i64
+    pub name: i64
+    pub hash: u32
+}
+
+pub fn requirements(
+    libraries: Vec(i64), versions: Vec(Requirement), inout table: Vec(u8)
+) -> i64 {
+    var previous = -1
+    var count = 0
+    for i, name in libraries {
+        var entries = Vec(Requirement).new()
+        for v in versions {
+            if v.library == i { entries.push(v) }
+        }
+        if entries.len() == 0 { continue }
+        let start = table.len()
+        if previous >= 0 { input.patch(&table, previous + 12, (start - previous) as u64, 4) }
+        input.append(&table, 1, 2) // vn_version
+        input.append(&table, entries.len() as u64, 2)
+        input.append(&table, name as u64, 4)
+        input.append(&table, 16, 4) // vn_aux
+        input.append(&table, 0, 4) // vn_next
+        for j, v in entries {
+            input.append(&table, v.hash as u64, 4)
+            input.append(&table, 0, 2) // vna_flags
+            input.append(&table, v.index as u64, 2)
+            input.append(&table, v.name as u64, 4)
+            input.append(&table, if j + 1 < entries.len() { 16 } else { 0 }, 4)
+        }
+        previous = start
+        count += 1
+    }
+    count
+}
 
 pub fn interpreter(machine: elf.Machine) -> str {
     if machine == elf.Machine.Aarch64 { "/lib/ld-linux-aarch64.so.1" }
@@ -41,11 +82,43 @@ pub fn export_symbol(sym: input.Symbol) -> bool {
         !sym.name.is_empty()
 }
 
-pub fn default_version(file: input.File, section: i64, symbol: i64) -> bool {
-    if section < 0 { return true }
+pub fn version_index(file: input.File, section: i64, symbol: i64) -> u64 {
+    if section < 0 { return 1 }
     let versions = file.sections[section]
-    if symbol >= versions.size / 2 { return false }
-    input.read(file.bytes.as_slice(), versions.offset + symbol * 2, 2) & 0x8000 == 0
+    if symbol >= versions.size / 2 { return 1 }
+    input.read(file.bytes.as_slice(), versions.offset + symbol * 2, 2)
+}
+
+pub fn versions(file: input.File) -> Result(Map(u64, String), String) {
+    var map = Map(u64, String).new()
+    let bytes = file.bytes.as_slice()
+    for sec in file.sections {
+        if sec.kind != VERDEF { continue }
+        if sec.link >= file.sections.len() || file.sections[sec.link].kind != input.STRTAB {
+            return Err("invalid ELF version definition string table".to_string())
+        }
+        let names = file.sections[sec.link]
+        let strings = bytes[names.offset..names.offset + names.size]
+        let table = bytes[sec.offset..sec.offset + sec.size]
+        var at = 0
+        while at < table.len {
+            if !input.fits(table, at, 20) || input.read(table, at, 2) != 1 {
+                return Err("invalid ELF version definition".to_string())
+            }
+            let index = input.read(table, at + 4, 2) & 0x7FFF
+            let aux = at + input.read(table, at + 12, 4) as i64
+            if !input.fits(table, aux, 8) { return Err("invalid ELF version name".to_string()) }
+            let name = input.name(strings, input.read(table, aux, 4) as i64)?
+            if index > 1 { map.insert(index, name) }
+            let next = input.read(table, at + 16, 4) as i64
+            if next == 0 { break }
+            if next < 20 || !input.fits(table, at + next, 20) {
+                return Err("invalid ELF version definition offset".to_string())
+            }
+            at += next
+        }
+    }
+    Ok(map)
 }
 
 pub fn call(machine: elf.Machine, kind: u32, sym: input.Symbol) -> bool {
@@ -72,7 +145,7 @@ pub fn tag(inout table: Vec(u8), kind: u64, value: u64) {
     input.append(&table, value, 8)
 }
 
-fn elf_hash(name: str) -> u32 {
+pub fn elf_hash(name: str) -> u32 {
     var hash: u32 = 0
     for byte in name.as_bytes() {
         hash = (hash << 4) + byte as u32

@@ -61,6 +61,14 @@ struct DynamicTables {
     indices: Map(Definition, i64)
     needed: Vec(i64)
     runpath: i64
+    versym: i64
+    verneed: i64
+}
+
+struct Import {
+    symbol: input.Symbol
+    library: i64
+    version: String
 }
 
 struct Linker {
@@ -72,7 +80,7 @@ struct Linker {
     commons: Map(Definition, Location)
     slots: Map(Definition, i64)
     got: i64
-    shared: Vec(input.Symbol)
+    shared: Vec(Import)
     exports: Map(String, Definition)
     needed: Vec(String)
     stubs: Map(Definition, i64)
@@ -126,7 +134,7 @@ impl Linker {
             machine: machine, files: Vec(Object).new(), sections: Vec(OutputSection).new(),
             by_name: Map(String, i64).new(), definitions: Map(String, Definition).new(),
             commons: Map(Definition, Location).new(), slots: Map(Definition, i64).new(), got: -1,
-            shared: Vec(input.Symbol).new(), exports: Map(String, Definition).new(),
+            shared: Vec(Import).new(), exports: Map(String, Definition).new(),
             needed: Vec(String).new(), stubs: Map(Definition, i64).new(),
             runtime: Vec(DynamicRelocation).new(), dynamic: None,
         }
@@ -191,16 +199,39 @@ impl Linker {
         for old in self.needed {
             if old == name { return Ok(()) }
         }
+        let library = self.needed.len()
         self.needed.push(name)
         var version = -1
         for i, sec in file.sections {
-            if sec.kind == 0x6FFF_FFFF { version = i } // SHT_GNU_versym
+            if sec.kind == dynamic.VERSYM { version = i }
         }
+        let versions = dynamic.versions(file)?
         for i, sym in file.symbols {
-            if !dynamic.export_symbol(sym) || !dynamic.default_version(file, version, i) ||
-                self.exports.contains(sym.name) { continue }
-            self.exports.insert(sym.name.clone(), (-1, self.shared.len()))
-            self.shared.push(sym.clone())
+            if !dynamic.export_symbol(sym) { continue }
+            let index = dynamic.version_index(file, version, i)
+            let version_id = index & 0x7FFF
+            let name = if version_id > 1 {
+                let Some(name) = versions.get(version_id) else {
+                    return Err(file.path.as_str() + ": missing definition of ELF symbol version")
+                }
+                name.clone()
+            } else { String.new() }
+            let def = (-1, self.shared.len())
+            var add = false
+            if index & 0x8000 == 0 && !self.exports.contains(sym.name) {
+                self.exports.insert(sym.name.clone(), def)
+                add = true
+            }
+            if !name.is_empty() {
+                let alias = sym.name.as_str() + "@" + name.as_str()
+                if !self.exports.contains(alias) {
+                    self.exports.insert(alias.clone(), def)
+                    add = true
+                }
+            }
+            if add {
+                self.shared.push(Import { symbol: sym.clone(), library: library, version: name })
+            }
         }
         Ok(())
     }
@@ -380,9 +411,10 @@ impl Linker {
                 if self.files[i].placements[r.section].is_none() { continue }
                 if r.kind == 0 { continue }
                 let def = self.resolve((i, r.symbol))?
-                if def.0 < 0 && self.shared[def.1].kind() == 6 {
+                if def.0 < 0 && self.shared[def.1].symbol.kind() == 6 {
                     return Err(
-                        "unsupported thread-local shared symbol " + self.shared[def.1].name.as_str()
+                        "unsupported thread-local shared symbol " +
+                            self.shared[def.1].symbol.name.as_str()
                     )
                 }
                 if elf_reloc.got(self.machine, r.kind) {
@@ -410,7 +442,7 @@ impl Linker {
     fn import_relocation(
         inout self, def: Definition, r: input.Relocation, at: Location
     ) -> Result((), String) {
-        if dynamic.call(self.machine, r.kind, self.shared[def.1]) {
+        if dynamic.call(self.machine, r.kind, self.shared[def.1].symbol) {
             if !self.stubs.contains(def) {
                 self.got_slot(def)
                 let plt = self.dynamic.unwrap().plt
@@ -428,7 +460,7 @@ impl Linker {
             return Ok(())
         }
         Err("unsupported ELF relocation " + r.kind.to_string().as_str() + " for shared symbol " +
-            self.shared[def.1].name.as_str() + " (compile C inputs with -fPIC)")
+            self.shared[def.1].symbol.name.as_str() + " (compile C inputs with -fPIC)")
     }
 
     fn relocate(inout self) -> Result((), String) {
@@ -454,8 +486,12 @@ impl Linker {
                 }
                 let pc = self.sections[at.section].address + offset as u64
                 // A static AArch64 weak undefined call is a no-op.
-                let call = if def.0 < 0 { dynamic.call(self.machine, r.kind, self.shared[def.1]) }
-                else { false }
+                let call = if def.0 < 0 {
+                    dynamic.call(self.machine, r.kind, self.shared[def.1].symbol)
+                }
+                else {
+                    false
+                }
                 if def.0 < 0 && dynamic.absolute(self.machine, r.kind) { continue }
                 let target = if call {
                     let offset: i64 = self.stubs.get(def).unwrap()
@@ -526,7 +562,7 @@ impl Linker {
         strings.push(0)
         for r in self.runtime {
             if indices.contains(r.def) { continue }
-            let name = self.shared[r.def.1].name
+            let name = self.shared[r.def.1].symbol.name
             indices.insert(r.def, names.len())
             let offset = string(&strings, name.as_str())
             entries.push((r.def, offset))
@@ -548,12 +584,14 @@ impl Linker {
         var needed = Vec(i64).new()
         for name in self.needed { needed.push(string(&strings, name.as_str())) }
         let path = string(&strings, runpath)
+        let (versym, verneed) = self.reserve_versions(sections, entries, needed, &strings)?
         let hash = dynamic.hash_table(names)
         self.append(sections.names, 1, strings.len(), strings.as_slice())
         self.append(sections.hash, 4, hash.len(), hash.as_slice())
         self.append(sections.symbols, 8, (entries.len() + 1) * 24, [])
         self.append(sections.rela, 8, self.runtime.len() * 24, [])
         var ntags = 10 + needed.len() + (if path > 0 { 1 } else { 0 })
+        if versym >= 0 { ntags += 3 }
         for name in [".init", ".fini"] {
             if self.by_name.contains(name.to_string()) { ntags += 1 }
         }
@@ -566,7 +604,56 @@ impl Linker {
         self.sections[sections.tags].link = sections.names + 1
         self.sections[sections.hash].link = sections.symbols + 1
         self.sections[sections.rela].link = sections.symbols + 1
-        Ok(DynamicTables { entries: entries, indices: indices, needed: needed, runpath: path })
+        Ok(DynamicTables {
+            entries: entries, indices: indices, needed: needed, runpath: path,
+            versym: versym, verneed: verneed,
+        })
+    }
+
+    fn reserve_versions(
+        inout self, sections: DynamicSections, entries: Vec((Definition, i64)),
+        needed: Vec(i64), inout strings: Vec(u8)
+    ) -> Result((i64, i64), String) {
+        var versions = Vec(dynamic.Requirement).new()
+        var known = Map((i64, String), i64).new()
+        var symbols = Vec(u8).new()
+        input.append(&symbols, 0, 2)
+        for (def, _) in entries {
+            var index = 1
+            if def.0 < 0 {
+                let entry = self.shared[def.1]
+                if !entry.version.is_empty() {
+                    let key = (entry.library, entry.version.clone())
+                    match known.get(key) {
+                        Some(old) => { index = old }
+                        None => {
+                            index = versions.len() + 2
+                            if index >= 0x8000 {
+                                return Err("too many ELF symbol versions".to_string())
+                            }
+                            let name = entry.version.as_str()
+                            versions.push(dynamic.Requirement {
+                                library: entry.library, index: index,
+                                name: string(&strings, name), hash: dynamic.elf_hash(name),
+                            })
+                            known.insert(key, index)
+                        }
+                    }
+                }
+            }
+            input.append(&symbols, index as u64, 2)
+        }
+        if versions.len() == 0 { return Ok((-1, -1)) }
+        var needs = Vec(u8).new()
+        let count = dynamic.requirements(needed, versions, &needs)
+        let versym = self.section(".gnu.version", dynamic.VERSYM, input.ALLOC, 2, 2)
+        let verneed = self.section(".gnu.version_r", dynamic.VERNEED, input.ALLOC, 4, 0)
+        self.append(versym, 2, symbols.len(), symbols.as_slice())
+        self.append(verneed, 4, needs.len(), needs.as_slice())
+        self.sections[versym].link = sections.symbols + 1
+        self.sections[verneed].link = sections.names + 1
+        self.sections[verneed].info = count
+        Ok((versym, verneed))
     }
 
     fn write_dynamic(
@@ -578,7 +665,7 @@ impl Linker {
             let (address, sh) = self.position(def)?
             if def.0 < 0 {
                 // An imported IFUNC is resolved by its defining library.
-                var sym = self.shared[def.1].clone()
+                var sym = self.shared[def.1].symbol.clone()
                 sym.info = 16 | (if sym.kind() == 10 { 2 } else { sym.kind() })
                 sym.visibility = 0
                 sym.size = 0
@@ -617,6 +704,11 @@ impl Linker {
         }
         dynamic.tag(&tags, 21, 0) // DT_DEBUG, written by the loader
         if tables.runpath > 0 { dynamic.tag(&tags, 29, tables.runpath as u64) }
+        if tables.versym >= 0 {
+            dynamic.tag(&tags, 0x6FFF_FFF0, self.sections[tables.versym].address) // DT_VERSYM
+            dynamic.tag(&tags, 0x6FFF_FFFE, self.sections[tables.verneed].address) // DT_VERNEED
+            dynamic.tag(&tags, 0x6FFF_FFFF, self.sections[tables.verneed].info as u64) // DT_VERNEEDNUM
+        }
         for (kind, tag, size) in [
             (input.PREINIT_ARRAY, 32 as u64, 33 as u64),
             (input.INIT_ARRAY, 25 as u64, 27 as u64),

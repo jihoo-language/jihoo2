@@ -141,6 +141,39 @@ def native(compile, directory, env):
     run([exe])
 
 
+def versions(compile, directory, env):
+    cc = env.get("JIHOO_CC", "cc")
+    library = directory / "versions.c"
+    library.write_text(
+        "int old_value(void) { return 1; }\n"
+        "int new_value(void) { return 2; }\n"
+        '__asm__(".symver old_value,versioned_value@VALUE_1");\n'
+        '__asm__(".symver new_value,versioned_value@@VALUE_2");\n'
+    )
+    script = directory / "versions.map"
+    script.write_text("VALUE_1 {};\nVALUE_2 {} VALUE_1;\n")
+    dso = directory / "libversions.so"
+    run([cc, "-fPIC", "-shared", "-Wl,-soname,libversions.so",
+         "-Wl,--version-script=" + str(script), library, "-o", dso])
+    helper = directory / "explicit_version.c"
+    helper.write_text(
+        "extern int old_version(void);\n"
+        '__asm__(".symver old_version,versioned_value@VALUE_1");\n'
+        "int explicit_version(void) { return old_version(); }\n"
+    )
+    source = directory / "use_versions.jh"
+    source.write_text(
+        "extern fn explicit_version() -> i32\n"
+        "extern fn versioned_value() -> i32\n"
+        "fn main() -> i32 { unsafe { explicit_version() * 10 + versioned_value() - 12 } }\n"
+    )
+    exe = directory / "use-versions"
+    compile("build", source, helper, dso, "-o", exe)
+    run([exe])
+    info = run(["readelf", "-WV", exe]).stdout
+    assert b"GLIBC_" in info and b"VALUE_1" in info and b"VALUE_2" in info
+
+
 def test(compiler, directory):
     env = {
         **os.environ,
@@ -155,6 +188,7 @@ def test(compiler, directory):
 
     static(compile, directory, env)
     native(compile, directory, env)
+    versions(compile, directory, env)
 
 
 def main():
