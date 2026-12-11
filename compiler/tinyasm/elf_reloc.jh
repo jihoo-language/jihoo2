@@ -8,11 +8,25 @@ pub fn got(machine: elf.Machine, kind: u32) -> bool {
     else { kind == 9 || kind == 41 || kind == 42 }
 }
 
+pub fn tls_got(machine: elf.Machine, kind: u32) -> bool {
+    if machine == elf.Machine.Aarch64 { kind >= 541 && kind <= 543 }
+    else { kind == 22 }
+}
+
+pub fn tls_le(machine: elf.Machine, kind: u32) -> bool {
+    if machine == elf.Machine.Aarch64 { kind >= 544 && kind <= 559 || kind == 570 || kind == 571 }
+    else { kind == 23 }
+}
+
+pub fn tls_symbol_offset(machine: elf.Machine, kind: u32) -> bool {
+    machine == elf.Machine.X86_64 && (kind == 17 || kind == 21)
+}
+
 pub fn width(machine: elf.Machine, kind: u32) -> i64 {
     if machine == elf.Machine.Aarch64 {
         if kind == 257 || kind == 260 { return 8 }
         if kind == 259 || kind == 262 { return 2 }
-    } else if kind == 1 || kind == 24 { return 8 }
+    } else if kind == 1 || kind == 17 || kind == 24 { return 8 }
     if kind == 0 { 0 } else { 4 }
 }
 
@@ -57,9 +71,10 @@ pub fn apply(
         return Ok(())
     }
     let value = match kind {
-        1 | 10 | 11 => s + a // 64, 32, 32S
+        1 | 10 | 11 | 17 | 21 => s + a // Absolute and TLS block offsets
         2 | 4 | 24 => s + a - p // PC32, PLT32, PC64
-        9 | 41 | 42 => slot as i128 + a - p // GOTPCREL and relaxable variants
+        9 | 22 | 41 | 42 => slot as i128 + a - p // PC-relative GOT entries
+        23 => (symbol as i64) as i128 + a // TPOFF32
         _ => return Err("unsupported x86-64 ELF relocation " + kind.to_string().as_str()),
     }
     if n == 4 && !(if kind == 10 { unsigned(value, 32) } else { signed(value, 32) }) {
@@ -86,28 +101,56 @@ fn arm_instruction(kind: u32, old: u32, target: i128, pc: i128, got: i128) -> Re
         273 | 280 => branch(old, target - pc, 19, 5) // LD_PREL_LO19, CONDBR19
         279 => branch(old, target - pc, 14, 5) // TSTBR14
         282 | 283 => branch(old, target - pc, 26, 0) // JUMP26, CALL26
-        274 | 275 | 276 | 311 => {
+        543 => branch(old, got - pc, 19, 5) // TLSIE_LD_GOTTPREL_PREL19
+        274 | 275 | 276 | 311 | 541 => {
             let offset = if kind == 274 { target - pc }
-            else { (page(if kind == 311 { got } else { target }) - page(pc)) >> 12 }
+            else { (page(if kind == 311 || kind == 541 { got } else { target }) - page(pc)) >> 12 }
             if kind != 276 && !signed(offset, 21) {
                 return Err("AArch64 address relocation out of range".to_string())
             }
             let bits = offset as u32
             Ok((old & 0x9F00001F) | (bits & 3) << 29 | (bits & 0x1F_FFFC) << 3)
         }
-        277 | 278 | 284 | 285 | 286 | 299 | 312 => {
+        277 | 278 | 284 | 285 | 286 | 299 | 312 | 542 => {
             let shift = match kind {
                 284 => 1
                 285 => 2
-                286 | 312 => 3
+                286 | 312 | 542 => 3
                 299 => 4
                 _ => 0
             }
-            let low = (if kind == 312 { got } else { target }) as u32 & 4095
+            let low = (if kind == 312 || kind == 542 { got } else { target }) as u32 & 4095
             if low & (((1 as u32) << shift) - 1) != 0 {
                 return Err("unaligned AArch64 load/store relocation".to_string())
             }
             Ok((old & 0xFFC003FF) | (low >> shift) << 10)
+        }
+        544 | 545 | 546 | 547 | 548 => {
+            let group = (548 - kind) / 2
+            if kind <= 545 || kind == 547 {
+                if !unsigned(target, (group as i64 + 1) * 16) {
+                    return Err("AArch64 TLS move relocation overflow".to_string())
+                }
+            }
+            Ok((old & 0xFFE0001F) | (((target >> (group * 16)) as u32 & 0xFFFF) << 5))
+        }
+        549 | 550 | 551 => {
+            let shift = if kind == 549 { 12 } else { 0 }
+            if kind != 551 && !unsigned(target, shift + 12) {
+                return Err("AArch64 TLS add relocation overflow".to_string())
+            }
+            Ok((old & 0xFFC003FF) | (((target >> shift) as u32 & 4095) << 10))
+        }
+        552 | 553 | 554 | 555 | 556 | 557 | 558 | 559 | 570 | 571 => {
+            let shift = if kind >= 570 { 4 } else { ((kind - 552) / 2) as i64 }
+            if kind % 2 == 0 && !unsigned(target, 12) {
+                return Err("AArch64 TLS load/store relocation overflow".to_string())
+            }
+            let low = target as u32 & 4095
+            if low & (((1 as u32) << shift) - 1) != 0 {
+                return Err("unaligned AArch64 TLS load/store relocation".to_string())
+            }
+            Ok((old & 0xFFC003FF) | ((low >> shift) << 10))
         }
         263 | 264 | 265 | 266 | 267 | 268 | 269 => {
             // Unsigned absolute addresses built with MOVZ/MOVK.

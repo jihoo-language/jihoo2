@@ -79,13 +79,22 @@ struct Linker {
     definitions: Map(String, Definition)
     commons: Map(Definition, Location)
     slots: Map(Definition, i64)
+    tls_slots: Map(Definition, i64)
     got: i64
+    tls: Tls
     shared: Vec(Import)
     exports: Map(String, Definition)
     needed: Vec(String)
     stubs: Map(Definition, i64)
     runtime: Vec(DynamicRelocation)
     dynamic: Option(DynamicSections)
+}
+
+struct Tls {
+    start: i64
+    file_end: i64
+    memory_end: i64
+    alignment: i64
 }
 
 struct Layout {
@@ -134,6 +143,8 @@ impl Linker {
             machine: machine, files: Vec(Object).new(), sections: Vec(OutputSection).new(),
             by_name: Map(String, i64).new(), definitions: Map(String, Definition).new(),
             commons: Map(Definition, Location).new(), slots: Map(Definition, i64).new(), got: -1,
+            tls_slots: Map(Definition, i64).new(),
+            tls: Tls { start: 0, file_end: 0, memory_end: 0, alignment: 1 },
             shared: Vec(Import).new(), exports: Map(String, Definition).new(),
             needed: Vec(String).new(), stubs: Map(Definition, i64).new(),
             runtime: Vec(DynamicRelocation).new(), dynamic: None,
@@ -275,7 +286,17 @@ impl Linker {
         for sh in file.sections {
             let name = sh.name.as_str()
             if sh.flags & input.TLS != 0 {
-                return Err(file.path.as_str() + ": thread-local ELF sections are not supported")
+                if self.dynamic.is_none() {
+                    return Err(
+                        file.path.as_str() + ": thread-local storage requires the Linux runtime"
+                    )
+                }
+                if sh.flags & (input.ALLOC | input.WRITE | input.EXEC) != (
+                    input.ALLOC | input.WRITE
+                ) ||
+                    (sh.kind != input.PROGBITS && sh.kind != input.NOBITS) {
+                    return Err(file.path.as_str() + ": invalid thread-local ELF section")
+                }
             }
             if sh.kind == input.GROUP {
                 return Err(file.path.as_str() + ": ELF section groups are not supported")
@@ -288,7 +309,7 @@ impl Linker {
             if sh.flags & 0x800 != 0 || name.starts_with(".zdebug_") {
                 return Err(file.path.as_str() + ": compressed debug sections are not supported")
             }
-            let flags = sh.flags & (input.ALLOC | input.WRITE | input.EXEC)
+            let flags = sh.flags & (input.ALLOC | input.WRITE | input.EXEC | input.TLS)
             if initializer(sh.kind) &&
                 (sh.align > 8 || sh.size % 8 != 0 || flags != (input.ALLOC | input.WRITE)) {
                 return Err(file.path.as_str() + ": invalid ELF initializer section " + name)
@@ -297,8 +318,12 @@ impl Linker {
                 return Err(file.path.as_str() + ": writable executable section " + name)
             }
             let name = output_name(name, sh.kind)
-            let target = self.section(name, sh.kind, flags, sh.align, sh.entsize)
-            if self.sections[target].kind != sh.kind || self.sections[target].flags != flags {
+            // GCC uses PROGBITS for this section while LLVM can use
+            // SHT_X86_64_UNWIND. The CFI record format is the same.
+            let kind = if name == ".eh_frame" && sh.kind == 0x70000001 { input.PROGBITS }
+            else { sh.kind }
+            let target = self.section(name, kind, flags, sh.align, sh.entsize)
+            if self.sections[target].kind != kind || self.sections[target].flags != flags {
                 return Err(file.path.as_str() + ": incompatible sections named " + name)
             }
             let bytes = file.bytes.as_slice()
@@ -411,14 +436,10 @@ impl Linker {
                 if self.files[i].placements[r.section].is_none() { continue }
                 if r.kind == 0 { continue }
                 let def = self.resolve((i, r.symbol))?
-                if def.0 < 0 && self.shared[def.1].symbol.kind() == 6 {
-                    return Err(
-                        "unsupported thread-local shared symbol " +
-                            self.shared[def.1].symbol.name.as_str()
-                    )
-                }
-                if elf_reloc.got(self.machine, r.kind) {
-                    self.got_slot(def)
+                if elf_reloc.tls_got(self.machine, r.kind) {
+                    self.got_slot(def, true)
+                } else if elf_reloc.got(self.machine, r.kind) {
+                    self.got_slot(def, false)
                 } else if def.0 < 0 {
                     let at = self.files[i].placements[r.section].unwrap()
                     self.import_relocation(def, r, at)?
@@ -428,15 +449,34 @@ impl Linker {
         Ok(())
     }
 
-    fn got_slot(inout self, def: Definition) {
-        if self.slots.contains(def) { return }
+    fn got_slot(inout self, def: Definition, tls: bool) {
+        if (if tls { self.tls_slots.contains(def) } else { self.slots.contains(def) }) { return }
         let at = self.append(self.got, 8, 8, [])
-        self.slots.insert(def, at.offset)
+        if tls { self.tls_slots.insert(def, at.offset) }
+        else { self.slots.insert(def, at.offset) }
         if def.0 < 0 {
-            self.runtime.push(DynamicRelocation {
-                at: at, def: def, kind: dynamic.glob_dat(self.machine), addend: 0,
-            })
+            let kind = if !tls { dynamic.glob_dat(self.machine) }
+            else if self.machine == elf.Machine.Aarch64 { 1030 } else { 18 }
+            self.runtime.push(DynamicRelocation { at: at, def: def, kind: kind, addend: 0 })
         }
+    }
+
+    fn tls_offset(self, address: u64) -> u64 {
+        address - (BASE + self.tls.start as u64)
+    }
+
+    fn tp_offset(self, address: u64) -> u64 {
+        let offset = self.tls_offset(address) as i64
+        if self.machine == elf.Machine.Aarch64 {
+            (offset + align(16, self.tls.alignment)) as u64
+        } else {
+            (offset - align(self.tls.memory_end - self.tls.start, self.tls.alignment)) as u64
+        }
+    }
+
+    fn symbol_value(self, address: u64, sym: input.Symbol, section: i64) -> u64 {
+        if sym.kind() == 6 && section != input.UNDEF { self.tls_offset(address) }
+        else { address }
     }
 
     fn import_relocation(
@@ -444,7 +484,7 @@ impl Linker {
     ) -> Result((), String) {
         if dynamic.call(self.machine, r.kind, self.shared[def.1].symbol) {
             if !self.stubs.contains(def) {
-                self.got_slot(def)
+                self.got_slot(def, false)
                 let plt = self.dynamic.unwrap().plt
                 let location = self.append(plt, 16, 16, [])
                 self.stubs.insert(def, location.offset)
@@ -468,6 +508,18 @@ impl Linker {
             let (value, _) = self.position(def)?
             input.patch(&self.sections[self.got].bytes, offset, value, 8)
         }
+        for (def, offset) in self.tls_slots {
+            if def.0 < 0 { continue }
+            let (address, section) = self.position(def)?
+            if section <= 0 || section > self.sections.len() ||
+                self.sections[section - 1].flags & input.TLS == 0 {
+                return Err(
+                    "initial-exec relocation needs a thread-local ELF definition".to_string()
+                )
+            }
+            let value = self.tp_offset(address)
+            input.patch(&self.sections[self.got].bytes, offset, value, 8)
+        }
         for i in 0..self.files.len() {
             for r in self.files[i].file.relocations {
                 let Some(at) = self.files[i].placements[r.section] else { continue }
@@ -480,7 +532,10 @@ impl Linker {
                 let offset = at.offset + r.offset
                 let def = self.resolve((i, r.symbol))?
                 let (value, sh) = self.position(def)?
-                let slot = match self.slots.get(def) {
+                let tls_got = elf_reloc.tls_got(self.machine, r.kind)
+                let slot = match (
+                    if tls_got { self.tls_slots.get(def) } else { self.slots.get(def) }
+                ) {
                     Some(o) => self.sections[self.got].address + o as u64
                     None => 0
                 }
@@ -493,7 +548,16 @@ impl Linker {
                     false
                 }
                 if def.0 < 0 && dynamic.absolute(self.machine, r.kind) { continue }
-                let target = if call {
+                let le = elf_reloc.tls_le(self.machine, r.kind)
+                let block = elf_reloc.tls_symbol_offset(self.machine, r.kind)
+                if (le || block) && (sh <= 0 || sh > self.sections.len() ||
+                    self.sections[sh - 1].flags & input.TLS == 0) {
+                        return Err(file.path.as_str() +
+                            ": relocation needs a local thread-local ELF symbol")
+                    }
+                let target = if le { self.tp_offset(value) }
+                else if block { self.tls_offset(value) }
+                else if call {
                     let offset: i64 = self.stubs.get(def).unwrap()
                     self.sections[self.dynamic.unwrap().plt].address + offset as u64
                 } else if self.machine == elf.Machine.Aarch64 && r.kind == 283 && sh == 0 {
@@ -671,7 +735,8 @@ impl Linker {
                 sym.size = 0
                 symbol(&symbols, offset, sym, address, sh)
             } else {
-                symbol(&symbols, offset, self.files[def.0].file.symbols[def.1], address, sh)
+                let sym = self.files[def.0].file.symbols[def.1]
+                symbol(&symbols, offset, sym, self.symbol_value(address, sym, sh), sh)
             }
         }
         var relocations = Vec(u8).new()
@@ -774,13 +839,30 @@ impl Linker {
 
     fn layout(inout self) -> Layout {
         let page = if self.machine == elf.Machine.Aarch64 { 65536 } else { 4096 }
-        let count = if self.dynamic.is_some() { 7 } else { 5 }
+        var tls_align = 0
+        for sec in self.sections {
+            if sec.flags & input.TLS != 0 { tls_align = max(tls_align, sec.alignment) }
+        }
+        let count = (if self.dynamic.is_some() { 7 } else { 5 }) +
+            (if tls_align > 0 { 1 } else { 0 })
         let read_end = self.place(0, ELF_HEADER + count * PROGRAM_HEADER)
         let execute_begin = align(read_end, page)
         let execute_end = self.place(1, execute_begin)
         let write_begin = align(execute_end, page)
-        let write_end = self.place(2, write_begin)
-        let memory_end = self.place(3, write_end)
+        let data_end = self.place(2, write_begin)
+        if tls_align > 0 {
+            let start = align(data_end, tls_align)
+            let file_end = self.place(5, start)
+            let memory_end = self.place(6, file_end)
+            self.tls = Tls {
+                start: start,
+                file_end: file_end,
+                memory_end: memory_end,
+                alignment: tls_align
+            }
+        }
+        let write_end = max(data_end, self.tls.file_end)
+        let memory_end = self.place(3, max(write_end, self.tls.memory_end))
         let file_end = self.place(4, write_end)
         Layout {
             count: count, page: page, read_end: read_end, execute_begin: execute_begin,
@@ -809,7 +891,8 @@ impl Linker {
                         continue
                     }
                     let (address, sh) = self.position((i, j))?
-                    symbol(&symbols, string(&names, sym.name.as_str()), sym, address, sh)
+                    symbol(&symbols, string(&names, sym.name.as_str()), sym,
+                        self.symbol_value(address, sym, sh), sh)
                 }
             }
             if local { first_global = symbols.len() / 24 }
@@ -901,6 +984,10 @@ impl Linker {
             }
             None => {}
         }
+        if self.tls.start > 0 {
+            phdr(&head, 7, 4, self.tls.start, self.tls.file_end - self.tls.start,
+                self.tls.memory_end - self.tls.start, self.tls.alignment)
+        }
         phdr(&head, 1, 4, 0, layout.read_end, layout.read_end, layout.page)
         let exec = layout.execute_end - layout.execute_begin
         phdr(&head, 1, 5, layout.execute_begin, exec, exec, layout.page)
@@ -925,7 +1012,7 @@ fn output_name(name: str, kind: u32) -> str {
     if initializer(kind) {
         return name
     }
-    for prefix in [".text", ".rodata", ".data", ".bss"] {
+    for prefix in [".text", ".rodata", ".data", ".bss", ".tdata", ".tbss"] {
         if name.starts_with(prefix) && name.len > prefix.len && name[prefix.len] == '.' {
             return prefix
         }
@@ -971,6 +1058,7 @@ fn rank(sym: input.Symbol) -> i64 {
 
 fn segment(kind: u32, flags: u64) -> i64 {
     if flags & input.ALLOC == 0 { 4 }
+    else if flags & input.TLS != 0 { if kind == input.NOBITS { 6 } else { 5 } }
     else if kind == input.NOBITS { 3 }
     else if flags & input.WRITE != 0 { 2 }
     else if flags & input.EXEC != 0 { 1 }

@@ -69,7 +69,9 @@ fn link(
             let path = os.join(temp, (i.to_string() + ".o").as_str())
             temporary.push(path.clone())
             var cmd = flags.clone()
-            for flag in [opt, "-fPIC", "-c", arg, "-o", path.as_str()] { cmd.push(flag) }
+            for flag in [opt, "-fPIC", "-ftls-model=initial-exec", "-c", arg, "-o", path.as_str()] {
+                cmd.push(flag)
+            }
             command(cc, cmd)?
             inputs.push(path.clone())
         } else {

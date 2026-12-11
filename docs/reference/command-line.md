@@ -744,6 +744,8 @@ Use position-independent code (`-fPIC`) for C objects that access data in shared
 libraries. The linker emits non-PIE executables and eagerly resolves shared
 symbols. Sanitizer runtimes still use the system linker.
 The linker extracts only the archive members required by inputs already read.
+For thread-local storage it uses the initial-exec model when compiling C input
+and also accepts objects built for the local-exec model.
 
 ```sh
 JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo run examples/hello.jh

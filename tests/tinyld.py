@@ -174,6 +174,54 @@ def versions(compile, directory, env):
     assert b"GLIBC_" in info and b"VALUE_1" in info and b"VALUE_2" in info
 
 
+def thread_local(compile, directory, env):
+    cc = env.get("JIHOO_CC", "cc")
+    library = directory / "tls_library.c"
+    library.write_text("_Thread_local int shared_tls = 9;\n")
+    dso = directory / "libtlsfixture.so"
+    run([cc, "-fPIC", "-shared", "-Wl,-soname,libtlsfixture.so", library, "-o", dso])
+
+    local = directory / "tls_local.c"
+    local.write_text(
+        "_Thread_local int local_tls = 5;\n"
+        "int increment_local(void) { return ++local_tls; }\n"
+    )
+    obj = local.with_suffix(".o")
+    run([cc, "-fno-pic", "-ftls-model=local-exec", "-c", local, "-o", obj])
+
+    helper = directory / "tls_helper.c"
+    helper.write_text(
+        "#include <pthread.h>\n"
+        "extern _Thread_local int shared_tls;\n"
+        "extern int increment_local(void);\n"
+        "static _Thread_local int value = 7;\n"
+        "static _Alignas(64) _Thread_local int zero;\n"
+        "static int child_ok;\n"
+        "static void *child(void *arg) {\n"
+        "  child_ok = ++value == 8 && ++zero == 1 && ++shared_tls == 10\n"
+        "             && increment_local() == 6;\n"
+        "  return arg;\n"
+        "}\n"
+        "int check_tls(void) {\n"
+        "  pthread_t thread;\n"
+        "  value = 30; zero = 40; shared_tls = 50;\n"
+        "  if (increment_local() != 6 || pthread_create(&thread, 0, child, 0) != 0) return 1;\n"
+        "  if (pthread_join(thread, 0) != 0) return 2;\n"
+        "  return !(child_ok && value == 30 && zero == 40 && shared_tls == 50\n"
+        "           && increment_local() == 7);\n"
+        "}\n"
+    )
+    source = directory / "use_tls.jh"
+    source.write_text(
+        "extern fn check_tls() -> i32\n"
+        "fn main() -> i32 { unsafe { check_tls() } }\n"
+    )
+    exe = directory / "use-tls"
+    compile("build", source, helper, obj, dso, "-o", exe)
+    assert b" TLS " in run(["readelf", "-Wl", exe]).stdout
+    run([exe])
+
+
 def test(compiler, directory):
     env = {
         **os.environ,
@@ -189,6 +237,7 @@ def test(compiler, directory):
     static(compile, directory, env)
     native(compile, directory, env)
     versions(compile, directory, env)
+    thread_local(compile, directory, env)
 
 
 def main():
