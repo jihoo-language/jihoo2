@@ -14,6 +14,11 @@ import tinyasm.assembler
 import tinyasm.coff
 import tinyasm.elf
 import tinyasm.encoder
+import tinyasm.registers
+import tinyasm_recursion
+import tinyasm_reduce as reduce
+import tinyasm_stores as stores
+import tinyasm_vectorize as vectorize
 import tinyasm_dwarf as dwarf
 
 type Instruction = encoder.Instruction
@@ -105,6 +110,8 @@ struct Code {
     uefi: bool
     efi_traps: bool
     debug: bool
+    optimize: bool
+    accumulator: Option(u32)
     locations: Vec(TraceLocation)
     traces: Vec(TraceFunction)
     sequence: i64
@@ -166,6 +173,59 @@ struct Frame {
     outgoing: i32
     size: i64
     win64: bool
+}
+
+struct InlineCallee {
+    frame: Frame
+    blocks: Vec(u32)
+}
+
+// Keep the expansion bounded and permit a call only when it cannot return.
+// Forward edges cover short helpers with a cold panic path.
+fn inline_successors(p: mir.Program, term: mir.Term) -> Option(Vec(u32)) {
+    var next = Vec(u32).new()
+    match term {
+        Goto(b) | Assert(_, _, b, _) => next.push(b)
+        Switch(_, targets, otherwise) => {
+            for target in targets { next.push(target.block) }
+            next.push(otherwise)
+        }
+        Call(Fn(id), _, _, b, _) => {
+            if p.fns[id as i64].sig.ret != types.NEVER { return None }
+            next.push(b)
+        }
+        Return | Unreachable => {}
+        _ => return None
+    }
+    Some(next)
+}
+
+fn inline_blocks(p: mir.Program, body: mir.Body) -> Option(Vec(u32)) {
+    var blocks = Vec(u32).new()
+    var reachable = Vec(bool).new()
+    reachable.resize(body.blocks.len(), false)
+    reachable[0] = true
+    var assignments = 0
+    var has_return = false
+    for i, block in body.blocks {
+        if !reachable[i] { continue }
+        let Some(next) = inline_successors(p, block.term) else { return None }
+        for b in next {
+            if b <= i as u32 { return None }
+            reachable[b as i64] = true
+        }
+        match block.term { Return => has_return = true, _ => {} }
+        blocks.push(i as u32)
+        for stmt in block.stmts {
+            match stmt {
+                Drop(_, _) => return None
+                Assign(_, _, _) => assignments += 1
+                _ => {}
+            }
+        }
+        if assignments > 12 { return None }
+    }
+    if has_return { Some(blocks) } else { None }
 }
 
 fn array_initializers(body: mir.Body) -> Map(u32, u32) {
@@ -234,6 +294,8 @@ pub fn object(
         efi_image: p.statics.len() + 2,
         efi_table: p.statics.len() + 3,
         debug: debug,
+        optimize: optimize,
+        accumulator: None,
         locations: Vec(TraceLocation).new(),
         traces: Vec(TraceFunction).new(),
         panic_handler: p.panic_handler,
@@ -342,6 +404,7 @@ impl Functions {
 }
 
 fn encode_functions(p: mir.Program, inout code: Code, optimize: bool) -> Result((), String) {
+    let candidates = code.inline_candidates(p)?
     var work = Functions { queued: Set(u32).new(), pending: Vec(u32).new() }
     for i, f in p.fns {
         if !optimize || is_export(f.linkage) { work.add(p, i as u32) }
@@ -369,7 +432,7 @@ fn encode_functions(p: mir.Program, inout code: Code, optimize: bool) -> Result(
             let id: u32 = work.pending[next_function]
             let f = p.fns[id as i64]
             let Some(body) = f.body else { panic("function work list contains a declaration") }
-            match code.function(p, f, body, id) {
+            match code.function(p, f, body, id, candidates) {
                 Ok(_) => {}
                 Err(e) => return Err("tinyasm cannot lower " + f.name.as_str() + ": " + e.as_str())
             }
@@ -614,9 +677,10 @@ fn defined_symbol(
 
 fn function_label(id: u32) -> String { "function_" + id.to_string().as_str() }
 fn function_end(id: u32) -> String { "end_" + id.to_string().as_str() }
-fn block_label(id: u32, block: u32) -> String {
-    function_label(id) + "_block_" + block.to_string().as_str()
-}
+fn block_label(
+    prefix: str,
+    block: u32
+) -> String { prefix + "_block_" + block.to_string().as_str() }
 fn relocation_label(i: i64) -> String { "reloc_" + i.to_string().as_str() }
 
 fn literal_label(i: i64) -> String { ".Ltinyasm.literal." + i.to_string().as_str() }
@@ -659,8 +723,48 @@ fn condition(op: Op, is_signed: bool) -> Condition {
     }
 }
 
+fn inverse_comparison(cond: Condition) -> Condition {
+    match cond {
+        Equal => Condition.NotEqual
+        NotEqual => Condition.Equal
+        Less => Condition.GreaterOrEqual
+        GreaterOrEqual => Condition.Less
+        LessOrEqual => Condition.Greater
+        Greater => Condition.LessOrEqual
+        Below => Condition.AboveOrEqual
+        AboveOrEqual => Condition.Below
+        BelowOrEqual => Condition.Above
+        Above => Condition.BelowOrEqual
+        _ => panic("expected integer comparison")
+    }
+}
+
+// A boolean switch can reuse the flags from its last assignment. Keep the
+// byte store because a successor may also read the boolean.
+fn switch_comparison(body: mir.Body, block: mir.Block) -> i64 {
+    let Switch(Copy(test) | Move(test), targets, _) = block.term else { return -1 }
+    if !test.proj.is_empty() || body.locals[test.local as i64].ty != types.BOOL ||
+        targets.len() != 1 || (targets[0].value != 0 && targets[0].value != 1) {
+        return -1
+    }
+    var i = block.stmts.len()
+    while i > 0 {
+        i -= 1
+        match block.stmts[i] {
+            Assign(dst, Bin(op, _, _), _) => {
+                if op.is_compare() && dst == test { return i }
+                return -1
+            }
+            StorageLive(_) | StorageDead(_) | Forget(_) | Nop => {}
+            _ => return -1
+        }
+    }
+    -1
+}
+
 impl Code {
     fn put(inout self, sink ins: Instruction) {
+        self.accumulator = None
         self.asm.add_instruction(ins)
     }
 
@@ -974,16 +1078,38 @@ impl Code {
         }
     }
 
-    // Put a place's address in R10. R11 is available for dynamic array indices.
     fn address(inout self, body: mir.Body, f: Frame, place: mir.Place) -> Result(u32, String) {
-        self.local_address(f, place.local, ADDRESS)
+        let (addr, ty) = self.place_memory(body, f, place)
+        self.materialize_address(addr)
+        Ok(ty)
+    }
+
+    fn materialize_address(inout self, addr: encoder.MemoryAddr) {
+        if addr.base != Some(ADDRESS) || addr.index.is_some() || addr.disp != 0 {
+            self.lea(ADDRESS, addr)
+        }
+    }
+
+    // Keep field offsets in the memory operand until a dereference or an
+    // array index needs a new base register.
+    fn place_memory(
+        inout self,
+        body: mir.Body,
+        f: Frame,
+        place: mir.Place
+    ) -> (encoder.MemoryAddr, u32) {
+        let slot = f.slots[place.local as i64]
+        var addr = base(Register.RBP, slot.offset)
+        if slot.indirect {
+            self.mov(R10, Operand.Mem(addr))
+            addr = base(ADDRESS, 0)
+        }
         var ty = body.locals[place.local as i64].ty
         var variant: Option(u32) = None
         for proj in place.proj {
             match proj {
                 Deref => {
-                    self.sanitize_access(ADDRESS, 8, false)
-                    self.mov(R10, Operand.Mem(base(ADDRESS, 0)))
+                    addr = self.read_pointer(addr)
                     ty = self.types.pointee(ty).unwrap()
                 }
                 Variant(v) => variant = Some(v)
@@ -1005,7 +1131,13 @@ impl Code {
                             (offsets[i as i64] + 0, ft)
                         }
                     }
-                    self.add_offset(R10, off)
+                    if off <= 4294967295 && addr.disp as i64 + off as i64 <= 2147483647 {
+                        addr.disp = (addr.disp as i64 + off as i64) as i32
+                    } else {
+                        self.materialize_address(addr)
+                        self.add_offset(R10, off)
+                        addr = base(ADDRESS, 0)
+                    }
                     ty = field
                     variant = None
                 }
@@ -1014,29 +1146,59 @@ impl Code {
                         panic("MIR index of non-array")
                     }
                     let e: u32 = elem
-                    self.index(body, f, i, e)
+                    addr = self.index_memory(body, f, addr, i, e)
                     ty = e
                 }
                 WorldBuffer => ty = self.types.world_storage(ty)
                 WorldElem(i) => {
                     let elem = self.types.world_element(ty)
-                    self.sanitize_access(ADDRESS, 8, false)
-                    self.mov(R10, Operand.Mem(base(ADDRESS, 0)))
-                    self.index(body, f, i, elem)
+                    addr = self.read_pointer(addr)
+                    addr = self.index_memory(body, f, addr, i, elem)
                     ty = elem
                 }
             }
         }
-        Ok(ty)
+        (addr, ty)
     }
 
-    fn index(inout self, body: mir.Body, f: Frame, i: u32, elem: u32) {
+    fn read_pointer(inout self, addr: encoder.MemoryAddr) -> encoder.MemoryAddr {
+        if self.sanitizing() {
+            self.materialize_address(addr)
+            self.sanitize_access(ADDRESS, 8, false)
+            self.mov(R10, Operand.Mem(base(ADDRESS, 0)))
+        } else {
+            self.mov(R10, Operand.Mem(addr))
+        }
+        base(ADDRESS, 0)
+    }
+
+    fn index_memory(
+        inout self, body: mir.Body, f: Frame, addr: encoder.MemoryAddr, i: u32, elem: u32
+    ) -> encoder.MemoryAddr {
         let stride = self.types.layout(elem).size
-        if stride == 0 { return }
-        self.local_address(f, i, INDEX)
-        self.read(INDEX, base(INDEX, 0), body.locals[i as i64].ty)
-        if stride != 1 { self.put(Instruction.IMul(R11, imm(stride as i64))) }
+        if stride == 0 { return addr }
+        var indexed = addr
+        if addr.index.is_some() {
+            self.materialize_address(addr)
+            indexed = base(ADDRESS, 0)
+        }
+        let slot = f.slots[i as i64]
+        let ty = body.locals[i as i64].ty
+        if slot.indirect {
+            self.local_address(f, i, INDEX)
+            self.read(INDEX, base(INDEX, 0), ty)
+        } else {
+            self.read(INDEX, base(Register.RBP, slot.offset), ty)
+        }
+        if stride == 1 || stride == 2 || stride == 4 || stride == 8 {
+            indexed.index = Some(INDEX)
+            indexed.scale = stride as u8
+            return indexed
+        }
+        self.materialize_address(indexed)
+        self.put(Instruction.IMul(R11, imm(stride as i64)))
         self.put(Instruction.Add(R10, R11))
+        base(ADDRESS, 0)
     }
 
     fn add_offset(inout self, dst: Operand, offset: u64) {
@@ -1059,11 +1221,36 @@ impl Code {
         } else {
             if len > 0 {
                 self.sanitize_access(A, len, false)
+                // Load all parts before storing so overlapping aggregates are safe.
+                if self.optimize && !self.arm && len <= 24 && len % 8 == 0 {
+                    let parts = [Register.RDI, Register.RSI, C]
+                    for i in 0..len / 8 {
+                        self.mov(reg(parts[i]), Operand.Mem(base(A, (8 * i) as i32)))
+                    }
+                    for i in 0..len / 8 {
+                        self.mov(Operand.Mem(base(ADDRESS, (8 * i) as i32)), reg(parts[i]))
+                    }
+                    return
+                }
                 self.mov(RDI, R10)
                 self.mov(RSI, RAX)
                 self.mov(RCX, imm(len as i64))
                 self.put(Instruction.RepMovsb)
             }
+        }
+    }
+
+    fn store_place(inout self, body: mir.Body, f: Frame, place: mir.Place) {
+        let (addr, ty) = self.place_memory(body, f, place)
+        if self.width(ty) > 0 && !self.sanitizing() {
+            self.write(addr, A, ty)
+            if self.optimize && place.proj.is_empty() && !f.slots[place.local as i64].indirect &&
+                self.width(ty) == 8 {
+                self.accumulator = Some(place.local)
+            }
+        } else {
+            self.materialize_address(addr)
+            self.store_value(ty)
         }
     }
 
@@ -1078,12 +1265,123 @@ impl Code {
         }
     }
 
+    fn inline_candidates(inout self, p: mir.Program) -> Result(Map(u32, InlineCallee), String) {
+        var candidates = Map(u32, InlineCallee).new()
+        if !self.optimize || self.debug || self.sanitizing() { return Ok(candidates) }
+        for id, f in p.fns {
+            let Internal = f.linkage else { continue }
+            let Some(body) = f.body else { continue }
+            if f.sig.c_abi || f.sig.variadic || self.width(f.sig.ret) == 0 ||
+                body.arg_count > 4 || body.blocks.is_empty() || body.blocks.len() > 20 ||
+                body.locals.len() > 12 {
+                continue
+            }
+            var scalars = true
+            for local in body.locals {
+                if self.width(local.ty) == 0 && self.types.layout(local.ty).size != 0 {
+                    scalars = false
+                    break
+                }
+            }
+            if !scalars { continue }
+            let Some(blocks) = inline_blocks(p, body) else { continue }
+            let frame = self.frame(f, body, false)?
+            candidates.insert(id as u32, InlineCallee { frame: frame, blocks: blocks })
+        }
+        Ok(candidates)
+    }
+
     fn function(
         inout self,
         p: mir.Program,
         f: mir.Function,
         body: mir.Body,
-        id: u32
+        id: u32,
+        candidates: Map(u32, InlineCallee)
+    ) -> Result((), String) {
+        if self.optimize && !self.debug && !self.sanitizing() && !p.checked {
+            match tinyasm_recursion.lower(body, id) {
+                Some(loop_body) => return self.function_body(p, f, loop_body, id, candidates)
+                None => {}
+            }
+        }
+        self.function_body(p, f, body, id, candidates)
+    }
+
+    fn counted_stores(inout self, f: Frame, plan: stores.Loop) {
+        let done = self.fresh()
+        let idx = stack(f.slots[plan.index as i64].offset)
+        let buf = f.slots[plan.buffer as i64].offset
+        self.mov(RDX, idx)
+        self.mov(RCX, stack(f.slots[plan.limit as i64].offset))
+        self.put(Instruction.Cmp(RDX, RCX))
+        self.branch(Condition.GreaterOrEqual, done.clone())
+        self.put(Instruction.Test(RDX, RDX))
+        self.branch(Condition.Less, done.clone())
+        self.mov(RDI, stack(buf))
+        // A user-defined buffer can point into this frame. In that case a
+        // store could change the next iteration's bounds or base pointer.
+        let clear = self.fresh()
+        self.put(Instruction.Cmp(RDI, RBP))
+        self.branch(Condition.AboveOrEqual, clear.clone())
+        self.mov(R8, RCX)
+        if plan.element != types.U8 {
+            self.mov(RAX, imm(0x0FFF_FFFF_FFFF_FFFF))
+            self.put(Instruction.Cmp(R8, RAX))
+            self.branch(Condition.Above, done.clone())
+            self.put(Instruction.Shl(R8, imm(3)))
+        }
+        self.put(Instruction.Add(R8, RDI))
+        self.branch(Condition.Below, done.clone())
+        self.put(Instruction.Cmp(R8, RSP))
+        self.branch(Condition.Above, done.clone())
+        self.mark(clear)
+        match plan.store {
+            Fill(value) => {
+                self.read(A, base(Register.RBP, f.slots[value as i64].offset), plan.element)
+                if plan.element != types.U8 { self.put(Instruction.Shl(RDX, imm(3))) }
+                self.put(Instruction.Add(RDI, RDX))
+                self.mov(idx, RCX)
+                self.put(Instruction.Sub(RCX, RDX))
+                self.put(if plan.element == types.U8 {
+                    Instruction.RepStosb
+                } else {
+                    Instruction.RepStosq
+                })
+            }
+            Stride(stride, byte) => {
+                self.mov(R8, stack(buf + 8))
+                self.put(Instruction.Cmp(RCX, R8))
+                self.branch(Condition.Above, done.clone())
+                self.mov(RSI, stack(f.slots[stride as i64].offset))
+                self.put(Instruction.Cmp(RSI, imm(0)))
+                self.branch(Condition.LessOrEqual, done.clone())
+                self.mov(RAX, RCX)
+                self.put(Instruction.Add(RAX, RSI))
+                self.branch(Condition.Overflow, done.clone())
+                self.mov(RAX, imm(byte as i64))
+                let again = self.fresh()
+                self.put(Instruction.Align16)
+                self.mark(again.clone())
+                var addr = base(Register.RDI, 0)
+                addr.index = Some(D)
+                self.write(addr, A, types.U8)
+                self.put(Instruction.Add(RDX, RSI))
+                self.put(Instruction.Cmp(RDX, RCX))
+                self.branch(Condition.Less, again)
+                self.mov(idx, RDX)
+            }
+        }
+        self.mark(done)
+    }
+
+    fn function_body(
+        inout self,
+        p: mir.Program,
+        f: mir.Function,
+        body: mir.Body,
+        id: u32,
+        candidates: Map(u32, InlineCallee)
     ) -> Result((), String) {
         let plan: Option(CAbiPlan) = if f.sig.c_abi || is_export(f.linkage) {
             Some(self.c_plan(f.sig, f.sig.params))
@@ -1094,8 +1392,36 @@ impl Code {
             None => self.signature(f.sig)?
         }
         let frame = self.frame(f, body, sret)?
-        self.mark(function_label(id))
-        self.prologue(frame.size)
+        // Reserve a single area for all expanded callees in this function.
+        var inline_size = 0
+        if !candidates.is_empty() {
+            for block in body.blocks {
+                let Call(Fn(callee), _, _, _, _) = block.term else { continue }
+                let Some(expansion) = candidates.get(callee) else { continue }
+                inline_size = max(inline_size, expansion.frame.size)
+            }
+        }
+        if frame.size + inline_size > 2147483632 { inline_size = 0 }
+        let prefix = function_label(id)
+        self.mark(prefix.clone())
+        let allocate = self.optimize && !self.arm && !self.uefi && !self.debug && !self.sanitizing()
+        var offsets = Vec(i32).new()
+        if allocate && !p.checked {
+            for slot in frame.slots { offsets.push(slot.offset) }
+        }
+        var plans = Map(u32, vectorize.Plan).new()
+        var avx: i32 = 0
+        if !offsets.is_empty() && !self.general_regs_only {
+            for i in 0..body.blocks.len() {
+                let Some(q) = vectorize.plan(p, body, self.types, i as u32) else { continue }
+                if vectorize.wide(q) && frame.size + inline_size <= 2147483616 {
+                    avx = -((frame.size + inline_size + 16) as i32)
+                }
+                plans.insert(i as u32, q)
+            }
+        }
+        self.prologue(frame.size + inline_size + if avx == 0 { 0 } else { 16 })
+        let start = self.asm.position()
         if frame.win64 { self.save_win_regs() }
         match abi_plan {
             Some(abi) => self.c_entry(f.sig, frame, abi)
@@ -1103,32 +1429,171 @@ impl Code {
         }
         self.sanitize_entry(body, frame)
         self.debug_location(f.span)
+        if avx != 0 { vectorize.detect_avx(&self.asm, avx, prefix.as_str()) }
         for i in 0..body.blocks.len() {
             let block = body.blocks[i]
-            self.mark(block_label(id, i as u32))
-            for stmt in block.stmts {
-                match stmt {
-                    Assign(dst, value, span) => {
-                        self.debug_location(span)
-                        self.assign(body, frame, p.checked, dst, value)?
+            self.mark(block_label(prefix.as_str(), i as u32))
+            if !offsets.is_empty() {
+                match stores.detect(p, body, self.types, i as u32) {
+                    Some(plan) => self.counted_stores(frame, plan)
+                    None => {}
+                }
+                if !self.general_regs_only {
+                    reduce.emit(&self.asm, p, body, self.types, offsets, i as u32, prefix.as_str())
+                    match plans.get(i as u32) {
+                        Some(q) => vectorize.emit(
+                            &self.asm,
+                            q,
+                            offsets,
+                            i as u32,
+                            prefix.as_str(),
+                            avx
+                        )
+                        None => {}
                     }
-                    Drop(place, span) => {
-                        self.debug_location(span)
-                        let ty = self.address(body, frame, place)?
-                        let size = self.types.layout(ty).size as i64
-                        self.sanitize_access(ADDRESS, size, false)
-                        self.emit_drop(ty, R10)
-                    }
-                    StorageLive(id) => self.sanitize_lifetime(body, frame, id, true)
-                    StorageDead(id) => self.sanitize_lifetime(body, frame, id, false)
-                    Forget(_) | Nop => {}
                 }
             }
-            self.terminator(body, frame, f.sig.ret, plan, id, block.term)?
+            let fallthrough = if self.optimize { (i + 1) as u32 } else { 0xFFFF_FFFF }
+            let flags = self.emit_statements(body, frame, p.checked, block)?
+            match block.term {
+                Call(Fn(callee), args, dst, next, _) => {
+                    if inline_size > 0 {
+                        match candidates.get(callee) {
+                            Some(expansion) => {
+                                self.inline_call(p, body, frame, callee, expansion, args)?
+                                let ty = p.fns[callee as i64].sig.ret
+                                if ty == types.BOOL { self.normalize(A, ty) }
+                                self.store_place(body, frame, dst)
+                                if next != fallthrough {
+                                    self.jump(block_label(prefix.as_str(), next))
+                                }
+                                continue
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.terminator(body, frame, f.sig.ret, plan, prefix.as_str(), fallthrough,
+                block.term, flags, None)?
+        }
+        if allocate {
+            var offsets = Vec(i32).new()
+            for i, local in body.locals {
+                if self.width(local.ty) == 8 && !frame.slots[i].indirect {
+                    offsets.push(frame.slots[i].offset)
+                }
+            }
+            if !offsets.is_empty() { registers.promote(&self.asm, start, offsets) }
         }
         self.mark(function_end(id))
         if self.debug { self.debug_function(id, body, frame) }
         Ok(())
+    }
+
+    fn index_scale(self, f: mir.Function) -> Option(u8) {
+        let container = self.types.pointee(f.sig.params[0])?
+        let fields = self.types.field_tys(container)
+        if fields.len() < 2 || fields[1] != types.I64 { return None }
+        let Ptr(element) = self.types.kind(fields[0]) else { return None }
+        let scale = self.width(element)
+        if scale == 0 || !vectorize.indexer(f) { return None }
+        Some(scale)
+    }
+
+    fn inline_call(
+        inout self, p: mir.Program, caller: mir.Body, outer: Frame,
+        id: u32, callee: InlineCallee, args: Vec(mir.Operand)
+    ) -> Result((), String) {
+        let f = p.fns[id as i64]
+        let Some(body) = f.body else { panic("expected an inline body") }
+        let shift = outer.size as i32
+        var slots = Vec(LocalSlot).new()
+        for slot in callee.frame.slots {
+            slots.push(LocalSlot { offset: slot.offset - shift, indirect: false, redzone: 0 })
+        }
+        let frame = Frame {
+            slots: slots, incoming: callee.frame.incoming - shift,
+            indirect: callee.frame.indirect - shift, scratch: callee.frame.scratch - shift,
+            outgoing: callee.frame.outgoing - shift, size: callee.frame.size, win64: false,
+        }
+        let prefix = self.fresh()
+        let end = self.fresh()
+        // Keep the successful path of a checked index operation in registers.
+        // Re-enter the original body on failure, preserving its diagnostics.
+        if !self.arm && !self.uefi && args.len() == 2 {
+            match self.index_scale(f) {
+                Some(scale) => {
+                    let slow = self.fresh()
+                    self.load(caller, outer, args[0], A, 0)?
+                    self.load(caller, outer, args[1], C, 1)?
+                    self.put(Instruction.Cmp(RCX, Operand.Mem(base(A, 8))))
+                    self.branch(Condition.AboveOrEqual, slow.clone())
+                    self.mov(RAX, Operand.Mem(base(A, 0)))
+                    var addr = base(A, 0)
+                    addr.index = Some(C)
+                    addr.scale = scale
+                    self.lea(A, addr)
+                    self.jump(end.clone())
+                    self.mark(slow)
+                }
+                None => {}
+            }
+        }
+        for i, arg in args {
+            let ty = self.load(caller, outer, arg, A, i)?
+            if self.width(ty) == 0 { continue }
+            if ty == types.BOOL { self.normalize(A, ty) }
+            self.write(base(Register.RBP, frame.slots[i + 1].offset), A, ty)
+        }
+        for i, b in callee.blocks {
+            let block = body.blocks[b as i64]
+            self.mark(block_label(prefix.as_str(), b))
+            let next = if i + 1 < callee.blocks.len() { callee.blocks[i + 1] } else { 0xFFFF_FFFF }
+            let flags = self.emit_statements(body, frame, p.checked, block)?
+            self.terminator(body, frame, f.sig.ret, None, prefix.as_str(), next, block.term,
+                flags, Some(end.as_str()))?
+        }
+        self.mark(end)
+        Ok(())
+    }
+
+    fn emit_statements(
+        inout self, body: mir.Body, frame: Frame, checked: bool, block: mir.Block
+    ) -> Result(Option(Condition), String) {
+        let comparison = if self.optimize && !self.sanitizing() {
+            switch_comparison(body, block)
+        } else { -1 }
+        var flags: Option(Condition) = None
+        for j, stmt in block.stmts {
+            if j == comparison {
+                let Assign(dst, Bin(op, a, b), span) = stmt else {
+                    panic("expected final comparison")
+                }
+                self.debug_location(span)
+                flags = self.bin_value(body, frame, checked, op, a, b, true)?
+                self.store_place(body, frame, dst)
+                continue
+            }
+            match stmt {
+                Assign(dst, value, span) => {
+                    self.debug_location(span)
+                    self.assign(body, frame, checked, dst, value)?
+                }
+                Drop(place, span) => {
+                    self.debug_location(span)
+                    let ty = self.address(body, frame, place)?
+                    let size = self.types.layout(ty).size as i64
+                    self.sanitize_access(ADDRESS, size, false)
+                    self.emit_drop(ty, R10)
+                }
+                StorageLive(id) => self.sanitize_lifetime(body, frame, id, true)
+                StorageDead(id) => self.sanitize_lifetime(body, frame, id, false)
+                Forget(_) | Nop => {}
+            }
+        }
+        Ok(flags)
     }
 
     fn debug_location(inout self, span: diag.Span) {
@@ -1155,30 +1620,50 @@ impl Code {
     }
 
     fn internal_entry(inout self, body: mir.Body, frame: Frame, sret: bool) {
-        // Spill incoming arguments before aggregate copies clobber argument registers.
+        // Keep pointers to incoming aggregates until every register argument
+        // has been read. Aggregate copies can clobber argument registers.
         var incoming = Arguments { gp: sret as i64, fp: 0, stack: 0 }
         if sret {
             self.mov(stack(frame.slots[0].offset), RDI)
         }
         for i in 0..body.arg_count {
             let ty = body.locals[i + 1].ty
-            let home = stack(frame.incoming + (i * 8) as i32)
-            match incoming.next(self.types.is_float(ty)) {
-                Gp(r) => self.mov(home, reg(r))
+            let location = incoming.next(self.types.is_float(ty))
+            let scalar = self.width(ty) > 0 && !self.sanitizing()
+            let address = base(Register.RBP, if scalar {
+                frame.slots[i + 1].offset
+            } else {
+                frame.incoming + (i * 8) as i32
+            })
+            let src = match location {
+                Gp(r) => r
                 Fp(r) => {
                     self.put(Instruction.FloatToBits(ty == types.F32, A, r))
-                    self.mov(home, RAX)
+                    A
                 }
                 Stack(off) => {
                     self.mov(RAX, stack(16 + off))
-                    self.mov(home, RAX)
+                    A
                 }
+            }
+            if scalar {
+                if ty == types.BOOL {
+                    self.mov(RAX, reg(src))
+                    self.normalize(A, ty)
+                    self.write(address, A, ty)
+                } else {
+                    self.write(address, src, ty)
+                }
+            } else {
+                self.mov(Operand.Mem(address), reg(src))
             }
         }
         for i in 0..body.arg_count {
             let local = (i + 1) as u32
             let ty = body.locals[local as i64].ty
-            if self.types.layout(ty).size == 0 { continue }
+            if self.types.layout(ty).size == 0 || (self.width(ty) > 0 && !self.sanitizing()) {
+                continue
+            }
             self.mov(RAX, stack(frame.incoming + (i * 8) as i32))
             self.local_address(frame, local, ADDRESS)
             if ty == types.BOOL { self.normalize(A, ty) }
@@ -1200,13 +1685,21 @@ impl Code {
     ) -> Result(u32, String) {
         match value {
             Copy(place) | Move(place) => {
-                let ty = self.address(body, f, place)?
-                let size = self.types.layout(ty).size as i64
-                self.sanitize_access(ADDRESS, size, false)
+                if place.proj.is_empty() && self.accumulator == Some(place.local) {
+                    if dst != A { self.mov(reg(dst), RAX) }
+                    return Ok(body.locals[place.local as i64].ty)
+                }
+                let (addr, ty) = self.place_memory(body, f, place)
+                var source = addr
+                if self.sanitizing() {
+                    self.materialize_address(addr)
+                    self.sanitize_access(ADDRESS, self.types.layout(ty).size as i64, false)
+                    source = base(ADDRESS, 0)
+                }
                 if self.width(ty) > 0 {
-                    self.read(dst, base(ADDRESS, 0), ty)
+                    self.read(dst, source, ty)
                 } else {
-                    self.mov(reg(dst), R10)
+                    self.lea(dst, source)
                 }
                 Ok(ty)
             }
@@ -1303,16 +1796,7 @@ impl Code {
                 let _ = self.load(body, f, value, A, 0)?
             }
             Bin(op, a, b) => {
-                let ty = self.load(body, f, a, A, 0)?
-                let rhs = self.load(body, f, b, C, 0)?
-                if self.types.is_float(ty) {
-                    self.float_bin(op, ty == types.F32)?
-                } else if self.wide(ty) {
-                    self.wide_bin(op, ty, self.wide(rhs), checked)?
-                    if !op.is_compare() { self.save_wide(f) }
-                } else {
-                    self.binary(op, ty, checked)?
-                }
+                let _ = self.bin_value(body, f, checked, op, a, b, false)?
             }
             Un(op, value) => {
                 let ty = self.load(body, f, value, A, 0)?
@@ -1329,8 +1813,7 @@ impl Code {
                         }
                         _ => return Err(String.from("unsupported float unary operator")),
                     }
-                    let ty = self.address(body, f, dst)?
-                    self.store_value(ty)
+                    self.store_place(body, f, dst)
                     return Ok(())
                 }
                 if self.wide(ty) {
@@ -1343,8 +1826,7 @@ impl Code {
                         Neg => self.negate_wide(),
                     }
                     self.save_wide(f)
-                    let result = self.address(body, f, dst)?
-                    self.store_value(result)
+                    self.store_place(body, f, dst)
                     return Ok(())
                 }
                 match op {
@@ -1385,8 +1867,14 @@ impl Code {
                 let size = self.types.layout(self.types.pointee(ty).unwrap()).size
                 if size > 0 {
                     self.load(body, f, count, C, 0)?
-                    if size > 1 { self.put(Instruction.IMul(RCX, imm(size as i64))) }
-                    self.put(Instruction.Add(RAX, RCX))
+                    if size == 2 || size == 4 || size == 8 {
+                        self.lea(A, encoder.MemoryAddr {
+                            base: Some(A), index: Some(C), scale: size as u8, disp: 0,
+                        })
+                    } else {
+                        if size > 1 { self.put(Instruction.IMul(RCX, imm(size as i64))) }
+                        self.put(Instruction.Add(RAX, RCX))
+                    }
                 }
             }
             Repeat(value, count) => {
@@ -1409,8 +1897,7 @@ impl Code {
                 return Ok(())
             }
         }
-        let ty = self.address(body, f, dst)?
-        self.store_value(ty)
+        self.store_place(body, f, dst)
         Ok(())
     }
 
@@ -1480,13 +1967,30 @@ impl Code {
         Ok(())
     }
 
-    fn binary(inout self, op: Op, ty: u32, checked: bool) -> Result((), String) {
-        if op.is_compare() {
+    fn bin_value(
+        inout self, body: mir.Body, f: Frame, checked: bool,
+        op: Op, a: mir.Operand, b: mir.Operand, keep_flags: bool
+    ) -> Result(Option(Condition), String) {
+        let ty = self.load(body, f, a, A, 0)?
+        let rhs = self.load(body, f, b, C, 0)?
+        if self.types.is_float(ty) {
+            self.float_bin(op, ty == types.F32)?
+        } else if self.wide(ty) {
+            self.wide_bin(op, ty, self.wide(rhs), checked)?
+            if !op.is_compare() { self.save_wide(f) }
+        } else if op.is_compare() {
+            let cond = condition(op, self.signed(ty))
             self.put(Instruction.Cmp(RAX, RCX))
-            self.put(Instruction.Setcc(condition(op, self.signed(ty)), A))
+            self.put(Instruction.Setcc(cond, A))
+            if keep_flags { return Ok(Some(cond)) }
             self.normalize(A, types.BOOL)
-            return Ok(())
+        } else {
+            self.binary(op, ty, checked)?
         }
+        Ok(None)
+    }
+
+    fn binary(inout self, op: Op, ty: u32, checked: bool) -> Result((), String) {
         match op {
             Add | Sub | Mul | AddWrap | SubWrap | MulWrap => {
                 let trap = checked && (op == Op.Add || op == Op.Sub || op == Op.Mul)
@@ -1569,20 +2073,61 @@ impl Code {
 }
 
 impl Code {
+    fn branch_pair(
+        inout self, prefix: str, fallthrough: u32, cond: Condition, yes: u32, no: u32
+    ) {
+        if yes == fallthrough {
+            if no != fallthrough {
+                self.branch(inverse_comparison(cond), block_label(prefix, no))
+            }
+        } else {
+            self.branch(cond, block_label(prefix, yes))
+            if no != fallthrough { self.jump(block_label(prefix, no)) }
+        }
+    }
+
     fn terminator(
         inout self,
         body: mir.Body,
         f: Frame,
         ret: u32,
         abi: Option(CAbiPlan),
-        id: u32,
-        term: mir.Term
+        prefix: str,
+        fallthrough: u32,
+        term: mir.Term,
+        flags: Option(Condition),
+        inline_return: Option(str)
     ) -> Result((), String) {
         match term {
-            Goto(next) => self.jump(block_label(id, next))
+            Goto(next) => if next != fallthrough { self.jump(block_label(prefix, next)) }
             Switch(value, targets, otherwise) => {
+                match flags {
+                    Some(cond) => {
+                        let take = if targets[0].value == 1 {
+                            cond
+                        } else {
+                            inverse_comparison(cond)
+                        }
+                        self.branch_pair(prefix, fallthrough, take, targets[0].block, otherwise)
+                        return Ok(())
+                    }
+                    None => {}
+                }
                 let ty = self.load(body, f, value, A, 0)?
                 let wide = self.wide(ty)
+                if !wide && targets.len() == 1 {
+                    self.mov(RCX, imm(targets[0].value as i64))
+                    self.normalize(C, ty)
+                    self.put(Instruction.Cmp(RAX, RCX))
+                    self.branch_pair(
+                        prefix,
+                        fallthrough,
+                        Condition.Equal,
+                        targets[0].block,
+                        otherwise
+                    )
+                    return Ok(())
+                }
                 if wide { self.unpack_wide(A, D) }
                 for target in targets {
                     let next = self.fresh()
@@ -1594,12 +2139,20 @@ impl Code {
                     self.mov(RCX, imm(target.value as i64))
                     self.normalize(C, ty)
                     self.put(Instruction.Cmp(RAX, RCX))
-                    self.branch(Condition.Equal, block_label(id, target.block))
+                    self.branch(Condition.Equal, block_label(prefix, target.block))
                     if wide { self.mark(next) }
                 }
-                self.jump(block_label(id, otherwise))
+                if otherwise != fallthrough { self.jump(block_label(prefix, otherwise)) }
             }
             Return => {
+                match inline_return {
+                    Some(end) => {
+                        self.load(body, f, mir.Operand.Copy(mir.Place.local(mir.RET)), A, 0)?
+                        self.jump(String.from(end))
+                        return Ok(())
+                    }
+                    None => {}
+                }
                 if ret == types.NEVER {
                     self.put(Instruction.Ud2)
                 } else {
@@ -1608,8 +2161,11 @@ impl Code {
                         Some(c) => self.c_return(f, ret, c.result)
                         None => {
                             if self.width(ret) > 0 {
-                                self.local_address(f, mir.RET, ADDRESS)
-                                self.read(A, base(ADDRESS, 0), ret)
+                                self.read(
+                                    A,
+                                    base(Register.RBP, f.slots[mir.RET as i64].offset),
+                                    ret
+                                )
                                 if self.types.is_float(ret) {
                                     self.put(Instruction.FloatFromBits(
                                         ret == types.F32,
@@ -1656,13 +2212,13 @@ impl Code {
                     }
                     Intrinsic(intrinsic) => self.intrinsic(body, f, intrinsic, args, dst)?
                 }
-                self.jump(block_label(id, next))
+                if next != fallthrough { self.jump(block_label(prefix, next)) }
             }
             Assert(value, message, next, span) => {
                 self.debug_location(span)
                 self.load(body, f, value, A, 0)?
                 self.put(Instruction.Test(RAX, RAX))
-                self.branch(Condition.NotEqual, block_label(id, next))
+                self.branch(Condition.NotEqual, block_label(prefix, next))
                 self.panic_message(message.as_str())
             }
         }
@@ -1678,9 +2234,15 @@ impl Code {
         }
         let sret = self.signature(sig)?
         let start = sret as i64 + closure as i64
-        // Reserve enough space for every argument before loading any values.
-        // The ABI cursor packs only spilled arguments starting at RSP.
-        let stack_size = (args.len() + 1) / 2 * 16
+        let stack_size = if args.len() <= 6 - start {
+            0
+        } else if args.len() == sig.params.len() {
+            var locations = Arguments { gp: start, fp: 0, stack: 0 }
+            for ty in sig.params { let _ = locations.next(self.types.is_float(ty)) }
+            types.round_up(locations.stack as u64, 16) as i64
+        } else {
+            (args.len() + 1) / 2 * 16
+        }
         if stack_size > 0 { self.put(Instruction.Sub(RSP, imm(stack_size))) }
         if sret {
             self.address(body, f, dst)?
@@ -1709,8 +2271,7 @@ impl Code {
                 self.put(Instruction.FloatToBits(sig.ret == types.F32, A, Xmm.XMM0))
             }
             if sig.ret == types.BOOL { self.normalize(A, sig.ret) }
-            let ty = self.address(body, f, dst)?
-            self.store_value(ty)
+            self.store_place(body, f, dst)
         }
         Ok(())
     }
@@ -3514,6 +4075,7 @@ fn sanitizer_sections(a: assembler.Assembly) -> Vec(elf.ExtraSection) {
 }
 
 impl Code {
+    fn sanitizing(self) -> bool { self.address_sanitizer() || self.thread_sanitizer() }
     fn address_sanitizer(self) -> bool { match self.sanitize { Address => true, _ => false } }
 
     fn thread_sanitizer(self) -> bool { match self.sanitize { Thread => true, _ => false } }

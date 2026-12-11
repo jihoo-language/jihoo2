@@ -1,0 +1,172 @@
+// Lower pure, bounded-lookback integer recurrences to a rolling window.
+// Called only for unchecked arithmetic. Evaluating unused intermediate
+// indices is safe only when both paths are total and have no side effects.
+import diag
+import lex
+import mir
+import types
+
+type Op = lex.Op
+type Stmt = mir.Stmt
+type Operand = mir.Operand
+type Value = mir.Rvalue
+type Place = mir.Place
+type Term = mir.Term
+
+const MAX_LAG: u32 = 8
+
+fn read(id: u32) -> Operand { Operand.Copy(Place.local(id)) }
+fn number(x: i128) -> Operand { Operand.Const(mir.Const.Int(x, types.I64)) }
+fn write(id: u32, sink value: Value) -> Stmt {
+    Stmt.Assign(Place.local(id), value, diag.Span.nowhere())
+}
+
+fn scalar(x: Operand, body: mir.Body) -> bool {
+    match x {
+        Copy(p) | Move(p) => p.proj.is_empty() && body.locals[p.local as i64].ty == types.I64
+        Const(Int(_, ty)) => ty == types.I64
+        _ => false
+    }
+}
+
+fn total(value: Value, body: mir.Body) -> bool {
+    match value {
+        Use(x) => scalar(x, body)
+        Bin(Add | Sub | Mul | AddWrap | SubWrap | MulWrap | And | Or | Xor, x, y) =>
+            scalar(x, body) && scalar(y, body)
+        _ => false
+    }
+}
+
+struct Path {
+    stmts: Vec(Stmt)
+    width: u32
+}
+
+// The argument is immutable. Track direct subtractions from it and
+// invalidate the fact on every other assignment to that destination.
+fn path(body: mir.Body, id: u32, start: u32) -> Option(Path) {
+    var stmts = Vec(Stmt).new()
+    var lags = Vec(u32).filled(body.locals.len(), 0)
+    var width: u32 = 0
+    var block = start
+    let history = body.locals.len() as u32
+    for _ in 0..body.blocks.len() {
+        let b = body.blocks[block as i64]
+        for stmt in b.stmts {
+            match stmt {
+                Assign(dst, value, _) => {
+                    if dst.local == 1 || !dst.proj.is_empty() || !total(value, body) {
+                        return None
+                    }
+                    lags[dst.local as i64] = 0
+                    match value {
+                        Bin(Sub | SubWrap, Copy(p) | Move(p), Const(Int(k, _))) => {
+                            if p.local == 1 && k > 0 && k <= MAX_LAG as i128 {
+                                lags[dst.local as i64] = k as u32
+                            }
+                        }
+                        _ => {}
+                    }
+                    stmts.push(stmt.clone())
+                }
+                Drop(_, _) => return None
+                _ => {}
+            }
+        }
+        match b.term {
+            Goto(next) => block = next
+            Call(Fn(callee), args, dst, next, _) => {
+                if callee != id || args.len() != 1 || dst.local == 1 || !dst.proj.is_empty() {
+                    return None
+                }
+                let Copy(arg) | Move(arg) = args[0] else { return None }
+                let lag = lags[arg.local as i64]
+                if lag == 0 || !arg.proj.is_empty() { return None }
+                width = max(width, lag)
+                stmts.push(write(dst.local, Value.Use(read(history + lag - 1))))
+                lags[dst.local as i64] = 0
+                block = next
+            }
+            Return => return Some(Path { stmts: stmts, width: width })
+            _ => return None
+        }
+    }
+    None
+}
+
+pub fn lower(body: mir.Body, id: u32) -> Option(mir.Body) {
+    if body.arg_count != 1 || body.blocks.is_empty() || body.blocks.len() > 64 ||
+        body.locals.len() > 128 || body.locals[0].ty != types.I64 ||
+        body.locals[1].ty != types.I64 {
+        return None
+    }
+    let entry = body.blocks[0]
+    let Switch(Copy(test) | Move(test), targets, otherwise) = entry.term else { return None }
+    if targets.len() != 1 || targets[0].value != 0 || !test.proj.is_empty() ||
+        body.locals[test.local as i64].ty != types.BOOL { return None }
+    var bound: Option(i128) = None
+    for stmt in entry.stmts {
+        match stmt {
+            Assign(dst, Bin(op, Copy(n) | Move(n), Const(Int(k, ty))), _) => {
+                if bound.is_some() || dst != test || n.local != 1 || !n.proj.is_empty() ||
+                    ty != types.I64 || (op != Op.Lt && op != Op.Le) { return None }
+                bound = Some(k + (op == Op.Le) as i128)
+            }
+            StorageLive(_) | StorageDead(_) | Nop => {}
+            _ => return None
+        }
+    }
+    let Some(first) = bound else { return None }
+    let Some(step) = path(body, id, targets[0].block) else { return None }
+    if step.width == 0 || first - step.width as i128 < -9223372036854775808 ||
+        first > 9223372036854775807 { return None }
+    let Some(base) = path(body, id, otherwise) else { return None }
+    if base.width != 0 || base.stmts.len() * step.width as i64 > 64 { return None }
+
+    // Keep the original guard for direct base cases. Otherwise save the
+    // requested index and seed history[j] = f(first - j - 1).
+    let history = body.locals.len() as u32
+    let goal = history + step.width
+    var locals = body.locals.clone()
+    for _ in history..=goal {
+        var temp = body.locals[0].clone()
+        temp.kind = mir.LocalKind.Temp
+        locals.push(temp)
+    }
+    var blocks = Vec(mir.Block).new()
+    var guard = entry.clone()
+    guard.term = Term.Switch(
+        read(test.local),
+        [mir.SwitchTarget { value: 0, block: 2 }].to_vec(),
+        1
+    )
+    blocks.push(guard)
+    var init = Vec(Stmt).new()
+    init.push(write(goal, Value.Use(read(1))))
+    for j in 0..step.width as i64 {
+        init.push(write(1, Value.Use(number(first - j as i128 - 1))))
+        init.extend(base.stmts.clone())
+        init.push(write(history + j as u32, Value.Use(read(0))))
+    }
+    init.push(write(1, Value.Use(number(first))))
+    blocks.push(mir.Block { stmts: base.stmts.clone(), term: Term.Return })
+    blocks.push(mir.Block { stmts: init, term: Term.Goto(3) })
+
+    // Test before incrementing so even the maximum signed input terminates.
+    var work = step.stmts.clone()
+    work.push(write(test.local, Value.Bin(Op.Eq, read(1), read(goal))))
+    blocks.push(mir.Block { stmts: work, term: Term.Switch(read(test.local),
+        [mir.SwitchTarget { value: 0, block: 4 }].to_vec(), 5) })
+    var advance = Vec(Stmt).new()
+    var i = goal - 1
+    while i > history {
+        advance.push(write(i, Value.Use(read(i - 1))))
+        i -= 1
+    }
+    advance.push(write(history, Value.Use(read(0))))
+    advance.push(write(1, Value.Bin(Op.Add, read(1), number(1))))
+    blocks.push(mir.Block { stmts: advance, term: Term.Goto(3) })
+    blocks.push(mir.Block { stmts: Vec(Stmt).new(), term: Term.Return })
+    Some(mir.Body { locals: locals, blocks: blocks, arg_count: 1 })
+}

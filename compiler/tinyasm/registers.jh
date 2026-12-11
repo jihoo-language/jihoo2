@@ -1,0 +1,167 @@
+// Allocate scalar frame slots after x86-64 instruction selection.
+import assembler
+import encoder
+
+type Ins = encoder.Instruction
+type Reg = encoder.Register
+type Op = encoder.Operand
+const SAVED = [Reg.R12, Reg.R13, Reg.R14, Reg.R15]
+
+struct Access {
+    offset: i32
+    write: bool
+    reg: Reg
+}
+
+fn access(ins: Ins) -> Option(Access) {
+    let (addr, write, r) = match ins {
+        LoadInt(8, _, dst, a) | Mov(Reg(dst), Mem(a)) => (a, false, dst)
+        StoreInt(8, a, src) | Mov(Mem(a), Reg(src)) => (a, true, src)
+        _ => return None
+    }
+    if addr.base != Some(Reg.RBP) || addr.index.is_some() { return None }
+    Some(Access { offset: addr.disp, write: write, reg: r })
+}
+
+const NO_SLOT: i64 = -1
+const DEAD_STORE: i64 = -2
+
+struct Step {
+    slot: i64
+    target: i64
+    fall: bool
+    write: bool
+    live: u64
+}
+
+fn bit(i: i64) -> u64 { (1 as u64) << (i as u64) }
+
+// Each bit represents one local. A slot whose address escapes stays in memory.
+// Bound the analysis to one machine word, leaving excess slots on the stack.
+pub fn promote(inout asm: assembler.Assembler, start: i64, offsets: Vec(i32)) {
+    let code = asm.take_since(start)
+    var eligible = Set(i32).new()
+    for off in offsets { eligible.insert(off) }
+    var labels = Map(String, i64).new()
+    for i, ins in code {
+        match ins {
+            Label(name) => { let _ = labels.insert(name.clone(), i) }
+            Lea(_, a) | LoadInt(_, _, _, a) | StoreInt(_, a, _) |
+                Cmp(_, Mem(a)) | Cmp(Mem(a), _) | Load128(_, a) | Store128(a, _) |
+                Load256(_, a) | Store256(a, _) | Movsd(_, Mem(a)) | Movsd(Mem(a), _) => {
+                if a.base == Some(Reg.RBP) && access(ins).is_none() {
+                    eligible.remove(a.disp)
+                }
+            }
+            _ => {}
+        }
+    }
+    var slots = Map(i32, i64).new()
+    var scores = Vec(i64).new()
+    for ins in code {
+        let Some(a) = access(ins) else { continue }
+        if a.write || !eligible.contains(a.offset) { continue }
+        let idx = slots.get_or_insert(a.offset, scores.len())
+        if idx == scores.len() { scores.push(0) }
+        scores[idx] += 1
+    }
+    var steps = Vec(Step).new()
+    for ins in code {
+        var step = Step { slot: NO_SLOT, target: -1, fall: true, write: false, live: 0 }
+        match ins {
+            JmpLabel(name) | JccLabel(_, name) => {
+                // Out-of-function jumps go to non-returning traps.
+                match labels.get(name) { Some(t) => step.target = t, None => {} }
+                match ins { JmpLabel(_) => step.fall = false, _ => {} }
+            }
+            Ret | Ud2 => step.fall = false
+            _ => {
+                let Some(a) = access(ins) else { steps.push(step); continue }
+                if eligible.contains(a.offset) {
+                    step.write = a.write
+                    step.slot = match slots.get(a.offset) { Some(s) => s, None => DEAD_STORE }
+                }
+            }
+        }
+        steps.push(step)
+    }
+    // Solve live-in sets backwards, including inline labels and loop backedges.
+    var changed = true
+    while changed {
+        changed = false
+        var live: u64 = 0
+        var i = steps.len()
+        while i > 0 {
+            i -= 1
+            let s = steps[i]
+            if !s.fall { live = 0 }
+            if s.target >= 0 { live |= steps[s.target].live }
+            if s.slot >= 0 && s.slot < 64 {
+                if s.write { live &= !bit(s.slot) } else { live |= bit(s.slot) }
+            }
+            if s.live != live {
+                steps[i].live = live
+                changed = true
+            }
+        }
+    }
+    let n = min(64, scores.len())
+    // A definition interferes with every other value live after the store.
+    // Record one direction here and check both when choosing a register.
+    var conflicts = Vec(u64).filled(n, 0)
+    for i in 0..steps.len() {
+        let s = steps[i]
+        if s.slot < 0 || s.slot >= n || !s.write { continue }
+        let after: u64 = if i + 1 < steps.len() { steps[i + 1].live } else { 0 }
+        if after & bit(s.slot) == 0 {
+            steps[i].slot = DEAD_STORE
+            continue
+        }
+        conflicts[s.slot] |= after
+    }
+    var colors = Vec(i64).filled(n, -1)
+    var used = 0
+    for _ in 0..n {
+        var best = -1
+        for i in 0..n {
+            if scores[i] > 0 && (best < 0 || scores[i] > scores[best]) { best = i }
+        }
+        if best < 0 { break }
+        scores[best] = 0
+        var busy: u64 = 0
+        for j in 0..n {
+            if colors[j] >= 0 && (conflicts[best] & bit(j) != 0 || conflicts[j] & bit(best) != 0) {
+                busy |= bit(colors[j])
+            }
+        }
+        for c in 0..4 {
+            if busy & bit(c) == 0 {
+                colors[best] = c
+                used = max(used, c + 1)
+                break
+            }
+        }
+    }
+    // Keep the stack aligned at every call.
+    let saves = used + used % 2
+    for i in 0..saves { asm.add_instruction(Ins.Push(Op.Reg(SAVED[i]))) }
+    var index = 0
+    for ins in code.into_iter() {
+        let s = steps[index]
+        index += 1
+        if s.slot == DEAD_STORE { continue }
+        if s.slot >= 0 && s.slot < n && colors[s.slot] >= 0 {
+            let r = Op.Reg(SAVED[colors[s.slot]])
+            let v = Op.Reg(access(ins).unwrap().reg)
+            asm.add_instruction(if s.write { Ins.Mov(r, v) } else { Ins.Mov(v, r) })
+            continue
+        }
+        match ins {
+            Mov(Reg(RSP), Reg(RBP)) => {
+                for i in 0..saves { asm.add_instruction(Ins.Pop(Op.Reg(SAVED[saves - i - 1]))) }
+            }
+            _ => {}
+        }
+        asm.add_instruction(ins)
+    }
+}

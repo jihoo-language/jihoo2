@@ -214,6 +214,89 @@ def unused_functions(compile, directory):
     assert not re.search(rb"\.unused\.\d+\b", symbols)
 
 
+def release_optimizations(compile, directory):
+    executable = directory / "release"
+    for case in ("recurrence", "stores", "reduction", "vectorize"):
+        source = Path(f"tests/run/tinyasm_{case}.jh")
+        expected = b"".join(line[4:] + b"\n" for line in source.read_bytes().splitlines()
+                            if line.startswith(b"//> "))
+        compile("build", "-O2", "--release", source, "-o", executable)
+        assert run([executable]).stdout == expected, case
+        if platform.machine() == "x86_64" and case in ("reduction", "vectorize"):
+            code = run(["objdump", "-d", executable]).stdout
+            assert (b"psadbw" if case == "reduction" else b"addpd") in code, case
+
+    source = directory / "invalid_range.jh"
+    source.write_text("""\
+import std.env
+
+fn main() {
+    let n = env.args()[1].parse_int().unwrap()
+    var bytes = Vec(u8).filled(33, 119)
+    var i = 0
+    let step = 3
+    while i < n {
+        bytes[i] = 11
+        i += step
+    }
+    var sum = 0
+    for j in 0..n { sum += bytes[j] as i64 }
+    println(sum)
+}
+""")
+    compile("build", "-O2", "--release", source, "-o", executable)
+    for limit in ("34", "37"):
+        failure = subprocess.run([executable, limit], capture_output=True, check=False)
+        assert failure.returncode != 0 and b"index out of bounds" in failure.stderr, failure
+
+
+def optimized_lowering(compile, directory):
+    source = directory / "optimized.jh"
+    source.write_text("""\
+#![freestanding]
+import std.env
+
+fn checked(n: i64) -> i64 {
+    if n < 0 { panic("negative input") }
+    n + 1
+}
+
+fn update(inout a: [[i64; 2]; 2], i: i64, j: i64) -> i64 {
+    a[i][j] += 1
+    a[i][j]
+}
+
+fn spilled(
+    a0: i64, f0: f64, a1: i64, f1: f64, a2: i64, f2: f64, a3: i64, f3: f64,
+    a4: i64, f4: f64, a5: i64, f5: f64, a6: i64, f6: f64, f7: f64, f8: f64, a7: i64
+) -> i64 {
+    a0 + a6 * 10 + a7 * 100 + (f0 + f8) as i64
+}
+
+fn main() -> i32 {
+    if env.args().len() > 1 { let _ = checked(-1) }
+    var array = [[4, 5], [6, 7]]
+    if checked(2) + checked(3) != 7 || update(&array, 1, 0) != 7 || array[0][0] != 4 {
+        return 1
+    }
+    let sum = spilled(1, 10.0, 2, 20.0, 3, 30.0, 4, 40.0, 5, 50.0, 6, 60.0,
+        7, 70.0, 80.0, 90.0, 8)
+    if sum == 971 { 0 } else { 2 }
+}
+""")
+    executable = directory / "optimized"
+    for opt in ("-O0", "-O2"):
+        compile("build", opt, source, "-o", executable)
+        run([executable])
+        failed = compile("run", opt, source, "--", "trap", status=134)
+        assert failed.stderr == b"panic: negative input\n", failed
+        symbols = run(["nm", executable]).stdout
+        assert bool(re.search(rb"\.checked\.\d+\b", symbols)) == (opt == "-O0")
+    if platform.machine() != "aarch64" and (qemu := shutil.which("qemu-aarch64")):
+        compile("build", "-O2", "--target", "aarch64", source, "-o", executable)
+        run([qemu, executable])
+
+
 def sanitizers(compiler, directory):
     env = {**os.environ, "JIHOO_BACKEND": "tinyasm", "JIHOO_LLVM": "/no-libllvm.so"}
     stack = directory / "stack.jh"
@@ -375,6 +458,8 @@ def test(compiler, directory):
         assert b"test result: ok." in port_tests.stdout
     debug_info(compile, directory)
     unused_functions(compile, directory)
+    optimized_lowering(compile, directory)
+    release_optimizations(compile, directory)
     assert not list(scratch.iterdir())
 
 

@@ -1,0 +1,47 @@
+// Vary the start, trip count, scalar remainder, and index conversion.
+fn update(start: i64, end: i64) -> i64 {
+    var xs = Vec(f64).filled(20, 3.0)
+    for i in start..end {
+        xs[i] = xs[i] * 0.5 + (i as f64 + start as f64) * 2.0
+    }
+    var sum = 0.0
+    for x in xs { sum += x }
+    (sum * 2.0) as i64
+}
+
+// A shifted source in the same vector depends on the previous store.
+// Any packed implementation needs to reject the overlapping ranges.
+fn overlap(n: i64) -> i64 {
+    var xs = Vec(f64).filled(n + 1, 1.0)
+    let shift = 1
+    for i in 0..n { xs[shift + i] = xs[i] + 2.0 }
+    xs[n] as i64
+}
+
+fn affine(n: i64) -> i64 {
+    var a = Vec(f64).filled(n * 3, 2.0)
+    var b = Vec(f64).filled(n, 5.0)
+    let row = 2
+    let k = 1
+    for i in 0..n {
+        a[row * n + i] += a[k * n + k] * b[i]
+    }
+    var sum = 0.0
+    for x in a { sum += x }
+    sum as i64
+}
+
+fn main() {
+    println(update(4, 1))
+    println(update(3, 6))
+    println(update(2, 10))
+    println(update(1, 18))
+    println(overlap(17))
+    println(affine(15))
+}
+//> 120
+//> 195
+//> 336
+//> 749
+//> 35
+//> 240

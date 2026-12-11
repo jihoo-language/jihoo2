@@ -1,0 +1,157 @@
+// SSE2 sum of contiguous bytes widened to i64. The scalar loop remains the
+// fallback for partial chunks, invalid ranges and checked arithmetic.
+import mir
+import types
+import tinyasm.encoder
+import tinyasm.assembler
+import tinyasm_vectorize as vectorize
+
+type I = encoder.Instruction
+type R = encoder.Register
+type O = encoder.Operand
+type X = encoder.XmmRegister
+type C = encoder.Condition
+type P = encoder.PackedOp
+
+struct Reduction {
+    counter: u32
+    limit: u32
+    source: u32
+    total: u32
+}
+
+fn plain(p: mir.Place) -> bool { p.local != mir.RET && p.proj.is_empty() }
+
+fn reduction(p: mir.Program, body: mir.Body, t: types.Types, header: u32) -> Option(Reduction) {
+    let h = body.blocks[header as i64]
+    let Switch(Copy(test), targets, entry) = h.term else { return None }
+    if targets.len() != 1 || targets[0].value != 0 { return None }
+    let a = vectorize.assignments(h)
+    if a.len() != 1 { return None }
+    let Assign(flag, Bin(Lt, Copy(iv), Copy(end)), _) = h.stmts[a[0]] else { return None }
+    if flag != test || !plain(test) || !plain(iv) || !plain(end) { return None }
+
+    let load = body.blocks[entry as i64]
+    let Call(Fn(callee), args, ptr, next, _) = load.term else { return None }
+    if args.len() != 2 || !plain(ptr) { return None }
+    let b = vectorize.assignments(load)
+    if b.len() != 2 { return None }
+    let Assign(index, Use(Copy(src)), _) = load.stmts[b[0]] else { return None }
+    let Assign(receiver, Ref(vec), _) = load.stmts[b[1]] else { return None }
+    let Copy(obj) = args[0] else { return None }
+    let Copy(subscript) = args[1] else { return None }
+    if !plain(vec) || !plain(index) || !plain(receiver) ||
+        src != iv || index != subscript || obj != receiver { return None }
+    let fields = t.field_tys(body.locals[vec.local as i64].ty)
+    if fields.len() < 2 || fields[1] != types.I64 { return None }
+    let Ptr(element) = t.kind(fields[0]) else { return None }
+    if element != types.U8 || !vectorize.indexer(p.fns[callee as i64]) { return None }
+
+    let update = body.blocks[next as i64]
+    let Goto(latch) = update.term else { return None }
+    let c = vectorize.assignments(update)
+    if c.len() != 3 { return None }
+    let Assign(wide, Cast(Copy(byte), ty, Numeric), _) = update.stmts[c[0]] else { return None }
+    let Assign(value, Bin(Add | AddWrap, Copy(left), Copy(right)), _) =
+        update.stmts[c[1]] else { return None }
+    let Assign(total, Use(Copy(result)), _) = update.stmts[c[2]] else { return None }
+    if !plain(total) || !plain(wide) || !plain(value) || ty != types.I64 ||
+        byte != mir.Place.deref(ptr.local) || result != value ||
+        !((left == total && right == wide) || (right == total && left == wide)) { return None }
+
+    let step = body.blocks[latch as i64]
+    let Goto(back) = step.term else { return None }
+    let d = vectorize.assignments(step)
+    if back != header || d.len() != 1 { return None }
+    let Assign(dst, Bin(AddWrap, Copy(prev), Const(Int(1, _))), _) =
+        step.stmts[d[0]] else { return None }
+    if dst != iv || prev != iv || iv == total || end == total || iv == end { return None }
+    for id in [iv.local, end.local, total.local] {
+        if body.locals[id as i64].ty != types.I64 { return None }
+    }
+    // Keep the loop-carried state distinct from all private temporaries.
+    var temps = Set(u32).new()
+    for id in [index.local, receiver.local, ptr.local, wide.local, value.local] {
+        if id == iv.local || id == total.local || id == end.local ||
+            temps.contains(id) { return None }
+        temps.insert(id)
+    }
+    var blocks = Set(u32).new()
+    var live = Set(u32).new()
+    for block in [entry, next] {
+        blocks.insert(block)
+        for stmt in body.blocks[block as i64].stmts {
+            match stmt { StorageLive(l) => { let _ = live.insert(l) }, _ => {} }
+        }
+    }
+    for id in temps { if !live.contains(id) { return None } }
+    if !vectorize.private_locals(body, blocks, temps) { return None }
+
+    // A custom container could hold a raw pointer to the running sum.
+    for block in body.blocks {
+        for stmt in block.stmts {
+            match stmt {
+                Assign(_, Addr(q) | Ref(q) | RefMut(q), _) => {
+                    if q.local == total.local || q.local == iv.local { return None }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(Reduction { counter: iv.local, limit: end.local, source: vec.local, total: total.local })
+}
+
+fn stack(off: i32) -> O { O.Mem(encoder.MemoryAddr.base_disp(R.RBP, off)) }
+
+pub fn emit(
+    inout asm: assembler.Assembler, p: mir.Program, body: mir.Body, t: types.Types,
+    offsets: Vec(i32), header: u32, prefix: str
+) {
+    if p.checked { return }
+    let Some(r) = reduction(p, body, t, header) else { return }
+    let label = prefix + "_reduce_" + header.to_string().as_str()
+    let tail = label.as_str() + "_tail"
+    let counter = stack(offsets[r.counter as i64])
+    let sum = stack(offsets[r.total as i64])
+    let data = offsets[r.source as i64]
+    let i = O.Reg(R.RCX)
+    let end = O.Reg(R.RDX)
+    let a = O.Reg(R.RAX)
+
+    // Check both bounds before loading any elements. Reject negative indices
+    // and signed overflow by subtracting only after checking end >= 16.
+    asm.add_instruction(I.Mov(i, counter))
+    asm.add_instruction(I.Mov(end, stack(offsets[r.limit as i64])))
+    asm.add_instruction(I.Cmp(end, O.Imm32(16)))
+    asm.add_instruction(I.JccLabel(C.Less, tail.clone()))
+    asm.add_instruction(I.Cmp(end, stack(data + 8)))
+    asm.add_instruction(I.JccLabel(C.Above, tail.clone()))
+    asm.add_instruction(I.Sub(end, O.Imm32(16)))
+    asm.add_instruction(I.Cmp(i, end))
+    asm.add_instruction(I.JccLabel(C.Above, tail.clone()))
+    asm.add_instruction(I.Mov(O.Reg(R.R8), stack(data)))
+    asm.add_instruction(I.Xor(a, a))
+    asm.add_instruction(I.FloatFromBits(false, X.XMM0, R.RAX))
+    asm.add_instruction(I.Mov(a, sum))
+    asm.add_instruction(I.FloatFromBits(false, X.XMM1, R.RAX))
+
+    // PSADBW against zero sums two groups of eight unsigned bytes. MOVQ
+    // initialized the high lane to zero. All additions wrap modulo 2^64.
+    asm.add_instruction(I.Align16)
+    asm.add_instruction(I.Label(label.clone()))
+    asm.add_instruction(I.Load128(X.XMM2, encoder.MemoryAddr {
+        base: Some(R.R8), index: Some(R.RCX), scale: 1, disp: 0,
+    }))
+    asm.add_instruction(I.Packed(P.SadBytes, X.XMM2, X.XMM0))
+    asm.add_instruction(I.Packed(P.AddQwords, X.XMM1, X.XMM2))
+    asm.add_instruction(I.Add(i, O.Imm32(16)))
+    asm.add_instruction(I.Cmp(i, end))
+    asm.add_instruction(I.JccLabel(C.BelowOrEqual, label))
+    asm.add_instruction(I.Packed(P.UnpackHighQwords, X.XMM0, X.XMM1))
+    asm.add_instruction(I.Packed(P.UnpackHighQwords, X.XMM0, X.XMM0))
+    asm.add_instruction(I.Packed(P.AddQwords, X.XMM1, X.XMM0))
+    asm.add_instruction(I.FloatToBits(false, R.RAX, X.XMM1))
+    asm.add_instruction(I.Mov(sum, a))
+    asm.add_instruction(I.Mov(counter, i))
+    asm.add_instruction(I.Label(tail))
+}

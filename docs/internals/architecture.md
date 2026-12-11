@@ -23,6 +23,30 @@ it uses System V, Microsoft x64 or AAPCS64, depending on the target.
 The AArch64 encoder expands the shared register operations into ARMv8-A
 instructions and uses AArch64 relocations for calls and symbol addresses.
 
+Tinyasm folds stack offsets, field offsets and scaled indices into memory
+operands and reserves outgoing stack space for arguments that spill. With
+optimization enabled it also reuses comparison flags in branches, skips
+jumps to the next block and inlines small internal scalar functions. The
+inliner keeps bounds and overflow checks and supports short control-flow
+paths that call a diverging function such as `panic`. It is disabled for
+debug and sanitizer builds.
+
+For optimized x86-64 Linux code, `tinyasm/registers.jh` computes liveness
+over machine instructions and promotes non-escaping 64-bit scalar slots
+to R12–R15. It considers up to 64 read slots per function, removes dead
+stores and preserves the callee-saved registers with aligned stack space.
+
+In release mode, tinyasm can evaluate pure integer recurrences with fixed
+positive lags of up to eight using a rolling window. The transformation
+requires total arithmetic because it can evaluate intermediate indices
+the recursive version would skip. Counted stores, byte sums and affine
+floating-point loops have guarded x86-64 paths. They retain the original
+scalar loops for unsupported ranges and tails. Packed operations use SSE2.
+For eligible four-lane double operations the function checks CPUID and
+XCR0 once before selecting AVX. Floating-point multiplication and addition
+remain separate. The loop passes are disabled for debug and sanitizer
+builds, and general-registers-only builds skip SIMD.
+
 `compiler/tinyasm/` contains the jihoo port of tinyasm, including its
 encoder, assembler, ELF and COFF writers, x86-64 Linux JIT, demo, and tests. It is
 part of the compiler source tree and builds with the bootstrap seed.

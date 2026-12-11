@@ -1,0 +1,38 @@
+// Check nonzero fills, strided stores, the final counter and untouched bytes.
+fn mark(n: i64, start: i64, stride: i64) -> i64 {
+    var bytes = Vec(u8).filled(n, 203)
+    var i = start
+    while i < n {
+        bytes[i] = 19
+        i += stride
+    }
+    var sum = i
+    for k in 0..n { sum += bytes[k] as i64 }
+    sum
+}
+
+// A nontrivial call keeps the address-taken scalar in memory across a loop.
+fn change(inout x: i64, y: i64) {
+    if y % 2 == 0 { x += y } else { x -= y }
+}
+
+fn main() {
+    println(mark(0, 0, 3))
+    println(mark(17, 1, 3))
+    println(mark(33, 0, 1))
+    println(mark(33, 41, 2))
+    var x = 19
+    var y = 0
+    for i in 1..12 {
+        change(&x, i)
+        y += x
+    }
+    println(x)
+    println(y)
+}
+//> 0
+//> 2366
+//> 660
+//> 6740
+//> 13
+//> 203

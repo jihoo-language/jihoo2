@@ -357,6 +357,8 @@ copies, callbacks, dynamic symbols, and variadic promotions and aggregates.
 ```sh
 jihoo build -O2 compiler/main.jh -o out/jihoo
 python3 scripts/benchmark_backends.py --compiler out/jihoo --selfhost --json /tmp/backends.json
+python3 scripts/benchmark_backends.py --compiler out/dev-jihoo --tinyasm --case matrix
+python3 scripts/benchmark_backends.py --compiler out/dev-jihoo --tinyasm --max-tinyasm-regression 0.10
 ```
 
 The script builds the same runtime workloads through LLVM's C API and
@@ -365,9 +367,14 @@ up both executables, and alternates run order. It reports median runtime
 for recursion, a sieve, matrix multiplication and floating point loops,
 and median compilation time. `--selfhost` also builds the compiler with
 each backend and compares its IR and frontend runtime. Runtime regressions
-above `--max-regression` (10% by default) cause failure. Use an idle machine
-and the same LLVM/clang version and linker driver for both paths; small
-differences need repeated measurements.
+above `--max-regression` (10% by default) for LLVM versus clang cause failure.
+`--tinyasm` includes tinyasm in the output checks and reports its time
+relative to LLVM. With `--max-tinyasm-regression 0.10`, each selected workload
+must also run within 10% of LLVM's median or faster. This optional limit
+excludes compilation and self-hosting. The recursion case can use a rolling
+window and finish close to process startup time. Repeat `--case` to time a subset of the workloads.
+Use an idle machine and the same LLVM/clang version and linker driver for
+all paths. Repeat measurements to confirm small differences.
 
 ## Functional pipelines
 

@@ -1,0 +1,131 @@
+// Recognize counted stores with a loop-invariant destination and value.
+// Keep the scalar loop as a fallback, including its original panic path.
+import mir
+import types
+import tinyasm_vectorize as vectorize
+
+pub enum Store {
+    Fill(u32)
+    Stride(u32, u8)
+}
+
+pub struct Loop {
+    pub index: u32
+    pub limit: u32
+    pub buffer: u32
+    pub element: u32
+    pub store: Store
+}
+
+fn plain(x: mir.Operand) -> Option(u32) {
+    let Copy(p) | Move(p) = x else { return None }
+    if p.proj.is_empty() { Some(p.local) } else { None }
+}
+
+fn identity(f: mir.Function) -> bool {
+    let Internal = f.linkage else { return false }
+    let Some(b) = f.body else { return false }
+    if b.arg_count != 1 || b.blocks.is_empty() || b.locals[1].ty != b.locals[0].ty { return false }
+    let Return = b.blocks[0].term else { return false }
+    var source: u32 = 1
+    for s in b.blocks[0].stmts {
+        match s {
+            Assign(dst, Use(x), _) => {
+                if !dst.proj.is_empty() || plain(x) != Some(source) { return false }
+                source = dst.local
+            }
+            StorageLive(_) | StorageDead(_) | Nop => {}
+            _ => return false
+        }
+    }
+    source == 0
+}
+
+pub fn detect(p: mir.Program, body: mir.Body, ts: types.Types, header: u32) -> Option(Loop) {
+    let h = body.blocks[header as i64]
+    let Switch(test, targets, entry) = h.term else { return None }
+    if targets.len() != 1 || targets[0].value != 0 { return None }
+    let b = body.blocks[entry as i64]
+    let Call(Fn(id), args, result, next, _) = b.term else { return None }
+    let tail = body.blocks[next as i64]
+    let Goto(back) = tail.term else { return None }
+    if back != header || !result.proj.is_empty() { return None }
+    let guard = vectorize.assignments(h)
+    if guard.len() != 1 { return None }
+    let Assign(cond, Bin(Lt, x, y), _) = h.stmts[guard[0]] else { return None }
+    if !cond.proj.is_empty() || plain(test) != Some(cond.local) { return None }
+    let Some(iv) = plain(x) else { return None }
+    let Some(end) = plain(y) else { return None }
+    if body.locals[iv as i64].ty != types.I64 || body.locals[end as i64].ty != types.I64 ||
+        iv == end { return None }
+    let a = vectorize.assignments(b)
+    let z = vectorize.assignments(tail)
+    if z.len() < 3 { return None }
+    let Assign(dst, Use(sum), _) = tail.stmts[z[z.len() - 1]] else { return None }
+    let Assign(tmp, Bin(Add | AddWrap, current, inc), _) = tail.stmts[z[z.len() - 2]] else {
+        return None
+    }
+    if dst != mir.Place.local(iv) || plain(current) != Some(iv) || !tmp.proj.is_empty() ||
+        plain(sum) != Some(tmp.local) { return None }
+    let Assign(ptr, Use(value), _) = tail.stmts[z[0]] else { return None }
+    var temps = Set(u32).new()
+    temps.insert(result.local)
+    temps.insert(tmp.local)
+    var stable = Set(u32).new()
+    stable.insert(iv)
+    stable.insert(end)
+    var buffer: u32 = 0
+    var store = Store.Fill(0)
+    if a.len() == 2 && z.len() == 3 && args.len() == 1 {
+        let Assign(raw, Offset(Copy(field), idx), _) = b.stmts[a[0]] else { return None }
+        let Assign(copy, Use(src), _) = b.stmts[a[1]] else { return None }
+        let Const(Int(1, _)) = inc else { return None }
+        let Some(byte) = plain(args[0]) else { return None }
+        if !raw.proj.is_empty() || !copy.proj.is_empty() || plain(src) != Some(raw.local) ||
+            field != mir.Place.local(field.local).with(mir.Proj.Field(0)) ||
+            plain(idx) != Some(iv) || ptr != mir.Place.deref(copy.local) ||
+            plain(value) != Some(result.local) || !identity(p.fns[id as i64]) { return None }
+        buffer = field.local
+        stable.insert(buffer)
+        stable.insert(byte)
+        temps.insert(raw.local)
+        temps.insert(copy.local)
+        store = Store.Fill(byte)
+    } else if a.len() == 1 && z.len() == 4 && args.len() == 2 {
+        let Assign(reference, RefMut(vec), _) = b.stmts[a[0]] else { return None }
+        let Assign(delta, Use(step), _) = tail.stmts[z[1]] else { return None }
+        let Some(stride) = plain(step) else { return None }
+        let Const(Int(byte, ty)) = value else { return None }
+        if ty != types.U8 || !reference.proj.is_empty() || !vec.proj.is_empty() ||
+            !delta.proj.is_empty() || plain(inc) != Some(delta.local) || stride == iv ||
+            plain(args[0]) != Some(reference.local) || plain(args[1]) != Some(iv) ||
+            ptr != mir.Place.deref(result.local) ||
+            !vectorize.indexer(p.fns[id as i64]) { return None }
+        buffer = vec.local
+        stable.insert(stride)
+        temps.insert(reference.local)
+        temps.insert(delta.local)
+        store = Store.Stride(stride, byte as u8)
+    } else { return None }
+    let fields = ts.field_tys(body.locals[buffer as i64].ty)
+    if fields.len() < 2 || fields[1] != types.I64 { return None }
+    let Ptr(element) = ts.kind(fields[0]) else { return None }
+    if element != types.U8 && element != types.F64 && element != types.I64 && element != types.U64 {
+        return None
+    }
+    match store {
+        Fill(id) => if body.locals[id as i64].ty != element { return None }
+        Stride(_, _) => if element != types.U8 { return None }
+    }
+    if buffer == 0 || temps.len() != 4 { return None }
+    for t in temps {
+        if t == 0 || stable.contains(t) || body.locals[t as i64].kind != mir.LocalKind.Temp {
+            return None
+        }
+    }
+    var blocks = Set(u32).new()
+    blocks.insert(entry)
+    blocks.insert(next)
+    if !vectorize.private_locals(body, blocks, temps) { return None }
+    Some(Loop { index: iv, limit: end, buffer: buffer, element: element, store: store })
+}

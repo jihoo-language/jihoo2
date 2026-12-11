@@ -1,0 +1,586 @@
+// Guarded SSE2 and AVX loops. The ordinary MIR remains the fallback and scalar tail.
+import elab
+import lex
+import mir
+import tinyasm.assembler
+import tinyasm.encoder
+import types
+
+type Ins = encoder.Instruction
+type Reg = encoder.Register
+type Xmm = encoder.XmmRegister
+type Packed = encoder.PackedOp
+type Addr = encoder.MemoryAddr
+type Arg = encoder.Operand
+type Cond = encoder.Condition
+
+fn touches(p: mir.Place, locals: Set(u32)) -> bool {
+    if locals.contains(p.local) { return true }
+    for pr in p.proj {
+        match pr {
+            Index(l) | WorldElem(l) => if locals.contains(l) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn reads(o: mir.Operand, locals: Set(u32)) -> bool {
+    match o {
+        Copy(p) | Move(p) => touches(p, locals)
+        Const(_) => false
+    }
+}
+
+// Only omit updates to temporary slots whose values cannot escape the loop.
+pub fn private_locals(body: mir.Body, blocks: Set(u32), locals: Set(u32)) -> bool {
+    for l in locals {
+        if l as i64 <= body.arg_count { return false }
+    }
+    for i, b in body.blocks {
+        if blocks.contains(i as u32) { continue }
+        for s in b.stmts {
+            match s {
+                Drop(p, _) => if touches(p, locals) { return false }
+                Assign(p, v, _) => {
+                    if touches(p, locals) { return false }
+                    for o in elab.rvalue_operands(v) {
+                        if reads(o, locals) { return false }
+                    }
+                    match elab.rvalue_place(v) {
+                        Some(q) => if touches(q, locals) { return false }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        match b.term {
+            Switch(o, _, _) | Assert(o, _, _, _) => if reads(o, locals) { return false }
+            Call(c, args, dst, _, _) => {
+                if touches(dst, locals) { return false }
+                for o in args { if reads(o, locals) { return false } }
+                match c {
+                    Ptr(o) | Closure(o) => if reads(o, locals) { return false }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn assignments(b: mir.Block) -> Vec(i64) {
+    var indices = Vec(i64).new()
+    for i, s in b.stmts {
+        match s {
+            Assign(_, _, _) => indices.push(i)
+            StorageLive(_) | StorageDead(_) | Nop => {}
+            _ => return Vec(i64).new()
+        }
+    }
+    indices
+}
+
+// Match the entire successful path of a bounds-checked pointer accessor.
+// Check the actual MIR rather than relying on method or module names.
+pub fn indexer(f: mir.Function) -> bool {
+    let Internal = f.linkage else { return false }
+    let Some(b) = f.body else { return false }
+    if b.arg_count != 2 || b.blocks.len() < 4 || b.locals.len() != 10 ||
+        b.locals[2].ty != types.I64 {
+        return false
+    }
+    let h = b.blocks[0]
+    let a = assignments(h)
+    if a.len() != 3 { return false }
+    let Assign(x, Cast(Copy(i), tx, Numeric), _) = h.stmts[a[0]] else { return false }
+    let Assign(y, Cast(Copy(n), ty, Numeric), _) = h.stmts[a[1]] else { return false }
+    let Assign(z, Bin(Ge, Copy(lhs), Copy(rhs)), _) = h.stmts[a[2]] else { return false }
+    let Switch(Copy(test), cases, _) = h.term else { return false }
+    if x != mir.Place.local(3) || y != mir.Place.local(4) || z != mir.Place.local(5) ||
+        tx != types.U64 || ty != types.U64 || i != mir.Place.local(2) ||
+        n != mir.Place.deref(1).with(mir.Proj.Field(1)) || lhs != x || rhs != y ||
+        test != z || cases.len() != 1 || cases[0].value != 0 || cases[0].block != 2 {
+        return false
+    }
+    let Goto(3) = b.blocks[2].term else { return false }
+    if !b.blocks[2].stmts.is_empty() { return false }
+    let tail = b.blocks[3]
+    let Return = tail.term else { return false }
+    let t = assignments(tail)
+    if t.len() != 4 { return false }
+    let Assign(ptr, Offset(Copy(data), Copy(index)), _) = tail.stmts[t[0]] else { return false }
+    let Assign(q, Use(Copy(from)), _) = tail.stmts[t[1]] else { return false }
+    let Assign(r, Use(Copy(src)), _) = tail.stmts[t[2]] else { return false }
+    let Assign(out, Ref(place) | RefMut(place), _) = tail.stmts[t[3]] else { return false }
+    data == mir.Place.deref(1).with(mir.Proj.Field(0)) && index == i &&
+        ptr == mir.Place.local(7) && from == ptr && q == mir.Place.local(8) &&
+        src == q && r == mir.Place.local(9) && place == mir.Place.deref(9) &&
+        out == mir.Place.local(0)
+}
+
+// Affine subscripts of the form a*b+c. Zero denotes an omitted operand,
+// since the return slot cannot be a loop input.
+struct Index {
+    a: u32
+    b: u32
+    c: u32
+}
+
+impl Index {
+    fn varies(self, iv: u32) -> bool { self.a == iv || self.c == iv }
+}
+
+struct Access {
+    buffer: u32
+    index: Index
+}
+
+enum Node {
+    Read(i64)
+    Convert(u32)
+    Constant(f64)
+    Binary(lex.Op, i64, i64)
+}
+
+pub struct Plan {
+    iv: u32
+    end: u32
+    addresses: Vec(Access)
+    nodes: Vec(Node)
+    output: i64
+    value: i64
+    indices: Map(u32, Index)
+    references: Map(u32, u32)
+    pointers: Map(u32, i64)
+    values: Map(u32, i64)
+    inputs: Set(u32)
+    temps: Set(u32)
+}
+
+const POINTERS = [Reg.RDI, Reg.RSI, Reg.R8, Reg.R9]
+const LANES = [Xmm.XMM0, Xmm.XMM1, Xmm.XMM2, Xmm.XMM3, Xmm.XMM4, Xmm.XMM5,
+    Xmm.XMM6, Xmm.XMM7, Xmm.XMM8, Xmm.XMM9, Xmm.XMM10, Xmm.XMM11, Xmm.XMM12, Xmm.XMM13]
+
+fn local(o: mir.Operand) -> Option(u32) {
+    let Copy(p) | Move(p) = o else { return None }
+    if p.proj.is_empty() && p.local != 0 { Some(p.local) } else { None }
+}
+
+impl Plan {
+    fn index(inout self, o: mir.Operand) -> Option(Index) {
+        let id = local(o)?
+        match self.indices.get(id) {
+            Some(idx) => Some(idx)
+            None => {
+                if self.temps.contains(id) { return None }
+                self.inputs.insert(id)
+                Some(Index { a: id, b: 0, c: 0 })
+            }
+        }
+    }
+
+    fn node(inout self, n: Node) -> Option(i64) {
+        if self.nodes.len() == 14 { return None }
+        self.nodes.push(n)
+        Some(self.nodes.len() - 1)
+    }
+
+    fn number(inout self, o: mir.Operand) -> Option(i64) {
+        match o {
+            Const(Float(v, t)) if t == types.F64 => self.node(Node.Constant(v))
+            Copy(q) | Move(q) => {
+                if q == mir.Place.deref(q.local) {
+                    let access = self.pointers.get(q.local)?.clone()
+                    return self.node(Node.Read(access))
+                }
+                if !q.proj.is_empty() { return None }
+                Some(self.values.get(q.local)?.clone())
+            }
+            _ => None
+        }
+    }
+
+    fn assign(inout self, dst: mir.Place, v: mir.Rvalue, ty: u32) -> Option(()) {
+        let id = dst.local
+        if !dst.proj.is_empty() {
+            let Use(o) = v else { return None }
+            if dst != mir.Place.deref(id) { return None }
+            self.output = self.pointers.get(id)?
+            self.value = self.number(o)?
+            return Some(())
+        }
+        if !self.temps.insert(id) { return None }
+        if ty == types.I64 {
+            let idx = match v {
+                Use(o) => self.index(o)?
+                Bin(op, l, r) => {
+                    let x = self.index(l)?
+                    let y = self.index(r)?
+                    if x.c != 0 || y.b != 0 || y.c != 0 { return None }
+                    match op {
+                        Add | AddWrap if !x.varies(self.iv) || !y.varies(self.iv) =>
+                            Index { a: x.a, b: x.b, c: y.a }
+                        Mul | MulWrap if x.b == 0 && !x.varies(self.iv) && !y.varies(self.iv) =>
+                            Index { a: x.a, b: y.a, c: 0 }
+                        _ => return None
+                    }
+                }
+                _ => return None
+            }
+            let _ = self.indices.insert(id, idx)
+        } else if ty == types.F64 {
+            let value = match v {
+                Use(o) => self.number(o)?
+                Cast(o, _, Numeric) => {
+                    let idx = self.index(o)?
+                    if idx.b != 0 || idx.c != 0 { return None }
+                    self.node(Node.Convert(idx.a))?
+                }
+                Bin(op, l, r) if op == lex.Op.Add || op == lex.Op.Mul => {
+                    let x = self.number(l)?
+                    let y = self.number(r)?
+                    self.node(Node.Binary(op, x, y))?
+                }
+                _ => return None
+            }
+            let _ = self.values.insert(id, value)
+        } else {
+            let Ref(q) | RefMut(q) = v else { return None }
+            if !q.proj.is_empty() || q.local == 0 { return None }
+            let _ = self.references.insert(id, q.local)
+        }
+        Some(())
+    }
+}
+
+pub fn plan(p: mir.Program, body: mir.Body, ts: types.Types, head: u32) -> Option(Plan) {
+    let h = body.blocks[head as i64]
+    let Switch(Copy(test), cases, entry) = h.term else { return None }
+    if cases.len() != 1 || cases[0].value != 0 { return None }
+    let a = assignments(h)
+    if a.len() != 1 { return None }
+    let Assign(flag, Bin(Lt, left, right), _) = h.stmts[a[0]] else { return None }
+    if flag != test || !flag.proj.is_empty() { return None }
+    let iv = local(left)?
+    let end = local(right)?
+    if iv == end { return None }
+    var result = Plan {
+        iv: iv, end: end, addresses: Vec(Access).new(), nodes: Vec(Node).new(),
+        output: -1, value: -1, indices: Map(u32, Index).new(), references: Map(u32, u32).new(),
+        pointers: Map(u32, i64).new(), values: Map(u32, i64).new(),
+        inputs: Set(u32).new(), temps: Set(u32).new()
+    }
+    result.inputs.insert(iv)
+    result.inputs.insert(end)
+    var blocks = Set(u32).new()
+    var next = entry
+    loop {
+        let b = body.blocks[next as i64]
+        if result.output >= 0 {
+            let Goto(back) = b.term else { return None }
+            let step = assignments(b)
+            if back != head || step.len() != 1 { return None }
+            let Assign(dst, Bin(AddWrap, Copy(prev), Const(Int(1, _))), _) =
+                b.stmts[step[0]] else { return None }
+            if dst != prev || dst != mir.Place.local(iv) { return None }
+            break
+        }
+        if !blocks.insert(next) || blocks.len() > 4 + 1 { return None }
+        for s in b.stmts {
+            match s {
+                Assign(dst, v, _) => {
+                    if result.output >= 0 { return None }
+                    result.assign(dst, v, body.locals[dst.local as i64].ty)?
+                }
+                StorageLive(_) | StorageDead(_) | Nop => {}
+                _ => return None
+            }
+        }
+        match b.term {
+            Goto(latch) if result.output >= 0 => next = latch
+            Call(Fn(id), args, dst, target, _) => {
+                if result.output >= 0 || result.addresses.len() == 4 ||
+                    !dst.proj.is_empty() || !result.temps.insert(dst.local) ||
+                    args.len() != 2 || !indexer(p.fns[id as i64]) { return None }
+                let buffer = result.references.get(local(args[0])?)?.clone()
+                let fields = ts.field_tys(body.locals[buffer as i64].ty)
+                if fields.len() < 2 || fields[1] != types.I64 { return None }
+                let Ptr(element) = ts.kind(fields[0]) else { return None }
+                if element != types.F64 { return None }
+                let index = result.index(args[1])?
+                result.pointers.insert(dst.local, result.addresses.len())
+                result.addresses.push(Access { buffer: buffer, index: index })
+                next = target
+            }
+            _ => return None
+        }
+    }
+    for l in result.inputs {
+        if body.locals[l as i64].ty != types.I64 || result.temps.contains(l) { return None }
+    }
+    if !result.addresses[result.output].index.varies(iv) ||
+        !private_locals(body, blocks, result.temps) { return None }
+    Some(result)
+}
+
+const A = Arg.Reg(Reg.RAX)
+const D = Arg.Reg(Reg.RDX)
+const N = Arg.Reg(Reg.RCX)
+const BYTES = Arg.Reg(Reg.R10)
+const TWICE = Arg.Reg(Reg.R11)
+
+fn stack(off: i32) -> Arg { Arg.Mem(Addr.base_disp(Reg.RBP, off)) }
+
+fn lanes(i: i64, disp: i32) -> Addr {
+    Addr { base: Some(POINTERS[i]), index: Some(Reg.RDX), scale: 8, disp: disp }
+}
+
+fn broadcast(inout a: assembler.Assembler, r: Xmm) {
+    a.add_instruction(Ins.Packed(Packed.UnpackLowDoubles, r, r))
+}
+
+// Check CPU and OS support once after argument capture. XGETBV is legal
+// only when CPUID reports OSXSAVE. XCR0 must enable both XMM and YMM state.
+pub fn detect_avx(inout a: assembler.Assembler, offset: i32, prefix: str) {
+    let done = prefix + "_features"
+    let saved = Arg.Reg(Reg.RBX)
+    a.add_instruction(Ins.Mov(BYTES, saved))
+    a.add_instruction(Ins.Mov(A, Arg.Imm32(1)))
+    a.add_instruction(Ins.Cpuid)
+    a.add_instruction(Ins.Mov(saved, BYTES))
+    a.add_instruction(Ins.Xor(A, A))
+    a.add_instruction(Ins.And(N, Arg.Imm32(0x18000000)))
+    a.add_instruction(Ins.Cmp(N, Arg.Imm32(0x18000000)))
+    a.add_instruction(Ins.JccLabel(Cond.NotEqual, done.clone()))
+    a.add_instruction(Ins.Xor(N, N))
+    a.add_instruction(Ins.Xgetbv)
+    a.add_instruction(Ins.And(A, Arg.Imm32(6)))
+    a.add_instruction(Ins.Label(done))
+    a.add_instruction(Ins.Mov(stack(offset), A))
+}
+
+pub fn wide(q: Plan) -> bool {
+    for node in q.nodes {
+        match node { Convert(i) if i == q.iv => return false, _ => {} }
+    }
+    true
+}
+
+fn wide_group(inout a: assembler.Assembler, q: Plan, disp: i32) {
+    for i, node in q.nodes {
+        let r = LANES[i]
+        match node {
+            Read(j) if q.addresses[j].index.varies(q.iv) =>
+                a.add_instruction(Ins.Load256(r, lanes(j, disp)))
+            Binary(op, x, y) => {
+                a.add_instruction(if op == lex.Op.Add {
+                    Ins.Add256(r, LANES[x], LANES[y])
+                } else {
+                    Ins.Mul256(r, LANES[x], LANES[y])
+                })
+            }
+            _ => {}
+        }
+    }
+    a.add_instruction(Ins.Store256(lanes(q.output, disp), LANES[q.value]))
+}
+
+fn emit_wide(inout a: assembler.Assembler, q: Plan, offset: i32, label: str, finish: str) {
+    let narrow = label + "_sse"
+    let again = label + "_avx"
+    a.add_instruction(Ins.Mov(A, stack(offset)))
+    a.add_instruction(Ins.Cmp(A, Arg.Imm32(6)))
+    a.add_instruction(Ins.JccLabel(Cond.NotEqual, narrow.clone()))
+    for i, node in q.nodes {
+        match node {
+            Read(j) if q.addresses[j].index.varies(q.iv) => {}
+            Binary(_, _, _) => {}
+            _ => a.add_instruction(Ins.Duplicate128(LANES[i]))
+        }
+    }
+    let rest = label + "_rest"
+    let last = label + "_last"
+    let done = label + "_done"
+    a.add_instruction(Ins.Mov(BYTES, N))
+    a.add_instruction(Ins.And(BYTES, Arg.Imm32(-16)))
+    a.add_instruction(Ins.JccLabel(Cond.Equal, rest.clone()))
+    a.add_instruction(Ins.Label(again.clone()))
+    for group in 0..4 { wide_group(&a, q, (group * 32) as i32) }
+    a.add_instruction(Ins.Add(D, Arg.Imm32(16)))
+    a.add_instruction(Ins.Cmp(D, BYTES))
+    a.add_instruction(Ins.JccLabel(Cond.Below, again))
+    a.add_instruction(Ins.Label(rest))
+    a.add_instruction(Ins.Cmp(D, N))
+    a.add_instruction(Ins.JccLabel(Cond.Equal, done.clone()))
+    a.add_instruction(Ins.Label(last.clone()))
+    wide_group(&a, q, 0)
+    a.add_instruction(Ins.Add(D, Arg.Imm32(4)))
+    a.add_instruction(Ins.Cmp(D, N))
+    a.add_instruction(Ins.JccLabel(Cond.Below, last))
+    a.add_instruction(Ins.Label(done))
+    a.add_instruction(Ins.VzeroUpper)
+    a.add_instruction(Ins.JmpLabel(String.from(finish)))
+    a.add_instruction(Ins.Label(narrow))
+}
+
+pub fn emit(
+    inout a: assembler.Assembler,
+    q: Plan,
+    offsets: Vec(i32),
+    head: u32,
+    prefix: str,
+    avx: i32
+) {
+    let label = prefix + "_packed_" + head.to_string().as_str()
+    let tail = label.as_str() + "_fallback"
+    let iv = stack(offsets[q.iv as i64])
+    let output = Arg.Reg(POINTERS[q.output])
+
+    // Require four iterations and exactly representable induction values.
+    a.add_instruction(Ins.Mov(N, stack(offsets[q.end as i64])))
+    a.add_instruction(Ins.Mov(A, Arg.Imm64(1 << 53)))
+    a.add_instruction(Ins.Cmp(N, A))
+    a.add_instruction(Ins.JccLabel(Cond.Above, tail.clone()))
+    a.add_instruction(Ins.Mov(D, iv))
+    a.add_instruction(Ins.Cmp(D, N))
+    a.add_instruction(Ins.JccLabel(Cond.AboveOrEqual, tail.clone()))
+    a.add_instruction(Ins.Sub(N, D))
+    a.add_instruction(Ins.And(N, Arg.Imm32(-4)))
+    a.add_instruction(Ins.JccLabel(Cond.Equal, tail.clone()))
+
+    // Evaluate initial subscripts with ordinary wrapping i64 arithmetic.
+    // Unsigned bounds and a remaining-length check guard every vector lane.
+    for i, access in q.addresses {
+        let idx = access.index
+        let buffer = offsets[access.buffer as i64]
+        let r = POINTERS[i]
+        a.add_instruction(Ins.Mov(A, stack(offsets[idx.a as i64])))
+        if idx.b != 0 {
+            a.add_instruction(Ins.Mov(D, stack(offsets[idx.b as i64])))
+            a.add_instruction(Ins.IMul(A, D))
+        }
+        if idx.c != 0 {
+            a.add_instruction(Ins.Mov(D, stack(offsets[idx.c as i64])))
+            a.add_instruction(Ins.Add(A, D))
+        }
+        a.add_instruction(Ins.Mov(D, stack(buffer + 8)))
+        a.add_instruction(Ins.Test(D, D))
+        a.add_instruction(Ins.JccLabel(Cond.Less, tail.clone()))
+        a.add_instruction(Ins.Cmp(A, D))
+        a.add_instruction(Ins.JccLabel(Cond.AboveOrEqual, tail.clone()))
+        if idx.varies(q.iv) {
+            a.add_instruction(Ins.Sub(D, A))
+            a.add_instruction(Ins.Cmp(D, N))
+            a.add_instruction(Ins.JccLabel(Cond.Below, tail.clone()))
+        }
+        a.add_instruction(Ins.Mov(Arg.Reg(r), stack(buffer)))
+        a.add_instruction(Ins.Lea(r, Addr {
+            base: Some(r), index: Some(Reg.RAX), scale: 8, disp: 0,
+        }))
+    }
+
+    a.add_instruction(Ins.Mov(BYTES, N))
+    a.add_instruction(Ins.Shl(BYTES, Arg.Imm32(3)))
+    a.add_instruction(Ins.Mov(TWICE, BYTES))
+    a.add_instruction(Ins.Add(TWICE, BYTES))
+    a.add_instruction(Ins.Sub(TWICE, Arg.Imm32(1)))
+    // Reject stack aliases, including a raw pointer to the induction slot.
+    // Compare the full ranges before any loads from the supplied pointers.
+    for i, access in q.addresses {
+        let base = Arg.Reg(POINTERS[i])
+        let above = label.as_str() + "_clear_" + i.to_string().as_str()
+        a.add_instruction(Ins.Cmp(base, Arg.Reg(Reg.RBP)))
+        a.add_instruction(Ins.JccLabel(Cond.AboveOrEqual, above.clone()))
+        a.add_instruction(Ins.Mov(A, base))
+        a.add_instruction(Ins.Add(A, BYTES))
+        a.add_instruction(Ins.Cmp(A, Arg.Reg(Reg.RSP)))
+        a.add_instruction(Ins.JccLabel(Cond.Above, tail.clone()))
+        a.add_instruction(Ins.Label(above))
+        if i == q.output { continue }
+        // Overlap is safe only for identical unit-stride streams. Translating
+        // the signed distance by the byte length gives one unsigned test.
+        let clear = label.as_str() + "_disjoint_" + i.to_string().as_str()
+        a.add_instruction(Ins.Mov(A, base))
+        a.add_instruction(Ins.Sub(A, output))
+        if access.index.varies(q.iv) {
+            a.add_instruction(Ins.JccLabel(Cond.Equal, clear.clone()))
+        }
+        a.add_instruction(Ins.Add(A, BYTES))
+        a.add_instruction(Ins.Sub(A, Arg.Imm32(1)))
+        a.add_instruction(Ins.Cmp(A, TWICE))
+        a.add_instruction(Ins.JccLabel(Cond.Below, tail.clone()))
+        a.add_instruction(Ins.Label(clear))
+    }
+
+    var counter = false
+    for i, node in q.nodes {
+        let r = LANES[i]
+        match node {
+            Read(j) if !q.addresses[j].index.varies(q.iv) => {
+                a.add_instruction(Ins.Movsd(Arg.Xmm(r), Arg.Mem(Addr.base_disp(POINTERS[j], 0))))
+                broadcast(&a, r)
+            }
+            Constant(v) => {
+                a.add_instruction(Ins.Mov(A, Arg.Imm64(v.to_bits())))
+                a.add_instruction(Ins.FloatFromBits(false, r, Reg.RAX))
+                broadcast(&a, r)
+            }
+            Convert(id) => {
+                a.add_instruction(Ins.Mov(A, stack(offsets[id as i64])))
+                a.add_instruction(Ins.ConvertSignedToFloat(false, r, Reg.RAX))
+                if id == q.iv {
+                    counter = true
+                    a.add_instruction(Ins.Add(A, Arg.Imm32(1)))
+                    a.add_instruction(Ins.ConvertSignedToFloat(false, Xmm.XMM14, Reg.RAX))
+                    a.add_instruction(Ins.Packed(Packed.UnpackLowDoubles, r, Xmm.XMM14))
+                } else { broadcast(&a, r) }
+            }
+            _ => {}
+        }
+    }
+    if counter {
+        a.add_instruction(Ins.Mov(A, Arg.Imm64((2.0 as f64).to_bits())))
+        a.add_instruction(Ins.FloatFromBits(false, Xmm.XMM15, Reg.RAX))
+        broadcast(&a, Xmm.XMM15)
+    }
+    a.add_instruction(Ins.Xor(D, D))
+    let finish = label.as_str() + "_finish"
+    if avx != 0 && !counter { emit_wide(&a, q, avx, label.as_str(), finish.as_str()) }
+    a.add_instruction(Ins.Label(label.clone()))
+    for group in 0..2 {
+        let disp = (group * 16) as i32
+        for i, node in q.nodes {
+            let r = LANES[i]
+            match node {
+                Read(j) if q.addresses[j].index.varies(q.iv) =>
+                    a.add_instruction(Ins.Load128(r, lanes(j, disp)))
+                Binary(op, x, y) => {
+                    let kind = if op == lex.Op.Add { Packed.AddDoubles } else { Packed.MulDoubles }
+                    a.add_instruction(Ins.Packed(Packed.MoveDoubles, r, LANES[x]))
+                    a.add_instruction(Ins.Packed(kind, r, LANES[y]))
+                }
+                _ => {}
+            }
+        }
+        a.add_instruction(Ins.Store128(lanes(q.output, disp), LANES[q.value]))
+        if counter {
+            for i, node in q.nodes {
+                let Convert(id) = node else { continue }
+                if id == q.iv {
+                    a.add_instruction(Ins.Packed(Packed.AddDoubles, LANES[i], Xmm.XMM15))
+                }
+            }
+        }
+    }
+    a.add_instruction(Ins.Add(D, Arg.Imm32(4)))
+    a.add_instruction(Ins.Cmp(D, N))
+    a.add_instruction(Ins.JccLabel(Cond.Below, label))
+    a.add_instruction(Ins.Label(finish))
+    a.add_instruction(Ins.Mov(A, iv))
+    a.add_instruction(Ins.Add(A, D))
+    a.add_instruction(Ins.Mov(iv, A))
+    a.add_instruction(Ins.Label(tail))
+}

@@ -1,0 +1,25 @@
+// A misaligned starting address, every possible tail, and a wrapping sum.
+fn sum(lo: i64, hi: i64, initial: i64) -> i64 {
+    var bytes = Vec(u8).filled(67, 0)
+    for i in 0..67 {
+        bytes[i] = (i * 71 % 256) as u8
+    }
+    var total = initial
+    for i in lo..hi {
+        total = total +% (bytes[i] as i64)
+    }
+    total
+}
+
+fn main() {
+    let seed = 9223372036854775806
+    var expected = seed
+    for end in 3..68 {
+        assert(sum(3, end, seed) == expected, "wrong partial byte sum")
+        expected = expected +% (end * 71 % 256)
+    }
+    println(sum(3, 67, 10))
+    println(sum(3, -1, 17))
+}
+//> 8298
+//> 17

@@ -17,6 +17,16 @@ fn check_bytes(instruction: Instruction, expected: [u8]) {
 #[test]
 fn native_backend_instruction_encodings() {
     check_bytes(Instruction.Cpuid, [0x0F, 0xA2])
+    check_bytes(Instruction.Xgetbv, [0x0F, 0x01, 0xD0])
+    check_bytes(Instruction.VzeroUpper, [0xC5, 0xF8, 0x77])
+    check_bytes(Instruction.RepStosq, [0xF3, 0x48, 0xAB])
+    let x = XmmRegister.XMM9
+    let y = XmmRegister.XMM10
+    let z = XmmRegister.XMM11
+    check_bytes(Instruction.Add256(x, y, z), [0xC4, 0x41, 0x2D, 0x58, 0xCB])
+    check_bytes(Instruction.Duplicate128(x), [0xC4, 0x43, 0x35, 0x18, 0xC9, 1])
+    check_bytes(Instruction.Packed(encoder.PackedOp.SadBytes, x, y),
+        [0x66, 0x45, 0x0F, 0xF6, 0xCA])
     let addr = encoder.MemoryAddr.base_disp(Register.R10, 0)
     check_bytes(Instruction.AtomicCompareExchange128(addr), [0xF0, 0x49, 0x0F, 0xC7, 0x0A])
     check_bytes(Instruction.Movsxd(Register.R10, Operand.Reg(Register.R9)), [0x4D, 0x63, 0xD1])

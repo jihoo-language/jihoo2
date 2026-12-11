@@ -1,0 +1,45 @@
+// The step uses the index, a nonconsecutive pair of lags and a nontrivial base.
+fn series(n: i64) -> i64 {
+    if n <= 1 { (n - 2) * 3 - 2 } else { series(n - 1) * 2 - series(n - 3) + n - 2 }
+}
+
+// Intermediate odd indices would divide by zero. This needs the original path.
+fn sparse(n: i64) -> i64 {
+    if n < 2 { 6 / (1 - n) } else { sparse(n - 2) + n }
+}
+
+// The order and multiplicity of base case side effects must be preserved.
+fn trace(n: i64) -> i64 {
+    if n < 2 {
+        println(n)
+        n
+    } else {
+        trace(n - 1) + trace(n - 2)
+    }
+}
+
+fn near_limit(n: i64) -> i64 {
+    if n < 9223372036854775806 { 4 } else { near_limit(n - 1) * 2 }
+}
+
+fn main() {
+    println(series(-2))
+    println(series(1))
+    println(series(2))
+    println(series(3))
+    println(series(12))
+    println(sparse(6))
+    println(trace(3))
+    println(near_limit(9223372036854775807))
+}
+//> -14
+//> -5
+//> 1
+//> 11
+//> 2710
+//> 18
+//> 1
+//> 0
+//> 1
+//> 2
+//> 16
