@@ -58,7 +58,6 @@ type Held = Vec(u64)
 // local that can hold loans (`of[l]`, or -1). Only views, arguments,
 // borrowed locals and locals assigned through a pointer ever gain a loan
 // (`holders`); leaving the others out keeps the set at every block small.
-#[derive(Clone)]
 struct Rows {
     of: Vec(i64)
     count: i64
@@ -243,9 +242,11 @@ fn has_deref(p: Place) -> bool {
 // What a check sees of the function, besides a statement.
 struct Ctx {
     loans: Vec(Loan)
+    // Reference arguments that can keep loans in their pointees.
+    external: Vec(i64)
     // The loans of each local at the point being checked.
     held: Held
-    rows: Rows
+    lc: LoanCtx
     // The loans held by locals still used later.
     active: Bits
 }
@@ -392,37 +393,6 @@ fn run_body(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> Resu
         w = 1
     }
     let nb = body.blocks.len()
-    let reach = reachable(body)
-
-    // ---- liveness: which locals are used later ----
-    var live_in = Vec(Bits).new()
-    for _ in 0..nb {
-        live_in.push(bits(w))
-    }
-    loop {
-        var changed = false
-        var b = nb
-        while b > 0 {
-            b -= 1
-            var live = bits(w)
-            for s in succs(body.blocks[b].term) {
-                union(&live, live_in[s as i64])
-            }
-            term_live(body.blocks[b].term, &live)
-            var i = body.blocks[b].stmts.len()
-            while i > 0 {
-                i -= 1
-                stmt_live(body.blocks[b].stmts[i], &live)
-            }
-            if union(&live_in[b], live) {
-                changed = true
-            }
-        }
-        if !changed {
-            break
-        }
-    }
-
     // ---- loans: made at each `Ref`/`RefMut`, followed through views ----
     var loans = Vec(Loan).new()
     var loan_at = Vec(Vec(i64)).new()
@@ -472,11 +442,10 @@ fn run_body(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> Resu
     for i, l in loans {
         set(&rooted, rows.gaining(l.place.local as i64) * 64 + i)
     }
-    // held_in[block] = loans each local holds at the block's start.
-    var held_in = Vec(Held).new()
-    for _ in 0..nb {
-        held_in.push(rows.held())
-    }
+    // Allocate each block's incoming loans on its first visit. Drop
+    // elaboration can leave many blocks unreachable.
+    var held_in = Vec(Held).filled(nb, Held.new())
+    held_in[0] = rows.held()
     var places = Vec(Place).new()
     for l in loans { places.push(l.place.clone()) }
     let lc = LoanCtx { is_view: is_view, rooted: rooted, rows: rows, args: -1, places, derived }
@@ -495,29 +464,33 @@ fn run_body(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> Resu
         term_loans(body.blocks[b].term, &held, lc, t, body, effects)
         for s in succs(body.blocks[b].term) {
             let s = s as i64
-            if union(&held_in[s], held) || !work.seen[s] {
+            if !work.seen[s] {
+                held_in[s] = held.clone()
+                work.add(s)
+            } else if union(&held_in[s], held) {
                 work.add(s)
             }
         }
     }
 
+    var live_out = liveness(body, work.seen, w)
     // ---- checking ----
-    var cx = Ctx { loans: loans, held: lc.rows.held(), rows: lc.rows.clone(), active: bits(lw) }
+    // Looking through a reference's type can visit an entire nested struct.
+    // Only do it once per argument here, outside the return and loan loops.
+    var external = Vec(i64).new()
+    for a in 1..body.arg_count + 1 {
+        if external_holder(t, body, a as u32) { external.push(a) }
+    }
+    var cx = Ctx { loans, held: Held.new(), lc, active: Bits.new(), external }
     for b in 0..nb {
-        if !reach[b] {
+        if !work.seen[b] {
             continue
         }
         // Liveness after each statement of the block.
         let blk = body.blocks[b]
         let ns = blk.stmts.len()
-        var after = Vec(Bits).new()
-        for _ in 0..ns + 1 {
-            after.push(bits(w))
-        }
-        var live = bits(w)
-        for s in succs(blk.term) {
-            union(&live, live_in[s as i64])
-        }
+        var after = Vec(Bits).filled(ns + 1, Bits.new())
+        var live = mem.replace(&live_out[b], Bits.new())
         after[ns] = live.clone()
         term_live(blk.term, &live)
         var i = ns
@@ -526,13 +499,23 @@ fn run_body(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> Resu
             after[i] = live.clone()
             stmt_live(blk.stmts[i], &live)
         }
-        copy_into(&cx.held, held_in[b])
+        cx.held = mem.replace(&held_in[b], Held.new())
         for i, s in blk.stmts {
-            cx.active = active_loans(cx.held, after[i], n, cx.rows)
-            check_stmt(t, body, s, cx)?
-            stmt_loans(s, &cx.held, lc, t, body, loan_at[b][i])
+            match s {
+                Assign(_, _, _) | Drop(_, _) | StorageDead(_) => {
+                    cx.active = active_loans(cx.held, after[i], cx.lc.rows)
+                    check_stmt(t, body, s, cx)?
+                }
+                Nop | StorageLive(_) | Forget(_) => {}
+            }
+            stmt_loans(s, &cx.held, cx.lc, t, body, loan_at[b][i])
         }
-        cx.active = active_loans(cx.held, after[ns], n, cx.rows)
+        match blk.term {
+            Call(_, _, _, _, _) | Switch(_, _, _) | Assert(_, _, _, _) => {
+                cx.active = active_loans(cx.held, after[ns], cx.lc.rows)
+            }
+            Goto(_) | Unreachable | Return | Pending => {}
+        }
         check_term(t, body, blk.term, cx, f)?
     }
     Ok(())
@@ -591,24 +574,40 @@ fn root_is_raw(t: Types, body: Body, p: Place) -> bool {
     false
 }
 
-fn reachable(body: Body) -> Vec(bool) {
-    var r = Vec(bool).new()
-    for _ in 0..body.blocks.len() {
-        r.push(false)
-    }
-    var stack = Vec(i64).new()
-    stack.push(0)
-    while stack.len() > 0 {
-        let b = stack.pop().unwrap()
-        if r[b] {
-            continue
-        }
-        r[b] = true
+// Live locals at the end of each reachable block. A change to the set at
+// entry can only affect predecessors. The forward worklist already found
+// the reachable blocks, including ones reached with no incoming loans.
+fn liveness(body: Body, reach: Vec(bool), w: i64) -> Vec(Bits) {
+    let nb = body.blocks.len()
+    var live_out = Vec(Bits).filled(nb, Bits.new())
+    var pred = Vec(Vec(i64)).filled(nb, Vec(i64).new())
+    var work = Worklist.new(nb)
+    var b = nb
+    while b > 0 {
+        b -= 1
+        if !reach[b] { continue }
+        live_out[b] = bits(w)
+        work.add(b)
         for s in succs(body.blocks[b].term) {
-            stack.push(s as i64)
+            pred[s as i64].push(b)
         }
     }
-    r
+    var live = bits(w)
+    loop {
+        let b = work.next()
+        if b < 0 { break }
+        copy_into(&live, live_out[b])
+        term_live(body.blocks[b].term, &live)
+        var i = body.blocks[b].stmts.len()
+        while i > 0 {
+            i -= 1
+            stmt_live(body.blocks[b].stmts[i], &live)
+        }
+        for p in pred[b] {
+            if union(&live_out[p], live) { work.add(p) }
+        }
+    }
+    live_out
 }
 
 pub fn succs(t: Term) -> Vec(u32) {
@@ -654,12 +653,14 @@ fn stmt_live(s: Stmt, inout live: Bits) {
             } else {
                 place_uses(p, &live)
             }
-            for o in elab.rvalue_operands(r) {
-                op_uses(o, &live)
-            }
-            match elab.rvalue_place(r) {
-                Some(q) => place_uses(q, &live)
-                None => {}
+            match r {
+                Use(o) | Un(_, o) | Cast(o, _, _) | Repeat(o, _) => op_uses(o, &live)
+                Bin(_, a, b) | Offset(a, b) => {
+                    op_uses(a, &live)
+                    op_uses(b, &live)
+                }
+                Aggregate(_, os) => for o in os { op_uses(o, &live) }
+                Ref(q) | RefMut(q) | Addr(q) | Discriminant(q) => place_uses(q, &live)
             }
         }
         Drop(p, _) => place_uses(p, &live)
@@ -819,29 +820,26 @@ fn external_holder(t: Types, body: Body, l: u32) -> bool {
 fn stmt_loans(s: Stmt, inout held: Held, lc: LoanCtx, t: Types, body: Body, new: i64) {
     match s {
         Assign(p, r, _) => {
-            var gained = bits(lc.rows.lw)
+            let d = p.local as i64
+            let stores = lc.is_view[d] || starts_deref(p)
             let ops = elab.rvalue_operands(r)
-            for o in ops {
-                union(&gained, op_loans(o, held, lc, t, body))
-            }
-            var borrowed: Option(Place) = None
-            match r {
-                Ref(q) => borrowed = Some(q.clone())
-                RefMut(q) => borrowed = Some(q.clone())
-                _ => {}
-            }
-            match borrowed {
-                Some(q) => {
-                    // A reborrow through a borrow, or a borrow of a view (a
-                    // closure's environment), keeps the loans it holds too.
-                    if starts_deref(q) || lc.is_view[q.local as i64] {
-                        union_row(&gained, held, lc.rows, q.local as i64)
-                    }
+            var gained = Bits.new()
+            if stores {
+                gained = bits(lc.rows.lw)
+                for o in ops {
+                    union(&gained, op_loans(o, held, lc, t, body))
                 }
-                None => {}
-            }
-            if new >= 0 {
-                set(&gained, new)
+                match r {
+                    Ref(q) | RefMut(q) => {
+                        // A reborrow through a borrow, or a borrow of a view (a
+                        // closure's environment), keeps the loans it holds too.
+                        if starts_deref(q) || lc.is_view[q.local as i64] {
+                            union_row(&gained, held, lc.rows, q.local as i64)
+                        }
+                    }
+                    _ => {}
+                }
+                if new >= 0 { set(&gained, new) }
             }
             for o in ops {
                 match o {
@@ -853,10 +851,7 @@ fn stmt_loans(s: Stmt, inout held: Held, lc: LoanCtx, t: Types, body: Body, new:
                     _ => {}
                 }
             }
-            let d = p.local as i64
-            if !lc.is_view[d] && !starts_deref(p) {
-                return
-            }
+            if !stores { return }
             if p.proj.len() == 0 && !external_holder(t, body, p.local) {
                 row_assign(&held, lc.rows, d, gained)
             } else {
@@ -947,10 +942,12 @@ fn term_loans(
 ) {
     match t {
         Call(callee, args, dest, _, _) => {
-            var all = bits(lc.rows.lw)
             let effect = call_effect(callee, args.len(), effects)
-            for a in args {
-                union(&all, op_loans(a, held, lc, ts, body))
+            // Only an unknown callee conservatively propagates every argument.
+            var all = Bits.new()
+            if effect < 0 {
+                all = bits(lc.rows.lw)
+                for a in args { union(&all, op_loans(a, held, lc, ts, body)) }
             }
             // What a call is given can end up in mutable or interior views.
             for ai, a in args {
@@ -961,9 +958,8 @@ fn term_loans(
                                 // The loans go to whatever the borrow points to.
                                 var targets = Vec(i64).new()
                                 pointees(p.local as i64, held, lc.rows, body, &targets)
-                                var stored = all.clone()
-                                if effect >= 0 {
-                                    stored = selected_loans(
+                                let stored = if effect >= 0 {
+                                    selected_loans(
                                         args,
                                         effects[effect].stored[ai],
                                         held,
@@ -971,7 +967,7 @@ fn term_loans(
                                         ts,
                                         body
                                     )
-                                }
+                                } else { all.clone() }
                                 for l in targets {
                                     row_union(&held, lc.rows, l, stored)
                                 }
@@ -981,8 +977,9 @@ fn term_loans(
                     None => {}
                 }
             }
-            var returned = all.clone()
-            if effect >= 0 {
+            let d = dest.local as i64
+            var returned = all
+            if lc.is_view[d] && effect >= 0 {
                 returned = selected_loans(args, effects[effect].returned, held, lc, ts, body)
                 for ai, a in args {
                     if get(effects[effect].returned_inner, ai) {
@@ -1000,7 +997,6 @@ fn term_loans(
                     _ => {}
                 }
             }
-            let d = dest.local as i64
             if lc.is_view[d] {
                 if dest.proj.len() == 0 {
                     row_assign(&held, lc.rows, d, returned)
@@ -1726,11 +1722,15 @@ fn callers_of(functions: Vec(mir.Function)) -> Vec(Vec(i64)) {
 }
 
 // Loans held by some local that is still used later.
-fn active_loans(held: Held, live_after: Bits, n: i64, rows: Rows) -> Bits {
+fn active_loans(held: Held, live_after: Bits, rows: Rows) -> Bits {
     var a = bits(rows.lw)
-    for l in 0..n {
-        if get(live_after, l) {
-            union_row(&a, held, rows, l)
+    for i, word in live_after {
+        var local = i * 64
+        var pending = word
+        while pending != 0 {
+            if pending & 1 != 0 { union_row(&a, held, rows, local) }
+            pending = pending >> 1
+            local += 1
         }
     }
     a
@@ -1787,35 +1787,41 @@ fn conflict(body: Body, q: Place, access: Access, span: Span, cx: Ctx) -> Result
             _ => {}
         }
     }
-    for i, l in cx.loans {
-        if !get(cx.active, i) || row_get(cx.held, cx.rows, q.local as i64, i) {
-            continue
-        }
-        if !overlap(l.place, q) {
-            continue
-        }
-        // A borrow through a pointer does not borrow the pointer's own
-        // storage, which may go away or be given another pointer (the
-        // pointee's loans live on in the reborrow).
-        if !is_read(access) && starts_deref(l.place) && q.proj.len() == 0 {
-            continue
-        }
-        if !l.mutable && is_read(access) {
-            continue
-        }
-        let what = name(body, q)
-        let msg = match access {
-            Dead => what + " goes away here while it is still borrowed"
-            _ => if l.mutable {
-                what + " is used here while it is borrowed mutably"
-            } else {
-                what + " is changed here while it is borrowed"
+    let at = cx.lc.rows.at(q.local as i64)
+    if at < 0 { return Ok(()) }
+    // Only loans of this local can overlap. Visit them in source order.
+    for k, live in cx.active {
+        let possible = live & cx.lc.rooted[at + k] & !cx.held[at + k]
+        if possible == 0 { continue }
+        for bit in 0..64 {
+            if possible >> bit & 1 == 0 { continue }
+            let l = cx.loans[k * 64 + bit]
+            if !overlap(l.place, q) {
+                continue
             }
+            // A borrow through a pointer does not borrow the pointer's own
+            // storage, which may go away or be given another pointer (the
+            // pointee's loans live on in the reborrow).
+            if !is_read(access) && starts_deref(l.place) && q.proj.len() == 0 {
+                continue
+            }
+            if !l.mutable && is_read(access) {
+                continue
+            }
+            let what = name(body, q)
+            let msg = match access {
+                Dead => what + " goes away here while it is still borrowed"
+                _ => if l.mutable {
+                    what + " is used here while it is borrowed mutably"
+                } else {
+                    what + " is changed here while it is borrowed"
+                }
+            }
+            return Err(Diag.new(span, msg.as_str()).note(
+                Some(l.span),
+                "the borrow starts here, and is used later"
+            ))
         }
-        return Err(Diag.new(span, msg.as_str()).note(
-            Some(l.span),
-            "the borrow starts here, and is used later"
-        ))
     }
     Ok(())
 }
@@ -1836,14 +1842,16 @@ fn op_access(t: Types, body: Body, o: Operand, span: Span, cx: Ctx) -> Result(()
 fn check_stmt(t: Types, body: Body, s: Stmt, cx: Ctx) -> Result((), Diag) {
     match s {
         Assign(p, r, span) => {
-            for o in elab.rvalue_operands(r) {
-                op_access(t, body, o, span, cx)?
-            }
             match r {
-                Ref(q) => conflict(body, q, Access.Read, span, cx)?
-                Discriminant(q) => conflict(body, q, Access.Read, span, cx)?
+                Use(o) | Un(_, o) | Cast(o, _, _) | Repeat(o, _) => op_access(t, body, o, span, cx)?
+                Bin(_, a, b) | Offset(a, b) => {
+                    op_access(t, body, a, span, cx)?
+                    op_access(t, body, b, span, cx)?
+                }
+                Aggregate(_, os) => for o in os { op_access(t, body, o, span, cx)? }
+                Ref(q) | Discriminant(q) => conflict(body, q, Access.Read, span, cx)?
                 RefMut(q) => conflict(body, q, Access.Write, span, cx)?
-                _ => {}
+                Addr(_) => {}
             }
             // Writing a place: not through the loans the written local holds.
             let l = body.locals[p.local as i64]
@@ -1878,11 +1886,12 @@ fn check_term(t: Types, body: Body, term: Term, cx: Ctx, f: mir.Function) -> Res
             // What the result borrows must outlive the call: it is reached
             // through a parameter.
             for i, l in cx.loans {
-                let result = row_get(cx.held, cx.rows, mir.RET as i64, i)
+                let result = row_get(cx.held, cx.lc.rows, mir.RET as i64, i)
                 var stored = false
-                for a in 1..body.arg_count + 1 {
-                    if external_holder(t, body, a as u32) && row_get(cx.held, cx.rows, a, i) {
+                for a in cx.external {
+                    if row_get(cx.held, cx.lc.rows, a, i) {
                         stored = true
+                        break
                     }
                 }
                 if !result && !stored {

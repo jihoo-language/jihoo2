@@ -1,0 +1,18 @@
+// The first conflict is past a whole word of live, unrelated loans.
+// Report the earlier of the two borrows of b.
+fn main() {
+    let a = String.from("other")
+    var b = String.from("borrowed")
+    let live: [ref String; 66] = [
+        a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a,
+        a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a,
+        a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a,
+        a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a,
+        b,
+        b
+    ]
+    b.push('x')
+    println(live[64].len())
+}
+// error: `b` is changed here while it is borrowed
+// error: borrow_many_loans.jh:11:9: the borrow starts here, and is used later

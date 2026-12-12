@@ -27,8 +27,6 @@ enum St {
     Maybe
     // Some parts moved out (only temporaries, which are then forgotten).
     Partial
-    // Not reached yet.
-    Bottom
 }
 
 impl Eq for St {
@@ -37,23 +35,58 @@ impl Eq for St {
     }
 }
 
-impl Clone for St {
-    fn clone(self) -> St {
-        self
-    }
+// A reached block has a state for every local. Pack sixteen into each
+// word so joining two incoming paths takes just a bitwise OR per word.
+// The low two bits say which of uninitialized and initialized are
+// possible. Partial dominates both, so it sets all three bits.
+#[derive(Clone)]
+struct State {
+    words: Vec(u64)
 }
 
-fn join(a: St, b: St) -> St {
-    if a == St.Bottom {
-        return b
+impl State {
+    fn initial(n: i64) -> State {
+        State { words: Vec(u64).filled((n + 15) / 16, 0x1111_1111_1111_1111) }
     }
-    if b == St.Bottom || a == b {
-        return a
+
+    fn get(self, local: u32) -> St {
+        let i = local as i64
+        match (self.words[i / 16] >> ((i % 16 * 4) as u64)) & 7 {
+            1 => St.Uninit
+            2 => St.Init
+            3 => St.Maybe
+            7 => St.Partial
+            _ => panic("invalid initialization state")
+        }
     }
-    if a == St.Partial || b == St.Partial {
-        return St.Partial
+
+    fn set(inout self, local: u32, s: St) {
+        let i = local as i64
+        let shift = (i % 16 * 4) as u64
+        let bits: u64 = match s {
+            Uninit => 1
+            Init => 2
+            Maybe => 3
+            Partial => 7
+        }
+        self.words[i / 16] = (self.words[i / 16] & !((7 as u64) << shift)) | (bits << shift)
     }
-    St.Maybe
+
+    fn join(inout self, incoming: State) -> bool {
+        if self.words.is_empty() {
+            self.words = incoming.words.clone()
+            return true
+        }
+        var changed = false
+        for i, word in incoming.words {
+            let merged = self.words[i] | word
+            if merged != self.words[i] {
+                self.words[i] = merged
+                changed = true
+            }
+        }
+        changed
+    }
 }
 
 // A drop of a whole local, and the state of the local there.
@@ -61,12 +94,6 @@ struct Edit {
     block: i64
     stmt: i64
     st: St
-}
-
-// What a block passes to a successor.
-struct Out {
-    block: i64
-    st: Vec(St)
 }
 
 fn no_span() -> Span {
@@ -248,24 +275,19 @@ fn erasure(body: Body, rev: mir.Reversible, at: Span, first_guard: i64) -> Optio
 fn run_body(inout body: Body) -> Result(i64, Diag) {
     let n = body.locals.len()
     let nb = body.blocks.len()
-    var entry = Vec(Vec(St)).new()
-    for _ in 0..nb {
-        entry.push(states(n, St.Bottom))
-    }
-    var init = states(n, St.Uninit)
+    // Unreached blocks have no words. Every MIR body has a return local.
+    var entry = Vec(State).filled(nb, State { words: Vec(u64).new() })
+    var init = State.initial(n)
     for i, l in body.locals {
         if l.kind == mir.LocalKind.Arg {
-            init[i] = St.Init
+            init.set(i as u32, St.Init)
         }
     }
     entry[0] = init
     // Fixpoint over blocks.
     var work = Vec(i64).new()
     work.push(0)
-    var on = Vec(bool).new()
-    for _ in 0..nb {
-        on.push(false)
-    }
+    var on = Vec(bool).filled(nb, false)
     on[0] = true
     while work.len() > 0 {
         let b = work.pop().unwrap()
@@ -274,37 +296,20 @@ fn run_body(inout body: Body) -> Result(i64, Diag) {
         for s in body.blocks[b].stmts {
             transfer(&st, s, false, body)?
         }
-        let out = term_transfer(&st, body.blocks[b].term, body, false)?
-        for o in out {
-            let succ = o.block
-            var changed = false
-            for i in 0..n {
-                let j = join(entry[succ][i], o.st[i])
-                if j != entry[succ][i] {
-                    entry[succ][i] = j
-                    changed = true
-                }
-            }
-            if changed && !on[succ] {
+        // All successors see the same state after the terminator.
+        term_transfer(&st, body.blocks[b].term, body, false)?
+        for succ in succs(body.blocks[b].term) {
+            if entry[succ].join(st) && !on[succ] {
                 on[succ] = true
                 work.push(succ)
             }
         }
     }
     // Check uses, and find drops to remove or guard.
-    var flags = Vec(Option(u32)).new()
-    for _ in 0..n {
-        flags.push(None)
-    }
+    var flags = Vec(Option(u32)).filled(n, None)
     var edits = Vec(Edit).new()
     for b in 0..nb {
-        var reached = b == 0
-        for s in entry[b] {
-            if s != St.Bottom {
-                reached = true
-            }
-        }
-        if !reached {
+        if entry[b].words.is_empty() {
             continue
         }
         var st = entry[b].clone()
@@ -312,7 +317,7 @@ fn run_body(inout body: Body) -> Result(i64, Diag) {
             match s {
                 Drop(p, _) => {
                     if p.proj.len() == 0 {
-                        edits.push(Edit { block: b, stmt: si, st: st[p.local as i64] })
+                        edits.push(Edit { block: b, stmt: si, st: st.get(p.local) })
                     }
                 }
                 _ => {}
@@ -348,7 +353,7 @@ fn run_body(inout body: Body) -> Result(i64, Diag) {
     var guarded = Vec(Edit).new()
     for e in edits {
         match e.st {
-            Uninit | Bottom => body.blocks[e.block].stmts[e.stmt] = Stmt.Nop
+            Uninit => body.blocks[e.block].stmts[e.stmt] = Stmt.Nop
             Maybe => guarded.push(Edit { block: e.block, stmt: e.stmt, st: e.st })
             Partial => {
                 let span = match body.blocks[e.block].stmts[e.stmt] {
@@ -363,13 +368,7 @@ fn run_body(inout body: Body) -> Result(i64, Diag) {
             Init => {}
         }
     }
-    var any = false
-    for f in flags {
-        if f.is_some() {
-            any = true
-        }
-    }
-    if any {
+    if !guarded.is_empty() {
         insert_flags(&body, flags)
         // Split blocks at guarded drops, last first so indices stay valid.
         // (Rust sorts the drops by block and statement; they were found in
@@ -414,14 +413,6 @@ fn run_body(inout body: Body) -> Result(i64, Diag) {
         }
     }
     Ok(nb)
-}
-
-fn states(n: i64, s: St) -> Vec(St) {
-    var v = Vec(St).new()
-    for _ in 0..n {
-        v.push(s)
-    }
-    v
 }
 
 fn drop_local(body: Body, b: i64, si: i64) -> u32 {
@@ -584,18 +575,15 @@ fn starts_deref(p: Place) -> bool {
 }
 
 // Checks that a place's root holds a value.
-fn use_place(st: Vec(St), p: Place, body: Body, span: Span, check: bool) -> Result((), Diag) {
-    if !check {
-        return Ok(())
-    }
+fn use_place(st: State, p: Place, body: Body, span: Span) -> Result((), Diag) {
     for pr in p.proj {
         match pr {
-            Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span, check)?
+            Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span)?
             _ => {}
         }
     }
-    match st[p.local as i64] {
-        Init | Bottom => Ok(())
+    match st.get(p.local) {
+        Init => Ok(())
         Partial => {
             if p.proj.len() > 0 && !starts_deref(p) {
                 return Ok(())
@@ -617,7 +605,7 @@ fn moved_err(p: Place, body: Body, span: Span) -> Diag {
 // The error at statement `si` of block `b` (the terminator if `si` is the
 // number of statements), with a note at each move of the value it uses
 // that reaches there.
-fn with_move_note(sink d: Diag, body: Body, entry: Vec(St), b: i64, si: i64) -> Diag {
+fn with_move_note(sink d: Diag, body: Body, entry: State, b: i64, si: i64) -> Diag {
     var st = entry.clone()
     for k in 0..si {
         match transfer(&st, body.blocks[b].stmts[k], false, body) {
@@ -632,7 +620,7 @@ fn with_move_note(sink d: Diag, body: Body, entry: Vec(St), b: i64, si: i64) -> 
     }
     var local: Option(u32) = None
     for p in used {
-        if st[p.local as i64] != St.Init && st[p.local as i64] != St.Bottom {
+        if st.get(p.local) != St.Init {
             local = Some(p.local)
             break
         }
@@ -824,7 +812,7 @@ fn push_operand_place(inout out: Vec(Place), o: Operand) {
 }
 
 fn op_transfer(
-    inout st: Vec(St),
+    inout st: State,
     o: Operand,
     body: Body,
     span: Span,
@@ -832,14 +820,14 @@ fn op_transfer(
 ) -> Result((), Diag) {
     match o {
         Copy(p) => {
-            use_place(st, p, body, span, check)?
+            if check { use_place(st, p, body, span)? }
         }
         Move(p) => {
-            use_place(st, p, body, span, check)?
+            if check { use_place(st, p, body, span)? }
             if p.proj.len() == 0 {
-                st[p.local as i64] = St.Uninit
+                st.set(p.local, St.Uninit)
             } else if !starts_deref(p) {
-                st[p.local as i64] = St.Partial
+                st.set(p.local, St.Partial)
             }
         }
         Const(_) => {}
@@ -847,60 +835,57 @@ fn op_transfer(
     Ok(())
 }
 
-fn transfer(inout st: Vec(St), s: Stmt, check: bool, body: Body) -> Result((), Diag) {
+fn transfer(inout st: State, s: Stmt, check: bool, body: Body) -> Result((), Diag) {
     match s {
         Assign(p, r, span) => {
-            for o in rvalue_operands(r) {
-                op_transfer(&st, o, body, span, check)?
-            }
-            match rvalue_place(r) {
-                Some(q) => use_place(st, q, body, span, check)?
-                None => {}
+            // Borrow operands in evaluation order. This runs on every
+            // visit to a block, including each trip around a loop.
+            match r {
+                Use(o) | Un(_, o) | Cast(o, _, _) | Repeat(o, _) => {
+                    op_transfer(&st, o, body, span, check)?
+                }
+                Bin(_, a, b) | Offset(a, b) => {
+                    op_transfer(&st, a, body, span, check)?
+                    op_transfer(&st, b, body, span, check)?
+                }
+                Aggregate(_, os) => {
+                    for o in os { op_transfer(&st, o, body, span, check)? }
+                }
+                Ref(q) | RefMut(q) | Addr(q) | Discriminant(q) => {
+                    if check { use_place(st, q, body, span)? }
+                }
             }
             if p.proj.len() == 0 {
-                st[p.local as i64] = St.Init
-            } else {
+                st.set(p.local, St.Init)
+            } else if check {
                 for pr in p.proj {
                     match pr {
-                        Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span, check)?
+                        Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span)?
                         _ => {}
                     }
                 }
                 // Writing a part: the whole must hold a value (or the write
                 // goes through a borrow).
-                let d = starts_deref(p)
-                let c = check && !d && st[p.local as i64] != St.Partial
-                use_place(st, Place.local(p.local), body, span, c)?
-                if d {
-                    use_place(st, Place.local(p.local), body, span, check)?
+                if starts_deref(p) || st.get(p.local) != St.Partial {
+                    use_place(st, Place.local(p.local), body, span)?
                 }
             }
         }
         Drop(p, span) => {
-            if p.proj.len() > 0 {
-                use_place(st, p, body, span, check && st[p.local as i64] != St.Partial)?
+            if check && p.proj.len() > 0 && st.get(p.local) != St.Partial {
+                use_place(st, p, body, span)?
             }
         }
-        Forget(l) => st[l as i64] = St.Uninit
-        StorageDead(l) => st[l as i64] = St.Uninit
-        StorageLive(l) => st[l as i64] = St.Uninit
+        Forget(l) | StorageDead(l) | StorageLive(l) => st.set(l, St.Uninit)
         Nop => {}
     }
     Ok(())
 }
 
-fn term_transfer(inout st: Vec(St), t: Term, body: Body, c: bool) -> Result(Vec(Out), Diag) {
-    var out = Vec(Out).new()
+fn term_transfer(inout st: State, t: Term, body: Body, c: bool) -> Result((), Diag) {
     match t {
-        Goto(b) => out.push(Out { block: b as i64, st: st.clone() })
-        Switch(discr, targets, otherwise) => {
-            op_transfer(&st, discr, body, no_span(), c)?
-            for x in targets {
-                out.push(Out { block: x.block as i64, st: st.clone() })
-            }
-            out.push(Out { block: otherwise as i64, st: st.clone() })
-        }
-        Call(callee, args, dest, next, span) => {
+        Switch(discr, _, _) => op_transfer(&st, discr, body, no_span(), c)?
+        Call(callee, args, dest, _, span) => {
             for o in args {
                 op_transfer(&st, o, body, span, c)?
             }
@@ -910,17 +895,42 @@ fn term_transfer(inout st: Vec(St), t: Term, body: Body, c: bool) -> Result(Vec(
                 _ => {}
             }
             if dest.proj.len() == 0 {
-                st[dest.local as i64] = St.Init
+                st.set(dest.local, St.Init)
             }
-            out.push(Out { block: next as i64, st: st.clone() })
         }
-        Assert(cond, _, next, span) => {
-            op_transfer(&st, cond, body, span, c)?
-            out.push(Out { block: next as i64, st: st.clone() })
-        }
+        Assert(cond, _, _, span) => op_transfer(&st, cond, body, span, c)?
         _ => {}
     }
-    Ok(out)
+    Ok(())
+}
+
+#[test]
+fn initialization_joins_across_words() {
+    for a in [St.Uninit, St.Init, St.Maybe, St.Partial] {
+        for b in [St.Uninit, St.Init, St.Maybe, St.Partial] {
+            var left = State.initial(33)
+            left.set(15, a)
+            left.set(16, b)
+            left.set(32, St.Init)
+            var right = left.clone()
+            right.set(15, b)
+            right.set(16, a)
+            var entry = State { words: Vec(u64).new() }
+            assert(entry.join(left), "first incoming path reaches the block")
+            assert(entry.join(right) == (a != b), "only a new fact schedules another visit")
+            let merged = if a == b {
+                a
+            } else if a == St.Partial || b == St.Partial {
+                St.Partial
+            } else {
+                St.Maybe
+            }
+            assert(entry.get(15) == merged && entry.get(16) == merged, "join in both orders")
+            assert(!entry.join(left) && !entry.join(right), "repeated paths converge")
+            assert(entry.get(14) == St.Uninit && entry.get(17) == St.Uninit, "adjacent slots")
+            assert(entry.get(32) == St.Init, "last word")
+        }
+    }
 }
 
 // Exercise the shared MIR boundary directly. The reversible source subset
