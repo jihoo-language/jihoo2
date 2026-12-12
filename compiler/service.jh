@@ -210,9 +210,8 @@ impl Service {
             }
             match fs.write_bytes(output, bytes.as_slice()) {
                 Ok(_) => {}
-                Err(e) => return Err(
-                    "error: cannot write " + output + ": " + e.to_string().as_str() + "\n"
-                )
+                Err(e) => return Err(failure(r, diag.Kind.Backend,
+                    ("cannot write " + output + ": " + e.to_string().as_str()).as_str()))
             }
         } else {
             var pending = Some(prog)

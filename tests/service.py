@@ -88,6 +88,10 @@ def main():
                              str(root / "missing.jh")):
                     assert compare("check", case)["status"] == 1
                     assert compare("check", case, "--error-format=json")["status"] == 1
+                for mode in ("text", "json"):
+                    failed = compare("emit-obj", *args, "-o", str(root / "missing" / "object.o"),
+                                     "--error-format=" + mode)
+                    assert failed["status"] == 1 and "cannot write" in failed["stderr"]
                 for target in ("x86_64", "aarch64"):
                     for path in ("examples/hello.jh", "examples/freestanding.jh"):
                         flags = ["emit-obj", "--target", target, path, "-o", str(output)]
