@@ -32,7 +32,9 @@ def archive(version, arch, machine=None, alias=None):
                            'bin/jihoo': bytes(header),
                            'bin/jihoo-tinyasm': bytes(header)}.items():
             if alias and name == 'bin/jihoo-tinyasm':
-                continue
+                if alias != 'jihoo-compat':
+                    continue
+                name = 'bin/jihoo-compat'
             member = tarfile.TarInfo(f'jihoo-v{version}-{arch}-linux/{name}')
             member.size = len(data)
             member.mode = 0o755 if name.startswith('bin/') else 0o644
@@ -156,6 +158,13 @@ if args[1] == 'download':
             with self.subTest(record=record):
                 (self.assets / (name + '.sha256')).write_text(record)
                 self.assert_unchanged_failure('invalid checksum')
+
+    def test_validator_accepts_separate_compat_driver(self):
+        data = archive('0.1.0', 'aarch64', alias='jihoo-compat')
+        (self.repo / 'bootstrap/jihoo-aarch64-linux.tar.gz').write_bytes(data)
+        (self.repo / 'bootstrap/SHA256SUMS').write_text(sums({**self.old, 'aarch64': data}))
+        result = self.run_command(sys.executable, 'tests/bootstrap_seed.py')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_validator_rejects_unexpected_alias(self):
         data = archive('0.1.0', 'aarch64', alias='../jihoo')

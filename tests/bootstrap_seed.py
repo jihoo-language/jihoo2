@@ -36,7 +36,7 @@ def check(root=ROOT):
         with tarfile.open(archive, 'r:gz') as tar:
             alias = f'{prefix}/bin/jihoo-llvm'
             for member in tar.getmembers():
-                if member.name == alias and member.issym() and member.linkname == 'jihoo':
+                if member.name == alias and member.issym() and member.linkname in ('jihoo', 'jihoo-compat'):
                     continue
                 parts = Path(member.name).parts
                 if not parts or parts[0] != prefix or '..' in parts or not (member.isfile() or member.isdir()):
@@ -48,7 +48,9 @@ def check(root=ROOT):
             if alias not in tar.getnames():
                 binaries.append('jihoo-tinyasm')
             elif not tar.getmember(alias).issym():
-                raise ValueError(f'{archive.name}: expected jihoo-llvm to link to jihoo')
+                raise ValueError(f'{archive.name}: expected a jihoo-llvm alias')
+            elif tar.getmember(alias).linkname == 'jihoo-compat':
+                binaries.append('jihoo-compat')
             for binary in binaries:
                 compiler = tar.extractfile(f'{prefix}/bin/{binary}')
                 if compiler is None or not tar.getmember(f'{prefix}/bin/{binary}').mode & 0o111:

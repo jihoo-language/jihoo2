@@ -1,4 +1,4 @@
-// Run after 'graft task dev'. The browser gets the compiler and standard
+// Run after './dev'. The browser gets the compiler and standard
 // library from the same checkout. Neither artifact belongs in git.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -13,7 +13,7 @@ const dir = path.join(repo, 'site/src/generated/playground');
 const wasm = path.join(dir, 'jihoo.wasm');
 const lib = path.join(repo, 'lib');
 if (!fs.existsSync(path.join(repo, 'out/dev-jihoo'))) {
-  throw new Error('Run "graft task dev" from the repository root before building the playground.');
+  throw new Error('Run "./dev" from the repository root before building the playground.');
 }
 fs.mkdirSync(dir, { recursive: true });
 execFileSync('out/dev-jihoo', [

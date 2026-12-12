@@ -10,7 +10,7 @@
 # the x86_64 and aarch64 archives. `seed` verifies both released archives
 # against their published checksums, replaces bootstrap/'s copies, and writes
 # their version and hashes to bootstrap/VERSION and bootstrap/SHA256SUMS. It
-# commits on the current branch (not pushed); check it with `graft build`
+# commits locally on the current branch. Check it with `./dev bootstrap`
 # before opening a pull request. See docs/internals/self-hosting.md.
 set -euo pipefail
 
@@ -106,7 +106,7 @@ seed() {
   python3 tests/bootstrap_seed.py
   git add bootstrap/VERSION bootstrap/SHA256SUMS bootstrap/jihoo-*-linux.tar.gz
   git commit -q -m "Bootstrap from $version" -m "Vendor the exact released $tag archives and pin their hashes, so compiler/ and the lib/ it imports may use what that compiler knows."
-  echo "committed; check it with: graft build"
+  echo "Committed the seed. Verify it with ./dev bootstrap"
 }
 
 case $cmd in

@@ -23,9 +23,6 @@ on:
 permissions:
   contents: read
 
-env:
-  GRAFT_VERSION: v0.3.3
-
 jobs:
   build:
     name: build and smoke (${{ matrix.arch }})
@@ -36,10 +33,8 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-latest
-            loader: /lib64/ld-linux-x86-64.so.2
           - arch: aarch64
             runner: ubuntu-24.04-arm
-            loader: /lib/ld-linux-aarch64.so.1
     runs-on: ${{ matrix.runner }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
@@ -76,9 +71,9 @@ jobs:
           if [[ -n "$CANDIDATE_SHA" ]]; then
             test "$source_sha" = "$CANDIDATE_SHA"
           fi
-      - uses: ./.github/actions/graft
+      - uses: actions/setup-node@v7
         with:
-          arch: ${{ matrix.arch }}
+          node-version: 24.23.0
       - name: select expected version
         run: |
           if [[ -n "$CANDIDATE_SHA" ]]; then
@@ -88,38 +83,37 @@ jobs:
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
           echo "EXPECTED_VERSION=$version" >> "$GITHUB_ENV"
-      # seed -> stage 1 -> stage 2, which must write the same IR; the
-      # compiler is unpatched and uses the system loader.
-      - name: graft build
-        run: graft build --locked -o result
-      - name: bootstrap the tinyasm compiler
+      - name: Bootstrap with the bundled seed
+        run: ./dev --fast bootstrap
+      - name: Build the optional compatibility driver
         run: |
-          graft develop --locked -q -c bash -euo pipefail -c '
-            export JIHOO_LLVM=/no-libllvm.so
-            mkdir -p out/release
-            result/bin/jihoo build --release compiler/main.jh -o out/release/tinyasm-stage1
-            out/release/tinyasm-stage1 build --release compiler/main.jh -o out/release/jihoo
-            cmp out/release/tinyasm-stage1 out/release/jihoo
-            unset JIHOO_LD JIHOO_CC JIHOO_LINKER
-            out/release/jihoo build --release --freestanding compiler/main.jh -o out/release/static-stage1
-            out/release/static-stage1 build --release --freestanding compiler/main.jh -o out/release/jihoo-static
-            cmp out/release/static-stage1 out/release/jihoo-static
-            readelf -l out/release/jihoo-static > out/release/headers
-            if grep -E "INTERP|DYNAMIC" out/release/headers; then exit 1; fi
-            out/release/jihoo-static build --target wasm32 --release --wasm-stack-size 33554432 \
-              compiler/main.jh -o out/release/jihoo.wasm
-          '
+          ./dev --fast compat
+          python3 tests/compat.py --compiler out/jihoo
+      - name: Reproduce the native and static release compilers and build WASI
+        run: |
+          export JIHOO_LLVM=/no-libllvm.so
+          mkdir -p out/release
+          out/jihoo build --release compiler/main.jh -o out/release/tinyasm-stage1
+          out/release/tinyasm-stage1 build --release compiler/main.jh -o out/release/jihoo
+          cmp out/release/tinyasm-stage1 out/release/jihoo
+          out/release/jihoo build --release --freestanding compiler/main.jh -o out/release/static-stage1
+          out/release/static-stage1 build --release --freestanding compiler/main.jh -o out/release/jihoo-static
+          cmp out/release/static-stage1 out/release/jihoo-static
+          readelf -l out/release/jihoo-static > out/release/headers
+          if grep -E "INTERP|DYNAMIC" out/release/headers; then exit 1; fi
+          out/release/jihoo-static build --target wasm32 --release --wasm-stack-size 33554432 \
+            compiler/main.jh -o out/release/jihoo.wasm
       - name: package
         run: |
           name="jihoo-$TAG-${{ matrix.arch }}-linux"
           mkdir -p "$name/bin" "$name/share/jihoo"
           install -m755 out/release/jihoo "$name/bin/jihoo"
-          ln -s jihoo "$name/bin/jihoo-llvm"
+          install -m755 out/jihoo-compat "$name/bin/jihoo-compat"
+          ln -s jihoo-compat "$name/bin/jihoo-llvm"
           install -m755 out/release/jihoo-static "$name/bin/jihoo-static"
           install -m644 out/release/jihoo.wasm "$name/share/jihoo/jihoo.wasm"
           install -m755 scripts/wasi.cjs "$name/share/jihoo/wasi.cjs"
-          cp -r result/share/jihoo/lib "$name/share/jihoo/lib"
-          chmod -R u+w "$name"
+          cp -r lib "$name/share/jihoo/lib"
           cp LICENSE README.md "$name/"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -128,8 +122,7 @@ jobs:
         run: |
           name="jihoo-$TAG-${{ matrix.arch }}-linux"
           sha256sum -c "$name.tar.gz.sha256"
-          smoke=out/smoke
-          rm -rf "$smoke"
+          smoke=$(mktemp -d)
           mkdir -p "$smoke/work"
           tar -xzf "$name.tar.gz" -C "$smoke"
           cd "$smoke/work"
@@ -145,57 +138,36 @@ jobs:
               println("Hello, jihoo!")
           }
           JIHOO
-          # On the runner's own system (Ubuntu), with only the archive: its
-          # loader, glibc and bundled modules.
-          # shellcheck disable=SC2016
-          env -i HOME="$PWD" PATH=/usr/bin:/bin /bin/bash -euo pipefail -c '
-            test "$("$1" --version)" = "jihoo $2"
-            "$1" check hello.jh
+          # Run outside the checkout. Only the extracted archive supplies modules.
+          bin=../$name/bin
+          share=../$name/share/jihoo
+          printf "Hello, jihoo!\n" > expected.out
+          (
             export PATH=/no-tools JIHOO_LLVM=/no-libllvm.so
-            test "$("$1" run hello.jh)" = "Hello, jihoo!"
-            test "$("$1" run freestanding.jh)" = "Hello, jihoo!"
-          ' smoke "../$name/bin/jihoo" "$EXPECTED_VERSION"
-          env -i PATH=/no-tools "../$name/bin/jihoo-static" build --freestanding hello.jh -o static-hello
-          test "$(./static-hello)" = "Hello, jihoo!"
-          # Code generation, with LLVM 23 from the dev shell; the archive's
-          # modules, found above its binary, not the checkout's.
-          cd "$GITHUB_WORKSPACE"
-          graft develop --locked -t site -q -c bash -euo pipefail -c '
-            cd out/smoke/work
-            share=../$1/share/jihoo
-            test "$(node --no-warnings "$share/wasi.cjs" "$share/jihoo.wasm" --version)" = "jihoo $2"
-            node --no-warnings "$share/wasi.cjs" --dir .=. --dir "lib=$share/lib" \
-              --env JIHOO_PATH=lib "$share/jihoo.wasm" build hello.jh -o hello.wasm
-            test "$(node --no-warnings "$share/wasi.cjs" hello.wasm)" = "Hello, jihoo!"
-          ' smoke "$name" "$EXPECTED_VERSION"
-          # shellcheck disable=SC2016
-          graft develop --locked -t full -q -c bash -euo pipefail -c '
-            cd "$1"
-            unset JIHOO_PATH
-            compiler=../$2/bin/jihoo-llvm
-            test "$("$compiler" --version)" = "jihoo $3"
-            printf "Hello, jihoo!\n" > expected.out
-            "$compiler" run hello.jh > run.out
-            cmp expected.out run.out
-            "$compiler" build hello.jh -o hello
+            unset JIHOO_PATH JIHOO_BACKEND JIHOO_CC JIHOO_LD JIHOO_LINKER
+            for compiler in jihoo jihoo-static jihoo-compat jihoo-llvm; do
+              test "$("$bin/$compiler" --version)" = "jihoo $EXPECTED_VERSION"
+            done
+            "$bin/jihoo" check hello.jh
+            "$bin/jihoo" run hello.jh > run.out
+            "$bin/jihoo" run freestanding.jh > freestanding.out
+            "$bin/jihoo" build hello.jh -o hello
             ./hello > build.out
-            cmp expected.out build.out
-            "$compiler" build freestanding.jh -o freestanding
-            ./freestanding > freestanding.out
-            cmp expected.out freestanding.out
-            export JIHOO_LLVM=/no-libllvm.so
-            compiler=../$2/bin/jihoo
-            test "$("$compiler" --version)" = "jihoo $3"
-            "$compiler" run hello.jh > tinyasm.out
-            cmp expected.out tinyasm.out
-            "$compiler" build freestanding.jh -o tinyasm-freestanding
-            ./tinyasm-freestanding > tinyasm-freestanding.out
-            cmp expected.out tinyasm-freestanding.out
-          ' smoke "out/smoke/work" "$name" "$EXPECTED_VERSION"
-          graft develop --locked -t full -q -c bash -euo pipefail -c '
-            unset JIHOO_PATH
-            python3 tests/tinyasm.py --sanitizers-only --compiler "$PWD/out/smoke/$1/bin/jihoo"
-          ' smoke "$name"
+            "$bin/jihoo-static" build --freestanding hello.jh -o static-hello
+            ./static-hello > static.out
+            "$bin/jihoo-compat" emit-llvm hello.jh -o direct.ll
+            "$bin/jihoo" emit-llvm hello.jh -o forwarded.ll
+            if "$bin/jihoo-llvm" run hello.jh 2>llvm-error; then exit 1; fi
+            [[ $(<llvm-error) == *"$JIHOO_LLVM"* ]]
+            JIHOO_BACKEND=tinyasm "$bin/jihoo-llvm" run hello.jh > override.out
+          )
+          test -s direct.ll
+          cmp direct.ll forwarded.ll
+          test "$(node --no-warnings "$share/wasi.cjs" "$share/jihoo.wasm" --version)" = "jihoo $EXPECTED_VERSION"
+          node --no-warnings "$share/wasi.cjs" --dir .=. --dir "lib=$share/lib" \
+            --env JIHOO_PATH=lib "$share/jihoo.wasm" build hello.jh -o hello.wasm
+          node --no-warnings "$share/wasi.cjs" hello.wasm > wasm.out
+          for file in run freestanding build static override wasm; do cmp expected.out "$file.out"; done
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.arch }}
@@ -232,6 +204,6 @@ jobs:
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "jihoo $TAG" --notes "The Linux archives include bin/jihoo, bin/jihoo-llvm, bin/jihoo-static and the WASI compiler in share/jihoo."
+              --title "jihoo $TAG" --notes "The Linux archives include native and static compilers, the WASI compiler, and the optional jihoo-compat driver with its jihoo-llvm alias."
           # Deliberately no --clobber: seed archives are immutable.
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" jihoo-*.tar.gz*

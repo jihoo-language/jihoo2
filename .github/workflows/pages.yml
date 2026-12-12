@@ -12,10 +12,10 @@ on:
       - "docs/**"
       - "examples/**"
       - "compiler/**"
-      - "lib/std/**"
+      - "lib/**"
       - "bootstrap/**"
-      - "graft.lock"
-      - "graft.graft"
+      - "dev"
+      - "scripts/*.jh"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -23,9 +23,6 @@ permissions:
   contents: read
   pages: write
   id-token: write
-
-env:
-  GRAFT_VERSION: v0.3.3
 
 # One deployment at a time; a newer push replaces a queued one, but a running
 # deployment is allowed to finish.
@@ -39,16 +36,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/graft
-        with:
-          arch: x86_64
-
       - name: Prepare the development compiler
-        run: graft task dev --locked
+        run: ./dev --fast
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 24.23.0
           cache: npm
           cache-dependency-path: site/package-lock.json
 

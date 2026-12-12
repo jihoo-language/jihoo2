@@ -1,14 +1,6 @@
-# Tests in the environment graft.graft describes (Debian forky binaries, LLVM
-# 23 among them, pinned by graft.lock), in two tiers:
-#
-# - core, on every pull request: x86_64 bootstraps the compiler (seed,
-#   stage 1, stage 2, which must write the same IR) and runs the suites that
-#   catch most mistakes in minutes: format, check, run, test, fail and lsp.
-# - full, on main and on pull requests labeled `full-ci`: both machines run
-#   every suite (examples, backend, selfhost and, on x86_64, uefi in QEMU), the
-#   fusion benchmark's deterministic checks and the compilation workloads'
-#   structural checks. A failure here after merging is fixed by the next
-#   pull request; it does not hold the merged change back.
+# Native CI uses the checked-in seed and the runner's Linux toolchain.
+# Core runs on every pull request. Full adds both hosts, QEMU on x86_64,
+# WASI self-hosting and benchmark checks on main and full-ci pull requests.
 name: Test
 
 on:
@@ -17,18 +9,19 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+    inputs:
+      compat:
+        description: Also run the optional LLVM 23 compatibility tests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request cancels the older run; adding
-# the label starts a run of its own, which cancels no other.
+# Labeling a pull request should not interrupt core.
 concurrency:
   group: test-${{ github.ref }}${{ github.event.action == 'labeled' && '-labeled' || '' }}
   cancel-in-progress: true
-
-env:
-  GRAFT_VERSION: v0.3.3
 
 jobs:
   scripts:
@@ -50,15 +43,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/graft
-        with:
-          arch: x86_64
-      - name: Lock is current
-        run: graft lock --check
-      - name: Bootstrap (seed, stage 1, stage 2)
-        run: graft task bootstrap --locked
+      - name: Bootstrap and compare native stage 2 and stage 3
+        run: ./dev --fast bootstrap
+      - name: Compiler service and local case selection
+        run: |
+          python3 tests/service.py --compiler out/jihoo
+          python3 tests/affected.py --compiler out/jihoo
+          out/jihoo build -O1 tests/runner.jh -o out/runner
+          python3 tests/dev_cases.py out/runner
       - name: Suites format, check, run, test, fail and lsp
-        run: graft task -t full test --locked -- format check run test fail lsp
+        run: ./dev --fast test --suite format --suite check --suite run --suite test --suite fail --suite lsp
 
   full:
     name: full (${{ matrix.arch }})
@@ -78,33 +72,59 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/graft
+      - uses: actions/setup-node@v7
         with:
-          arch: ${{ matrix.arch }}
-      - name: Bootstrap (seed, stage 1, stage 2)
-        run: graft task bootstrap --locked
+          node-version: 24.23.0
+      - name: Debugger, timing and emulator tools
+        run: |
+          packages=(gcc gdb libasan8 libtsan2 time)
+          if [[ $(uname -m) == x86_64 ]]; then packages+=(qemu-system-x86 qemu-user); fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - name: Prepare pinned firmware and shell for the UEFI suite
+        if: matrix.arch == 'x86_64'
+        run: |
+          root="$RUNNER_TEMP/firmware"
+          mkdir -p "$root"
+          cd "$root"
+          snapshot=https://snapshot.debian.org/archive/debian/20261204T000000Z/pool/main/e/edk2
+          for package in ovmf-generic efi-shell-x64; do
+            curl -fsSL --retry 3 "$snapshot/${package}_2026.08+ds-3_all.deb" -o "$package.deb"
+          done
+          sha256sum -c - <<'SHA'
+          0ee404cbf543ce0077c159a946fa8012b779b94a8c158678dc94f290fbd67eea  ovmf-generic.deb
+          7c1bbcd9ab05b390ca4ac1bc3f08aad592a90fc70f34d7b74af0904da79ba11f  efi-shell-x64.deb
+          SHA
+          dpkg-deb -x ovmf-generic.deb .
+          dpkg-deb -x efi-shell-x64.deb .
+          test -s usr/share/ovmf/OVMF.fd
+          test -s usr/share/efi-shell-x64/shellx64.efi
+          echo "JIHOO_QEMU=$(command -v qemu-system-x86_64)" >> "$GITHUB_ENV"
+          echo "JIHOO_OVMF=$root/usr/share/ovmf/OVMF.fd" >> "$GITHUB_ENV"
+          echo "JIHOO_UEFI_SHELL=$root/usr/share/efi-shell-x64/shellx64.efi" >> "$GITHUB_ENV"
+      - name: Bootstrap and compare native stage 2 and stage 3
+        run: ./dev --fast bootstrap
       - name: Check native driver defaults without external tools
         run: |
           export PATH=/no-tools JIHOO_LLVM=/no-libllvm.so
-          out/jihoo run examples/hello.jh
-          if out/jihoo-llvm run examples/hello.jh 2>out/llvm-error; then exit 1; fi
-          [[ $(<out/llvm-error) == *"$JIHOO_LLVM"* ]]
-          JIHOO_BACKEND=tinyasm out/jihoo-llvm run examples/hello.jh
-      - name: Prepare the pinned Node runtime for WASI
+          greeting=$(out/jihoo run examples/hello.jh)
+          test "$greeting" = "Hello, jihoo!"
+      - name: Compiler service and local case selection
         run: |
-          graft develop --locked -t site -q -c bash -ec '
-            mkdir -p out/wasm-tools
-            cp -L "$(command -v node)" out/wasm-tools/node
-          '
-          echo "$PWD/out/wasm-tools" >> "$GITHUB_PATH"
-      - name: tests/runner.jh, every suite
-        run: graft task -t full test --locked
+          python3 tests/service.py --compiler out/jihoo
+          python3 tests/affected.py --compiler out/jihoo
+          out/jihoo build -O1 tests/runner.jh -o out/runner
+          python3 tests/dev_cases.py out/runner
+      - name: Every native suite
+        run: ./dev --fast test --full
+      - name: Native address and thread sanitizers with GCC
+        run: python3 tests/tinyasm.py --compiler out/jihoo --sanitizers-only
       - name: Rebuild the compiler inside WASI
-        run: graft develop --locked -t full -q -c python3 tests/wasm_host.py --compiler out/jihoo --selfhost
+        run: python3 tests/wasm_host.py --compiler out/jihoo --selfhost
       - name: Fusion benchmark checks
-        run: graft develop --locked -t full -q -c python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
+        run: python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
       - name: Compilation baseline checks
-        run: graft develop --locked -t full -q -c python3 scripts/benchmark_compile.py --check-only --target x86_64 --target aarch64 --compiler out/jihoo --json out/compile/check.json
+        run: python3 scripts/benchmark_compile.py --check-only --target x86_64 --target aarch64 --compiler out/jihoo --json out/compile/check.json
       - name: Preserve benchmark reports
         if: always()
         uses: actions/upload-artifact@v7
@@ -113,4 +133,69 @@ jobs:
           path: |
             out/functional-fusion/results
             out/compile
+          if-no-files-found: ignore
+
+  compat:
+    name: optional LLVM 23 (${{ matrix.arch }})
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.compat) ||
+      (github.event_name == 'pull_request' &&
+        ((github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'full-ci')) ||
+         (github.event.action == 'labeled' && github.event.label.name == 'full-ci')))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 60
+    steps:
+      - name: Install matching LLVM tools and runtimes
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates
+          echo 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261204T000000Z/ forky main' > /tmp/llvm.list
+          apt=(-o Dir::Etc::sourcelist=/tmp/llvm.list -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          apt-get "${apt[@]}" update
+          packages=(git util-linux xz-utils python3 build-essential gdb time clang-23 llvm-23 lld-23 libclang-rt-23-dev)
+          if [[ $(uname -m) == x86_64 ]]; then
+            packages+=(qemu-system-x86 ovmf-generic efi-shell-x64)
+            echo 'JIHOO_QEMU=/usr/bin/qemu-system-x86_64' >> "$GITHUB_ENV"
+            echo 'JIHOO_OVMF=/usr/share/ovmf/OVMF.fd' >> "$GITHUB_ENV"
+            echo 'JIHOO_UEFI_SHELL=/usr/share/efi-shell-x64/shellx64.efi' >> "$GITHUB_ENV"
+          fi
+          apt-get "${apt[@]}" install -y --no-install-recommends "${packages[@]}"
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.23.0
+      - name: Build the optional driver with tinyasm
+        run: |
+          ./dev --fast bootstrap
+          ./dev --fast compat
+          python3 tests/compat.py --compiler out/jihoo
+          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
+          echo "JIHOO_LLVM=/usr/lib/$(gcc -dumpmachine)/libLLVM-23.so" >> "$GITHUB_ENV"
+          echo 'JIHOO_CC=/usr/bin/clang-23' >> "$GITHUB_ENV"
+          echo 'JIHOO_LD=/usr/bin/ld.lld-23' >> "$GITHUB_ENV"
+      - name: Compatibility suite and LLVM fusion checks
+        env:
+          JIHOO_COMPAT: '1'
+        run: |
+          test -f "$JIHOO_LLVM"
+          ./dev --fast test --suite check --suite backend --suite uefi
+          python3 benchmarks/functional-fusion/run.py --check-only --llvm
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: llvm-fusion-${{ matrix.arch }}
+          path: out/functional-fusion/results
           if-no-files-found: ignore
