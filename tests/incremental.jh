@@ -45,6 +45,9 @@ fn cold_exec(program: str, args: [str]) -> process.Output {
     exec(program, args, "")
 }
 
+#[derive(Eq)]
+enum LinkSupport { Unknown, Builtin, External }
+
 pub struct Cache {
     context: String
     manifests: Map((String, String), Option(Manifest))
@@ -52,7 +55,7 @@ pub struct Cache {
     pub compiler_cache: String
     staging: String
     pure: Vec(String)
-    pub runtime: bool
+    linking: LinkSupport
     pub local_scripts: bool
     pub input_hits: i64
     pub ir_hits: i64
@@ -108,34 +111,41 @@ fn environment(inout h: sha256.Sha256) {
     for s in entries { field(&h, s) }
 }
 
-fn toolchain(inout h: sha256.Sha256) -> bool {
+fn toolchain(inout h: sha256.Sha256) -> LinkSupport {
     let backend = env.get("JIHOO_BACKEND").unwrap_or("tinyasm")
     if backend == "llvm" {
-        let Some(llvm) = env.get("JIHOO_LLVM") else { return false }
-        if !llvm.contains("/") { return false }
+        let Some(llvm) = env.get("JIHOO_LLVM") else { return LinkSupport.Unknown }
+        if !llvm.contains("/") { return LinkSupport.Unknown }
         let lib = cold_exec("stat", ["-L", "-c", "%n %d %i %s %y %z", "--", llvm])
-        if !lib.status.success() { return false }
+        if !lib.status.success() { return LinkSupport.Unknown }
         field(&h, lib.stdout.as_str())
-    } else if backend != "tinyasm" { return false }
+    } else if backend != "tinyasm" { return LinkSupport.Unknown }
+    let cwd = cold_exec("pwd", ["-P"])
+    if !cwd.status.success() { return LinkSupport.Unknown }
+    field(&h, cwd.stdout.as_str())
+    let host = cold_exec("stat", ["-L", "-c", "%n %d %i %s %y %z", "--", "/etc/ld.so.cache"])
+    if host.status.success() { field(&h, host.stdout.as_str()) }
+
+    // Pure Jihoo programs on the default backend link in process. Missing
+    // system tools must still keep mixed-language inputs and scripts live.
     let cc_setting = env.get("JIHOO_CC").unwrap_or("cc")
     let ld_setting = env.get("JIHOO_LD").unwrap_or(if backend == "llvm" { "ld.lld" } else { "ld" })
-    let Some(cc) = process.find(cc_setting) else { return false }
-    let Some(ld) = process.find(ld_setting) else { return false }
+    let (Some(cc), Some(ld)) = (process.find(cc_setting), process.find(ld_setting)) else {
+        if backend == "tinyasm" && env.get("JIHOO_CC").is_none() &&
+            env.get("JIHOO_LD").is_none() && env.get("JIHOO_LINKER").is_none() {
+            field(&h, "builtin")
+            return LinkSupport.Builtin
+        }
+        return LinkSupport.Unknown
+    }
     let shell = process.find("ld").unwrap_or(ld.clone())
     let o = cold_exec(
         "stat",
         ["-L", "-c", "%n %d %i %s %y %z", "--", cc.as_str(), ld.as_str(), shell.as_str()]
     )
-    if !o.status.success() { return false }
+    if !o.status.success() { return LinkSupport.Unknown }
     field(&h, o.stdout.as_str())
-    // The default link/runtime also uses host startup objects and libraries.
-    // A package-managed toolchain should change these identities on update.
-    let host_result = cold_exec("stat", ["-L", "-c", "%n %d %i %s %y %z", "--", "/etc/ld.so.cache"])
-    if host_result.status.success() { field(&h, host_result.stdout.as_str()) }
-    let cwd = cold_exec("pwd", ["-P"])
-    if !cwd.status.success() { return false }
-    field(&h, cwd.stdout.as_str())
-    true
+    LinkSupport.External
 }
 
 // Use the optimized coreutils implementation for large executable identities.
@@ -203,9 +213,16 @@ fn script_context(inout h: sha256.Sha256, file_path: str) -> Option(()) {
 impl Cache {
     pub fn new() -> Cache {
         Cache {
-            context: String.new(), compiler: String.new(), staging: String.new(),
-            manifests: Map((String, String), Option(Manifest)).new(), compiler_cache: String.new(),
-            pure: Vec(String).new(), runtime: false, local_scripts: false, input_hits: 0, ir_hits: 0
+            context: String.new(),
+            compiler: String.new(),
+            staging: String.new(),
+            manifests: Map((String, String), Option(Manifest)).new(),
+            compiler_cache: String.new(),
+            pure: Vec(String).new(),
+            linking: LinkSupport.Unknown,
+            local_scripts: false,
+            input_hits: 0,
+            ir_hits: 0
         }
     }
 
@@ -221,8 +238,8 @@ impl Cache {
         field(&h, "jihoo test actions v2")
         field(&h, compiler)
         environment(&h)
-        self.runtime = toolchain(&h)
-        self.local_scripts = scripts && self.runtime && direct &&
+        self.linking = toolchain(&h)
+        self.local_scripts = scripts && self.linking == LinkSupport.External && direct &&
             script_context(&h, path.as_str()).is_some()
         let a = file(&h, "tests/runner.jh")
         let b = file(&h, "tests/incremental.jh")
@@ -247,7 +264,7 @@ impl Cache {
     }
 
     pub fn executable_case(self, path: str) -> bool {
-        if !self.runtime { return false }
+        if self.linking == LinkSupport.Unknown { return false }
         for p in self.pure { if p == path { return true } }
         false
     }
@@ -315,7 +332,10 @@ impl Cache {
         field(&h, path)
         h.field(manifest.digest[..])
         for a in load { field(&h, a) }
-        if extra.len > 0 { linked_files(&h, extra)? }
+        if extra.len > 0 {
+            if self.linking != LinkSupport.External { return None }
+            linked_files(&h, extra)?
+        }
         if kind == "selfhost" {
             field(&h, stage_digest)
             let other = self.manifest(stage, path, load)?

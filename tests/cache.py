@@ -341,6 +341,14 @@ def runner(compiler, tmp):
     assert saved_objects
     assert not (default / "proofs").exists()
     assert b"1 input hits, 0 IR hits" in okay(trial(JIHOO_TEST_CACHE="1")).stdout
+    if not COMPAT and not any(os.environ.get(k) for k in ("JIHOO_CC", "JIHOO_LD", "JIHOO_LINKER")):
+        # Ordinary tinyasm cases still cache passes on a minimal installation.
+        utilities = tmp / "utilities"
+        utilities.mkdir()
+        for name in ("env", "mkdir", "mktemp", "pwd", "realpath", "rm", "sha256sum", "stat"):
+            (utilities / name).symlink_to(shutil.which(name))
+        assert b"0 input hits" in okay(trial("--cache", PATH=utilities)).stdout
+        assert b"1 input hits" in okay(trial("--cache", PATH=utilities)).stdout
     # A changed selection forces a runner miss for the same build. The
     # compiler should reuse the cached objects without rewriting them.
     assert b"0 input hits, 0 IR hits" in okay(trial("--cache", JIHOO_TEST="cached")).stdout

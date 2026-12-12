@@ -279,9 +279,12 @@ cases, the runner hashes every file in `tests/ffi/`, including headers.
 Links outside that directory and nested or special files in the directory
 disable pass reuse for the linked case.
 
-Execution is eligible for skipping only for cases listed in
-`tests/cache-pure.txt`, with identified toolchain paths. Keep that list
-limited to programs with known build and runtime inputs. With `JIHOO_BACKEND=llvm`, listed
+Only cases listed in `tests/cache-pure.txt` can skip execution. Keep that
+list limited to programs with known build and runtime inputs. With the
+default built-in linker, pure Jihoo cases remain eligible even on a
+system without `cc` or `ld`. Linked fixtures and scripts need identified
+external tools before the runner can reuse their results.
+With `JIHOO_BACKEND=llvm`, listed
 `run` and `examples` cases without extra link inputs can use a matching build key to
 reuse a previous pass even when the compiler executable has changed.
 That key depends on the fresh LLVM IR and build recipe. The runner also
