@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Check and measure function composition with the existing jihoo compiler.
+"""Check and measure function composition with Jihoo and a C compiler.
 
-Run inside the dev shell (graft develop -t full). LLVM tools must use the same major version as jihoo.
-Artifacts include raw/optimized IR, assembly, correctness output, and JSON.
+Use --llvm with the compatibility compiler for optimized LLVM IR checks.
+The default path uses tinyasm objects, cc and GNU binutils.
 """
 import argparse
 import json
+import os
 import platform
 from pathlib import Path
 import re
@@ -20,8 +21,9 @@ EXTRA = ("iterator_take", "iterator_zip", "iterator_returned")
 COMPOSED = ("functional", "staged", "iterator", *EXTRA)
 
 
-def run(command):
+def run(command, **env):
     result = subprocess.run([str(x) for x in command], cwd=ROOT,
+                            env=dict(os.environ, LC_ALL="C", **env),
                             capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(f"Command failed: {command}\n{result.stdout}{result.stderr}")
@@ -64,15 +66,53 @@ def inspect_ir(path):
     return results
 
 
-def inspect_machine_code(obj, output):
+def inspect_native(obj):
+    """Follow .text relocations, including addresses of closures, from each kernel."""
+    symbols = {}
+    undefined = set()
+    for line in run(["nm", "-S", "-P", obj]).splitlines():
+        name, kind, *fields = line.split()
+        if kind in ("T", "t"):
+            symbols[name] = tuple(int(n, 16) for n in fields)
+        elif kind == "U":
+            undefined.add(name)
+    _, section, relocations = run(["readelf", "-Wr", obj]).partition("Relocation section '.rela.text'")
+    if not section:
+        raise RuntimeError(f"expected .rela.text relocations in {obj}")
+    edges = [(int(address, 16), symbol) for address, symbol in re.findall(
+        r"^([0-9a-f]+)\s+\w+\s+R_\w+\s+\w+\s+([\w.$]+)", relocations.split("\n\n")[0], re.M)]
+    results = {}
+    for entry in [*NAMES[:-1], *EXTRA]:
+        pending, visited, external = [entry], set(), set()
+        while pending:
+            name = pending.pop()
+            if name in visited:
+                continue
+            visited.add(name)
+            start, length = symbols[name]
+            for offset, target in edges:
+                if start <= offset < start + length:
+                    if target in symbols:
+                        pending.append(target)
+                    elif target in undefined:
+                        external.add(target)
+        if entry in COMPOSED and external:
+            raise RuntimeError(f"{entry} reaches external symbols: {sorted(external)}")
+        results[entry] = {"reachable_functions": sorted(visited), "external_symbols": sorted(external)}
+    if "free" not in results["eager"]["external_symbols"]:
+        raise RuntimeError("missing allocator relocation in the eager control")
+    return results
+
+
+def inspect_machine_code(obj, output, prefix):
     section = output / "text.bin"
-    run(["llvm-objcopy", "--dump-section", f".text={section}", obj])
+    run([prefix + "objcopy", "--dump-section", f".text={section}", obj])
     text = section.read_bytes()
     bodies = {}
-    for line in run(["llvm-nm", "--print-size", "--format=posix", obj]).splitlines():
-        name, kind, address, size = line.split()
+    for line in run([prefix + "nm", "--defined-only", "--print-size", "--format=posix", obj]).splitlines():
+        name, kind, *fields = line.split()
         if name in ("functional", "staged", "iterator", "handwritten") and kind == "T":
-            start, length = int(address, 16), int(size, 16)
+            start, length = (int(n, 16) for n in fields)
             bodies[name] = text[start:start + length]
     return {"bytes": {name: len(body) for name, body in bodies.items()},
             "functional_equals_staged": bodies["functional"] == bodies["staged"],
@@ -82,13 +122,14 @@ def inspect_machine_code(obj, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
+    parser.add_argument("--llvm", action="store_true", help="use the optional compiler, clang and opt")
+    parser.add_argument("--compiler", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "out/functional-fusion/results")
     parser.add_argument("--size", type=int, default=1_000_000)
     parser.add_argument("--iterations", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--check-only", action="store_true",
-                        help="check correctness, allocations and IR without timing samples")
+                        help="check correctness, allocations and code generation without timing samples")
     parser.add_argument("--max-iterator-over-c", type=float,
                         help="optionally fail when the iterator/C median ratio exceeds this value")
     args = parser.parse_args()
@@ -98,33 +139,43 @@ def main():
         parser.error("max-iterator-over-c must be positive")
     if args.check_only and args.max_iterator_over_c is not None:
         parser.error("--max-iterator-over-c requires timing; omit --check-only")
-    compiler, output = args.compiler.resolve(), args.output.resolve()
+    default = "out/jihoo-compat" if args.llvm else "out/jihoo"
+    compiler, output = (args.compiler or ROOT / default).resolve(), args.output.resolve()
+    cc = "clang" if args.llvm else os.environ.get("CC", "cc")
+    prefix = "llvm-" if args.llvm else ""
     output.mkdir(parents=True, exist_ok=True)
     report = {"host": platform.platform(), "compiler": str(compiler),
-              "clang": run(["clang", "--version"]).splitlines()[0],
-              "opt": run(["opt", "--version"]).strip(),
+              "backend": "llvm" if args.llvm else "tinyasm",
+              "cc": run([cc, "--version"]).splitlines()[0],
               "size": args.size, "iterations": args.iterations,
               "repeats": args.repeats, "timing_measured": not args.check_only,
               "validation": {}, "allocations": {}}
     reference = output / "reference.o"
-    run(["clang", "-O2", "-fwrapv", "-S", "-emit-llvm", HERE / "reference.c",
-         "-o", output / "reference.raw.ll"])
-    run(["opt", "-passes=default<O2>", "-S", output / "reference.raw.ll",
-         "-o", output / "reference.ll"])
-    run(["clang", "-O2", "-c", output / "reference.ll", "-o", reference])
+    if args.llvm:
+        report.update(clang=report["cc"], opt=run(["opt", "--version"]).strip())
+        run([cc, "-O2", "-fwrapv", "-S", "-emit-llvm", HERE / "reference.c",
+             "-o", output / "reference.raw.ll"])
+        run(["opt", "-passes=default<O2>", "-S", output / "reference.raw.ll",
+             "-o", output / "reference.ll"])
+        run([cc, "-O2", "-c", output / "reference.ll", "-o", reference])
+    else:
+        run([cc, "-O2", "-fwrapv", "-c", HERE / "reference.c", "-o", reference])
     for wrapping in (False, True):
         for level in (0, 2):
             label = f"{'wrapping' if wrapping else 'checked'}-O{level}"
             raw, optimized = output / f"{label}.raw.ll", output / f"{label}.ll"
             obj, exe = output / f"{label}.o", output / label
             start = time.perf_counter()
-            run([compiler, "emit-llvm", "--lib", *(["--release"] if wrapping else []),
-                 HERE / "kernels.jh", "-o", raw])
-            run(["opt", f"-passes=default<O{level}>", "-S", raw, "-o", optimized])
-            run(["clang", f"-O{level}", "-c", optimized, "-o", obj])
+            flags = ["--lib", *(["--release"] if wrapping else []), HERE / "kernels.jh"]
+            if args.llvm:
+                run([compiler, "emit-llvm", *flags, "-o", raw], JIHOO_BACKEND="llvm")
+                run(["opt", f"-passes=default<O{level}>", "-S", raw, "-o", optimized])
+                run([cc, f"-O{level}", "-c", optimized, "-o", obj])
+            else:
+                run([compiler, "emit-obj", f"-O{level}", *flags, "-o", obj], JIHOO_BACKEND="tinyasm")
             # fwrapv matches jihoo release arithmetic; checked validation uses
             # bounded values. No LTO: the harness cannot hoist kernel calls.
-            run(["clang", "-O2", "-fwrapv", "-Wall", "-Wextra", "-Werror",
+            run([cc, "-O2", "-fwrapv", "-Wall", "-Wextra", "-Werror",
                  HERE / "harness.c", reference, obj,
                  "-Wl,--wrap=malloc,--wrap=realloc,--wrap=free", "-o", exe])
             validation = run([exe, "check", int(wrapping)]).strip()
@@ -133,14 +184,17 @@ def main():
             print(f"{label}: {validation}", flush=True)
             if wrapping and level == 2:
                 report["build_seconds"] = time.perf_counter() - start
-                report["ir"] = inspect_ir(optimized)
-                report["machine_code"] = inspect_machine_code(obj, output)
+                if args.llvm:
+                    report["ir"] = inspect_ir(optimized)
+                else:
+                    report["relocations"] = inspect_native(obj)
+                report["machine_code"] = inspect_machine_code(obj, output, prefix)
                 print(f"Machine code: {report['machine_code']}", flush=True)
-                (output / "kernels.asm").write_text(run(["llvm-objdump", "-d", obj]))
+                (output / "kernels.asm").write_text(run([prefix + "objdump", "-d", obj]))
                 benchmark = exe
     if args.check_only:
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-        print(f"Correctness, allocations and IR passed without timing; artifacts: {output}", flush=True)
+        print(f"Correctness, allocations and code checks passed. Artifacts in {output}", flush=True)
         return
     samples = {name: [] for name in NAMES}
     metadata = {}

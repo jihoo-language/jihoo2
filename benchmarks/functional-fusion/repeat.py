@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Repeat the original C comparison, then use longer CPU-pinned paired runs.
 
-Run inside the dev shell (graft develop -t full). All measurements are sequential. The control pair
-functional/handwritten has identical function bytes in this experiment.
+This experiment requires the optional LLVM driver and matching LLVM tools.
+It uses functional/handwritten as an identical-machine-code control pair.
 """
 import argparse
 import hashlib
@@ -51,7 +51,7 @@ def summarize(ratios):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo-compat")
     parser.add_argument("--output", type=Path, default=ROOT / "out/functional-fusion/repeated")
     parser.add_argument("--sessions", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=7)
@@ -79,7 +79,7 @@ def main():
               "baseline": [], "pinned": []}
     for session in range(args.sessions):
         directory = output / f"baseline-{session + 1:02d}"
-        log = run([sys.executable, HERE / "run.py", "--compiler", args.compiler.resolve(),
+        log = run([sys.executable, HERE / "run.py", "--llvm", "--compiler", args.compiler.resolve(),
                    "--output", directory, "--size", args.size,
                    "--iterations", args.iterations, "--repeats", args.repeats])
         (directory / "run.log").write_text(log)

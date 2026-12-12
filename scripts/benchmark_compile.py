@@ -216,7 +216,7 @@ def main():
         parser.error(f"no compiler at {args.compiler}")
     time_cmd = gnu_time()
     if not time_cmd:
-        parser.error("GNU time is needed to measure peak memory (it is in the dev shell)")
+        parser.error("install GNU time to measure peak memory")
     env = {**os.environ, "JIHOO_PATH": str(ROOT / "lib")}
     env.pop("JIHOO_CACHE_DIR", None)
     targets = args.target or [HOST]

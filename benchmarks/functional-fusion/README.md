@@ -6,11 +6,11 @@ time. The initial run used the existing compiler without language or library
 changes; it now also exercises the public `std.iter` API and the updated
 closure lowerer.
 
-CI runs its deterministic correctness, allocation and IR checks
-(`--check-only`) on both targets, separately from timing. Semantic
-regressions for iterators and compile-time closure captures live in
-`tests/run`. The sections below record the measurements that shaped the
-iterator API, with their compiler and host provenance.
+Native CI checks correctness, allocation counts and object code on both
+hosts. The optional LLVM job also inspects optimized IR. Both jobs use
+`--check-only` to keep timing out of CI. Semantic regression cases live in
+`tests/run`. The historical measurements below used LLVM and record the
+compiler and host for each experiment.
 
 ## Implementations
 
@@ -37,38 +37,40 @@ and a nonzero initial accumulator.
 
 ## Reproduce
 
-From the repository root, with a current self-hosted compiler in `out/jihoo`:
+From the repository root, run the native checks with a C compiler
+(`cc` or `CC`), GNU binutils, Python and a bootstrapped Jihoo compiler.
 
 ```sh
-graft develop -t full -c python3 benchmarks/functional-fusion/run.py --iterations 128
+./dev bootstrap
+python3 benchmarks/functional-fusion/run.py --check-only
 ```
 
-For a performance regression check on an otherwise idle host, add
-`--max-iterator-over-c 1.5`. The report is preserved even if this check fails.
+The script compiles the kernels with `out/jihoo emit-obj` using tinyasm.
+It follows code relocations from each kernel, including references to
+closures. The composed kernels must not reference any external symbols,
+and the eager control must reference `free`. This check allows indirect
+calls, so it does not establish that all callbacks were inlined.
 
-For deterministic CI checks without timing samples or thresholds:
+For the original fusion experiment, install matching LLVM 23 tools
+(`clang`, `opt`, `llvm-nm`, `llvm-objcopy` and `llvm-objdump`) on `PATH`.
+Then build the compatibility compiler and run the LLVM checks.
 
 ```sh
-graft develop -t full -c python3 benchmarks/functional-fusion/run.py --check-only
+./dev compat
+python3 benchmarks/functional-fusion/run.py --llvm --check-only
 ```
 
-This mode still runs every correctness configuration, checks allocation
-counts (including the eager allocating control), and inspects optimized IR.
-`iterator_take` and `iterator_zip` have separate C correctness oracles and
-zero-allocation checks; their optimized IR must retain no callbacks or
-external calls. `iterator_returned` checks the same: its pipeline is built
-and returned by another function (`-> impl Iterator`), with `move fn`
-closures that own the runtime values they capture, and it is compared
-with the C loop. They do not participate in the original timing comparison.
-The ordinary program suite also covers streaming line parsing through
-`map`, `filter`, `take` and `zip`, including unconsumed invalid input.
+This path uses `out/jihoo-compat emit-llvm`, optimizes IR with `opt`,
+and uses clang for object emission and linking. It checks that optimized
+IR for all six composed kernels has no reachable indirect or external
+calls. The C reference also passes through the O2 IR pipeline.
 
-Use `--compiler PATH` for another compiler. The script writes artifacts under
-`out/functional-fusion/results`, including raw and optimized LLVM IR,
-disassembly, and `report.json`. It uses jihoo's `emit-llvm`, LLVM 23 `opt`
-with `default<O2>`, and clang for object emission/linking. It does not load
-LLVM into the compiler process. The C reference also passes through the O2
-IR pipeline. The C harness is always built at O2, without LTO.
+To time either backend, replace `--check-only` with `--iterations 128`.
+On a controlled host, `--max-iterator-over-c` sets a maximum median ratio.
+The report survives a failed threshold check. Use `--compiler PATH` for
+another compiler. The script writes disassembly and `report.json` to
+`out/functional-fusion/results` by default. The LLVM path also saves raw
+and optimized IR. Use `--output` to keep runs in separate directories.
 
 For both checked and wrapping arithmetic, at O0 and O2, the harness checks
 600 differential cases against C for all six original implementations,
@@ -81,9 +83,9 @@ Run order rotates, with one warm-up round and seven measured rounds.
 
 Allocator wrappers count `malloc`/`realloc` and `free` during a separate
 single kernel call, excluding input setup. Timing excludes those counters.
-IR inspection follows reachable functions to check that all five composed
-implementations retain no indirect or external calls. Object inspection
-compares their function bytes with the handwritten jihoo loop.
+Both backends compile the C harness at O2 without LTO. Object inspection
+compares the function bytes of the principal kernels with the handwritten
+Jihoo loop.
 
 ## Initial result
 
@@ -131,10 +133,12 @@ tests check side-effect order, short-circuiting, and destruction separately.
 
 The original 1.009 iterator/C ratio was one run, not a persistent penalty.
 After committing the feature as `cdaed59`, we repeated the original protocol
-ten times and then measured ten longer sessions on guest logical CPU 2:
+ten times and then measured ten longer sessions on guest logical CPU 2.
+This protocol requires the LLVM path above and checks that the control
+pair has identical machine code.
 
 ```sh
-graft develop -t full -c python3 benchmarks/functional-fusion/repeat.py --cpu 2
+python3 benchmarks/functional-fusion/repeat.py --cpu 2
 ```
 
 Both phases use 1,000,000 input elements. The original protocol uses seven
