@@ -348,8 +348,37 @@ fn main() -> i32 {
         run([qemu, executable])
 
 
+def sanitizer_link_errors(compiler, directory, env):
+    # A PATH with just cc catches accidental fallbacks to clang. Simulate
+    # missing GCC runtimes and an unrelated linker failure independently.
+    driver = directory / "cc"
+    driver.write_text('#!/bin/sh\nprintf "%s\\n" "$@" "$LINK_ERROR" >&2\nexit 1\n')
+    driver.chmod(0o755)
+    env = dict(env, PATH=str(directory))
+    env.pop("JIHOO_CC", None)
+    env.pop("JIHOO_LINKER", None)
+    exe = directory / "missing"
+    for mode, error, library in [
+        ("address", "ld: cannot find -lasan: No such file or directory", "libasan"),
+        ("thread", "ld: cannot find /usr/lib/libtsan.so.2.0.0: No such file or directory", "libtsan"),
+        ("address", "ld: cannot find missing.o: No such file or directory", None),
+    ]:
+        result = run(
+            [compiler, "build", f"--sanitize={mode}", "examples/hello.jh", "-o", exe],
+            env=dict(env, LINK_ERROR=error), status=1,
+        )
+        assert f"-fsanitize={mode}".encode() in result.stderr.splitlines(), result
+        assert error.encode() in result.stderr and not exe.exists(), result
+        if library:
+            assert f"install {library} for cc".encode() in result.stderr and b"JIHOO_CC" in result.stderr, result
+        else:
+            assert b"install libasan" not in result.stderr, result
+
+
 def sanitizers(compiler, directory):
     env = {**os.environ, "JIHOO_BACKEND": "tinyasm", "JIHOO_LLVM": "/no-libllvm.so"}
+    if not COMPAT:
+        sanitizer_link_errors(shutil.which(compiler), directory, env)
     stack = directory / "stack.jh"
     stack.write_text(
         "fn main() {\n"

@@ -920,10 +920,10 @@ pub fn link_objects(
     } else {
         match env.get("JIHOO_CC") {
             Some(s) => s
-            // The sanitizers' runtime must be the LLVM one the
-            // instrumentation expects, which clang links.
+            // Tinyasm uses the sanitizer ABI shared by GCC and clang.
+            // LLVM instrumentation still needs clang's compiler-rt.
             None => if tgt.name() == target.Target.host().name() &&
-                sanitize.name().len == 0 { "cc" } else { "clang" }
+                (tinyasm || sanitize.name().len == 0) { "cc" } else { "clang" }
         }
     }
     let out = "/out:" + exe
@@ -991,11 +991,26 @@ pub fn link_objects(
     if !o.status.success() {
         var msg = driver + " failed:\n"
         var first = true
+        var missing_runtime = false
         for l in o.stderr.as_str().lines() {
             if l.contains("warning:") { continue }
             if !first { msg.push('\n') }
             msg.push_str(l)
             first = false
+            if !tinyasm || missing_runtime { continue }
+            let missing = l.contains("cannot find") || l.contains("unable to find library") ||
+                l.contains("No such file")
+            if !missing { continue }
+            missing_runtime = match sanitize {
+                Address => l.contains("libasan.") || l.contains("-lasan:") || l.ends_with("-lasan")
+                Thread => l.contains("libtsan.") || l.contains("-ltsan:") || l.ends_with("-ltsan")
+                Off => false
+            }
+        }
+        if missing_runtime {
+            let lib = if sanitize.name() == "address" { "libasan" } else { "libtsan" }
+            msg.push_str(("\nnote: install " + lib + " for " + driver +
+                " or set JIHOO_CC to a compiler with " + flag.as_str()).as_str())
         }
         return Err(msg)
     }
