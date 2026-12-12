@@ -4,6 +4,7 @@
 // can be compared (docs/internals/self-hosting.md).
 
 import std.env
+import std.mem
 import std.fs
 import std.os_thread
 import std.process
@@ -20,6 +21,7 @@ import target
 import types
 import mir
 import sema
+import service
 import interp
 import body
 import builtins
@@ -44,7 +46,7 @@ import tinyasm.elf_link
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.5.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
 fn main() {
     // The parser and sema recurse once per level of nesting, and a frame
@@ -79,6 +81,13 @@ fn drive() {
         println(USAGE)
         return
     }
+    if cmd == "daemon" {
+        if args.len() > 3 { usage("daemon accepts at most one request file") }
+        match service.serve(args.as_slice()[2..], worker_budget(), batch_link) {
+            Ok(_) => return
+            Err(e) => failure(diag.Kind.Io, e.as_str())
+        }
+    }
     match cmd {
         "fmt" | "deps" | "check" | "lsp" | "run" | "build" | "test" | "emit-mir" |
             "emit-llvm" | "emit-obj" | "emit-tokens" | "emit-ast" | "emit-program" => {}
@@ -106,6 +115,7 @@ fn drive() {
     var deps_tests = false
     var deps_manifest = false
     var deps_batch = false
+    var inputs_only = false
     var build_key: Option(str) = None
     var format_check = false
     var format_write = false
@@ -179,7 +189,8 @@ fn drive() {
             checked = false
         } else if a == "--tests" && cmd == "deps" {
             deps_tests = true
-        } else if a == "--manifest-batch" && cmd == "deps" {
+        } else if (a == "--manifest-batch" || a == "--inputs-batch") && cmd == "deps" {
+            inputs_only = a == "--inputs-batch"
             deps_batch = true
         } else if a == "--manifest" && cmd == "deps" {
             deps_manifest = true
@@ -279,7 +290,8 @@ fn drive() {
                 tgt,
                 deps_tests,
                 no_prelude,
-                freestanding
+                freestanding,
+                inputs_only
             )
             return
         }
@@ -759,6 +771,23 @@ fn tinyasm_object(
     let obj = tinyasm_backend.object(&prog, sources, root, debug, optimize, firmware)
     timer.lap("tinyasm object")
     obj
+}
+
+fn batch_link(
+    inout prog: Option(mir.Program), sources: diag.Sources, file: str, exe: str, opt: str
+) -> Result((), String) {
+    var timer = timing.Timer.start()
+    link_tinyasm(
+        mem.replace(&prog, None).unwrap(),
+        sources,
+        file,
+        false,
+        exe,
+        opt,
+        Vec(str).new(),
+        false,
+        &timer
+    )
 }
 
 fn link_tinyasm(

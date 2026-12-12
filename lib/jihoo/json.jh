@@ -1,7 +1,5 @@
-// JSON values, as the language server reads and writes them. Numbers keep
+// JSON shared by the compiler, language server and test runner. Numbers keep
 // their spelling, so that request ids are echoed back exactly.
-
-import diag
 
 pub enum Json {
     Null
@@ -92,7 +90,7 @@ impl Json {
             Null => out.push_str("null")
             Bool(b) => out.push_str(if b { "true" } else { "false" })
             Num(n) => out.push_str(n.as_str())
-            Str(s) => diag.json_string(&out, s.as_str())
+            Str(s) => json_string(&out, s.as_str())
             Arr(xs) => {
                 out.push('[')
                 for i, x in xs {
@@ -105,7 +103,7 @@ impl Json {
                 out.push('{')
                 for i, m in ms {
                     if i > 0 { out.push(',') }
-                    diag.json_string(&out, m.key.as_str())
+                    json_string(&out, m.key.as_str())
                     out.push(':')
                     m.value.write(&out)
                 }
@@ -396,4 +394,71 @@ fn json_rejects_invalid_numbers() {
         assert(parse("[" + number + "]").is_none(), number)
         assert(parse("{\"n\":" + number + "}").is_none(), number)
     }
+}
+
+// Escape control bytes and keep valid UTF-8. Invalid parts use the same
+// replacement character as text diagnostics, so stderr is valid JSON/UTF-8.
+pub fn json_string(inout out: String, s: str) {
+    let digits = "0123456789abcdef"
+    out.push('"')
+    var i = 0
+    while i < s.len {
+        let b = s[i]
+        if b == '"' || b == '\\' {
+            out.push('\\')
+            out.push(b)
+            i += 1
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push(digits[(b >> 4) as i64])
+            out.push(digits[(b & 15) as i64])
+            i += 1
+        } else {
+            let n = utf8_at(s, i)
+            if n > 0 {
+                out.push_str(s[i..i + n])
+                i += n
+            } else {
+                out.push_str("\xef\xbf\xbd")
+                i -= n
+            }
+        }
+    }
+    out.push('"')
+}
+
+// The length of the UTF-8 character at `s[i]`, or, if the bytes there are
+// not one, minus the length of the invalid part (at least one byte): the
+// longest prefix of a character that is valid so far, as Rust's
+// `from_utf8_lossy` counts them.
+pub fn utf8_at(s: str, i: i64) -> i64 {
+    let c = s[i]
+    if c < 0x80 {
+        return 1
+    }
+    if c < 0xc2 || c > 0xf4 {
+        return -1
+    }
+    let n = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    // The second byte's range rules out overlong forms, surrogates and code
+    // points past U+10FFFF.
+    var lo: u8 = 0x80
+    var hi: u8 = 0xbf
+    if c == 0xe0 {
+        lo = 0xa0
+    } else if c == 0xed {
+        hi = 0x9f
+    } else if c == 0xf0 {
+        lo = 0x90
+    } else if c == 0xf4 {
+        hi = 0x8f
+    }
+    for j in 1..n {
+        if i + j >= s.len || s[i + j] < lo || s[i + j] > hi {
+            return 0 - j
+        }
+        lo = 0x80
+        hi = 0xbf
+    }
+    n
 }

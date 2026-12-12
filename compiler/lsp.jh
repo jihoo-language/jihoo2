@@ -17,7 +17,7 @@ import adjoint
 import erasure
 import format
 import interp
-import json
+import jihoo.json
 import lex
 import load
 import mir

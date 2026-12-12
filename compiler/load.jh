@@ -8,7 +8,7 @@ import std.env
 import std.mem
 import std.sha256
 import std.sort
-import json
+import jihoo.json
 import ast
 import diag
 import lex
@@ -90,6 +90,12 @@ struct Wanted {
 // probes. Each entry still gets its own module indices and import edges.
 struct SourceCache {
     batch: bool
+    inputs_only: bool
+    retain: bool
+    trees: Map((String, u32), (String, ast.Module))
+    bytes: i64
+    reused: i64
+    inputs: Vec(String)
     files: Vec(ParsedFile)
     opened: Map(String, Result(u32, String))
     keys: Map(String, Option(String))
@@ -108,6 +114,12 @@ impl SourceCache {
     fn new(batch: bool) -> SourceCache {
         SourceCache {
             batch,
+            inputs_only: false,
+            inputs: Vec(String).new(),
+            retain: false,
+            trees: Map((String, u32), (String, ast.Module)).new(),
+            bytes: 0,
+            reused: 0,
             files: Vec(ParsedFile).new(),
             opened: Map(String, Result(u32, String)).new(),
             keys: Map(String, Option(String)).new(),
@@ -117,6 +129,22 @@ impl SourceCache {
 
     fn key(inout self, path: str) -> String {
         self.canonical(path).unwrap_or_else(fn() { path.to_string() })
+    }
+
+    fn parse_file(inout self, path: str, file: u32, text: str) -> Result(ast.Module, Diag) {
+        if self.retain {
+            match self.trees.remove((path.to_string(), file)) {
+                Some((previous, tree)) => {
+                    self.bytes -= previous.len()
+                    if previous == text {
+                        self.reused += 1
+                        return Ok(tree)
+                    }
+                }
+                None => {}
+            }
+        }
+        parse.parse_module(file, lex.lex(file, text)?)
     }
 
     fn canonical(inout self, path: str) -> Option(String) {
@@ -150,7 +178,11 @@ impl SourceCache {
                 return Err(e)
             }
         }
-        let digest = sha256.hex(sha256.digest(source.as_bytes())[..])
+        let digest = if self.inputs_only {
+            String.new()
+        } else {
+            sha256.hex(sha256.digest(source.as_bytes())[..])
+        }
         let id = sources.add(path.to_string(), source)
         var parsed = ParsedFile {
             profile: target.Profile.Native, digest, imports: Vec(Wanted).new(),
@@ -267,6 +299,56 @@ pub fn default_search(extra: Vec(String)) -> Vec(String) {
         None => {}
     }
     s
+}
+
+// A service borrows each syntax tree for the duration of one compilation.
+// Spans contain the file index, so the same file at another index needs a
+// separate tree. Search paths, import edges and file contents are refreshed
+// on every request, including after a missing file appears.
+pub struct Session {
+    cache: SourceCache
+    pub reused: i64
+}
+
+impl Session {
+    pub fn new() -> Session {
+        var cache = SourceCache.new(false)
+        cache.retain = true
+        Session { cache, reused: 0 }
+    }
+
+    pub fn read(
+        inout self, path: str, sink search: Vec(String), arch: str, inout sources: diag.Sources,
+        no_prelude: bool, freestanding: bool
+    ) -> Result(Ast, Diag) {
+        self.cache.reused = 0
+        let loaded = load_all(
+            path, search, arch, &sources, no_prelude, Map(String, String).new(), false,
+            freestanding, &self.cache
+        )
+        self.reused = self.cache.reused
+        loaded
+    }
+
+    pub fn release(inout self, sink program: Ast, sources: diag.Sources) {
+        match program {
+            Ast { modules, .. } => for m in modules.into_iter() {
+                match m {
+                    ModuleAst { path, ast, .. } => {
+                        let text = sources.files[ast.file as i64].text
+                        if text.len() > 4 << 20 { continue }
+                        if self.cache.trees.len() >= 256 ||
+                            self.cache.bytes + text.len() > 4 << 20 {
+                            self.cache.trees.clear()
+                            self.cache.bytes = 0
+                        }
+                        self.cache.bytes += text.len()
+                        self.cache.trees.insert((path, ast.file), (text.clone(), ast))
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn load(
@@ -617,6 +699,7 @@ impl Loader {
         inout cache: SourceCache
     ) -> Result(u32, Diag) {
         let key = cache.key(path)
+        if cache.inputs_only { cache.inputs.push(path.to_string()) }
         match self.by_path.get(key) {
             Some(i) => return Ok(i)
             None => {}
@@ -648,8 +731,7 @@ impl Loader {
                 ))
             }
             let file = sources.add(path.to_string(), text)
-            let toks = lex.lex(file, sources.files[file as i64].text.as_str())?
-            let module = parse.parse_module(file, toks)?
+            let module = cache.parse_file(path, file, sources.files[file as i64].text.as_str())?
             let wanted = import_requests(module)
             (module, wanted)
         }
@@ -798,13 +880,15 @@ pub fn manifest_batch(
     tgt: target.Target,
     tests: bool,
     no_prelude: bool,
-    freestanding: bool
+    freestanding: bool,
+    inputs_only: bool
 ) {
     var cache = SourceCache.new(true)
+    cache.inputs_only = inputs_only
     var sources = diag.Sources.new()
     let overlay = Map(String, String).new()
     for path in paths {
-        match load_all(
+        let loaded = load_all(
             path,
             search.clone(),
             tgt.name(),
@@ -814,7 +898,19 @@ pub fn manifest_batch(
             tests,
             freestanding,
             &cache
-        ) {
+        )
+        if inputs_only {
+            // Include files reached before a load error. Negative tests may
+            // depend on a syntax error in an imported module.
+            var files = Vec(json.Json).new()
+            sort.sort_by(&cache.inputs, fn(a, b) { a.as_str() < b.as_str() })
+            cache.inputs.dedup()
+            for name in cache.inputs { files.push(json.text(name.as_str())) }
+            println(json.Json.Arr(files).to_text())
+            cache.inputs.clear()
+            continue
+        }
+        match loaded {
             Ok(a) => print(manifest_text(a, sources, tgt, &cache))
             Err(d) => println(json.obj().with("path", json.text(path)).with(
                 "error", json.text(d.msg.as_str())

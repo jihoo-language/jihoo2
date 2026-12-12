@@ -1,5 +1,7 @@
 // Source positions and error messages.
 
+import jihoo.json as wire
+
 pub struct Span {
     pub file: u32
     pub lo: u32
@@ -314,72 +316,9 @@ impl Sources {
     }
 }
 
-// Escape control bytes and keep valid UTF-8. Invalid parts use the same
-// replacement character as text diagnostics, so stderr is valid JSON/UTF-8.
-pub fn json_string(inout out: String, s: str) {
-    let digits = "0123456789abcdef"
-    out.push('"')
-    var i = 0
-    while i < s.len {
-        let b = s[i]
-        if b == '"' || b == '\\' {
-            out.push('\\')
-            out.push(b)
-            i += 1
-        } else if b < 0x20 {
-            out.push_str("\\u00")
-            out.push(digits[(b >> 4) as i64])
-            out.push(digits[(b & 15) as i64])
-            i += 1
-        } else {
-            let n = utf8_at(s, i)
-            if n > 0 {
-                out.push_str(s[i..i + n])
-                i += n
-            } else {
-                out.push_str("\xef\xbf\xbd")
-                i -= n
-            }
-        }
-    }
-    out.push('"')
-}
+pub fn json_string(inout out: String, s: str) { wire.json_string(&out, s) }
 
-// The length of the UTF-8 character at `s[i]`, or, if the bytes there are
-// not one, minus the length of the invalid part (at least one byte): the
-// longest prefix of a character that is valid so far, as Rust's
-// `from_utf8_lossy` counts them.
-pub fn utf8_at(s: str, i: i64) -> i64 {
-    let c = s[i]
-    if c < 0x80 {
-        return 1
-    }
-    if c < 0xc2 || c > 0xf4 {
-        return -1
-    }
-    let n = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
-    // The second byte's range rules out overlong forms, surrogates and code
-    // points past U+10FFFF.
-    var lo: u8 = 0x80
-    var hi: u8 = 0xbf
-    if c == 0xe0 {
-        lo = 0xa0
-    } else if c == 0xed {
-        hi = 0x9f
-    } else if c == 0xf0 {
-        lo = 0x90
-    } else if c == 0xf4 {
-        hi = 0x8f
-    }
-    for j in 1..n {
-        if i + j >= s.len || s[i + j] < lo || s[i + j] > hi {
-            return 0 - j
-        }
-        lo = 0x80
-        hi = 0xbf
-    }
-    n
-}
+pub fn utf8_at(s: str, i: i64) -> i64 { wire.utf8_at(s, i) }
 
 // `s` with each invalid part replaced by U+FFFD.
 pub fn push_lossy(inout out: String, s: str) {
