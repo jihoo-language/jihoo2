@@ -9,8 +9,7 @@ function plain(md: string): string {
   return md
     .replace(/^```.*$/gm, ' ')
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[#>*_`|]/g, ' ')
+    .replace(/[*`|]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -27,7 +26,7 @@ export const GET: APIRoute = async () => {
         g: groups.get(entry.id) ?? 'Docs',
         d: entry.data.description ?? '',
         h: headings.map((h) => h.text),
-        b: plain(entry.body ?? '').slice(0, 6000),
+        b: plain(entry.body ?? ''),
       };
     }),
   );

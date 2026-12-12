@@ -22,6 +22,9 @@ export default defineConfig({
   site: process.env.SITE_URL ?? 'https://jihoo-language.github.io',
   base: process.env.BASE_PATH ?? '/jihoo2',
   trailingSlash: 'always',
+  // A dependency first discovered in the worker makes Vite reload the page
+  // on the very first run, discarding any edits in the playground.
+  vite: { optimizeDeps: { include: ['@bjorn3/browser_wasi_shim'] } },
   markdown: {
     shikiConfig: {
       themes: { light: 'github-light', dark: 'github-dark-dimmed' },

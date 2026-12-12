@@ -1,6 +1,5 @@
-// Checks the built site in dist/: every link inside a page's content to another
-// page of the site must reach a page that exists, and its #anchor a heading on
-// that page. Run after `astro build` (part of `npm run build`).
+// Check internal links, shared navigation and the assets loaded on demand.
+// Each fragment must name an element on the destination page.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,9 +26,12 @@ const idsOf = (file) => {
 const problems = [];
 for (const [file, page] of html) {
   const url = base + path.relative(dist, file).replace(/index\.html$/, '').split(path.sep).join('/');
-  // Only the content: the sidebar and header are the layout's own.
-  const content = page.match(/<main[\s\S]*<\/main>/)?.[0] ?? '';
-  for (const [, href] of content.matchAll(/<a\s[^>]*href="([^"]+)"/g)) {
+  const references = [
+    ...page.matchAll(/<(?:a|link)\s[^>]*href="([^"]+)"/g),
+    ...page.matchAll(/<(?:script|img)\s[^>]*src="([^"]+)"/g),
+    ...page.matchAll(/\sdata-(?:compiler|library|index|href)="([^"]+)"/g),
+  ];
+  for (const [, href] of references) {
     if (/^[a-z]+:/.test(href)) continue;
     const target = new URL(href.replace(/&amp;/g, '&'), `http://site${url}`);
     const p = decodeURIComponent(target.pathname);
@@ -41,7 +43,7 @@ for (const [file, page] of html) {
     const candidates = [path.join(dist, rel, 'index.html'), path.join(dist, rel)];
     const found = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
     if (!found) {
-      problems.push(`${url}: ${href}: no such page`);
+      problems.push(`${url}: ${href}: no such file`);
     } else if (target.hash && html.has(found) && !idsOf(found).has(decodeURIComponent(target.hash.slice(1)))) {
       problems.push(`${url}: ${href}: no such anchor`);
     }

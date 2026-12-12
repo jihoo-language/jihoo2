@@ -1,0 +1,239 @@
+---
+import Icon from './Icon.astro';
+import { compiler, library, programs } from '../lib/catalog';
+import { samples } from '../lib/samples';
+import { url } from '../lib/site';
+
+const first = samples[0];
+---
+
+<section class="playground inner" id="playground" aria-labelledby="play-title" data-compiler={compiler} data-library={library}>
+  <div class="chooser">
+    <h2 id="play-title">{compiler ? 'Try jihoo2' : 'Code examples'}</h2>
+    <p>
+      {compiler
+        ? 'Edit and run jihoo2 code in your browser. The compiler runs locally with WebAssembly.'
+        : 'Explore the syntax and copy an example to run with the jihoo compiler.'}
+    </p>
+    <div class="samples" role="group" aria-label="Choose an example">
+      {samples.map((sample, i) => (
+        <button type="button" aria-pressed={i === 0 ? 'true' : 'false'} aria-controls="editor">
+          <Icon name="code" size={19} />
+          {sample.title}
+          <Icon name="arrow" size={17} />
+        </button>
+      ))}
+      {programs.length > 0 && (
+        <select class="more-examples" aria-label="More runnable examples" aria-controls="editor">
+          <option value="" disabled selected>More examples…</option>
+          {programs.map((program) => (
+            <option value={program.title} data-href={url(`examples/${program.title}`)}>{program.file}</option>
+          ))}
+        </select>
+      )}
+    </div>
+    <a class="text-link" href={url('examples/hello')}>Browse examples <Icon name="arrow" size={16} /></a>
+  </div>
+
+  <div class="workspace">
+    <div class="editor" id="editor">
+      <div class="toolbar">
+        <Icon name="file" size={17} />
+        <span class="filename">{first.file}</span>
+        <button class="icon-button" type="button" data-reset title="Reset this example" aria-label="Reset this example">
+          <Icon name="reset" />
+        </button>
+        <button class="icon-button" type="button" data-copy-code title="Copy code" aria-label="Copy code">
+          <Icon name="copy" />
+        </button>
+        {compiler && (
+          <button class="run" type="button" title="Run code (Ctrl or ⌘ + Enter)" aria-keyshortcuts="Control+Enter Meta+Enter">
+            <Icon name="play" size={15} class="start" />
+            <Icon name="stop" size={14} class="stop" />
+            <span>Run</span>
+          </button>
+        )}
+      </div>
+      <div class="source">
+        <pre class="numbers" aria-hidden="true"></pre>
+        <pre class="highlight" aria-hidden="true"></pre>
+        <textarea aria-label="jihoo2 source code" autocapitalize="off" autocomplete="off" autocorrect="off"
+          spellcheck="false" wrap="off" readonly maxlength="32768">{first.code}</textarea>
+      </div>
+      <div class="console" role="status" aria-live="polite" aria-atomic="true">
+        <div class="console-head"><Icon name="terminal" size={16} /><span>Example output</span></div>
+        <pre>{first.output}</pre>
+      </div>
+    </div>
+    <p class="hint">
+      <span>{first.hint}</span>
+      <a hidden>Read about this example</a>
+    </p>
+    <noscript><p>Enable JavaScript to switch examples and use the editor.</p></noscript>
+  </div>
+</section>
+
+<script>
+  import { copy } from '../lib/clipboard';
+  import { highlight } from '../lib/highlight';
+  import { programs } from '../lib/catalog';
+  import { samples as starters } from '../lib/samples';
+
+  const samples = [...starters, ...programs];
+  const root = document.querySelector<HTMLElement>('#playground')!;
+  const buttons = [...root.querySelectorAll<HTMLButtonElement>('.samples button')];
+  const more = root.querySelector<HTMLSelectElement>('.more-examples');
+  const input = root.querySelector('textarea')!;
+  const numbers = root.querySelector<HTMLElement>('.numbers')!;
+  const source = root.querySelector<HTMLElement>('.highlight')!;
+  const filename = root.querySelector('.filename')!;
+  const hint = root.querySelector('.hint span')!;
+  const read = root.querySelector<HTMLAnchorElement>('.hint a')!;
+  const run = root.querySelector<HTMLButtonElement>('.run');
+  const reset = root.querySelector<HTMLButtonElement>('[data-reset]')!;
+  const copyCode = root.querySelector<HTMLButtonElement>('[data-copy-code]')!;
+  const output = root.querySelector<HTMLElement>('.console pre')!;
+  const status = root.querySelector('.console-head span')!;
+  const drafts = samples.map((sample) => sample.code);
+  let index = 0;
+  let worker: Worker | undefined;
+  let timeout: number | undefined;
+
+  function show(label: string, text: string, error = false) {
+    if (status.textContent !== label) status.textContent = label;
+    if (output.textContent !== text) output.textContent = text;
+    output.toggleAttribute('data-error', error);
+    output.scrollTop = 0;
+  }
+
+  function stop() {
+    clearTimeout(timeout);
+    timeout = undefined;
+    if (run) {
+      run.removeAttribute('data-busy');
+      run.querySelector('span')!.textContent = 'Run';
+      run.title = 'Run code (Ctrl or ⌘ + Enter)';
+    }
+  }
+
+  function cancel(message?: string) {
+    if (timeout === undefined) return;
+    stop();
+    worker?.terminate();
+    worker = undefined;
+    if (message) show('Stopped', message, true);
+  }
+
+  function syncScroll() {
+    source.scrollTop = numbers.scrollTop = input.scrollTop;
+    source.scrollLeft = input.scrollLeft;
+  }
+
+  function render() {
+    const sample = samples[index];
+    const text = drafts[index] = input.value;
+    highlight(source, text);
+    const lines = text.split('\n');
+    numbers.textContent = lines.map((_, i) => i + 1).join('\n');
+    root.style.setProperty('--lines', String(lines.length));
+    syncScroll();
+    reset.disabled = text === sample.code;
+    if (reset.disabled) show(sample.error ? 'Expected error' : 'Example output', sample.output, !!sample.error);
+    else show('Output', 'Run the program to see your changes.');
+  }
+
+  function select(i: number, updateUrl = true) {
+    cancel();
+    index = i;
+    const sample = samples[i];
+    const program = programs[i - starters.length];
+    buttons.forEach((button, j) => button.setAttribute('aria-pressed', String(j === i)));
+    if (more) {
+      more.value = program?.title ?? '';
+      if (program) read.href = more.selectedOptions[0].dataset.href!;
+    }
+    if (updateUrl) {
+      const url = new URL(location.href);
+      if (program) {
+        url.searchParams.set('example', program.title);
+        url.hash = 'playground';
+      } else {
+        url.searchParams.delete('example');
+      }
+      history.replaceState(history.state, '', url);
+    }
+    filename.textContent = sample.file;
+    hint.textContent = sample.hint ?? '';
+    read.hidden = !program;
+    input.value = drafts[i];
+    input.setSelectionRange(0, 0);
+    input.scrollTop = input.scrollLeft = 0;
+    render();
+  }
+
+  function execute() {
+    if (!run) return;
+    if (timeout !== undefined) {
+      cancel('Run cancelled.');
+      return;
+    }
+
+    run.setAttribute('data-busy', '');
+    run.querySelector('span')!.textContent = 'Stop';
+    run.title = 'Stop running';
+    show('Output', worker ? 'Compiling…' : 'Loading the WebAssembly compiler…');
+    output.closest('.console')!.scrollIntoView({ block: 'nearest' });
+    timeout = window.setTimeout(() => cancel('Compiler took too long to load. Try again.'), 30000);
+
+    try {
+      worker ??= new Worker(new URL('../lib/playground.worker.ts', import.meta.url), { type: 'module' });
+      worker.onerror = () => cancel('Could not start the browser compiler. Try reloading the page.');
+      worker.onmessage = ({ data }) => {
+        if (data.phase === 'working') {
+          clearTimeout(timeout);
+          timeout = window.setTimeout(() => cancel('The program exceeded the 8 second limit.'), 8000);
+          show('Output', 'Compiling and running…');
+          return;
+        }
+        stop();
+        if (data.phase === 'error' || data.phase === 'compile') {
+          show(data.phase === 'compile' ? 'Compiler error' : 'Error', data.output, true);
+        } else {
+          const ok = data.status === 0;
+          show(ok ? 'Output' : `Exit code ${data.status}`, data.output || 'No output.', !ok);
+        }
+      };
+      worker.postMessage({ ...root.dataset, file: samples[index].file, source: input.value });
+    } catch {
+      cancel('This browser could not start the WebAssembly compiler.');
+    }
+  }
+
+  buttons.forEach((button, i) => button.addEventListener('click', () => {
+    if (i !== index) select(i);
+  }));
+  more?.addEventListener('change', () => select(starters.length + more.selectedIndex - 1));
+  reset.addEventListener('click', () => {
+    drafts[index] = samples[index].code;
+    select(index, false);
+    input.focus({ preventScroll: true });
+  });
+  copyCode.addEventListener('click', () => copy(copyCode, input));
+  run?.addEventListener('click', execute);
+  input.addEventListener('scroll', syncScroll);
+  input.addEventListener('input', () => {
+    cancel();
+    render();
+  });
+  input.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      execute();
+    }
+  });
+  input.readOnly = !run;
+  const requested = new URLSearchParams(location.search).get('example');
+  const program = programs.findIndex((sample) => sample.title === requested);
+  select(program >= 0 ? starters.length + program : 0, false);
+  root.dataset.ready = '';
+</script>

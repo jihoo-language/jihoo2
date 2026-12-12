@@ -1,10 +1,12 @@
 # A tour
 
-jihoo is a systems language: programs compile through LLVM to machine code
-that runs as fast as C, with no garbage collector and no runtime. Memory is
-safe without lifetime annotations: every value has one owner, functions
-borrow their arguments, and the compiler checks that nothing changes what
-is borrowed.
+jihoo is a systems language with compile-time ownership checks. Every value
+has one owner. Functions borrow their arguments by default, and the compiler
+checks that a value stays valid for as long as it is borrowed. This gives
+you memory safety without lifetime annotations or a garbage collector.
+
+The compiler generates [native code](profiles.md) with tinyasm by default
+and can also emit [WebAssembly](webassembly.md) for WASI.
 
 ```jihoo
 struct Point {

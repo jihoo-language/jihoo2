@@ -3,10 +3,16 @@
 import nav from '../generated/nav.json';
 
 export const GITHUB = 'https://github.com/jihoo-language/jihoo2';
-export const VERSION = '0.1.0';
-// The release the install command downloads; scripts/bump-version.sh moves it.
+// scripts/bump-version.sh keeps the release links and install commands in sync.
 export const RELEASE = '0.5.0';
-export const INSTALL = `curl -L ${GITHUB}/releases/download/v${RELEASE}/jihoo-v${RELEASE}-x86_64-linux.tar.gz | tar xz`;
+export const RELEASE_URL = `${GITHUB}/releases/tag/v${RELEASE}`;
+
+export function install(arch: 'x86_64' | 'aarch64') {
+  const name = `jihoo-v${RELEASE}-${arch}-linux`;
+  return `curl -fsSL ${GITHUB}/releases/download/v${RELEASE}/${name}.tar.gz | tar xz
+export PATH="$PWD/${name}/bin:$PATH"
+jihoo-tinyasm --version`;
+}
 
 export type NavPage = { label: string; slug: string; badge?: string };
 export type NavGroup = { label: string; items: (NavPage | NavGroup)[] };
@@ -25,7 +31,7 @@ export function isPage(item: NavPage | NavGroup): item is NavPage {
 }
 
 /** Every page of the sidebar, in reading order. */
-export function pages(groups: (NavPage | NavGroup)[] = sidebar): (NavPage & { group: string })[] {
+export function pages(groups = sidebar): (NavPage & { group: string })[] {
   const out: (NavPage & { group: string })[] = [];
   const walk = (items: (NavPage | NavGroup)[], group: string) => {
     for (const item of items) {

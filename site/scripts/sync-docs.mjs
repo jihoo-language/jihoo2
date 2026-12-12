@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { docs, readToc, repo } from './toc.mjs';
+import { readExample } from './example.mjs';
 
 const site = path.join(repo, 'site');
 const out = path.join(site, 'src/content/docs');
@@ -148,25 +149,9 @@ const rank = (f) => (first.includes(f) ? first.indexOf(f) : first.length);
 examples.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
 const exampleNav = [];
 examples.forEach((file) => {
-  const src = fs.readFileSync(path.join(repo, 'examples', file), 'utf-8');
-  // The comment block at the top (after an optional `#![...]`) explains the example.
-  const lines = src.split('\n');
-  const attr = lines[0].match(/^#!\[(\w+)\]/)?.[1];
-  let start = attr ? 1 : 0;
-  const comment = [];
-  while (start < lines.length && lines[start].startsWith('//')) {
-    comment.push(lines[start].replace(/^\/\/ ?/, ''));
-    start++;
-  }
-  const commands = comment.filter((l) => /^\s+jihoo /.test(l)).map((l) => l.trim());
-  const prose = comment.filter((l) => !/^\s+jihoo /.test(l)).join('\n').trim();
+  const { attr, commands, prose, code } = readExample(file);
   const name = file.replace(/\.jh$/, '');
   const slug = `examples/${name}`;
-  // The header comment is shown as text above, so the code starts after it.
-  const code = [...(attr ? [lines[0]] : []), ...lines.slice(start)]
-    .join('\n')
-    .replace(/^\s*\n/, '')
-    .trimEnd();
   const body = [
     linkPaths(prose, slug),
     commands.length ? '```sh\n' + commands.join('\n') + '\n```' : '',

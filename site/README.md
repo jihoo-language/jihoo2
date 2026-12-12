@@ -1,50 +1,94 @@
 # jihoo2 website
 
-The documentation site, built with [Astro](https://astro.build) (no theme
-framework: the layouts, styles, search and landing page are in `src/`), and
-published to GitHub Pages by
-[`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
+[Astro](https://astro.build) builds a static site with a language playground,
+a documentation search index and pages generated from this checkout.
 
-Most pages are generated, so that `docs/` and `examples/` stay the only source:
-`npm run sync` (part of `dev` and `build`) runs
-[`scripts/sync-docs.mjs`](scripts/sync-docs.mjs), which turns
+## Local preview
 
-- every Markdown file in `docs/` into a page. The table of contents in
-  [`docs/README.md`](../docs/README.md) decides where each one goes and the order
-  of the sidebar ([`scripts/toc.mjs`](scripts/toc.mjs) reads it). Relative links
-  between the files become links between pages;
-- `examples/*.jh` into example pages, with their header comment as the text;
-- the sidebar into `src/generated/nav.json`, which the docs layout reads.
-
-To add a page, write `docs/<group>/<name>.md` starting with a `# Title` line and
-list it in `docs/README.md`. The sync fails on a page missing from the table of
-contents or a link to a file that does not exist, and `npm run build` then runs
-[`scripts/check-links.mjs`](scripts/check-links.mjs), which fails on a link or
-`#anchor` that leads nowhere in the built site.
-
-| path | what |
-|------|------|
-| `src/pages/index.astro` | the landing page |
-| `src/pages/[...slug].astro` | every docs and example page |
-| `src/pages/search.json.ts` | the search index the search dialog (Ctrl K) loads |
-| `src/layouts/Base.astro` | header, footer, theme toggle, search, code-block frames |
-| `src/layouts/Docs.astro` | sidebar, "On this page", previous/next |
-| `src/styles/global.css` | every style, for both themes |
-| `src/content/docs/start/getting-started.md` | the only page written here |
-
-Syntax highlighting for jihoo code comes from
-[`src/jihoo.tmLanguage.json`](src/jihoo.tmLanguage.json); a code block's
-`title="..."` becomes the bar above it.
+From the repository root, prepare the development compiler and start the
+Node.js 24 shell.
 
 ```sh
-graft develop .#site   # Node.js
+graft task dev --locked
+graft develop .#site
 cd site
 npm ci
-npm run dev            # http://localhost:4321/jihoo2/
-npm run build          # into dist/
+npm run playground
+npm run dev
 ```
 
-`SITE_URL` and `BASE_PATH` override the default address
-(`https://jihoo-language.github.io` + `/jihoo2`); the deploy workflow sets them
-from the repository's Pages settings. Every push to `main` that touches `site/`,
-`docs/` or `examples/` rebuilds the site.
+Open [the local site](http://localhost:4321/jihoo2/). Edit a program and use
+**Run**, Ctrl+Enter or ⌘+Enter. Use **Stop** to cancel it. To check the
+production build, stop the development server and run the following commands.
+
+```sh
+npm run build
+npm run preview
+```
+
+For a quick documentation preview on a fresh checkout, skip `graft task dev`
+and `npm run playground`. The home page still shows the starter programs and
+their expected results. The editor and Run button require the browser compiler.
+
+## Playground
+
+[The build script](scripts/build-playground.mjs) uses `out/dev-jihoo` to
+compile `compiler/main.jh` to WebAssembly and packages the `lib/std/*.jh`
+sources. It checks each [starter](src/lib/samples.ts) against its expected
+output or diagnostic. It also runs the selected programs in `examples/` and
+records their output for the preview. A matching **Open in playground** link
+appears on each of those example pages.
+
+After compiler or library changes, rerun `graft task dev --locked` in the
+repository root. Run `npm run playground` in `site/` after changing the
+compiler, library, starters or selected examples. The generated files in
+`src/generated/playground/` are ignored by Git.
+
+The browser loads the compiler and library on the first run. A
+[worker](src/lib/playground.worker.ts) runs the compiler and the program
+with the [same WASI adapter](src/lib/playground.ts) as the build checks.
+Source edits stay in memory in the current tab. An example link selects a
+bundled source file and waits for the reader to run it.
+
+Each run takes a single source file of up to 32,768 characters. The program
+starts with empty standard input and no host directories or environment
+variables. Compilation and execution share an eight-second budget after
+loading. Combined standard output and error are limited to 64 KiB.
+
+## Content and links
+
+`npm run dev` and `npm run build` start with [`npm run sync`](scripts/sync-docs.mjs).
+Edit the source files in the repository and rerun the sync to pick up changes.
+
+- Add a Markdown page with a `# Title` under `docs/` and register it in
+  [`docs/README.md`](../docs/README.md). Its section sets the route and
+  sidebar order. The sync checks the table of contents and file references.
+- Add an example under `examples/`. Its leading comment becomes the page
+  introduction. [The same reader](scripts/example.mjs) extracts the program
+  for the page and the playground.
+- Edit [Getting started](src/content/docs/start/getting-started.md) directly.
+  The release script updates its download commands and `RELEASE` in
+  [`src/lib/site.ts`](src/lib/site.ts).
+
+The production build [checks internal links and anchors](scripts/check-links.mjs)
+across all HTML pages, including shared navigation, the search index and
+the playground asset URLs.
+
+| File | Purpose |
+| --- | --- |
+| `src/pages/index.astro` and `src/styles/home.css` | Home page and Linux install commands |
+| `src/components/Playground.astro` | Example selection, editor and console |
+| `src/pages/[...slug].astro` | Documentation and example pages |
+| `src/pages/search.json.ts` | Search index loaded on the first search |
+| `src/layouts/Base.astro` | Header, footer, theme, search and code block controls |
+| `src/layouts/Docs.astro` | Sidebar, page outline and previous and next pages |
+| `src/styles/global.css` | Shared layout, documentation and themes |
+| `src/jihoo.tmLanguage.json` | Shiki syntax highlighting for documentation code blocks |
+
+## Publishing
+
+[The Pages workflow](../.github/workflows/pages.yml) builds and checks the
+playground before publishing `dist/`. It runs on relevant pushes to `main`
+and can also be started manually. `SITE_URL` and `BASE_PATH` default to
+`https://jihoo-language.github.io` and `/jihoo2`. The workflow supplies the
+origin and base path from GitHub Pages.
