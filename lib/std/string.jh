@@ -186,7 +186,7 @@ impl Show for f32 {
 
 impl(T: Int) Show for T {
     fn show(self, inout out: String) {
-        if size_of(T) == 16 {
+        inline if size_of(T) == 16 {
             show_128(self < (0 as T), self as u128, &out)
             return
         }

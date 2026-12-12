@@ -165,6 +165,29 @@ def zero_statics(compile, directory):
         assert b"static storage is too large" in result.stderr
 
 
+def decimal_output(compile, directory):
+    # Printing a machine word must not pull in the compiler runtime for
+    # 128-bit division. This also matters for the bootstrap manager itself.
+    source = directory / "decimal.jh"
+    source.write_text(
+        "fn main() {\n"
+        "    let low: i64 = -9223372036854775808\n"
+        "    let high: u64 = 18446744073709551615\n"
+        "    println(low)\n"
+        "    println(high)\n"
+        "}\n"
+    )
+    obj = directory / "decimal.o"
+    for target in ("x86_64", "aarch64"):
+        for level in ("-O0", "-O2"):
+            compile("emit-obj", level, "--target", target, source, "-o", obj)
+            symbols = run(["readelf", "-Ws", obj]).stdout
+            assert b"__udivti3" not in symbols and b"__umodti3" not in symbols, (target, level)
+    exe = directory / "decimal"
+    compile("build", source, "-o", exe)
+    assert run([exe]).stdout == b"-9223372036854775808\n18446744073709551615\n"
+
+
 def native(compile, directory, env):
     hello = directory / "hello"
     compile("build", "examples/hello.jh", "-o", hello)
@@ -369,6 +392,7 @@ def test(compiler, directory):
 
     static(compile, directory, env)
     zero_statics(compile, directory)
+    decimal_output(compile, directory)
     native(compile, directory, env)
     versions(compile, directory, env)
     thread_local(compile, directory, env)
