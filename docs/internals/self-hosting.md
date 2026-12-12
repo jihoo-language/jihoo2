@@ -20,21 +20,20 @@ Stage 1 is the current compiler built by an older one; stage 2 is the
 current compiler built by itself. jihoo is self-hosted when the two agree:
 for `compiler/main.jh`, stages 1 and 2 write the same IR, a fixed point.
 
-For local development without LLVM, start with a tinyasm-capable release
-and follow [focused local feedback](testing.md#focused-local-feedback).
-The pinned Graft bootstrap below still uses LLVM 23 for stage 1. Stage 1
-uses tinyasm by default for stage 2. Comparing textual IR does not load
-the LLVM shared library.
+The pinned bootstrap uses `bin/jihoo-tinyasm` from v0.5.0 for stage 0.
+GNU ld links stage 1. Stage 1 builds stage 2 with tinyasm and the built-in
+Linux linker. Comparing textual IR does not load the LLVM shared library.
+See [focused local feedback](testing.md#focused-local-feedback).
 
 ## Bootstrap and packaging
 
 `graft build` (and, into `out/`, `graft task bootstrap`) makes the compiler
 in three steps: the seed builds `compiler/main.jh` at `-O2` (stage 1),
 stage 1 builds it again (stage 2), and stage 2 is installed as `jihoo` once
-stages 1 and 2 write the same IR for `compiler/main.jh`. `graft task test`
+stages 1 and 2 write the same IR for `compiler/main.jh`. `graft task -t full test`
 runs [the tests](testing.md) with that compiler; their `selfhost` suite has
 it build itself once more and compares the IR the two write for every `.jh`
-file. By hand, in the dev shell (`graft develop`), where `jihoo` is the seed:
+file. By hand, in the full shell (`graft develop -t full`), where `jihoo` is the seed:
 
 ```sh
 jihoo build -O2 compiler/main.jh -o out/jihoo1          # stage 1
@@ -47,16 +46,17 @@ JIHOO_COMPILER=out/jihoo2 jihoo run tests/runner.jh
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
 the compiler of that tag with `graft build` on x86_64 and aarch64, smoke-tests
 the archive, and attaches `jihoo-vX.Y.Z-<arch>-linux.tar.gz` to the release.
-The native binaries `bin/jihoo` and `bin/jihoo-tinyasm` use the system loader.
+The native compiler uses the system loader. Its default backend is tinyasm
+when invoked as `bin/jihoo` and LLVM 23 via the `bin/jihoo-llvm` symlink.
 The workflow also builds `bin/jihoo-static` twice with tinyasm and
 `--freestanding`, compares the executables byte for byte and checks that
-the ELF has no interpreter or dynamic segment. All three binaries search
+the ELF has no interpreter or dynamic segment. Both native and static compilers search
 `share/jihoo/lib` for the bundled modules. The archive also contains
 `share/jihoo/jihoo.wasm` and `share/jihoo/wasi.cjs`. The release workflow
 uses this runner to build and run a program with the packaged WASI compiler.
 
 For a local static compiler, start with a compiler built from this checkout.
-The 0.4.1 seed predates the command-line flag.
+The bundled seed still needs an external linker for static builds.
 
 ```sh
 env -u JIHOO_LD out/dev-jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
@@ -86,9 +86,9 @@ A released archive is never replaced, since `bootstrap/SHA256SUMS` pins its hash
 
 Only a seed update needs the release download service. Each checked-out
 revision carries its own seed, so a cold CI runner is not blocked by a Release
-download outage. graft still needs its other dependencies, such as LLVM and
-the Debian packages, unless its store already has them (CI caches it by
-`graft.lock`). `python3 tests/bootstrap_seed.py` checks both archive hashes,
+download outage. Graft fetches missing Debian packages for the selected
+target. Only the full test environment pulls in LLVM. CI caches the store
+by `graft.lock`. `python3 tests/bootstrap_seed.py` checks both archive hashes,
 versioned layouts and compiler architectures without graft or network access;
 CI runs it on every pull request.
 

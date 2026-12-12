@@ -2,17 +2,16 @@
 
 Write README.md, documentation, and source comments in English. Register new
 documentation pages in `docs/README.md`. Keep `compiler/` and the standard
-library it imports compatible with the seed (`bootstrap/VERSION`, now 0.4.1).
+library it imports compatible with the seed (`bootstrap/VERSION`).
 See [CLAUDE.md](CLAUDE.md) for the language, architecture and test conventions.
 
 ## Environment
 
-Everything comes from `graft.graft`, pinned by `graft.lock`
-([graft](https://github.com/graft-os/graft): Debian forky packages, LLVM 23
-among them, and the seed in `bootstrap/`). There is no Nix. Work inside
-`graft develop` (or `direnv allow`): there `jihoo` is the seed, `JIHOO_PATH`
-is the checkout's `lib/`, and `JIHOO_CC`, `JIHOO_LD`, `JIHOO_LLVM` (and on
-x86_64 the UEFI variables) are set. Without entering the shell, run one
+Graft pins Debian forky packages in `graft.lock`. In `graft develop` (or
+`direnv allow`), `jihoo` is the bundled tinyasm seed, `JIHOO_PATH` points to
+the checkout's `lib/` and only the seed uses GNU ld. Use
+`graft develop -t full` for LLVM 23, clang, lld and suite tools including
+UEFI on x86_64. Without entering the shell, run one
 command in it with `graft develop -c <cmd>`. After changing `graft.graft`,
 run `graft lock --arch x86_64 --arch aarch64` and commit `graft.lock`.
 
@@ -35,10 +34,10 @@ The task reuses private local tools (`out/dev-jihoo` and, only when needed,
 clean, pinned environment. Runs are serialized per checkout and default to
 one allowed CPU; set `JIHOO_THREADS` to override that limit.
 
-The seed builds only the dev tools with `-O0` and the single-unit
-clang backend. Requested cases and CI use the new compiler's ownership checks, effect
-checks and backend. For a quick syntax, type and borrow check without
-building a compiler, use `graft develop -c jihoo check compiler/main.jh`. See
+The seed builds only the dev tools with `-O0` and tinyasm. Requested cases and
+CI use the new compiler's ownership checks, effect checks and backend. For a
+quick syntax, type and borrow check without building a compiler, use
+`graft develop -c jihoo check compiler/main.jh`. See
 [Testing](docs/internals/testing.md#focused-local-feedback) for supported cases
 and the direct runner for specialized environments.
 
@@ -52,7 +51,7 @@ runs only on x86_64 (QEMU).
 ```sh
 env -u JIHOO_CACHE_DIR graft task bootstrap  # seed -> stage 1 -> stage 2 (out/jihoo), same IR
 out/jihoo fmt compiler lib --write
-env -u JIHOO_CACHE_DIR -u JIHOO_TEST_CACHE -u JIHOO_TEST graft task test
+env -u JIHOO_CACHE_DIR -u JIHOO_TEST_CACHE -u JIHOO_TEST graft task -t full test
 ```
 
 CI (`.github/workflows/test.yml`) has two tiers. **core**, on every pull

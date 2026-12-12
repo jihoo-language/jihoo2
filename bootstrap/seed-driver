@@ -1,0 +1,6 @@
+#!/bin/sh
+# v0.5.0 selects tinyasm by argv[0]. Keep its linker local to the seed.
+set -eu
+bin=$(dirname "$0")
+export JIHOO_CC="${JIHOO_CC:-$bin/seed-cc}"
+exec "$bin/jihoo-tinyasm" "$@"

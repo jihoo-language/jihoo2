@@ -34,20 +34,29 @@ def check(root=ROOT):
             raise ValueError(f'{archive.name}: SHA-256 differs from bootstrap/SHA256SUMS')
         prefix = f'jihoo-v{version}-{system}'
         with tarfile.open(archive, 'r:gz') as tar:
+            alias = f'{prefix}/bin/jihoo-llvm'
             for member in tar.getmembers():
+                if member.name == alias and member.issym() and member.linkname == 'jihoo':
+                    continue
                 parts = Path(member.name).parts
                 if not parts or parts[0] != prefix or '..' in parts or not (member.isfile() or member.isdir()):
                     raise ValueError(f'{archive.name}: unexpected member {member.name!r}')
             for name in ['LICENSE', 'share/jihoo/lib/std/prelude.jh', 'bin/jihoo']:
                 if not tar.getmember(f'{prefix}/{name}').isfile():
                     raise ValueError(f'{archive.name}: missing regular file {name}')
-            compiler = tar.extractfile(f'{prefix}/bin/jihoo')
-            if compiler is None:
-                raise ValueError(f'{archive.name}: missing compiler')
-            header = compiler.read(20)
-            if (header[:6] != b'\x7fELF\x02\x01' or len(header) != 20 or
-                    int.from_bytes(header[18:20], 'little') != machine):
-                raise ValueError(f'{archive.name}: compiler architecture differs from {system}')
+            binaries = ['jihoo']
+            if alias not in tar.getnames():
+                binaries.append('jihoo-tinyasm')
+            elif not tar.getmember(alias).issym():
+                raise ValueError(f'{archive.name}: expected jihoo-llvm to link to jihoo')
+            for binary in binaries:
+                compiler = tar.extractfile(f'{prefix}/bin/{binary}')
+                if compiler is None or not tar.getmember(f'{prefix}/bin/{binary}').mode & 0o111:
+                    raise ValueError(f'{archive.name}: missing executable {binary}')
+                header = compiler.read(20)
+                if (header[:6] != b'\x7fELF\x02\x01' or len(header) != 20 or
+                        int.from_bytes(header[18:20], 'little') != machine):
+                    raise ValueError(f'{archive.name}: compiler architecture differs from {system}')
         print(f'{archive.name}: {len(contents):,} bytes, release v{version}, SHA-256 and ELF architecture verified')
 
 

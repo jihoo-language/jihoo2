@@ -52,10 +52,10 @@ graft task bootstrap                             # seed → stage 1 → stage 2 
 graft build -o result                            # the same, as ./result/bin/jihoo with its lib/
 ```
 
-The compiler writes LLVM IR text in memory and uses LLVM 23's C API
-(`JIHOO_LLVM`) to optimize and emit objects. `JIHOO_CC` is the native linker
-driver; `JIHOO_LD` is the freestanding linker. `JIHOO_BACKEND=clang` keeps
-the previous pipeline for comparison. `import` searches the importing file's directory, `-I` dirs,
+The default backend is tinyasm with a built-in Linux linker. The bundled
+tinyasm seed uses GNU ld. In `graft develop -t full`, run `jihoo-llvm`
+for LLVM 23. An explicit `JIHOO_BACKEND` overrides either command.
+`import` searches the importing file's directory, `-I` dirs,
 `JIHOO_PATH`, then the `lib/` or `share/jihoo/lib` above the compiler's binary.
 
 ## Tests
@@ -71,8 +71,7 @@ python3 scripts/dev.py tests/run/basics.jh
 ```
 
 `graft task dev` prepares `out/dev-jihoo` and builds `out/dev-runner` only
-when needed. The seed builds these tools with `-O0` and a
-single-unit clang backend. Selected cases use the new compiler's runtime, ownership and effect checks.
+when needed. The seed builds these tools with `-O0` and tinyasm. Selected cases use the new compiler's runtime, ownership and effect checks.
 The task runs only named cases with `--cache` in a clean, pinned environment.
 Runs are serialized per checkout and default to one allowed CPU
 (`JIHOO_THREADS` overrides the limit).
@@ -81,8 +80,8 @@ For a syntax, type and borrow check without building a compiler, run
 `graft develop -c jihoo check compiler/main.jh`.
 
 CI uses `out/jihoo` from `graft task bootstrap`, then runs core
-(`graft task test -- format check run test fail lsp`) on every pull
-request and full (`graft task test`, every suite on both architectures) on
+(`graft task -t full test -- format check run test fail lsp`) on every pull
+request and full (`graft task -t full test`, every suite on both architectures) on
 main and on pull requests labeled `full-ci`. Label changes to the backend,
 targets, threads, UEFI or the seed. See [Testing](docs/internals/testing.md)
 for the direct runner and scenario-specific checks, and [AGENTS.md](AGENTS.md)
@@ -110,7 +109,7 @@ for explicit pre-push code validation.
 ## Architecture
 
 ```
-source.jh → lex/parse → load → sema (check + lower) → MIR → elab → borrow checks → effect attributes → llvm (text) → LLVM C API → object → linker
+source.jh → lex/parse → load → sema (check + lower) → MIR → elab → borrow checks → effect attributes → tinyasm or LLVM → object → linker
 ```
 
 The compiler, in jihoo, `compiler/`:
@@ -127,7 +126,7 @@ The compiler, in jihoo, `compiler/`:
 - `effects.jh`: structural checks for `#[no_alloc]` and `#[no_panic]` after
   successful ownership checking.
 - `llvm.jh`: allocas + byte offsets + memcpy; aggregates by pointer, `sret`;
-  `noalias` on borrowed params; drop glue per type. `backend.jh`: the LLVM C API.
+  `noalias` on borrowed params; drop glue per type. `backend.native.jh`: the LLVM C API.
 - Layout lives once in `types.jh` (C-like structs; enums = tag then fields).
 - Views (`str`, slices, closures, borrows, types containing them, `#[view]`
   structs) carry loans; `types.is_view`.

@@ -4,7 +4,11 @@ These files are byte-for-byte copies of the selected jihoo2 release archives.
 The version is pinned in [`VERSION`](VERSION) and the SHA-256 hashes in
 [`SHA256SUMS`](SHA256SUMS). Run `sha256sum -c SHA256SUMS` from `bootstrap/`
 to check both copies. `jihoo_seed` in `graft.graft` unpacks the archive for
-the machine. The build uses the released compiler unpatched.
+the machine. For v0.5.0, `seed-driver` runs the unmodified `jihoo-tinyasm`
+under its original name. It sets `JIHOO_CC` only for the seed so `seed-cc`
+can link its objects directly with GNU ld and Debian's glibc startup files.
+The original LLVM driver is available as `jihoo-llvm`. Releases that already
+include the `jihoo-llvm` symlink bypass these adapters.
 
 For the original download of `jihoo-<arch>-linux.tar.gz`, open tag `vX.Y.Z`
 in the [jihoo2 releases](https://github.com/jihoo-language/jihoo2/releases),

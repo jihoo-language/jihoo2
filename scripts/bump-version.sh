@@ -63,6 +63,8 @@ release() {
   sed -i "s|releases/download/v[0-9.]*/jihoo-v[0-9.]*-|releases/download/$tag/jihoo-$tag-|g; \
           s|jihoo-v[0-9.]*-x86_64-linux/bin|jihoo-$tag-x86_64-linux/bin|g" "$page"
   sed -i "s/^export const RELEASE = '[0-9.]*';$/export const RELEASE = '$version';/" "$site"
+  # The 0.5.0 downloads still use the old native driver name.
+  sed -i 's/^jihoo-tinyasm /jihoo /' "$page" "$site"
   git add compiler/main.jh "$page" "$site"
   git commit -q -m "Release $version" -m "Version $old becomes $version in compiler/main.jh, and the getting started page and the site's install command download $tag."
   git tag -a "$tag" -m "jihoo $tag"

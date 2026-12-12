@@ -28,7 +28,7 @@ out/dev-jihoo run examples/hello.jh
 
 The task builds `out/dev-jihoo` from the seed when needed, and builds
 `out/dev-runner` only if tests are requested. Both builds use `-O0`
-with tinyasm for `JIHOO_DEV_SEED` or clang for Graft's 0.4.1 seed.
+with tinyasm. Graft supplies GNU ld and glibc startup files for the seed.
 Selected cases use the new compiler's default tinyasm backend and its
 ordinary runtime checks, ownership checks and effect attributes.
 
@@ -49,18 +49,18 @@ graft develop -c jihoo check compiler/main.jh
 
 ## Explicit suite and release validation
 
-Run the direct runner from the checkout in the dev shell, where `jihoo` is
+Run the direct runner from the checkout in the full shell, where `jihoo` is
 the seed and `JIHOO_PATH` is the checkout's `lib`. The environment comes from
 [graft](https://github.com/graft-os/graft): Debian forky packages, LLVM 23
 among them ([`graft.graft`](../../graft.graft), pinned for x86_64 and
 aarch64 by `graft.lock`).
 
 ```sh
-graft develop                  # the dev shell: `jihoo` is the seed, UEFI tools on x86_64
+graft develop -t full          # the dev shell: `jihoo` is the seed, UEFI tools on x86_64
 graft task bootstrap           # seed -> stage 1 -> stage 2 (out/jihoo), same IR
-graft task test                # tests/runner.jh against out/jihoo, every suite
-graft task test -- check fail  # only checking and diagnostics suites
-graft task test -- format      # formatting and syntax preservation
+graft task -t full test                # tests/runner.jh against out/jihoo, every suite
+graft task -t full test -- check fail  # only checking and diagnostics suites
+graft task -t full test -- format      # formatting and syntax preservation
 graft lock --arch x86_64 --arch aarch64   # after changing graft.graft
 ```
 
@@ -169,7 +169,7 @@ On x86_64 the dev shell sets them (QEMU, OVMF and the UEFI shell from
 Debian):
 
 ```sh
-graft task test -- uefi
+graft task -t full test -- uefi
 ```
 
 Unit tests of the standard library are `#[test]` functions at the end of

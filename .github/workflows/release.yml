@@ -95,13 +95,13 @@ jobs:
       - name: bootstrap the tinyasm compiler
         run: |
           graft develop --locked -q -c bash -euo pipefail -c '
-            export JIHOO_BACKEND=tinyasm JIHOO_LLVM=/no-libllvm.so
+            export JIHOO_LLVM=/no-libllvm.so
             mkdir -p out/release
             result/bin/jihoo build --release compiler/main.jh -o out/release/tinyasm-stage1
-            out/release/tinyasm-stage1 build --release compiler/main.jh -o out/release/jihoo-tinyasm
-            cmp out/release/tinyasm-stage1 out/release/jihoo-tinyasm
+            out/release/tinyasm-stage1 build --release compiler/main.jh -o out/release/jihoo
+            cmp out/release/tinyasm-stage1 out/release/jihoo
             unset JIHOO_LD JIHOO_CC JIHOO_LINKER
-            out/release/jihoo-tinyasm build --release --freestanding compiler/main.jh -o out/release/static-stage1
+            out/release/jihoo build --release --freestanding compiler/main.jh -o out/release/static-stage1
             out/release/static-stage1 build --release --freestanding compiler/main.jh -o out/release/jihoo-static
             cmp out/release/static-stage1 out/release/jihoo-static
             readelf -l out/release/jihoo-static > out/release/headers
@@ -113,8 +113,8 @@ jobs:
         run: |
           name="jihoo-$TAG-${{ matrix.arch }}-linux"
           mkdir -p "$name/bin" "$name/share/jihoo"
-          install -m755 result/bin/jihoo "$name/bin/jihoo"
-          install -m755 out/release/jihoo-tinyasm "$name/bin/jihoo-tinyasm"
+          install -m755 out/release/jihoo "$name/bin/jihoo"
+          ln -s jihoo "$name/bin/jihoo-llvm"
           install -m755 out/release/jihoo-static "$name/bin/jihoo-static"
           install -m644 out/release/jihoo.wasm "$name/share/jihoo/jihoo.wasm"
           install -m755 scripts/wasi.cjs "$name/share/jihoo/wasi.cjs"
@@ -169,11 +169,10 @@ jobs:
             test "$(node --no-warnings "$share/wasi.cjs" hello.wasm)" = "Hello, jihoo!"
           ' smoke "$name" "$EXPECTED_VERSION"
           # shellcheck disable=SC2016
-          graft develop --locked -q -c bash -euo pipefail -c '
+          graft develop --locked -t full -q -c bash -euo pipefail -c '
             cd "$1"
             unset JIHOO_PATH
-            export JIHOO_BACKEND=llvm
-            compiler=../$2/bin/jihoo
+            compiler=../$2/bin/jihoo-llvm
             test "$("$compiler" --version)" = "jihoo $3"
             printf "Hello, jihoo!\n" > expected.out
             "$compiler" run hello.jh > run.out
@@ -184,9 +183,8 @@ jobs:
             "$compiler" build freestanding.jh -o freestanding
             ./freestanding > freestanding.out
             cmp expected.out freestanding.out
-            unset JIHOO_BACKEND
             export JIHOO_LLVM=/no-libllvm.so
-            compiler=../$2/bin/jihoo-tinyasm
+            compiler=../$2/bin/jihoo
             test "$("$compiler" --version)" = "jihoo $3"
             "$compiler" run hello.jh > tinyasm.out
             cmp expected.out tinyasm.out
@@ -194,9 +192,9 @@ jobs:
             ./tinyasm-freestanding > tinyasm-freestanding.out
             cmp expected.out tinyasm-freestanding.out
           ' smoke "out/smoke/work" "$name" "$EXPECTED_VERSION"
-          graft develop --locked -q -c bash -euo pipefail -c '
+          graft develop --locked -t full -q -c bash -euo pipefail -c '
             unset JIHOO_PATH
-            python3 tests/tinyasm.py --sanitizers-only --compiler "$PWD/out/smoke/$1/bin/jihoo-tinyasm"
+            python3 tests/tinyasm.py --sanitizers-only --compiler "$PWD/out/smoke/$1/bin/jihoo"
           ' smoke "$name"
       - uses: actions/upload-artifact@v4
         with:
@@ -234,6 +232,6 @@ jobs:
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "jihoo $TAG" --notes "The Linux archives include bin/jihoo, bin/jihoo-tinyasm, bin/jihoo-static and the WASI compiler in share/jihoo."
+              --title "jihoo $TAG" --notes "The Linux archives include bin/jihoo, bin/jihoo-llvm, bin/jihoo-static and the WASI compiler in share/jihoo."
           # Deliberately no --clobber: seed archives are immutable.
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" jihoo-*.tar.gz*

@@ -4,19 +4,20 @@
 --   graft build -t libllvm    # libLLVM-23.so from llvm-23-dev's static archives
 --   graft build -t jihoo_seed # unpack the bootstrap seed compiler
 --   graft build               # seed -> stage 1 -> stage 2, which must write the same IR
---   graft develop             # dev shell (#dev): LLVM 23, the seed as `jihoo`, test tools
+--   graft develop             # tinyasm seed, GNU ld and Python
+--   graft develop -t full     # LLVM 23 and suite tools
 --   graft develop .#site      # Node.js for the website (site/)
---   graft task                # local dev, plus bootstrap and test for CI
+--   graft task                # local dev and bootstrap; graft task -t full test for suites
 import debian from registry.debian { release = "forky@20261204T000000Z" }
 
--- LLVM 23 from Debian: clang and lld, found on PATH both in the dev shell
+-- LLVM 23 from Debian: clang and lld, found on PATH in the full shell
 -- and through graft's host wrappers under `graft env`, and compiler-rt for
 -- the sanitizers.
 let llvm = debian.{ clang-23, lld-23, llvm-23, libclang-rt-23-dev }
 
 -- Debian names LLVM's tools clang-23, opt-23 and so on; the tests and
 -- scripts call clang, opt, llvm-nm. These scripts hand the plain names on,
--- and work the same in the dev shell and under `graft env`.
+-- and work the same in the full shell and under `graft env`.
 let llvm_tools = build {
   name = "llvm_tools",
   toolchain = compose debian.{ bash, coreutils },
@@ -78,39 +79,29 @@ let jihoo_seed = build {
   run = cmd """
     set -euo pipefail
     tar -xzf "$SRC/jihoo-$(uname -m)-linux.tar.gz" --no-same-owner --strip-components=1 -C "$OUT"
+    # Only v0.5.0 needs an adapter. New releases already have both names.
+    if [ ! -L "$OUT/bin/jihoo-llvm" ]; then
+      mv "$OUT/bin/jihoo" "$OUT/bin/jihoo-llvm"
+      install -m755 "$SRC/seed-driver" "$OUT/bin/jihoo"
+      install -m755 "$SRC/seed-cc" "$OUT/bin/seed-cc"
+    fi
   """,
 }
 
--- clang links native programs with binutils' ld and GCC's crt files and
--- libgcc, as on Debian.
-let toolchain = compose(
-  debian.{
-    bash,
-    coreutils,
-    findutils,
-    grep,
-    sed,
-    diffutils,
-    libc6-dev,
-    libgcc-15-dev,
-    binutils,
-  } ++ [
-    debian."libstdc++6",
-  ] ++ llvm,
-)
+-- v0.5.0 emits native objects but still needs GNU ld and glibc startup files for the first link.
+let toolchain = compose debian.{
+  bash, coreutils, findutils, grep, sed, diffutils, libc6-dev, binutils,
+}
 
 let default = build {
   name = "jihoo",
   main = "jihoo",
   toolchain = toolchain,
   src = ./.,
-  inputs = [libllvm, jihoo_seed],
+  inputs = [jihoo_seed],
   run = cmd """
     set -euo pipefail
     export JIHOO_PATH="$SRC/lib"
-    export JIHOO_CC=clang-23
-    export JIHOO_LD=ld.lld-23
-    export JIHOO_LLVM="$INPUT_LIBLLVM/lib/libLLVM-23.so"
     mkdir -p "$OUT/bin" "$OUT/share/jihoo"
     cp -r "$SRC/lib" "$OUT/share/jihoo/lib"
     cd "$SRC"
@@ -120,6 +111,7 @@ let default = build {
     /tmp/stage2 emit-llvm compiler/main.jh -o /tmp/stage2.ll
     cmp -s /tmp/stage1.ll /tmp/stage2.ll || { echo "stages 1 and 2 write different IR for compiler/main.jh" >&2; exit 1; }
     install -m755 /tmp/stage2 "$OUT/bin/jihoo"
+    ln -s jihoo "$OUT/bin/jihoo-llvm"
   """,
 }
 
@@ -134,8 +126,24 @@ let uefi = optionals(
 )
 
 let dev = shell {
+  env = toolchain & compose debian.{ gawk, tar, gzip, git, python3, ca-certificates },
+  inputs = [jihoo_seed],
+  hook = "export JIHOO_PATH=\"$PWD/lib\"",
+  scripts = {
+    dev = {
+      exec = "python3 scripts/dev.py \"$@\"",
+      desc = "Prepare the local compiler and run only the named test cases, if any",
+    },
+    bootstrap = {
+      exec = "set -e; mkdir -p out; jihoo build -O2 compiler/main.jh -o out/stage1; out/stage1 build -O2 compiler/main.jh -o out/jihoo; out/stage1 emit-llvm compiler/main.jh -o out/stage1.ll; out/jihoo emit-llvm compiler/main.jh -o out/stage2.ll; cmp -s out/stage1.ll out/stage2.ll || { echo 'stages 1 and 2 write different IR for compiler/main.jh' >&2; exit 1; }; ln -sfn jihoo out/jihoo-llvm",
+      desc = "Seed -> stage 1 -> stage 2 (out/jihoo), which must write the same IR",
+    },
+  },
+}
+
+let full = shell {
   env = toolchain & compose(
-    debian.{ gawk, tar, gzip, git, python3, gdb, time, valgrind, ca-certificates } ++ uefi,
+    debian.{ libgcc-15-dev, gawk, tar, gzip, git, python3, gdb, time, valgrind, ca-certificates } ++ [debian."libstdc++6"] ++ llvm ++ uefi,
   ),
   inputs = [libllvm, llvm_tools, jihoo_seed],
   vars = {
@@ -155,14 +163,6 @@ let dev = shell {
   -- `jihoo` is the seed (/inputs/jihoo_seed/bin), with the checkout's library.
   hook = "export JIHOO_PATH=\"$PWD/lib\"",
   scripts = {
-    dev = {
-      exec = "python3 scripts/dev.py \"$@\"",
-      desc = "Prepare the local compiler and run only the named test cases, if any",
-    },
-    bootstrap = {
-      exec = "set -e; mkdir -p out; jihoo build -O2 compiler/main.jh -o out/stage1; out/stage1 build -O2 compiler/main.jh -o out/jihoo; out/stage1 emit-llvm compiler/main.jh -o out/stage1.ll; out/jihoo emit-llvm compiler/main.jh -o out/stage2.ll; cmp -s out/stage1.ll out/stage2.ll || { echo 'stages 1 and 2 write different IR for compiler/main.jh' >&2; exit 1; }",
-      desc = "Seed -> stage 1 -> stage 2 (out/jihoo), which must write the same IR",
-    },
     test = {
       exec = "JIHOO_COMPILER=out/jihoo jihoo run tests/runner.jh -- \"$@\"",
       desc = "Run tests/runner.jh against out/jihoo, all suites or those named (UEFI programs in QEMU on x86_64)",

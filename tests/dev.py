@@ -75,7 +75,8 @@ class DevTest(unittest.TestCase):
         }
         self.env.pop("JIHOO_DEV_SEED", None)
         for path in (
-            "graft.graft", "graft.lock", "bootstrap/VERSION", "bootstrap/SHA256SUMS",
+            "bootstrap/seed-cc", "bootstrap/seed-driver", "graft.graft", "graft.lock",
+            "bootstrap/VERSION", "bootstrap/SHA256SUMS",
             f"bootstrap/jihoo-{platform.machine()}-linux.tar.gz", "compiler/main.jh",
             "lib/std/prelude.jh", "tests/runner.jh", "tests/incremental.jh", CASE, OTHER,
             "seed/share/jihoo/lib/std/prelude.jh", "tool/cc", "tool/ld", "tool/llvm", "out/jihoo",
@@ -109,7 +110,7 @@ class DevTest(unittest.TestCase):
             self.dev(*args, status=2)
         self.env.pop("GRAFT_ENV")
         help_text = self.dev("--help")
-        for text in ("CASE.jh", "-O0", "clang", "ordinary backend"):
+        for text in ("CASE.jh", "-O0", "tinyasm", "ordinary backend"):
             self.assertIn(text, help_text)
         self.dev(status=2)
         self.assertEqual(self.calls(), [])
@@ -119,11 +120,11 @@ class DevTest(unittest.TestCase):
         del self.env["JIHOO_THREADS"]
         output = self.dev()
         self.assertIn("build out/dev-jihoo", output)
-        self.assertIn("seed, clang, -O0", output)
+        self.assertIn("seed, tinyasm, -O0", output)
         self.assertIn("reuse out/dev-jihoo", self.dev())
         [(kind, args, env, cpus)] = self.calls()
         self.assertEqual((kind, args[:-2]), ("seed", ["build", "-O0", "compiler/main.jh"]))
-        self.assertEqual(env["JIHOO_BACKEND"], "clang")
+        self.assertEqual(env["JIHOO_BACKEND"], "tinyasm")
         self.assertEqual((env["JIHOO_THREADS"], len(cpus)), ("1", 1))
         self.assertFalse((self.root / "out/dev-runner").exists())
         self.assertEqual((self.root / "out/jihoo").read_text(), "original")
@@ -147,7 +148,7 @@ class DevTest(unittest.TestCase):
             for key in ("JIHOO_TEST", "GRAFT_HOST_SOCK", "JIHOO_NO_ELAB", "JIHOO_TEST_CACHE"):
                 self.assertNotIn(key, env)
             if kind == "seed":
-                self.assertEqual(env["JIHOO_BACKEND"], "clang")
+                self.assertEqual(env["JIHOO_BACKEND"], "tinyasm")
                 self.assertNotIn("JIHOO_TEST_OPT", env)
             else:
                 self.assertNotIn("JIHOO_BACKEND", env)
@@ -158,7 +159,8 @@ class DevTest(unittest.TestCase):
     def test_explicit_tinyasm_seed_without_graft_or_llvm(self):
         for key in ("GRAFT_ENV", "INPUT_JIHOO_SEED", "JIHOO_LLVM", "JIHOO_CC", "JIHOO_LD"):
             del self.env[key]
-        for file in ("graft.graft", "graft.lock", "bootstrap/VERSION", "tool/llvm"):
+        for file in ("bootstrap/seed-cc", "bootstrap/seed-driver", "graft.graft", "graft.lock",
+                     "bootstrap/VERSION", "tool/llvm"):
             (self.root / file).unlink()
         self.env["JIHOO_DEV_SEED"] = str(self.root / SEED)
         self.assertIn("seed, tinyasm, -O0", self.dev(CASE))
@@ -192,11 +194,15 @@ class DevTest(unittest.TestCase):
         self.write("tool/ld", "updated")
         self.assertIn("build out/dev-jihoo", self.dev())
 
-    def test_graft_build_uses_clang_without_libllvm(self):
+    def test_graft_build_uses_tinyasm_without_cc_or_llvm(self):
+        del self.env["JIHOO_CC"]
+        del self.env["JIHOO_LD"]
         del self.env["JIHOO_LLVM"]
         (self.root / "tool/llvm").unlink()
-        self.assertIn("seed, clang, -O0", self.dev(CASE))
+        self.assertIn("seed, tinyasm, -O0", self.dev(CASE))
         for _, _, env, _ in self.calls():
+            self.assertNotIn("JIHOO_CC", env)
+            self.assertNotIn("JIHOO_LD", env)
             self.assertNotIn("JIHOO_LLVM", env)
 
     def test_cpu_override_clamps_and_is_not_a_build_input(self):
@@ -238,7 +244,8 @@ class DevTest(unittest.TestCase):
         self.write("tests/std/prelude.jh")
         builds("tests/runner.jh")
         for name in ("lib/std/prelude.jh", "seed/share/jihoo/lib/std/prelude.jh",
-                     "graft.graft", "graft.lock", "bootstrap/VERSION", "tool/cc"):
+                     "bootstrap/seed-cc", "bootstrap/seed-driver", "graft.graft", "graft.lock",
+                     "bootstrap/VERSION", "tool/cc"):
             with self.subTest(name=name):
                 self.write(name, "new version")
                 builds(*both)
@@ -253,10 +260,10 @@ class DevTest(unittest.TestCase):
         source = source.replace('"-O0"', '"-O1"')
         self.write("scripts/dev.py", source)
         self.assertIn("build out/dev-jihoo", self.dev())
-        self.write("scripts/dev.py", source.replace('BUILD_BACKEND = "clang"', 'BUILD_BACKEND = "llvm"'))
+        self.write("scripts/dev.py", source.replace('BUILD_BACKEND = "tinyasm"', 'BUILD_BACKEND = "llvm"'))
         self.assertIn("build out/dev-jihoo", self.dev())
         self.assertEqual([call[1][1] for call in self.calls()], ["-O0", "-O1", "-O1"])
-        self.assertEqual([call[2]["JIHOO_BACKEND"] for call in self.calls()], ["clang", "clang", "llvm"])
+        self.assertEqual([call[2]["JIHOO_BACKEND"] for call in self.calls()], ["tinyasm", "tinyasm", "llvm"])
 
     def test_build_failure_or_missing_artifact_does_not_run_stale_executable(self):
         self.dev(CASE)

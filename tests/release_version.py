@@ -132,6 +132,8 @@ if sys.argv[1:3] == ['run', 'list']:
                     SITE: re.sub(r"^export const RELEASE = '[0-9.]+';$", f"export const RELEASE = '{new}';",
                                  before[SITE], flags=re.M),
                 }
+                for name in (PAGE, SITE):
+                    expected[name] = re.sub(r'^jihoo-tinyasm ', 'jihoo ', expected[name], flags=re.M)
                 for name in FILES:
                     self.assertEqual((self.repo / name).read_text(), expected[name])
                 self.assertEqual(set(self.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines()), set(FILES))

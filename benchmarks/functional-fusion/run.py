@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check and measure function composition with the existing jihoo compiler.
 
-Run inside the dev shell (graft develop). LLVM tools must use the same major version as jihoo.
+Run inside the dev shell (graft develop -t full). LLVM tools must use the same major version as jihoo.
 Artifacts include raw/optimized IR, assembly, correctness output, and JSON.
 """
 import argparse

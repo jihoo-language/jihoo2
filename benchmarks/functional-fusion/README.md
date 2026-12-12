@@ -40,7 +40,7 @@ and a nonzero initial accumulator.
 From the repository root, with a current self-hosted compiler in `out/jihoo`:
 
 ```sh
-graft develop -c python3 benchmarks/functional-fusion/run.py --iterations 128
+graft develop -t full -c python3 benchmarks/functional-fusion/run.py --iterations 128
 ```
 
 For a performance regression check on an otherwise idle host, add
@@ -49,7 +49,7 @@ For a performance regression check on an otherwise idle host, add
 For deterministic CI checks without timing samples or thresholds:
 
 ```sh
-graft develop -c python3 benchmarks/functional-fusion/run.py --check-only
+graft develop -t full -c python3 benchmarks/functional-fusion/run.py --check-only
 ```
 
 This mode still runs every correctness configuration, checks allocation
@@ -134,7 +134,7 @@ After committing the feature as `cdaed59`, we repeated the original protocol
 ten times and then measured ten longer sessions on guest logical CPU 2:
 
 ```sh
-graft develop -c python3 benchmarks/functional-fusion/repeat.py --cpu 2
+graft develop -t full -c python3 benchmarks/functional-fusion/repeat.py --cpu 2
 ```
 
 Both phases use 1,000,000 input elements. The original protocol uses seven

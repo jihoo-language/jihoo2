@@ -7,6 +7,8 @@ import std.env
 import std.fs
 import std.os_thread
 import std.process
+// Supply wide arithmetic helpers even on hosts without libgcc_s.
+import std.rt
 import std.sys
 import std.thread
 import astdump
@@ -675,7 +677,14 @@ fn name_start(path: str) -> i64 {
     start
 }
 
-fn selected_backend() -> str { env.get("JIHOO_BACKEND").unwrap_or("tinyasm") }
+fn selected_backend() -> str {
+    match env.get("JIHOO_BACKEND") { Some(name) => return name, None => {} }
+    let args = env.args()
+    if args.len() > 0 && (args[0] == "jihoo-llvm" || args[0].ends_with("/jihoo-llvm")) {
+        return "llvm"
+    }
+    "tinyasm"
+}
 
 // The file name without its directory and extension (Rust's `file_stem`).
 fn file_stem(path: str) -> str {

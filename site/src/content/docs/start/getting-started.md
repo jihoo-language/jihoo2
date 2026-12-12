@@ -11,12 +11,13 @@ For a local project, start with a Linux release.
 ## Install
 
 The [Linux archives](https://github.com/jihoo-language/jihoo2/releases) include
-the standard library and two compilers. Both need glibc 2.38 or later.
+the standard library. The native compiler needs glibc 2.38 or later.
 
-- `jihoo-tinyasm` generates machine code directly. Install a C toolchain
-  such as GCC, binutils and the libc development files for native linking.
-- `jihoo` uses LLVM 23 in this release. It needs libLLVM and clang for
-  native builds, and lld for freestanding builds.
+In builds from the current source, `jihoo` generates machine code and links
+ordinary Linux programs without GCC or LLVM. Use `jihoo-llvm` for LLVM 23.
+
+The older 0.5.0 archive uses different names. Its `jihoo-tinyasm` needs a
+C linker driver, binutils and libc development files. Its `jihoo` uses LLVM.
 
 On x86_64 Linux, run these commands in your shell. On ARM64 Linux, choose
 [Linux aarch64](../../#install) and copy the commands for that architecture.

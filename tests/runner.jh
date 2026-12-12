@@ -1673,7 +1673,7 @@ impl Tests {
         if qemu.is_none() || ovmf.is_none() || shell.is_none() || names.len() == 0 {
             if names.len() > 0 {
                 eprintln(
-                    "uefi: built, not run: set JIHOO_QEMU, JIHOO_OVMF and JIHOO_UEFI_SHELL (graft develop, on x86_64)"
+                    "uefi: built, not run: set JIHOO_QEMU, JIHOO_OVMF and JIHOO_UEFI_SHELL (graft develop -t full, on x86_64)"
                 )
             }
             return

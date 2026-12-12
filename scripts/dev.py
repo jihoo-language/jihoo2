@@ -17,7 +17,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path("out/.dev")
 BUILD = ("build", "-O0")
-BUILD_BACKEND = "clang"
+BUILD_BACKEND = "tinyasm"
 # Bump for build changes not already represented by the flags, env or inputs.
 BUILD_RECIPE = 1
 SYSTEM_PATH = "/usr/bin:/bin"
@@ -30,7 +30,7 @@ def arguments():
         description=__doc__,
         epilog="With no cases, only build or reuse out/dev-jihoo. "
         f"Private builds use {' '.join(BUILD)} with the graft seed's {BUILD_BACKEND} backend. "
-        "To work without LLVM or graft, set JIHOO_DEV_SEED to the absolute path "
+        "To work outside graft, set JIHOO_DEV_SEED to the absolute path "
         "of a tinyasm-capable jihoo executable. JIHOO_CC and JIHOO_LD are optional. "
         "The new compiler checks selected cases with its ordinary backend. "
         "Name files in tests/{run,test,fail}, examples/, or lib/ (with #[test]) "
@@ -94,7 +94,6 @@ def environment(threads):
             raise ValueError("JIHOO_DEV_SEED must be an absolute path")
         if seed.resolve() in (ROOT / "out/dev-jihoo", ROOT / "out/dev-runner"):
             raise ValueError("JIHOO_DEV_SEED must be separate from the dev outputs")
-        backend = "tinyasm"
     else:
         if os.environ.get("GRAFT_ENV") != "1":
             raise ValueError("run this helper inside graft develop or set JIHOO_DEV_SEED")
@@ -102,14 +101,13 @@ def environment(threads):
         if not root.is_absolute():
             raise ValueError("expected an absolute INPUT_JIHOO_SEED from graft develop")
         seed = root / "bin/jihoo"
-        backend = BUILD_BACKEND
     for key in ("JIHOO_CC", "JIHOO_LD"):
         # Leave tool discovery to the standalone compiler unless overridden.
-        if "JIHOO_DEV_SEED" not in os.environ or key in os.environ:
+        if key in os.environ:
             env[key] = str(resolve_tool(key, os.environ.get(key, "")))
     if not executable(seed):
         raise ValueError(f"seed is not executable: {seed}")
-    return seed, backend, env
+    return seed, env
 
 
 def digest(path):
@@ -165,9 +163,11 @@ def signatures(seed, env, cases):
     config = [seed]
     tools = [Path(env[k]) for k in ("JIHOO_CC", "JIHOO_LD") if k in env]
     if "JIHOO_DEV_SEED" not in os.environ:
-        # The graft seed's clang driver invokes the system linker.
-        tools.append(Path("/usr/bin/ld"))
-        config.extend([Path("graft.graft"), Path("graft.lock"), Path("bootstrap/VERSION"),
+        # The v0.5.0 adapter uses GNU ld for the seed link.
+        # Other Graft environments may hard-link ld and change its ctime.
+        config.append(Path("/usr/bin/ld"))
+        config.extend([Path("bootstrap/seed-cc"), Path("bootstrap/seed-driver"),
+                       Path("graft.graft"), Path("graft.lock"), Path("bootstrap/VERSION"),
                        Path("bootstrap/SHA256SUMS"),
                        Path(f"bootstrap/jihoo-{os.uname().machine}-linux.tar.gz")])
     # CPU count affects scheduling, not build semantics.
@@ -208,8 +208,8 @@ def main():
     cases = arguments()
     try:
         os.chdir(ROOT)
-        seed, backend, env = environment(cpu_budget())
-        build_env = dict(env, JIHOO_BACKEND=backend)
+        seed, env = environment(cpu_budget())
+        build_env = dict(env, JIHOO_BACKEND=BUILD_BACKEND)
         test_opt = os.environ.get("JIHOO_TEST_OPT", "-O0")
         if cases and test_opt not in {"-O0", "-O1", "-O2", "-O3"}:
             raise ValueError("JIHOO_TEST_OPT must be -O0, -O1, -O2 or -O3")

@@ -20,7 +20,7 @@ def sums(archives):
                    for arch, data in archives.items())
 
 
-def archive(version, arch, machine=None):
+def archive(version, arch, machine=None, alias=None):
     """Small, non-executable ELF-header fixture with the required release layout."""
     header = bytearray(20)
     header[:6] = b'\x7fELF\x02\x01'
@@ -29,11 +29,19 @@ def archive(version, arch, machine=None):
     with tarfile.open(fileobj=result, mode='w:gz') as tar:
         for name, data in {'LICENSE': b'test license\n',
                            'share/jihoo/lib/std/prelude.jh': b'// fixture\n',
-                           'bin/jihoo': bytes(header)}.items():
+                           'bin/jihoo': bytes(header),
+                           'bin/jihoo-tinyasm': bytes(header)}.items():
+            if alias and name == 'bin/jihoo-tinyasm':
+                continue
             member = tarfile.TarInfo(f'jihoo-v{version}-{arch}-linux/{name}')
             member.size = len(data)
-            member.mode = 0o755 if name == 'bin/jihoo' else 0o644
+            member.mode = 0o755 if name.startswith('bin/') else 0o644
             tar.addfile(member, io.BytesIO(data))
+        if alias:
+            member = tarfile.TarInfo(f'jihoo-v{version}-{arch}-linux/bin/jihoo-llvm')
+            member.type = tarfile.SYMTYPE
+            member.linkname = alias
+            tar.addfile(member)
     return result.getvalue()
 
 
@@ -51,7 +59,7 @@ class SeedUpdate(unittest.TestCase):
         for name in ['scripts/bump-version.sh', 'tests/bootstrap_seed.py']:
             shutil.copyfile(ROOT / name, self.repo / name)
         self.old = {arch: archive('0.1.0', arch) for arch in ARCHES}
-        self.new = {arch: archive('0.2.0', arch) for arch in ARCHES}
+        self.new = {arch: archive('0.2.0', arch, alias='jihoo') for arch in ARCHES}
         (self.repo / 'bootstrap' / 'VERSION').write_text('0.1.0\n')
         (self.repo / 'bootstrap' / 'SHA256SUMS').write_text(sums(self.old))
         for arch, data in self.old.items():
@@ -148,6 +156,14 @@ if args[1] == 'download':
             with self.subTest(record=record):
                 (self.assets / (name + '.sha256')).write_text(record)
                 self.assert_unchanged_failure('invalid checksum')
+
+    def test_validator_rejects_unexpected_alias(self):
+        data = archive('0.1.0', 'aarch64', alias='../jihoo')
+        (self.repo / 'bootstrap/jihoo-aarch64-linux.tar.gz').write_bytes(data)
+        (self.repo / 'bootstrap/SHA256SUMS').write_text(sums({**self.old, 'aarch64': data}))
+        result = self.run_command(sys.executable, 'tests/bootstrap_seed.py')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unexpected member', result.stderr)
 
     def test_validator_rejects_archive_tampering(self):
         path = self.repo / 'bootstrap/jihoo-x86_64-linux.tar.gz'

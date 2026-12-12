@@ -65,10 +65,15 @@ fn main() {
 ## Install
 
 Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
-compiler for x86_64 and aarch64 Linux with its standard library. Both
-`bin/jihoo` and `bin/jihoo-tinyasm` need glibc 2.38 or later.
-Compilers built from this checkout default to tinyasm. In the v0.5.0
-release, use `bin/jihoo-tinyasm` for LLVM-free development. That older
+compiler for x86_64 and aarch64 Linux with its standard library. Native
+builds require glibc 2.38 or later. This checkout installs two commands
+for the same executable. An explicit `JIHOO_BACKEND` overrides either default.
+
+- `jihoo` uses tinyasm and the built-in Linux linker.
+- `jihoo-llvm` uses LLVM 23. Run it in `graft develop -t full` or supply
+  libLLVM and a linker driver.
+
+In the published v0.5.0 release, use `bin/jihoo-tinyasm` for LLVM-free development. That older
 compiler still needs a C driver and libc development files for native builds.
 Tinyasm builds standalone UEFI applications directly on both targets.
 UEFI builds with extra objects or the LLVM backend still need lld.
@@ -79,8 +84,8 @@ UEFI builds with extra objects or the LLVM backend still need lld.
 
 With a compiler built from this checkout, ordinary Linux builds and
 self-hosting need no LLVM, C compiler, external linker or development
-headers. Native Linux programs use the system glibc loader, libc, libm and
-`libgcc_s.so.1`. Use `--freestanding` to build a static executable from the
+headers. The compiler provides its own 128-bit arithmetic. Other native
+programs may also use libm and `libgcc_s.so.1` from the host. Use `--freestanding` to build a static executable from the
 same source. This works for the compiler itself, too.
 
 ```sh
@@ -117,17 +122,16 @@ export JIHOO_DEV_SEED="$PWD/out/jihoo"
 python3 scripts/dev.py tests/run/basics.jh
 ```
 
-To start from v0.5.0, use its `bin/jihoo-tinyasm` for the first build
-with GCC, binutils and libc development files installed. The bundled 0.4.1
-seed predates tinyasm and uses the pinned toolchain below.
-
 ### With the pinned toolchain
 
-jihoo is written in jihoo. The full development environment comes from `graft.graft`, pinned by
-`graft.lock` ([graft](https://github.com/graft-os/graft): Debian forky packages,
-LLVM 23 among them, and the seed: the compiler of the latest selected
-release, bundled in `bootstrap/` with pinned hashes). Building does not
-download the seed from GitHub Releases.
+`graft develop`, `graft task dev`, `graft task bootstrap` and `graft build`
+use the bundled v0.5.0 `bin/jihoo-tinyasm` without LLVM or GCC. Only the
+seed needs binutils and glibc development files for linking. Graft provides
+them from Debian forky, pinned by `graft.lock`. Both release archives live
+in `bootstrap/` with their hashes.
+
+Use `graft develop -t full` for LLVM 23, clang, lld and suite tools.
+After `graft task bootstrap`, run `graft task -t full test` for all suites.
 
 For local development, no release build is needed:
 

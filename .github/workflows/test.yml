@@ -58,7 +58,7 @@ jobs:
       - name: Bootstrap (seed, stage 1, stage 2)
         run: graft task bootstrap --locked
       - name: Suites format, check, run, test, fail and lsp
-        run: graft task test --locked -- format check run test fail lsp
+        run: graft task -t full test --locked -- format check run test fail lsp
 
   full:
     name: full (${{ matrix.arch }})
@@ -83,6 +83,13 @@ jobs:
           arch: ${{ matrix.arch }}
       - name: Bootstrap (seed, stage 1, stage 2)
         run: graft task bootstrap --locked
+      - name: Check native driver defaults without external tools
+        run: |
+          export PATH=/no-tools JIHOO_LLVM=/no-libllvm.so
+          out/jihoo run examples/hello.jh
+          if out/jihoo-llvm run examples/hello.jh 2>out/llvm-error; then exit 1; fi
+          [[ $(<out/llvm-error) == *"$JIHOO_LLVM"* ]]
+          JIHOO_BACKEND=tinyasm out/jihoo-llvm run examples/hello.jh
       - name: Prepare the pinned Node runtime for WASI
         run: |
           graft develop --locked -t site -q -c bash -ec '
@@ -91,13 +98,13 @@ jobs:
           '
           echo "$PWD/out/wasm-tools" >> "$GITHUB_PATH"
       - name: tests/runner.jh, every suite
-        run: graft task test --locked
+        run: graft task -t full test --locked
       - name: Rebuild the compiler inside WASI
-        run: graft develop --locked -q -c python3 tests/wasm_host.py --compiler out/jihoo --selfhost
+        run: graft develop --locked -t full -q -c python3 tests/wasm_host.py --compiler out/jihoo --selfhost
       - name: Fusion benchmark checks
-        run: graft develop --locked -q -c python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
+        run: graft develop --locked -t full -q -c python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
       - name: Compilation baseline checks
-        run: graft develop --locked -q -c python3 scripts/benchmark_compile.py --check-only --target x86_64 --target aarch64 --compiler out/jihoo --json out/compile/check.json
+        run: graft develop --locked -t full -q -c python3 scripts/benchmark_compile.py --check-only --target x86_64 --target aarch64 --compiler out/jihoo --json out/compile/check.json
       - name: Preserve benchmark reports
         if: always()
         uses: actions/upload-artifact@v7
