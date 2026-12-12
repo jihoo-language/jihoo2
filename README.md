@@ -3,10 +3,12 @@
 A systems programming language that is as fast as C and memory-safe without
 lifetime annotations or a garbage collector.
 
-This repository, jihoo2, is [jihoo](https://github.com/jihoo-language/jihoo)
-without dependent types: the dependent core (`#![dependent_core]`, `jihoo core`,
-`.jhc` files), its `lib/dependent` libraries and its Lean proofs are not part
-of it.
+In jihoo2, we're exploring
+[formal verification-driven development (FVDD)](docs/internals/fvdd.md)
+for slice bounds. We state a property first and recheck its proof as the
+code changes. One [regression test](compiler/extent.jh) used to sample
+coordinates from 0 through 4. A small kernel written in jihoo now checks
+proofs that cover all matrix sizes and coordinates satisfying the guards.
 
 - **Ownership without lifetimes.** Every value has one owner. Functions
   borrow their arguments (`x: T`), borrow them to change them (`inout x: T`)
@@ -130,6 +132,7 @@ C and UEFI builds use a COFF toolchain. See the
 | path | what |
 |------|------|
 | `compiler` | parser, type checker, MIR, borrow checker, compiler service, tinyasm and direct WebAssembly backends |
+| `compiler/fvdd`, `proofs` | [Proof terms for extent tests and their Lean verification](docs/internals/fvdd.md) |
 | `extras/llvm` | optional LLVM IR writer, C API and clang drivers |
 | `dev`, `scripts/*.jh` | offline seed launcher, local build and test selection |
 | `lib/std` | the standard library, in jihoo |
@@ -146,8 +149,8 @@ C and UEFI builds use a COFF toolchain. See the
 The [latest release](https://github.com/jihoo-language/jihoo2/releases/latest)
 includes Linux downloads for x86_64 and aarch64 with SHA-256 checksums.
 
-jihoo2 continues jihoo's development line after 0.5.0 without the dependent
-core, with versions starting again at 0.1.0
+jihoo2 continues [jihoo](https://github.com/jihoo-language/jihoo)'s development
+after 0.5.0, with versions starting again at 0.1.0
 ([roadmap](docs/internals/roadmap.md#direction)).
 0.2 adds to 0.1 the library ordinary programs reach for first (`Map`
 iteration, `Set`, iterator adapters, `Option` and `Result` combinators,
@@ -190,7 +193,9 @@ and reversible functions accept this spelling too.
 [Certified slice extents](docs/language/extents.md) use shape guards and
 unsigned coordinate cuts to check `extent_at` and `extent_slice` at compile
 time. The opt-in `std.extent` module provides matrix, partition and tensor
-helpers.
+helpers. For `std.extent.cell`, [a proof](proofs/Cell.lean) shows that
+the computed index equals the mathematical row-major offset and stays
+within the slice. Ordinary builds and tests run without Lean.
 
 Functions marked `#[reversible(inv)]` synthesize an ordinary callable
 inverse. The reversible subset supports integer updates, whole-value

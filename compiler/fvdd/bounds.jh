@@ -1,0 +1,100 @@
+// A producer can use arbitrary Jihoo. Only the resulting proof term and
+// the independently constructed goal in claims.jh go to the checker.
+import claims
+import derive as d
+import nat
+
+type Expr = nat.Expr
+type Term = nat.Term
+type Bound = d.Bound
+
+fn strict(x: Expr, n: Expr) -> Bound {
+    d.assume(nat.plus(x, Expr.Num(1)), n)
+}
+
+fn weak(x: Expr, n: Expr, is_strict: bool) -> Bound {
+    if !is_strict { return d.assume(x, n) }
+    let step = d.refl(x).add(d.nonnegative(Expr.Num(1)))
+    step.left_eq(x, d.use1(nat.add_zero(), x)).trans(strict(x, n))
+}
+
+fn positive(x: Expr, n: Expr) -> Bound {
+    let one = Expr.Num(1)
+    let step = d.nonnegative(x).add(d.refl(one))
+    step.left_eq(one, d.use1(nat.zero_add(), one)).trans(strict(x, n))
+}
+
+// Given demand <= i*w + w and i+1 <= h, conclude demand <= h*w.
+fn block(sink demand: Bound, i: Expr, h: Expr, w: Expr) -> Bound {
+    let next = nat.times(nat.plus(i, Expr.Num(1)), w)
+    let step = demand.right_eq(next, d.use2(nat.succ_mul(), i, w))
+    step.trans(strict(i, h).mul(d.refl(w)))
+}
+
+fn assoc(a: Expr, b: Expr, c: Expr) -> Term {
+    d.use3(nat.add_assoc(), a, b, c)
+}
+
+fn row(x: Expr, y: Expr, h: Expr, w: Expr, sy: bool, credit: bool) -> Bound {
+    let base = nat.times(x, w)
+    if !credit {
+        return block(d.refl(base).add(weak(y, w, sy)), x, h, w)
+    }
+    // Move one unit from the strict column bound to the end of the row index.
+    let p = block(d.refl(base).add(strict(y, w)), x, h, w)
+    let one = Expr.Num(1)
+    let lhs = nat.plus(nat.plus(base, y), one)
+    p.left_eq(lhs, d.symm(lhs, assoc(base, y, one)))
+}
+
+fn product(x: Expr, y: Expr, n: Expr, sx: bool, sy: bool, credit: bool) -> Bound {
+    if !credit { return weak(x, n, sx).mul(weak(y, n, sy)) }
+    // If just the second cut is strict, use commutativity to put it first.
+    let a = if sx { x.clone() } else { y.clone() }
+    let b = if sx { y.clone() } else { x.clone() }
+    let p = d.refl(a).mul(weak(b, n, sx && sy))
+    let term = if sx { p } else {
+        p.left_eq(nat.times(x, y), d.use2(nat.mul_comm(), a, b))
+    }
+    block(term.add(positive(a, n)), a, n, n)
+}
+
+fn offsets(sink p: Bound, pos: Expr, extra: Expr, slack: Expr, credit: bool) -> Bound {
+    if !credit { return p.add(d.assume(extra, slack)) }
+    let one = Expr.Num(1)
+    let raised = p.add(d.refl(slack))
+    let lhs = nat.plus(pos, nat.plus(one, slack))
+    let limit = raised.left_eq(lhs, assoc(pos, one, slack))
+    d.refl(pos).add(d.assume(extra, nat.plus(one, slack))).trans(limit)
+}
+
+pub fn prove(sx: bool, sy: bool, is_product: bool, credit: bool) -> Term {
+    let x = Expr.Var(10)
+    let y = Expr.Var(11)
+    let n = Expr.Var(12)
+    let extra = Expr.Var(13)
+    let slack = Expr.Var(14)
+    let pos = if is_product { nat.times(x, y) } else { nat.plus(nat.times(x, n), y) }
+    let base = if is_product {
+        product(x, y, n, sx, sy, credit)
+    } else { row(x, y, n, n, sy, credit) }
+    let p = offsets(base, pos, extra, slack, credit).proof()
+    let q = d.lam(claims.budget(extra, slack, credit), p)
+    let r = d.lam(claims.cut(x, n, sx), d.lam(claims.cut(y, n, sy), q))
+    d.abs(10, d.abs(11, d.abs(12, d.abs(13, d.abs(14, r)))))
+}
+
+pub fn cell() -> Term {
+    let i = Expr.Var(10)
+    let j = Expr.Var(11)
+    let h = Expr.Var(12)
+    let w = Expr.Var(13)
+    let p = row(i, j, h, w, true, true).proof()
+    let q = d.lam(claims.cut(i, h, true), d.lam(claims.cut(j, w, true), p))
+    d.abs(10, d.abs(11, d.abs(12, d.abs(13, q))))
+}
+
+#[test]
+fn rectangular_cell() {
+    assert(nat.proves(cell(), claims.cell()), "rectangular cell proof")
+}

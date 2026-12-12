@@ -1,0 +1,124 @@
+// Untrusted term builders. A Bound only helps find arguments to the next
+// lemma. Its endpoints are never accepted as evidence by the kernel.
+import nat
+
+pub type Expr = nat.Expr
+pub type Term = nat.Term
+type Ty = nat.Ty
+
+pub fn inst(sink f: Term, a: Expr) -> Term { Term.Inst(Box.new(f), a.clone()) }
+
+pub fn use1(t: Ty, a: Expr) -> Term { inst(Term.Hyp(t.clone()), a) }
+
+pub fn use2(t: Ty, a: Expr, b: Expr) -> Term { inst(use1(t, a), b) }
+
+pub fn use3(t: Ty, a: Expr, b: Expr, c: Expr) -> Term { inst(use2(t, a, b), c) }
+
+pub fn app(sink f: Term, sink a: Term) -> Term { Term.App(Box.new(f), Box.new(a)) }
+
+pub fn lam(t: Ty, sink p: Term) -> Term { Term.Lam(t.clone(), Box.new(p)) }
+
+pub fn abs(x: u64, sink p: Term) -> Term { Term.Abs(x, Box.new(p)) }
+
+// The motive uses a name outside the arithmetic formulas and goal variables.
+const HOLE: u64 = 100
+
+fn rewrite(sink motive: Ty, sink eq: Term, sink p: Term) -> Term {
+    Term.Transport(HOLE, motive, Box.new(eq), Box.new(p))
+}
+
+pub fn symm(lhs: Expr, sink eq: Term) -> Term {
+    rewrite(Ty.EqNat(Expr.Var(HOLE), lhs.clone()), eq, Term.Refl(lhs.clone()))
+}
+
+pub struct Bound {
+    pub left: Expr
+    pub right: Expr
+    term: Term
+}
+
+pub fn assume(a: Expr, b: Expr) -> Bound {
+    Bound { left: a.clone(), right: b.clone(), term: Term.Hyp(nat.le(a, b)) }
+}
+
+pub fn refl(a: Expr) -> Bound {
+    Bound { left: a.clone(), right: a.clone(), term: use1(nat.reflexive(), a) }
+}
+
+pub fn nonnegative(a: Expr) -> Bound {
+    Bound { left: Expr.Num(0), right: a.clone(), term: use1(nat.nonnegative(), a) }
+}
+
+impl Bound {
+    pub fn proof(sink self) -> Term {
+        match self { Bound { term, .. } => term }
+    }
+
+    pub fn left_eq(sink self, new: Expr, sink eq: Term) -> Bound {
+        let m = nat.le(Expr.Var(HOLE), self.right)
+        Bound { left: new.clone(), right: self.right.clone(), term: rewrite(m, eq, self.proof()) }
+    }
+
+    pub fn right_eq(sink self, new: Expr, sink eq: Term) -> Bound {
+        let m = nat.le(self.left, Expr.Var(HOLE))
+        Bound { left: self.left.clone(), right: new.clone(), term: rewrite(m, eq, self.proof()) }
+    }
+
+    pub fn trans(sink self, sink q: Bound) -> Bound {
+        let law = use3(nat.transitive(), self.left, self.right, q.right)
+        Bound {
+            left: self.left.clone(),
+            right: q.right.clone(),
+            term: app(app(law, self.proof()), q.proof())
+        }
+    }
+
+    fn mono(sink self, sink q: Bound, law: Ty, op: fn(Expr, Expr) -> Expr) -> Bound {
+        let f = inst(use3(law, self.left, self.right, q.left), q.right)
+        Bound {
+            left: op(self.left, q.left),
+            right: op(self.right, q.right),
+            term: app(app(f, self.proof()), q.proof())
+        }
+    }
+
+    pub fn add(sink self, sink q: Bound) -> Bound { self.mono(q, nat.add_mono(), nat.plus) }
+
+    pub fn mul(sink self, sink q: Bound) -> Bound { self.mono(q, nat.mul_mono(), nat.times) }
+}
+
+#[test]
+fn substitution_respects_scope() {
+    let x = Expr.Var(4)
+    let inner = abs(5, Term.Refl(x.clone()))
+    let f = abs(4, inner)
+    let y = Expr.Var(5)
+    let bad = nat.pi(5, Ty.EqNat(y.clone(), y.clone()))
+    assert(!nat.proves(inst(f, y), bad), "a free variable would be captured")
+
+    let shadow = abs(4, abs(4, Term.Refl(x.clone())))
+    let expected = nat.pi(4, Ty.EqNat(x.clone(), x.clone()))
+    assert(nat.proves(inst(shadow, Expr.Num(7)), expected), "inner binder shadows outer")
+}
+
+#[test]
+fn assumptions_cannot_escape() {
+    let a = Ty.EqNat(Expr.Var(4), Expr.Num(0))
+    let h = Term.Hyp(a.clone())
+    assert(!nat.proves(h, a), "unknown hypothesis")
+    let p = lam(a, abs(4, Term.Hyp(a.clone())))
+    let t = nat.implies(a, nat.pi(4, a))
+    assert(!nat.proves(p, t), "generalized a free variable of a hypothesis")
+    let identity = lam(a, Term.Hyp(a.clone()))
+    let other = Term.Refl(Expr.Num(0))
+    assert(!nat.proves(app(identity, other), a), "application with the wrong argument")
+}
+
+#[test]
+fn transport_checks_the_source() {
+    let zero = Expr.Num(0)
+    let motive = Ty.EqNat(Expr.Var(HOLE), zero.clone())
+    let eq = Term.Refl(Expr.Num(1))
+    let bad = rewrite(motive, eq, Term.Refl(zero.clone()))
+    assert(!nat.proves(bad, Ty.EqNat(Expr.Num(1), zero)), "transport from the wrong fiber")
+}

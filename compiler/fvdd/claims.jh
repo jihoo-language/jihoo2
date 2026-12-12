@@ -1,0 +1,55 @@
+// Specification for the two families in the extent regression. A single
+// proof quantifies over coordinates, dimension, extra demand and slack.
+import nat
+
+type Expr = nat.Expr
+type Ty = nat.Ty
+type Term = nat.Term
+
+pub fn cut(x: Expr, n: Expr, strict: bool) -> Ty {
+    if strict { nat.le(nat.plus(x, Expr.Num(1)), n) } else { nat.le(x, n) }
+}
+
+pub fn budget(extra: Expr, slack: Expr, credit: bool) -> Ty {
+    if credit { nat.le(extra, nat.plus(Expr.Num(1), slack)) } else { nat.le(extra, slack) }
+}
+
+pub fn claim(sx: bool, sy: bool, product: bool, credit: bool) -> Ty {
+    let x = Expr.Var(10)
+    let y = Expr.Var(11)
+    let n = Expr.Var(12)
+    let extra = Expr.Var(13)
+    let slack = Expr.Var(14)
+    let pos = if product { nat.times(x, y) } else { nat.plus(nat.times(x, n), y) }
+    let goal = nat.le(nat.plus(pos, extra), nat.plus(nat.times(n, n), slack))
+    let offsets = nat.implies(budget(extra, slack, credit), goal)
+    let bounds = nat.implies(cut(x, n, sx), nat.implies(cut(y, n, sy), offsets))
+    nat.pi(10, nat.pi(11, nat.pi(12, nat.pi(13, nat.pi(14, bounds)))))
+}
+
+pub fn covers(p: Term, sx: bool, sy: bool, product: bool, extra: u64, slack: u64) -> bool {
+    if extra <= slack {
+        nat.proves(p, claim(sx, sy, product, false))
+    } else {
+        extra == slack +% 1 && nat.proves(p, claim(sx, sy, product, true))
+    }
+}
+
+// A strict coordinate can pay for one extra element of a product.
+// The row form also needs a strict row bound regardless of the slack.
+pub fn feasible(sx: bool, sy: bool, product: bool, extra: u64, slack: u64) -> bool {
+    let unit = if product { sx || sy } else { sy }
+    (product || sx) && (extra <= slack || (unit && extra == slack +% 1))
+}
+
+// Arithmetic obligation for std.extent.cell with independent dimensions.
+pub fn cell() -> Ty {
+    let i = Expr.Var(10)
+    let j = Expr.Var(11)
+    let h = Expr.Var(12)
+    let w = Expr.Var(13)
+    let pos = nat.plus(nat.times(i, w), j)
+    let goal = nat.le(nat.plus(pos, Expr.Num(1)), nat.times(h, w))
+    let guarded = nat.implies(cut(i, h, true), nat.implies(cut(j, w, true), goal))
+    nat.pi(10, nat.pi(11, nat.pi(12, nat.pi(13, guarded))))
+}

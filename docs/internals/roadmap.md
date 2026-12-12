@@ -803,7 +803,9 @@ pointer without `(*p)`.
 
 ## Deferred features
 
-- **Dependent types** and Lean proofs continue in jihoo.
+- **Program-level dependent types** and proofs for that language continue
+  in jihoo. The [proof kernel for extent tests](fvdd.md) represents a
+  natural-indexed logic as ordinary jihoo data.
 - **Generic derives**: inferred derived bounds on generic types and
   user-written derives, when concrete library users need them.
 - **Dynamic dispatch extensions**: traits with parameters, methods returning

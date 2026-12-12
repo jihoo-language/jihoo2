@@ -1,0 +1,85 @@
+// Closed arithmetic premises for Kernel 0. Each one must hold in every
+// environment. Arithmetic.lean proves this for the complete context.
+import kernel
+
+pub type Expr = kernel.Expr
+pub type Ty = kernel.Ty
+pub type Ctx = kernel.Ctx
+pub type Term = kernel.Term
+
+pub fn plus(a: Expr, b: Expr) -> Expr {
+    Expr.Add(Box.new(a.clone()), Box.new(b.clone()))
+}
+
+pub fn times(a: Expr, b: Expr) -> Expr {
+    Expr.Mul(Box.new(a.clone()), Box.new(b.clone()))
+}
+
+pub fn le(a: Expr, b: Expr) -> Ty { Ty.Le(a.clone(), b.clone()) }
+
+pub fn implies(a: Ty, b: Ty) -> Ty {
+    Ty.Arrow(Box.new(a.clone()), Box.new(b.clone()))
+}
+
+pub fn pi(x: u64, t: Ty) -> Ty { Ty.Pi(x, Box.new(t.clone())) }
+
+pub fn reflexive() -> Ty { pi(0, le(Expr.Var(0), Expr.Var(0))) }
+
+pub fn nonnegative() -> Ty { pi(0, le(Expr.Num(0), Expr.Var(0))) }
+
+pub fn transitive() -> Ty {
+    let a = Expr.Var(0)
+    let b = Expr.Var(1)
+    let c = Expr.Var(2)
+    pi(0, pi(1, pi(2, implies(le(a, b), implies(le(b, c), le(a, c))))))
+}
+
+fn monotone(t: Ty) -> Ty {
+    let ab = le(Expr.Var(0), Expr.Var(1))
+    let cd = le(Expr.Var(2), Expr.Var(3))
+    pi(0, pi(1, pi(2, pi(3, implies(ab, implies(cd, t))))))
+}
+
+pub fn add_mono() -> Ty {
+    monotone(le(plus(Expr.Var(0), Expr.Var(2)), plus(Expr.Var(1), Expr.Var(3))))
+}
+
+pub fn mul_mono() -> Ty {
+    monotone(le(times(Expr.Var(0), Expr.Var(2)), times(Expr.Var(1), Expr.Var(3))))
+}
+
+pub fn zero_add() -> Ty {
+    pi(0, Ty.EqNat(plus(Expr.Num(0), Expr.Var(0)), Expr.Var(0)))
+}
+
+pub fn add_zero() -> Ty {
+    pi(0, Ty.EqNat(plus(Expr.Var(0), Expr.Num(0)), Expr.Var(0)))
+}
+
+pub fn add_assoc() -> Ty {
+    let a = Expr.Var(0)
+    let b = Expr.Var(1)
+    let c = Expr.Var(2)
+    pi(0, pi(1, pi(2, Ty.EqNat(plus(plus(a, b), c), plus(a, plus(b, c))))))
+}
+
+pub fn mul_comm() -> Ty {
+    pi(0, pi(1, Ty.EqNat(times(Expr.Var(0), Expr.Var(1)), times(Expr.Var(1), Expr.Var(0)))))
+}
+
+pub fn succ_mul() -> Ty {
+    let a = Expr.Var(0)
+    let b = Expr.Var(1)
+    pi(0, pi(1, Ty.EqNat(plus(times(a, b), b), times(plus(a, Expr.Num(1)), b))))
+}
+
+fn bind(t: Ty, g: Ctx) -> Ctx { Ctx.Bind(t.clone(), Box.new(g.clone())) }
+
+fn theory() -> Ctx {
+    let order = bind(reflexive(), bind(nonnegative(), bind(transitive(), Ctx.Empty)))
+    let mono = bind(add_mono(), bind(mul_mono(), order))
+    let add = bind(zero_add(), bind(add_zero(), bind(add_assoc(), mono)))
+    bind(mul_comm(), bind(succ_mul(), add))
+}
+
+pub fn proves(p: Term, t: Ty) -> bool { kernel.check(theory(), p, t) }

@@ -1,0 +1,13 @@
+name = "fvdd"
+defaultTargets = ["Audit"]
+buildDir = "../out/fvdd/build"
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[lean_lib]]
+name = "Reflected"
+srcDir = "../out/fvdd/generated"
+roots = ["Kernel", "NatTheory", "Claims", "Witnesses", "CellAccess"]
+
+[[lean_lib]]
+name = "Audit"
+roots = ["Typing", "Soundness", "Arithmetic", "Extents", "Replay", "Cell", "Audit"]

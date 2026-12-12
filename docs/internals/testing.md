@@ -44,6 +44,13 @@ the [runner cache](#incremental-local-runs) and leave the affected baseline
 alone. Use suites for compiler unit tests, LSP, formatting, cross-target
 comparisons, UEFI and other integration checks.
 
+### Extent proofs
+
+Run `out/dev-jihoo test compiler/extent.jh` for the compiler cases and the
+Jihoo proof terms. Changes to the [small proof kernel](fvdd.md) also use
+`python3 proofs/verify.py` to check its typing rules, soundness, proof
+terms and the index arithmetic of `std.extent.cell` with Lean.
+
 ### CPU budget
 
 Commands hold a per-checkout lock. By default the launcher uses one CPU

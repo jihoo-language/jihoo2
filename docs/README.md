@@ -66,6 +66,7 @@ same on GitHub.
 ## Internals
 
 - [Architecture](internals/architecture.md)
+- [Formal verification-driven development (FVDD)](internals/fvdd.md)
 - [Design: jihoo 0.1](internals/redesign.md)
 - [Design: closures that own what they capture](internals/move-closures.md)
 - [Self-hosting](internals/self-hosting.md)

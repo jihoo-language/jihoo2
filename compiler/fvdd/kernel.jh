@@ -1,0 +1,153 @@
+// Kernel 0. Natural indices are symbolic. Only names and literal payloads
+// use machine integers. Every function in this file is reflected into Lean.
+#[derive(Clone, Eq)]
+pub enum Expr {
+    Var(u64)
+    Num(u64)
+    Add(Box(Expr), Box(Expr))
+    Mul(Box(Expr), Box(Expr))
+}
+
+#[derive(Clone, Eq)]
+pub enum Ty {
+    EqNat(Expr, Expr)
+    Le(Expr, Expr)
+    Arrow(Box(Ty), Box(Ty))
+    Pi(u64, Box(Ty))
+}
+
+#[derive(Clone)]
+pub enum Ctx {
+    Empty
+    Bind(Ty, Box(Ctx))
+}
+
+pub enum Term {
+    Hyp(Ty)
+    Lam(Ty, Box(Term))
+    App(Box(Term), Box(Term))
+    Abs(u64, Box(Term))
+    Inst(Box(Term), Expr)
+    Refl(Expr)
+    Transport(u64, Ty, Box(Term), Box(Term))
+}
+
+fn absent(e: Expr, x: u64) -> bool {
+    match e {
+        Var(y) => y != x
+        Num(_) => true
+        Add(a, b) => absent(a, x) && absent(b, x)
+        Mul(a, b) => absent(a, x) && absent(b, x)
+    }
+}
+
+fn fresh(t: Ty, x: u64) -> bool {
+    match t {
+        EqNat(a, b) => absent(a, x) && absent(b, x)
+        Le(a, b) => absent(a, x) && absent(b, x)
+        Arrow(a, b) => fresh(a, x) && fresh(b, x)
+        Pi(y, b) => y == x || fresh(b, x)
+    }
+}
+
+fn independent(g: Ctx, x: u64) -> bool {
+    match g {
+        Empty => true
+        Bind(t, rest) => fresh(t, x) && independent(rest, x)
+    }
+}
+
+fn member(g: Ctx, t: Ty) -> bool {
+    match g {
+        Empty => false
+        Bind(a, rest) => a == t || member(rest, t)
+    }
+}
+
+// Stop at shadowing binders. Require the caller to rename any other
+// binder that would capture a name from the argument.
+fn safe_subst(t: Ty, x: u64, e: Expr) -> bool {
+    match t {
+        EqNat(_, _) => true
+        Le(_, _) => true
+        Arrow(a, b) => safe_subst(a, x, e) && safe_subst(b, x, e)
+        Pi(y, b) => y == x || (absent(e, y) && safe_subst(b, x, e))
+    }
+}
+
+fn replace(a: Expr, x: u64, e: Expr) -> Expr {
+    match a {
+        Var(y) => if y == x { e.clone() } else { a.clone() }
+        Num(_) => a.clone()
+        Add(l, r) => Expr.Add(Box.new(replace(l, x, e)), Box.new(replace(r, x, e)))
+        Mul(l, r) => Expr.Mul(Box.new(replace(l, x, e)), Box.new(replace(r, x, e)))
+    }
+}
+
+fn subst(t: Ty, x: u64, e: Expr) -> Ty {
+    match t {
+        EqNat(a, b) => Ty.EqNat(replace(a, x, e), replace(b, x, e))
+        Le(a, b) => Ty.Le(replace(a, x, e), replace(b, x, e))
+        Arrow(a, b) => Ty.Arrow(Box.new(subst(a, x, e)), Box.new(subst(b, x, e)))
+        Pi(y, b) => if y == x { t.clone() } else { Ty.Pi(y, Box.new(subst(b, x, e))) }
+    }
+}
+
+fn arrow(a: Ty, b: Option(Ty)) -> Option(Ty) {
+    match b {
+        Some(t) => Some(Ty.Arrow(Box.new(a.clone()), Box.new(t.clone())))
+        None => None
+    }
+}
+
+fn apply(f: Option(Ty), arg: Option(Ty)) -> Option(Ty) {
+    match f {
+        Some(Arrow(a, b)) => if arg == Some(a.deref().clone()) {
+            Some(b.deref().clone())
+        } else {
+            None
+        }
+        _ => None
+    }
+}
+
+fn generalize(g: Ctx, x: u64, b: Option(Ty)) -> Option(Ty) {
+    match b {
+        Some(t) => if independent(g, x) { Some(Ty.Pi(x, Box.new(t.clone()))) } else { None }
+        None => None
+    }
+}
+
+fn specialize(f: Option(Ty), e: Expr) -> Option(Ty) {
+    match f {
+        Some(Pi(x, b)) => if safe_subst(b, x, e) { Some(subst(b, x, e)) } else { None }
+        _ => None
+    }
+}
+
+fn transport(x: u64, t: Ty, eq: Option(Ty), p: Option(Ty)) -> Option(Ty) {
+    match eq {
+        Some(EqNat(a, b)) => {
+            if safe_subst(t, x, a) && safe_subst(t, x, b) && p == Some(subst(t, x, a)) {
+                Some(subst(t, x, b))
+            } else { None }
+        }
+        _ => None
+    }
+}
+
+fn infer(g: Ctx, p: Term) -> Option(Ty) {
+    match p {
+        Hyp(t) => if member(g, t) { Some(t.clone()) } else { None }
+        Lam(a, b) => arrow(a, infer(Ctx.Bind(a.clone(), Box.new(g.clone())), b))
+        App(f, a) => apply(infer(g, f), infer(g, a))
+        Abs(x, b) => generalize(g, x, infer(g, b))
+        Inst(f, e) => specialize(infer(g, f), e)
+        Refl(e) => Some(Ty.EqNat(e.clone(), e.clone()))
+        Transport(x, t, eq, a) => transport(x, t, infer(g, eq), infer(g, a))
+    }
+}
+
+pub fn check(g: Ctx, p: Term, t: Ty) -> bool {
+    infer(g, p) == Some(t.clone())
+}

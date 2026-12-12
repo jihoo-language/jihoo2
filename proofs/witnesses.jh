@@ -1,0 +1,51 @@
+// Export data only. Lean will check the resulting terms against its own
+// reconstruction of the claims, including the negative cases.
+import fvdd.bounds
+import fvdd.claims
+import fvdd.nat
+
+fn encode(comptime T: type, x: T, inout out: String) {
+    inline if is_struct(T) {
+        encode(x.deref(), &out)
+    } else if is_enum(T) {
+        inline for i in 0..variant_count(T) {
+            if variant_of(x) == i {
+                out.push('(')
+                out.push_str(variant_name(T, i))
+                inline for j in 0..variant_field_count(T, i) {
+                    out.push(' ')
+                    encode(variant_field(x, i, j), &out)
+                }
+                out.push(')')
+            }
+        }
+    } else {
+        x.show(&out)
+    }
+}
+
+fn main() {
+    let cell = bounds.cell()
+    assert(nat.proves(cell, claims.cell()), "rectangular cell proof")
+    var encoded = String.new()
+    encode(cell, &encoded)
+    println(encoded)
+
+    for sx in [false, true] {
+        for sy in [false, true] {
+            for product in [false, true] {
+                for credit in [false, true] {
+                    let p = bounds.prove(sx, sy, product, credit)
+                    let ok = nat.proves(p, claims.claim(sx, sy, product, credit))
+                    var line = String.new()
+                    for bit in [sx, sy, product, credit, ok] {
+                        bit.show(&line)
+                        line.push(' ')
+                    }
+                    encode(p, &line)
+                    println(line)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,43 @@
+name: Proofs
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/fvdd.yml"
+      - "compiler/astdump.jh"
+      - "compiler/extent*.jh"
+      - "compiler/fvdd/**"
+      - "lib/std/extent.jh"
+      - "proofs/**"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/fvdd.yml"
+      - "compiler/astdump.jh"
+      - "compiler/extent*.jh"
+      - "compiler/fvdd/**"
+      - "lib/std/extent.jh"
+      - "proofs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare the Jihoo compiler
+        run: ./dev --fast
+      - name: Verify and unpack the pinned Lean release
+        run: |
+          version=$(cut -d: -f2 proofs/lean-toolchain)
+          archive="lean-${version#v}-linux.tar.zst"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/$version/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p out/fvdd-tools
+          tar --zstd -xf "$RUNNER_TEMP/$archive" -C out/fvdd-tools
+      - name: Check the kernel and replay the extent proofs
+        run: python3 proofs/verify.py --compiler out/dev-jihoo

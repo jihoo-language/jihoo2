@@ -1,3 +1,6 @@
+import fvdd.bounds
+import fvdd.claims
+
 // Exact slice extent proofs. Atom IDs are local to one body builder.
 // The low bit distinguishes a slice length from a scalar.
 pub fn scalar(local: u32) -> u64 { (local as u64) * 2 }
@@ -448,18 +451,16 @@ fn test_literal(inout ev: Evidence, n: u128) -> u32 {
 }
 
 #[test]
-fn accepted_proofs_hold_on_small_valuations() {
+fn accepted_extents_hold_on_all_natural_valuations() {
     let x = scalar(1)
     let y = scalar(2)
     let n = scalar(3)
     let supply = length(4)
-    var accepted = 0
-    var declined = 0
     for mode in 0..4 {
         let strict_x = mode % 2 == 0
         let strict_y = mode < 2
-        for slack in 0..3 {
-            for extra in 0..4 {
+        for slack in (0 as u64)..3 {
+            for extra in (0 as u64)..4 {
                 for product_demand in [false, true] {
                     var ev = Evidence.new()
                     let xn = test_atom(&ev, x)
@@ -480,25 +481,22 @@ fn accepted_proofs_hold_on_small_valuations() {
                     }
                     let demand = ev.node(Expr.Add(p, offset))
                     if certify(ev, demand, supply).is_ok() {
-                        accepted += 1
-                        for b in 0..5 {
-                            for i in 0..5 {
-                                for j in 0..5 {
-                                    let in_x = if strict_x { i < b } else { i <= b }
-                                    let in_y = if strict_y { j < b } else { j <= b }
-                                    if in_x && in_y {
-                                        let p = if product_demand { i * j } else { i * b + j }
-                                        assert(p + extra <= b * b + slack, "unsound extent proof")
-                                    }
-                                }
-                            }
-                        }
-                    } else { declined += 1 }
+                        // Prove the accepted implication for every natural x, y and n.
+                        let proof = bounds.prove(strict_x, strict_y, product_demand, extra > slack)
+                        assert(
+                            claims.covers(proof, strict_x, strict_y, product_demand, extra, slack),
+                            "unsound extent proof"
+                        )
+                    } else {
+                        assert(
+                            !claims.feasible(strict_x, strict_y, product_demand, extra, slack),
+                            "rejected extent has no counterexample"
+                        )
+                    }
                 }
             }
         }
     }
-    assert(accepted > 0 && declined > 0, "oracle must exercise both outcomes")
 }
 
 fn expect_failure(ev: Evidence, demand: u32, supply: u64, message: str) {
