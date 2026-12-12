@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the optional driver boundary without LLVM or any external tools."""
+"""Exercise the optional driver without LLVM, optionally including static and WASI hosts."""
 
 import argparse
 import json
@@ -18,7 +18,7 @@ MISSING = "/no-libLLVM.so"
 def run(binary, *args, status=0, **env):
     settings = {"PATH": "/no-tools", "LC_ALL": "C", "JIHOO_PATH": str(ROOT / "lib"),
                 "JIHOO_LLVM": MISSING, "JIHOO_THREADS": "1", **env}
-    result = subprocess.run([binary, *args], env=settings, capture_output=True, timeout=60)
+    result = subprocess.run([binary, *args], cwd=ROOT, env=settings, capture_output=True, timeout=180)
     assert result.returncode == status, (args, result.returncode, result.stderr)
     if status == 0:
         assert not result.stderr, (args, result.stderr)
@@ -72,10 +72,35 @@ def check(compiler, work):
     assert b"unknown command" in run(native, "emit-llvm", HELLO, status=2)
 
 
+def check_hosts(compiler, work):
+    # The standalone hosts need the IR writer built into the executable.
+    node = shutil.which("node")
+    if not node:
+        raise SystemExit("--hosts needs Node.js 24 on PATH")
+    flags = ("--release", "-I", "compiler", "extras/llvm/compat.jh")
+    static = work / "static-compat"
+    wasm = work / "compat.wasm"
+    run(compiler, "build", "--freestanding", *flags, "-o", static)
+    run(compiler, "build", "--target", "wasm32", "--wasm-stack-size", "33554432",
+        *flags, "-o", wasm)
+    for target in ("x86_64", "aarch64", "wasm32"):
+        request = ("emit-llvm", "--target", target, "examples/hello.jh")
+        native = run(compiler, *request)
+        assert b"target triple" in native and run(static, *request) == native, target
+        wasi = run(node, "--no-warnings", ROOT / "scripts/wasi.cjs",
+                   "--dir", f"examples={ROOT / 'examples'}", "--dir", f"lib={ROOT / 'lib'}",
+                   "--env", "JIHOO_PATH=lib", wasm, *request)
+        assert wasi == native, target
+    print("Linux, static and WASI hosts produce identical IR for x86_64, aarch64 and wasm32")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
+    parser.add_argument("--hosts", action="store_true", help="also check static and WASI IR writers")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="jihoo-compat-") as work:
         check(args.compiler.resolve(), Path(work).resolve())
+        if args.hosts:
+            check_hosts(args.compiler.resolve(), Path(work).resolve())
     print("Standalone and optional compiler driver checks passed")
