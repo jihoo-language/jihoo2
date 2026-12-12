@@ -185,6 +185,9 @@ fn dependencies(
             for word in link.split(" ") {
                 if word.is_empty() { continue }
                 deps.push('\0')
+                // Only tests/ffi has a tracked header tree. Keep any other
+                // link input live even if the C file itself is in inventory.
+                if !word.starts_with("tests/ffi/") { deps.push_str("external:") }
                 deps.push_str(word)
             }
             for f in files {

@@ -67,6 +67,29 @@ fn file(inout h: sha256.Sha256, path: str) -> Option(()) {
     Some(())
 }
 
+// The Jihoo loader cannot see headers included by a linked C fixture.
+// Match the affected-case selector's conservative tests/ffi dependency.
+// Unknown link inputs and nested or special files keep the action live.
+fn linked_files(inout h: sha256.Sha256, inputs: [str]) -> Option(()) {
+    let names = fs.read_dir("tests/ffi").ok()?
+    var files = Vec(String).new()
+    for name in names { files.push("tests/ffi/" + name.as_str()) }
+    for input in inputs {
+        if !files.contains(input.to_string()) { return None }
+        field(&h, input)
+    }
+    var args = Vec(str).new()
+    for arg in ["--format=%f", "--"] { args.push(arg) }
+    for path in files { args.push(path.as_str()) }
+    let kinds = cold_exec("stat", args.as_slice())
+    if !kinds.status.success() { return None }
+    let modes = kinds.stdout.as_str().lines()
+    if modes.len() != files.len() { return None }
+    for mode in modes { if !mode.starts_with("8") { return None } }
+    for path in files { file(&h, path.as_str())? }
+    Some(())
+}
+
 fn environment(inout h: sha256.Sha256) {
     var entries = Vec(str).new()
     unsafe {
@@ -292,7 +315,7 @@ impl Cache {
         field(&h, path)
         h.field(manifest.digest[..])
         for a in load { field(&h, a) }
-        for dependency in extra { file(&h, dependency)? }
+        if extra.len > 0 { linked_files(&h, extra)? }
         if kind == "selfhost" {
             field(&h, stage_digest)
             let other = self.manifest(stage, path, load)?

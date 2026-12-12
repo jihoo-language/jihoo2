@@ -784,7 +784,6 @@ impl Tests {
             for p in extra {
                 if p.starts_with("-") || p.starts_with("@") { return None }
             }
-            if path == "tests/run/ffi_aggregates.jh" { extra.push("tests/ffi/aggregates.h") }
         }
         let compiler = self.compiler.as_str()
         let key = if kind == "test" || kind == "std-test" {

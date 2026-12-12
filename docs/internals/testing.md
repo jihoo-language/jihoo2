@@ -100,7 +100,8 @@ to the command so explicit validation still uses the bundled release.
 The [case selector](../../scripts/affected.jh) records the files the loader
 actually opens, including partial loads for negative tests, harness inputs
 and linked fixtures. Changes under `tests/ffi/` also select linked cases.
-Untracked external link inputs stay selected. New or deleted files trigger
+Link inputs outside that directory stay selected because the headers they
+use can live outside the inventory. New or deleted files trigger
 fresh name resolution to account for shadowing. A passing selection only
 publishes its snapshot under `out/.dev/` if the inputs still match. A
 failure, interruption or listing cannot mark cases as passing. Selection
@@ -273,8 +274,10 @@ JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo out/dev-jihoo run tests/runner.jh -
 case and runner inputs, invocation environment, and a freshly resolved manifest. The runner batches cases with the same
 loader flags using `jihoo deps --manifest-batch`, which shares source reads,
 parsing, and hashing across those cases. Expected diagnostics can be cached when loading
-succeeds. Cases with unresolved dependencies run normally. Explicit link
-files are hashed, including the aggregate C fixture's header.
+succeeds. Cases with unresolved dependencies run normally. For linked
+cases, the runner hashes every file in `tests/ffi/`, including headers.
+Links outside that directory and nested or special files in the directory
+disable pass reuse for the linked case.
 
 Execution is eligible for skipping only for cases listed in
 `tests/cache-pure.txt`, with identified toolchain paths. Keep that list

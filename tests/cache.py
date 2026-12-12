@@ -373,6 +373,27 @@ def runner(compiler, tmp):
     for _ in range(2):
         assert b"0 input hits, 0 IR hits" in okay(trial("--cache")).stdout
 
+    # A new local header can affect a linked case without changing the
+    # Jihoo manifest, the C file or the header's size and mtime.
+    ffi = fixture / "tests/ffi"
+    ffi.mkdir()
+    (ffi / "native.c").write_text('#include "value.h"\nlong value(void) { return VALUE; }\n')
+    header = ffi / "value.h"
+    header.write_text("#define VALUE 7\n")
+    case.write_text("//> 7\n// link: tests/ffi/native.c\nextern fn value() -> i64\n"
+                    "fn main() { println(unsafe { value() }) }\n")
+    assert b"0 input hits" in okay(trial("--cache")).stdout
+    assert b"1 input hits" in okay(trial("--cache")).stdout
+    previous = header.stat()
+    header.write_text("#define VALUE 8\n")
+    os.utime(header, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    changed = trial("--cache")
+    assert changed.returncode == 1 and b"got (exit 0):\n8" in changed.stderr, changed
+    (fixture / "external.c").write_text("long value(void) { return 7; }\n")
+    case.write_text(case.read_text().replace("tests/ffi/native.c", "external.c"))
+    for _ in range(2):
+        assert b"0 input hits" in okay(trial("--cache")).stdout
+
 
 def main():
     parser = argparse.ArgumentParser(__doc__)

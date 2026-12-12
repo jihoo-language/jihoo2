@@ -133,6 +133,14 @@ def check(compiler, work):
     assert run() == []
     (state / "affected-v1").write_bytes(b"damaged")
     assert sorted(run()) == sorted([*cases, extra])
+    run(mode="record")
+    # A C file outside tests/ffi can pull in headers outside the inventory.
+    write(linked, "// link: tests/run/native.c\nfn main() {}\n")
+    write("tests/run/native.c", '#include "../../api.h"\n')
+    write("api.h")
+    assert run() == [linked]
+    run(mode="record")
+    assert run() == [linked]
 
 
 if __name__ == "__main__":
