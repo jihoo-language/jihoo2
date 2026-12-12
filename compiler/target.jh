@@ -112,8 +112,7 @@ pub struct Codegen {
     pub sanitize: Sanitizer
 }
 
-// `--sanitize`: LLVM's instrumentation for checking a native program as it
-// runs, and the runtime clang links for it.
+// Instrument native code and link the corresponding sanitizer runtime.
 pub enum Sanitizer {
     Off
     // AddressSanitizer: memory used out of bounds, after it is freed, or

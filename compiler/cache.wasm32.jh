@@ -6,7 +6,12 @@ pub struct Config {}
 
 impl Config {
     pub fn from_env(disabled: bool) -> Config { Config {} }
+    pub fn enabled(self) -> bool { false }
+    pub fn read(self, kind: str, key: str, limit: i64) -> Option(Vec(u8)) { None }
+    pub fn write(self, kind: str, key: str, data: [u8]) {}
 }
+
+pub fn compiler_identity() -> Option(String) { None }
 
 // A cross-compiled ELF image is a regular file in a preopened directory.
 // The recipient sets its executable bit on Linux.

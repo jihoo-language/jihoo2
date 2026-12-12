@@ -389,22 +389,43 @@ The [compiler service](#compiler-service) reuses frontend results in
 memory. The [development tool](../internals/testing.md#focused-local-feedback)
 keeps its own local tools, test graph and passing actions on disk.
 
-With the optional LLVM driver, set `JIHOO_CACHE_DIR` to a private local directory to reuse LLVM object files. The compiler creates the directory if its parent
-exists. Leaving the variable unset or empty disables caching. `--no-cache`
-disables both reads and writes even when the directory is set.
+For repeated command-line builds on Linux, set `JIHOO_CACHE_DIR` to a
+private local directory. The compiler creates it if its parent exists.
+Leaving the variable unset or empty disables the object cache.
+`--no-cache` disables both reads and writes even when the directory is set.
 
-The object cache keys exact emitted IR, target, profile, optimization,
-sanitizer, codegen units and the resolved LLVM installation. An explicit
+```sh
+JIHOO_CACHE_DIR="$PWD/out/objects" out/jihoo build --time-passes compiler/main.jh -o out/local
+```
+
+Repeat the command to see the effect on CPU time. Object reuse works for
+`emit-obj`, `build`, `run` and `test`. The compiler still links each
+executable with the current runtime and extra inputs. Programs and tests
+run again. Entries are published atomically and checked before use.
+Unreadable or corrupt entries fall back to normal compilation.
+
+**Tinyasm** reuses checked ELF objects for Linux and freestanding builds.
+Each process loads the current sources, resolving all imports again. The
+key covers their bytes and paths, the resolved module graph and implicit
+imports, the generated test harness, target, profile, library mode,
+arithmetic, optimization, kernel flags and instrumentation. The running
+compiler is identified by its path, device, inode, size and nanosecond
+change and modification times. This is a local cache for one machine.
+
+On a hit, `--time-passes` shows `tinyasm cache` in place of semantic checks
+and object generation. A miss adds `object lookup` and `object store`.
+Debug builds, `--keep-ll`, compile-time reports, UEFI, WebAssembly,
+`check` and the foreground service bypass the disk cache. Objects larger
+than 64 MiB are never stored. For very small programs the cost of hashing
+and checking an object can exceed the time saved.
+
+**LLVM** uses the exact emitted IR, target, profile, optimization,
+sanitizer, codegen units and resolved LLVM installation. An explicit
 `JIHOO_LLVM` file is identified before loading it by its canonical path and
 file metadata, including size and modification time. Soname search bypasses
-the object cache. Cached objects can be used by `emit-obj`, `build`, `run`
-and `test`. The clang pipeline continues to compile and link as before.
-Linking and execution still happen on an object hit.
-
-Entries are published atomically and validated before use. An unreadable or
-corrupt entry falls back to compilation. The `--time-passes` table shows
-`LLVM cache` when it materializes cached objects, and `object store` when
-it looks up and records a missed object set.
+this cache. The clang pipeline continues to compile and link as before.
+The timings show `LLVM cache` when the compiler materializes cached objects
+and `object store` when it looks up and records a missed object set.
 
 ## Structured source diagnostics
 

@@ -176,11 +176,20 @@ fn replaceable(path: str, data: [u64; 32]) -> bool {
 pub fn library_identity(path: str) -> Option(String) {
     if !path.contains("/") { return None }
     let real = os.canonical(path)?
+    file_identity(real.as_str(), real.as_str())
+}
+
+// Stat the running image, even if a new compiler has replaced its path.
+pub fn compiler_identity() -> Option(String) {
+    file_identity("/proc/self/exe", os.current_exe()?.as_str())
+}
+
+fn file_identity(path: str, real: str) -> Option(String) {
     var data = [0 as u64; 32]
-    if stat(real.as_str(), 0, &data) != 0 || (data[0] & 0x3c1) != 0x3c1 ||
+    if stat(path, 0, &data) != 0 || (data[0] & 0x3c1) != 0x3c1 ||
         ((data[3] >> 32) & 0xf000) != 0x8000 { return None }
     var h = sha256.Sha256.new()
-    h.field(real.as_str().as_bytes())
+    h.field(real.as_bytes())
     for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"] {
         h.field(env.get(name).unwrap_or("").as_bytes())
     }

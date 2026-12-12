@@ -116,6 +116,97 @@ def object_outputs(compiler, tmp):
     assert executables[0] == executables[1] == executables[2]
 
 
+def tinyasm_objects(compiler, tmp):
+    source = tmp / "importer.jh"
+    source.write_text("import sample\nfn main() { println(sample.number()) }\n")
+    library = tmp / "lib"
+    library.mkdir()
+    dependency = library / "sample.jh"
+    dependency.write_text("pub fn number() -> i64 { 7 }\n")
+    root = tmp / "tinyasm-cache"
+    output = tmp / "native.o"
+    settings = dict(JIHOO_CACHE_DIR=root, JIHOO_BACKEND="tinyasm")
+
+    def compile_job(*args, hit=False, disabled=False):
+        result = okay(call(compiler, *args, "--time-passes", "-I", library, **settings))
+        names, rest = phases(result.stderr.decode())
+        assert rest == "" and ("tinyasm cache" in names) == hit, result.stderr
+        assert ("sema" in names) != hit and ("tinyasm object" in names) != hit, names
+        assert ("object store" in names) == (not hit and not disabled), names
+        if args[0] in ("build", "run", "test"):
+            assert "link" in names, names
+        return result.stdout
+
+    flags = ("emit-obj", source, "-o", output)
+    compile_job(*flags, "--no-cache", disabled=True)
+    original = output.read_bytes()
+    assert not root.exists()
+    compile_job(*flags)
+    entry, = (root / "tinyasm").iterdir()
+    payload = entry.read_bytes()
+    assert payload[32:] == original
+    output.write_bytes(b"old")
+    output.chmod(0o640)
+    compile_job(*flags, hit=True)
+    assert output.read_bytes() == original and output.stat().st_mode & 0o777 == 0o640
+    entry.write_bytes(payload[:-1])
+    compile_job(*flags, "--no-cache", disabled=True)
+    assert entry.read_bytes() == payload[:-1]
+    compile_job(*flags)
+    assert entry.read_bytes() == payload
+    compile_job(*flags, "-g", disabled=True)
+    report = tmp / "report.json"
+    compile_job(*flags, "--comptime-report", report, disabled=True)
+    assert json.loads(report.read_text())
+    for option in ("--release", "-O0", "-mno-red-zone", "--lib", "--freestanding",
+                   "--sanitize=address", "--sanitize=thread"):
+        compile_job(*flags, option)
+        emitted = output.read_bytes()
+        compile_job(*flags, option, hit=True)
+        assert output.read_bytes() == emitted
+    for target in ("x86_64", "aarch64"):
+        compile_job(*flags, "--target", target, hit=target == os.uname().machine)
+        saved = output.read_bytes()
+        compile_job(*flags, "--target", target, hit=True)
+        assert saved == output.read_bytes()
+    assert compile_job("run", source, hit=True) == b"7\n"
+    # Even with a cached freestanding object, a bad link combination must fail.
+    rejected = call(compiler, "build", source, "-I", library, "--freestanding", "-pie",
+                    "-o", tmp / "invalid", **settings)
+    assert rejected.returncode and b"-pie requires" in rejected.stderr, rejected
+
+    # Resolve the current graph on each hit. An edit preserving mtime
+    # or a new nearer import must invalidate the previous object.
+    previous = dependency.stat()
+    dependency.write_text("pub fn number() -> i64 { 8 }\n")
+    os.utime(dependency, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    assert compile_job("run", source) == b"8\n"
+    closer = tmp / "sample.jh"
+    closer.write_text("pub fn number() -> i64 { 9 }\n")
+    assert compile_job("run", source) == b"9\n"
+    closer.write_text("pub fn number() -> i64 { true }\n")
+    bad = call(compiler, "run", source, "-I", library, **settings)
+    assert bad.returncode == 1 and not bad.stdout and bad.stderr, bad
+    closer.unlink()
+    assert compile_job("run", source, hit=True) == b"8\n"
+
+    # The test harness participates in the key. Filters only affect execution.
+    harness = tmp / "unit.jh"
+    harness.write_text("fn main() {}\n#[test]\nfn one() {}\n#[test]\nfn two() {}\n")
+    compile_job("emit-obj", harness, "-o", output)
+    assert b"2 passed" in compile_job("test", harness)
+    filtered = okay(call(compiler, "test", harness, "--time-passes", "--", "one", **settings))
+    assert b"1 filtered out" in filtered.stdout and b"tinyasm cache" in filtered.stderr
+
+    # Linked inputs must be consulted even with an unchanged Jihoo object.
+    source.write_text("extern fn value() -> i64\nfn main() { println(unsafe { value() }) }\n")
+    linked = tmp / "value.c"
+    linked.write_text("long value(void) { return 1; }\n")
+    assert compile_job("run", source, linked) == b"1\n"
+    linked.write_text("long value(void) { return 2; }\n")
+    assert compile_job("run", source, linked, hit=True) == b"2\n"
+
+
 def executable_output(compiler, tmp):
     # The built-in linker and cache share the same atomic output code.
     # Refuse aliases so a successful rename cannot break another name.
@@ -243,38 +334,39 @@ def runner(compiler, tmp):
     assert b"0 input hits, 0 IR hits" in okay(trial("--cache")).stdout
     default = fixture / "out/.jihoo-cache"
     def objects(directory):
-        return {p.name: p.stat().st_mtime_ns for p in (directory / "objects").iterdir()}
+        entries = directory / ("objects" if COMPAT else "tinyasm")
+        return {p.name: p.stat().st_mtime_ns for p in entries.iterdir()}
 
-    if COMPAT:
-        saved_objects = objects(default)
-        assert saved_objects
+    saved_objects = objects(default)
+    assert saved_objects
     assert not (default / "proofs").exists()
     assert b"1 input hits, 0 IR hits" in okay(trial(JIHOO_TEST_CACHE="1")).stdout
     # A changed selection forces a runner miss for the same build. The
     # compiler should reuse the cached objects without rewriting them.
     assert b"0 input hits, 0 IR hits" in okay(trial("--cache", JIHOO_TEST="cached")).stdout
-    if COMPAT:
-        assert objects(default) == saved_objects
+    assert objects(default) == saved_objects
     explicit = tmp / "explicit-compiler-cache"
     assert b"0 input hits, 0 IR hits" in okay(
         trial("--cache", JIHOO_CACHE_DIR=explicit, JIHOO_TEST="case")
     ).stdout
-    if COMPAT:
-        assert objects(explicit)
+    assert objects(explicit)
+    before = copy.stat()
     with copy.open("ab") as output:
         output.write(b"changed compiler identity")
+    os.utime(copy, ns=(before.st_atime_ns, before.st_mtime_ns))
     # A compiler identity change invalidates native results. Only the
     # compatibility backend can recognize identical generated LLVM IR.
     expected = b"0 input hits, 2 IR hits" if COMPAT else b"0 input hits, 0 IR hits"
     assert expected in okay(trial("--cache")).stdout
+    if not COMPAT:
+        assert objects(default).keys() > saved_objects.keys()
     dep.write_text("pub fn number() -> i64 { 8 }\n")
     changed = trial("--cache")
     assert changed.returncode == 1 and b"got (exit 0):\n8" in changed.stderr, changed
     assert b"0 input hits, 0 IR hits" in changed.stdout
-    if COMPAT:
-        updated_objects = objects(default)
-        assert updated_objects.keys() > saved_objects.keys()
-        assert all(updated_objects.get(k) == v for k, v in saved_objects.items())
+    updated_objects = objects(default)
+    assert updated_objects.keys() > saved_objects.keys()
+    assert all(updated_objects.get(k) == v for k, v in saved_objects.items())
     dep.write_text("pub fn number() -> i64 { 7 }\n")
     case.write_text("//> 7\nimport value.dep\nimport std.env\nfn main() {\n"
                     "    let _ = env.get(\"UNTRACKED\")\n    println(dep.number())\n}\n")
@@ -293,6 +385,8 @@ def main():
         if COMPAT and "/" not in os.environ.get("JIHOO_LLVM", ""):
             raise SystemExit("LLVM object cache checks need JIHOO_LLVM set to a library path")
         object_outputs(compiler, tmp)
+        if not COMPAT:
+            tinyasm_objects(compiler, tmp)
         runner(compiler, tmp)
 
 

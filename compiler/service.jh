@@ -97,38 +97,6 @@ struct Checked {
     result: Result(mir.Program, diag.Diag)
 }
 
-fn identity(r: Request, a: load.Ast, sources: diag.Sources) -> Vec(String) {
-    var key = Vec(String).new()
-    key.push(r.tgt.name().to_string())
-    key.push(a.profile.name().to_string())
-    key.push(r.checked.to_string())
-    key.push(r.library.to_string())
-    key.push(a.root.to_string())
-    key.push(a.entry.clone())
-    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure,
-        a.pebble, a.world_storage] {
-            key.push(slot.unwrap_or(0xffffffff).to_string())
-        }
-    for name in ["vec", "map", "string", "io"] {
-        match a.world_std.get(name.to_string()) {
-            Some(m) => key.push(m.to_string())
-            None => key.push(String.new())
-        }
-    }
-    for i, m in a.modules {
-        key.push(m.name.clone())
-        key.push(m.path.clone())
-        key.push(m.ast.file.to_string())
-        let file = sources.files[m.ast.file as i64]
-        key.push(file.path.clone())
-        key.push(file.text.clone())
-        key.push(a.standard_modules.contains(i as u32).to_string())
-        key.push(m.imports.len().to_string())
-        for edge in m.imports { key.push(edge.module.to_string()) }
-    }
-    key
-}
-
 struct Service {
     session: load.Session
     previous: Option(Checked)
@@ -183,8 +151,12 @@ impl Service {
         }
         let raw = r.command == "emit-mir" && env.get("JIHOO_NO_ELAB").is_some()
         let text = r.command == "check" || r.command == "emit-mir"
-        let key = if !raw && (text || self.previous.is_some()) { identity(r, a, sources) }
-        else { Vec(String).new() }
+        let key = if !raw && (text || self.previous.is_some()) {
+            load.identity(a, sources, r.tgt, r.checked, r.library)
+        }
+        else {
+            Vec(String).new()
+        }
         let checked = self.check_program(r, a, key, raw)
         self.session.release(a, sources)
         var prog = match checked {

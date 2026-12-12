@@ -807,6 +807,52 @@ fn dots(path: Vec(String)) -> String {
     s
 }
 
+// Use the same resolved input identity for retained frontend results and
+// persisted native objects. Keep ordered fields, including generated test
+// sources and implicit imports. Neither timestamps nor sizes identify text.
+pub fn identity(
+    a: Ast, sources: diag.Sources, tgt: target.Target, checked: bool, library: bool
+) -> Vec(String) {
+    var key = Vec(String).new()
+    key.push(tgt.name().to_string())
+    key.push(a.profile.name().to_string())
+    key.push(checked.to_string())
+    key.push(library.to_string())
+    key.push(a.root.to_string())
+    key.push(a.entry.clone())
+    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure,
+        a.pebble, a.world_storage] {
+            key.push(slot.unwrap_or(0xffffffff).to_string())
+        }
+    for name in ["vec", "map", "string", "io"] {
+        match a.world_std.get(name.to_string()) {
+            Some(m) => key.push(m.to_string())
+            None => key.push(String.new())
+        }
+    }
+    key.push(a.tests.len().to_string())
+    for name in a.tests { key.push(name.clone()) }
+    key.push(sources.files.len().to_string())
+    for file in sources.files {
+        key.push(file.path.clone())
+        key.push(file.text.clone())
+    }
+    key.push(a.modules.len().to_string())
+    for i, m in a.modules {
+        key.push(m.name.clone())
+        key.push(m.path.clone())
+        key.push(m.ast.file.to_string())
+        key.push(a.standard_modules.contains(i as u32).to_string())
+        key.push(m.imports.len().to_string())
+        for edge in m.imports {
+            key.push(edge.module.to_string())
+            key.push(edge.alias.clone())
+            key.push(edge.public.to_string())
+        }
+    }
+    key
+}
+
 // Paths as opened, for the manifest, and canonical paths for dependency
 // consumers. Synthetic harness snippets never enter the physical file list.
 pub fn dependencies(a: Ast, sources: diag.Sources, tgt: target.Target, manifest: bool) -> String {

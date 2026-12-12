@@ -11,7 +11,10 @@ backend as individual commands. `load.Session` reuses parsed trees when
 canonical file names, source bytes and file indices match. Re-resolving
 imports on every job keeps edits and changes of search order visible.
 A single retained checked result can supply a later object build or a
-different diagnostic rendering.
+different diagnostic rendering. The optional Linux
+[object cache](../reference/command-line.md#compiler-caches) uses the same
+ordered compiler inputs, plus the compiler and code generation settings,
+to identify a checked ELF object across processes.
 
 [WebAssembly](../language/webassembly.md) uses 32-bit pointers with 64-bit
 lengths for strings and slices. The built-in emitter walks reachable
@@ -87,6 +90,7 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `effects.jh` | structural checks for `#[no_alloc]` and `#[no_panic]` |
 | `extent.jh` | exact shape and coordinate checks for certified slice access |
 | `service.jh` | foreground compilation with shared parsing and checked results |
+| `native_cache.jh`, `cache.jh` | keys for checked ELF objects and shared atomic cache storage |
 | `extras/llvm/compat.jh`, `extras/llvm/llvm.jh` | optional driver and MIR to LLVM IR text |
 | `extras/llvm/backend.native.jh`, `extras/llvm/backend.jh` | optional LLVM 23 C API on native Linux and availability diagnostics on other hosts |
 | `wasm_direct.jh`, `wasm_flow.jh`, `wasm_binary.jh` | checked MIR to structured WebAssembly and binary sections |

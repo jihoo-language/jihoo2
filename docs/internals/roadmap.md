@@ -444,9 +444,9 @@ emission about 6.7 s on the same IR). Every phase ran on one CPU.
   once, freed memory is returned before the threads start, and the syntax
   trees are dropped before the backend.
 
-Repeated local builds now support a compiler worker limit and two
-content-addressed cutoffs. `JIHOO_THREADS` caps workers while preserving
-codegen unit boundaries. `JIHOO_CACHE_DIR` enables LLVM object reuse.
+Repeated local builds support a compiler worker limit and content-addressed
+caches. `JIHOO_THREADS` caps workers while preserving codegen unit
+boundaries. `JIHOO_CACHE_DIR` enables tinyasm and LLVM object reuse.
 `jihoo deps --manifest` supplies actual source inputs for
 incremental tests. The runner can also cut off pure test executions when
 a rebuilt compiler produces the same IR and build recipe. Cold runs and

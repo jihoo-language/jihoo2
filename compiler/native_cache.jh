@@ -1,0 +1,48 @@
+// Optional persistent cache of checked ELF objects. Always resolve imports
+// and load sources before lookup. Linking and execution stay outside the cache.
+import std.sha256
+import cache
+import diag
+import load
+import target
+import timing
+
+const LIMIT: i64 = 64 << 20
+
+pub struct Entry {
+    config: cache.Config
+    key: String
+}
+
+pub fn entry(
+    a: load.Ast, sources: diag.Sources, tgt: target.Target, checked: bool, library: bool,
+    codegen: target.Codegen, opt: str
+) -> Option(Entry) {
+    let config = cache.Config.from_env(false)
+    if !config.enabled() { return None }
+    let compiler = cache.compiler_identity()?
+    var h = sha256.Sha256.new()
+    h.field("jihoo checked ELF v1".as_bytes())
+    h.field(compiler.as_str().as_bytes())
+    h.field(opt.as_bytes())
+    h.field(codegen.no_red_zone.to_string().as_str().as_bytes())
+    h.field(codegen.general_regs_only.to_string().as_str().as_bytes())
+    h.field(codegen.sanitize.name().as_bytes())
+    let fields = load.identity(a, sources, tgt, checked, library)
+    for s in fields { h.field(s.as_str().as_bytes()) }
+    Some(Entry { config, key: sha256.hex(h.finish()[..]) })
+}
+
+pub fn lookup(entry: Option(Entry), inout timer: timing.Timer) -> Option(Vec(u8)) {
+    let Some(slot) = entry else { return None }
+    let bytes = slot.config.read("tinyasm", slot.key.as_str(), LIMIT)
+    timer.lap(if bytes.is_some() { "tinyasm cache" } else { "object lookup" })
+    bytes
+}
+
+pub fn store(entry: Option(Entry), data: [u8], inout timer: timing.Timer) {
+    let Some(slot) = entry else { return }
+    if data.len > LIMIT { return }
+    slot.config.write("tinyasm", slot.key.as_str(), data)
+    timer.lap("object store")
+}

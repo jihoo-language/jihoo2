@@ -32,6 +32,7 @@ import format
 import wasm_direct
 import lsp
 import cache
+import native_cache
 import os
 import pat
 import timing
@@ -457,64 +458,24 @@ fn drive(extra: Option(dyn Compatibility)) {
         }
         None => {}
     }
-    var evaluations = Vec(interp.Report).new()
-    let compiled = sema.compile(
-        a,
-        tgt,
-        checked,
-        library,
-        codegen,
-        comptime_report.is_some(),
-        workers,
-        &evaluations
-    )
-    timer.lap("sema")
-    match comptime_report {
-        Some(path) => {
-            let report = interp.report_json(evaluations, sources, tgt.name(), checked)
-            match fs.write_file(path, report.as_str()) {
-                Ok(_) => {}
-                Err(e) => failure(
-                    diag.Kind.Io,
-                    ("cannot write compile-time report: " + e.to_string().as_str()).as_str()
-                )
-            }
-            timer.lap("comptime report")
-        }
-        None => {}
-    }
-    var prog = match compiled {
-        Ok(p) => p
-        Err(d) => {
-            report_times(timer, time_passes)
-            source_error(sources, d, json_errors)
-        }
-    }
-    if codegen.sanitize.name().len > 0 && prog.profile.bare() {
-        failure(
-            diag.Kind.Usage,
-            "--sanitize needs a native program: the sanitizers' runtime is built on libc"
-        )
-    }
-    if prog.profile.bare() {
-        for arg in link {
-            if arg == "-pie" { failure(diag.Kind.Usage, "-pie requires a native Linux program") }
-        }
-    }
-    if cmd != "emit-mir" || env.get("JIHOO_NO_ELAB").is_none() {
-        match check.program(&prog, workers, &timer) {
-            Ok(_) => {}
-            Err(d) => {
-                report_times(timer, time_passes)
-                source_error(sources, d, json_errors)
-            }
-        }
+    // Preserve the usual diagnostics for invalid combinations, reports
+    // and side outputs. Cache only an ELF object from a complete check.
+    let entry = if tinyasm && generate && !no_cache && !debug && !keep_ll &&
+        comptime_report.is_none() && a.profile.name() != "uefi" &&
+        !(a.profile.bare() && (codegen.sanitize.name() != "" || link.contains("-pie"))) {
+        native_cache.entry(a, sources, tgt, checked, library, codegen, opt)
+    } else { None }
+    let cached = native_cache.lookup(entry, &timer)
+    let program: Option(mir.Program) = if cached.is_some() { None } else {
+        Some(analyze(a, sources, tgt, checked, codegen, cmd, link, options,
+            comptime_report, json_errors, &timer))
     }
     if cmd == "check" {
         report_times(timer, time_passes)
         return
     }
     if cmd == "emit-mir" {
+        let prog = program.unwrap()
         var text = String.new()
         for f in prog.fns {
             text.push_str(mir.show_function(prog, f).as_str())
@@ -523,7 +484,7 @@ fn drive(extra: Option(dyn Compatibility)) {
         report_times(timer, time_passes)
         print(text)
     } else if cmd == "emit-llvm" {
-        let ll = extension(extra).ir(prog, sources, debug, opt)
+        let ll = extension(extra).ir(program.unwrap(), sources, debug, opt)
         timer.lap("IR generation")
         report_times(timer, time_passes)
         match out {
@@ -542,7 +503,14 @@ fn drive(extra: Option(dyn Compatibility)) {
             None => with_extension(file_stem(file), "o")
         }
         let emitted: Result((), String) = if tinyasm {
-            match tinyasm_object(&prog, sources, file, debug, opt != "-O0", false, &timer) {
+            let bytes: Result(Vec(u8), String) = match cached {
+                Some(data) => Ok(data)
+                None => {
+                    var prog = program.unwrap()
+                    tinyasm_object(&prog, sources, file, debug, opt != "-O0", false, entry, &timer)
+                }
+            }
+            match bytes {
                 Ok(bytes) => match fs.write_bytes(output.as_str(), bytes.as_slice()) {
                     Ok(_) => Ok(())
                     Err(e) => Err("cannot write " + output.as_str() + ": " + e.to_string().as_str())
@@ -550,7 +518,14 @@ fn drive(extra: Option(dyn Compatibility)) {
                 Err(e) => Err(e)
             }
         } else {
-            extension(extra).compile(prog, sources, output.as_str(), options, link, &timer).0
+            extension(extra).compile(
+                program.unwrap(),
+                sources,
+                output.as_str(),
+                options,
+                link,
+                &timer
+            ).0
         }
         match emitted {
             Ok(_) => {}
@@ -561,7 +536,7 @@ fn drive(extra: Option(dyn Compatibility)) {
         }
         report_times(timer, time_passes)
     } else if cmd == "build" || cmd == "run" || cmd == "test" {
-        let profile = prog.profile
+        let profile = a.profile
         let uefi = match profile { Uefi => true, _ => false }
         if uefi && cmd != "build" {
             failure(
@@ -592,25 +567,17 @@ fn drive(extra: Option(dyn Compatibility)) {
             }
         }
         let (linked, fingerprint): (Result((), String), Option(String)) = if tinyasm {
-            (
-                link_tinyasm(
-                    prog,
-                    sources,
-                    file,
-                    debug,
-                    exe.as_str(),
-                    opt,
-                    link,
-                    keep_ll,
-                    extra,
-                    &timer
-                ),
-                None
-            )
+            let result = match cached {
+                Some(obj) => link_native(obj, tgt, profile, codegen.sanitize, exe.as_str(),
+                    opt, link, debug, &timer)
+                None => link_tinyasm(program.unwrap(), sources, file, debug, exe.as_str(),
+                    opt, link, keep_ll, extra, entry, &timer)
+            }
+            (result, None)
         } else if direct_wasm {
-            (emit_wasm(prog, exe.as_str(), stack_bytes, &timer), None)
+            (emit_wasm(program.unwrap(), exe.as_str(), stack_bytes, &timer), None)
         } else {
-            extension(extra).compile(prog, sources, exe.as_str(), options, link, &timer)
+            extension(extra).compile(program.unwrap(), sources, exe.as_str(), options, link, &timer)
         }
         // The phases end before the program runs.
         report_times(timer, time_passes)
@@ -658,6 +625,69 @@ fn drive(extra: Option(dyn Compatibility)) {
             }
         }
     }
+}
+
+fn analyze(
+    a: load.Ast, sources: diag.Sources, tgt: target.Target, checked: bool,
+    codegen: target.Codegen, cmd: str, link: Vec(str), options: Output,
+    comptime_report: Option(str), json_errors: bool, inout timer: timing.Timer
+) -> mir.Program {
+    let workers = options.workers
+    let time_passes = options.time_passes
+    var evaluations = Vec(interp.Report).new()
+    let compiled = sema.compile(
+        a,
+        tgt,
+        checked,
+        options.library,
+        codegen,
+        comptime_report.is_some(),
+        workers,
+        &evaluations
+    )
+    timer.lap("sema")
+    match comptime_report {
+        Some(path) => {
+            let report = interp.report_json(evaluations, sources, tgt.name(), checked)
+            match fs.write_file(path, report.as_str()) {
+                Ok(_) => {}
+                Err(e) => failure(
+                    diag.Kind.Io,
+                    ("cannot write compile-time report: " + e.to_string().as_str()).as_str()
+                )
+            }
+            timer.lap("comptime report")
+        }
+        None => {}
+    }
+    var prog = match compiled {
+        Ok(p) => p
+        Err(d) => {
+            report_times(timer, time_passes)
+            source_error(sources, d, json_errors)
+        }
+    }
+    if codegen.sanitize.name().len > 0 && prog.profile.bare() {
+        failure(
+            diag.Kind.Usage,
+            "--sanitize needs a native program: the sanitizers' runtime is built on libc"
+        )
+    }
+    if prog.profile.bare() {
+        for arg in link {
+            if arg == "-pie" { failure(diag.Kind.Usage, "-pie requires a native Linux program") }
+        }
+    }
+    if cmd != "emit-mir" || env.get("JIHOO_NO_ELAB").is_none() {
+        match check.program(&prog, workers, &timer) {
+            Ok(_) => {}
+            Err(d) => {
+                report_times(timer, time_passes)
+                source_error(sources, d, json_errors)
+            }
+        }
+    }
+    prog
 }
 
 fn remove_temporary_executable(exe: str, scratch: Option(String)) {
@@ -777,11 +807,14 @@ fn tinyasm_object(
     debug: bool,
     optimize: bool,
     firmware: bool,
+    entry: Option(native_cache.Entry),
     inout timer: timing.Timer
 ) -> Result(Vec(u8), String) {
-    let obj = tinyasm_backend.object(&prog, sources, root, debug, optimize, firmware)
+    let result = tinyasm_backend.object(&prog, sources, root, debug, optimize, firmware)
     timer.lap("tinyasm object")
-    obj
+    let obj = result?
+    native_cache.store(entry, obj.as_slice(), &timer)
+    Ok(obj)
 }
 
 fn batch_link(
@@ -789,7 +822,7 @@ fn batch_link(
 ) -> Result((), String) {
     let prog = mem.replace(&slot, None).unwrap()
     var timer = timing.Timer.start()
-    link_tinyasm(prog, sources, file, false, exe, opt, Vec(str).new(), false, None, &timer)
+    link_tinyasm(prog, sources, file, false, exe, opt, Vec(str).new(), false, None, None, &timer)
 }
 
 fn link_tinyasm(
@@ -802,6 +835,7 @@ fn link_tinyasm(
     link: Vec(str),
     keep: bool,
     extra: Option(dyn Compatibility),
+    entry: Option(native_cache.Entry),
     inout timer: timing.Timer
 ) -> Result((), String) {
     var prog = prog
@@ -810,7 +844,7 @@ fn link_tinyasm(
     let sanitize = prog.codegen.sanitize
     let firmware = profile.name() == "uefi" && link.is_empty() &&
         env.get("JIHOO_LD").is_none() && env.get("JIHOO_LINKER").is_none()
-    let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", firmware, &timer)?
+    let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", firmware, entry, &timer)?
     if keep {
         let ll = extension(extra).ir(prog, sources, debug, opt)
         timer.lap("IR generation")
@@ -822,6 +856,13 @@ fn link_tinyasm(
             Err(e) => Err("cannot write " + exe + ": " + e.to_string().as_str())
         }
     }
+    link_native(obj, tgt, profile, sanitize, exe, opt, link, debug, &timer)
+}
+
+fn link_native(
+    sink obj: Vec(u8), tgt: target.Target, profile: target.Profile, sanitize: target.Sanitizer,
+    exe: str, opt: str, link: Vec(str), debug: bool, inout timer: timing.Timer
+) -> Result((), String) {
     let machine = match tgt {
         X86_64 => elf.Machine.X86_64
         Aarch64 => elf.Machine.Aarch64
