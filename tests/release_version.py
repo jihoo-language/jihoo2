@@ -75,9 +75,23 @@ if args[:3] == ['rev-parse', '-q', '--verify'] and os.environ.get('EXISTING_TAG'
     sys.exit(0)
 sys.exit(subprocess.call([{REAL_GIT!r}, *args]))
 ''')
-        self.stub('gh', '''import sys
-if sys.argv[1:3] == ['run', 'list']:
-    print('123')
+        self.stub('gh', '''import os, pathlib, sys
+args = sys.argv[1:]
+log = pathlib.Path(os.environ['RELEASE_TEST_LOG'])
+with log.open('a') as f:
+    f.write('gh ' + ' '.join(args) + '\\n')
+if args[:2] == ['run', 'list']:
+    # A tag creates an earlier, skipped workflow and a separate push run.
+    if '--event' not in args or args[args.index('--event') + 1] != 'push':
+        print('101')
+    elif not os.environ.get('NO_RUN'):
+        tag = args[args.index('--branch') + 1]
+        marker = log.parent / tag
+        if marker.exists():
+            print('123')
+        marker.touch()
+elif args[:2] == ['run', 'watch']:
+    assert '123' in args and '--exit-status' in args, args
 ''')
         self.stub('sleep', '')
 
@@ -132,14 +146,29 @@ if sys.argv[1:3] == ['run', 'list']:
                     SITE: re.sub(r"^export const RELEASE = '[0-9.]+';$", f"export const RELEASE = '{new}';",
                                  before[SITE], flags=re.M),
                 }
-                for name in (PAGE, SITE):
-                    expected[name] = re.sub(r'^jihoo-tinyasm ', 'jihoo ', expected[name], flags=re.M)
                 for name in FILES:
                     self.assertEqual((self.repo / name).read_text(), expected[name])
                 self.assertEqual(set(self.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines()), set(FILES))
                 self.assertEqual(self.git('log', '-1', '--format=%s'), f'Release {new}')
                 self.assertEqual(self.git('status', '--porcelain'), '')
                 self.assertEqual(self.git('tag'), '')  # annotated tag command is stubbed
+
+                calls = (self.base / 'calls').read_text().splitlines()
+                sha = self.git('rev-parse', 'HEAD')
+                queries = [line for line in calls if line.startswith('gh run list ')
+                           and f'--branch v{new} ' in line and f'--commit {sha} ' in line]
+                self.assertEqual(len(queries), 2)
+                self.assertTrue(any(line.startswith('gh run watch ') for line in calls))
+
+    def test_pushed_tag_without_visible_workflow(self):
+        self.env['NO_RUN'] = '1'
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'Pushed v{self.next_version}', result.stderr)
+        calls = (self.base / 'calls').read_text()
+        self.assertEqual(calls.count('git push '), 1)
+        self.assertNotIn('gh run watch ', calls)
+        self.assertNotIn('gh release view ', calls)
 
     def test_invalid_or_unchanged_version(self):
         for version, error in [('bad', 'bad version'), (self.current_version, 'already')]:
@@ -190,8 +219,8 @@ if sys.argv[1:3] == ['run', 'list']:
 
 
 class ReleaseVersionAfterBump(ReleaseVersion):
-    """Run the entire suite against a simulated 0.6.0 checkout as well."""
-    fixture_version = '0.6.0'
+    """Run the entire suite against a simulated 1.2.3 checkout as well."""
+    fixture_version = '1.2.3'
 
 
 if __name__ == '__main__':

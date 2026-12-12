@@ -63,17 +63,26 @@ release() {
   sed -i "s|releases/download/v[0-9.]*/jihoo-v[0-9.]*-|releases/download/$tag/jihoo-$tag-|g; \
           s|jihoo-v[0-9.]*-x86_64-linux/bin|jihoo-$tag-x86_64-linux/bin|g" "$page"
   sed -i "s/^export const RELEASE = '[0-9.]*';$/export const RELEASE = '$version';/" "$site"
-  # The 0.5.0 downloads still use the old native driver name.
-  sed -i 's/^jihoo-tinyasm /jihoo /' "$page" "$site"
   git add compiler/main.jh "$page" "$site"
   git commit -q -m "Release $version" -m "Version $old becomes $version in compiler/main.jh, and the getting started page and the site's install command download $tag."
   git tag -a "$tag" -m "jihoo $tag"
   git push origin main "$tag"
 
   echo "waiting for the release workflow of $tag"
-  sleep 10
-  run=$(gh run list -R "$repo" --workflow release.yml --branch "$tag" --limit 1 --json databaseId -q '.[0].databaseId')
-  gh run watch -R "$repo" "$run" --exit-status
+  # A tag can also trigger a skipped create run. Wait for the push of
+  # this commit to appear, even if GitHub lists the create run first.
+  commit=$(git rev-parse HEAD)
+  for attempt in {1..24}; do
+    run=$(gh run list -R "$repo" --workflow release.yml --branch "$tag" \
+      --event push --commit "$commit" --limit 1 --json databaseId -q '.[0].databaseId // empty')
+    [[ $run =~ ^[0-9]+$ ]] && break
+    sleep 5
+  done
+  [[ $run =~ ^[0-9]+$ ]] || {
+    echo "Pushed $tag but no release run appeared for $commit. Check https://github.com/$repo/actions/workflows/release.yml" >&2
+    exit 1
+  }
+  gh run watch -R "$repo" "$run" --exit-status --interval 15
   gh release view -R "$repo" "$tag" --json assets -q '.assets[].name'
 }
 
