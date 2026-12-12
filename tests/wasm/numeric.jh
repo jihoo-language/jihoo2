@@ -1,0 +1,47 @@
+// The host supplies both operands at runtime and checks the result and
+// overflow byte independently. Negative widths select signed arithmetic.
+fn calculate(comptime T: type, op: i32, a: T, b: T, flag: *u8) -> i64 {
+    let (value, overflow) = match op {
+        0 => overflowing_add(a, b)
+        1 => overflowing_sub(a, b)
+        2 => overflowing_mul(a, b)
+        3 => return (a / b) as i64
+        4 => return (a % b) as i64
+        5 => return (a << b) as i64
+        6 => return (a >> b) as i64
+        7 => return (a *% b) as i64
+        _ => return (a * b) as i64
+    }
+    unsafe { *flag = overflow as u8 }
+    value as i64
+}
+
+export fn integer(width: i32, op: i32, a: i64, b: i64, flag: *u8) -> i64 {
+    match width {
+        -8 => calculate(op, a as i8, b as i8, flag)
+        -16 => calculate(op, a as i16, b as i16, flag)
+        -32 => calculate(op, a as i32, b as i32, flag)
+        -64 => calculate(op, a, b, flag)
+        8 => calculate(op, a as u8, b as u8, flag)
+        16 => calculate(op, a as u16, b as u16, flag)
+        32 => calculate(op, a as u32, b as u32, flag)
+        _ => calculate(op, a as u64, b as u64, flag)
+    }
+}
+
+export fn saturate(width: i32, x: f64) -> i64 {
+    match width {
+        -8 => x as i8 as i64
+        -16 => x as i16 as i64
+        -32 => x as i32 as i64
+        -64 => x as i64
+        8 => x as u8 as i64
+        16 => x as u16 as i64
+        32 => x as u32 as i64
+        _ => x as u64 as i64
+    }
+}
+
+export fn remainder(a: f64, b: f64) -> f64 { a % b }
+export fn narrow(x: f32) -> i32 { x as i8 as i32 }
+export fn pointer(x: u64) -> u64 { x as *u8 as u64 }

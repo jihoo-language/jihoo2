@@ -9,7 +9,6 @@
 // once.
 
 import std.mem
-import std.libc
 import std.sys
 import ast
 import check
@@ -32,15 +31,6 @@ import timing
 type Json = json.Json
 type Diag = diag.Diag
 type Span = diag.Span
-
-extern fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
-extern fn kill(pid: i32, sig: i32) -> i32
-
-struct PollFd {
-    fd: i32
-    events: i16
-    revents: i16
-}
 
 // The protocol's error codes.
 const METHOD_NOT_FOUND: i64 = -32601
@@ -65,6 +55,7 @@ struct Server {
     workers: i64
     search: Vec(String)
     tgt: target.Target
+    freestanding: bool
     version: String
     docs: Vec(Doc)
     // Positions count UTF-8 bytes when the client accepts it, otherwise
@@ -127,6 +118,14 @@ struct Job {
     fd: i32
     uri: String
     out: String
+}
+
+impl Job {
+    fn wait(self) {
+        var status: i32 = 0
+        // Retry EINTR so a signal cannot leave the child unreaped.
+        while sys.wait_raw(self.pid, &status) == -4 {}
+    }
 }
 
 // Standard input, buffered.
@@ -205,8 +204,8 @@ impl Input {
     // Whether a message is already waiting.
     fn pending(self) -> bool {
         if self.pos < self.end { return true }
-        var p = PollFd { fd: 0, events: 1, revents: 0 }
-        unsafe { poll(&p, 1, 0) > 0 }
+        var p = sys.PollFd { fd: 0, events: 1, revents: 0 }
+        unsafe { sys.poll_raw(&p, 1, 0) > 0 }
     }
 }
 
@@ -218,11 +217,18 @@ fn ascii_lower(s: str) -> String {
     out
 }
 
-pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers: i64) -> i32 {
+pub fn serve(
+    sink search: Vec(String),
+    tgt: target.Target,
+    freestanding: bool,
+    version: str,
+    workers: i64
+) -> i32 {
     var s = Server {
         workers,
         search: search,
         tgt: tgt,
+        freestanding,
         version: version.to_string(),
         docs: Vec(Doc).new(),
         utf8: false,
@@ -240,10 +246,10 @@ pub fn serve(sink search: Vec(String), tgt: target.Target, version: str, workers
             if s.check_dirty() { continue }
             let Some(job) = s.job else { break }
             var ps = [
-                PollFd { fd: 0, events: 1, revents: 0 },
-                PollFd { fd: job.fd, events: 1, revents: 0 }
+                sys.PollFd { fd: 0, events: 1, revents: 0 },
+                sys.PollFd { fd: job.fd, events: 1, revents: 0 }
             ]
-            if unsafe { poll(&ps[0], 2, -1) } < 0 { continue }
+            if unsafe { sys.poll_raw(&ps[0], 2, -1) } < 0 { continue }
             // A pending edit can make the job's result stale.
             if ps[0].revents != 0 { break }
             if ps[1].revents != 0 { s.read_job() }
@@ -634,7 +640,8 @@ impl Server {
             self.publish(self.check(i), self.docs[i].uri.clone())
             return
         }
-        let pid = unsafe { libc.fork() }
+        // All compiler workers have joined before the server starts a job.
+        let pid = unsafe { sys.fork_raw() }
         if pid < 0 {
             sys.close_raw(fds[0])
             sys.close_raw(fds[1])
@@ -651,11 +658,12 @@ impl Server {
                 Json.Arr(ps)
             ).to_text()
             sys.write_fd(fds[1], result.as_str())
-            unsafe { libc._exit(0) }
+            // Exit without running cleanup inherited from the server.
+            os.exit_child()
         }
         sys.close_raw(fds[1])
         self.job = Some(Job {
-            pid: pid,
+            pid: pid as i32,
             fd: fds[0],
             uri: self.docs[i].uri.clone(),
             out: String.new()
@@ -674,8 +682,7 @@ impl Server {
             return
         }
         sys.close_raw(j.fd)
-        var status: i32 = 0
-        unsafe { libc.waitpid(j.pid, &status, 0) }
+        j.wait()
         match json.parse(j.out.as_str()) {
             Some(r) => {
                 var messages = Vec(Json).new()
@@ -702,11 +709,8 @@ impl Server {
     // is checked again.
     fn cancel_job(inout self) {
         let Some(j) = mem.replace(&self.job, None) else { return }
-        unsafe {
-            kill(j.pid, 9)
-            var status: i32 = 0
-            libc.waitpid(j.pid, &status, 0)
-        }
+        os.cancel_child(j.pid)
+        j.wait()
         sys.close_raw(j.fd)
         for i in 0..self.docs.len() {
             if self.docs[i].uri == j.uri { self.docs[i].dirty = true }
@@ -820,7 +824,15 @@ impl Server {
     fn diagnostics(
         self, path: str, inout sources: diag.Sources, sink overlay: Map(String, String)
     ) -> Vec(Diag) {
-        let result = analyze(path, self.search.clone(), self.tgt, self.workers, &sources, overlay)
+        let result = analyze(
+            path,
+            self.search.clone(),
+            self.tgt,
+            self.freestanding,
+            self.workers,
+            &sources,
+            overlay
+        )
         var out = Vec(Diag).new()
         match result {
             Ok(_) => {}
@@ -1124,7 +1136,7 @@ impl Server {
             load.default_search(self.search.clone()),
             self.tgt.name(),
             &sources,
-            false,
+            self.freestanding,
             overlay
         ) {
             Ok(a) => a
@@ -1157,7 +1169,7 @@ impl Server {
             load.default_search(self.search.clone()),
             self.tgt.name(),
             &sources,
-            false,
+            self.freestanding,
             overlay
         ) {
             Ok(a) => a
@@ -1273,7 +1285,7 @@ impl Server {
             load.default_search(self.search.clone()),
             self.tgt.name(),
             &sources,
-            false,
+            self.freestanding,
             overlay
         ) {
             Ok(a) => a
@@ -1352,7 +1364,7 @@ impl Server {
             var other = diag.Sources.new()
             let Ok(program) = load.load_with(
                 d.path.as_str(), load.default_search(self.search.clone()), self.tgt.name(),
-                &other, false, overlay
+                &other, self.freestanding, overlay
             ) else { continue }
             for m in program.modules {
                 if load.file_key(m.path.as_str()) != key { continue }
@@ -1481,6 +1493,7 @@ impl Server {
             path.as_str(),
             self.search.clone(),
             self.tgt,
+            self.freestanding,
             self.workers,
             &before,
             self.overlay()
@@ -1491,6 +1504,7 @@ impl Server {
                 path.as_str(),
                 self.search.clone(),
                 self.tgt,
+                self.freestanding,
                 self.workers,
                 &after,
                 overlay
@@ -1534,7 +1548,7 @@ impl Server {
             load.default_search(self.search.clone()),
             self.tgt.name(),
             &sources,
-            false,
+            self.freestanding,
             self.overlay()
         ) {
             Ok(a) => a
@@ -1945,7 +1959,7 @@ impl Server {
         sources = diag.Sources.new()
         load.load_with(
             path, load.default_search(self.search.clone()), self.tgt.name(),
-            &sources, false, overlay
+            &sources, self.freestanding, overlay
         ).ok()
     }
 }
@@ -2349,7 +2363,7 @@ impl Server {
         overlay.insert(key.clone(), edited)
         match load.load_with(
             path, load.default_search(self.search.clone()), self.tgt.name(),
-            &sources, false, overlay
+            &sources, self.freestanding, overlay
         ) {
             Ok(a) => Some(a)
             Err(d) => {
@@ -2362,7 +2376,7 @@ impl Server {
                 sources = diag.Sources.new()
                 load.load_with(
                     path, load.default_search(self.search.clone()), self.tgt.name(),
-                    &sources, false, overlay
+                    &sources, self.freestanding, overlay
                 ).ok()
             }
         }
@@ -3002,11 +3016,19 @@ pub fn analyze(
     path: str,
     sink search: Vec(String),
     tgt: target.Target,
+    freestanding: bool,
     workers: i64,
     inout sources: diag.Sources,
     overlay: Map(String, String)
 ) -> Result((), Diag) {
-    let a = load.load_with(path, load.default_search(search), tgt.name(), &sources, false, overlay)?
+    let a = load.load_with(
+        path,
+        load.default_search(search),
+        tgt.name(),
+        &sources,
+        freestanding,
+        overlay
+    )?
     var reports = Vec(interp.Report).new()
     var prog = sema.compile(a, tgt, true, true, target.Codegen.default(), false, workers, &reports)?
     var timer = timing.Timer.start()

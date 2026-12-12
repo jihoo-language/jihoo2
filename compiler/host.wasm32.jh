@@ -1,0 +1,2 @@
+// A compiler running as a WASI Preview 1 command targets its own platform.
+pub const NAME = "wasm32"

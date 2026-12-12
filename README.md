@@ -79,8 +79,23 @@ UEFI builds with extra objects or the LLVM backend still need lld.
 
 With a compiler built from this checkout, ordinary Linux builds and
 self-hosting need no LLVM, C compiler, external linker or development
-headers. The compiler uses the system glibc loader, libc, libm and
-`libgcc_s.so.1`. Freestanding Linux executables are static.
+headers. Native Linux programs use the system glibc loader, libc, libm and
+`libgcc_s.so.1`. Use `--freestanding` to build a static executable from the
+same source. This works for the compiler itself, too.
+
+```sh
+mkdir -p out
+jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
+out/jihoo-static run --freestanding examples/hello.jh
+```
+
+The static compiler uses Linux system calls and tinyasm. It can produce
+native binaries on glibc hosts, emit LLVM IR, invoke external clang and
+build standalone WebAssembly modules. Loading LLVM in-process requires
+the native compiler. The release workflow packages the static compiler
+as `bin/jihoo-static` alongside both native binaries. It also includes
+the [WASI compiler](docs/language/webassembly.md#run-the-compiler-inside-wasi)
+and its Node.js runner in `share/jihoo/`.
 
 Run these commands from the checkout outside Graft. Use a trusted compiler
 with the built-in native linker and leave `JIHOO_CC`, `JIHOO_LD` and
@@ -164,10 +179,19 @@ builds with LLVM 23 instead of LLVM 21; its language and library are
 0.2.1's. It keeps jihoo's 0.1
 rewrite, which broke compatibility with everything
 before it ([why](docs/internals/redesign.md)), with a self-hosted compiler
-and checking, testing, diagnostic and formatting tools. Native (libc) and
+and checking, testing, diagnostic and formatting tools. The compiler can
+now build itself as a static Linux executable. It supports native (libc) and
 freestanding (no libc, static) programs for x86_64 and aarch64 Linux, and
 [UEFI applications](docs/language/profiles.md#uefi) (PE32+ images) for
-both machines.
+both machines. [WebAssembly](docs/language/webassembly.md) commands and
+libraries use `--target wasm32` with WASI Preview 1. Standalone modules
+need no external toolchain. The compiler can
+[run and rebuild itself inside WASI](docs/internals/self-hosting.md#webassembly).
+
+```sh
+out/dev-jihoo build --target wasm32 examples/hello.jh -o out/hello.wasm
+node scripts/wasi.cjs out/hello.wasm
+```
 
 Builds using `JIHOO_BACKEND=llvm` can reuse objects with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
 `tests/runner.jh --cache` to reuse eligible passing tests.

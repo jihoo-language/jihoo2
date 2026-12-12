@@ -271,6 +271,11 @@ pub struct Layout {
     pub align: u64
 }
 
+pub enum LayoutError {
+    Pending
+    TooLarge
+}
+
 pub struct EnumLayout {
     pub tag_bits: u32
     // Offsets of each variant's fields.
@@ -309,6 +314,10 @@ pub const I128: u32 = 15
 pub const U128: u32 = 16
 // `*u8`: the parts of `dyn` values.
 pub const BYTES: u32 = 17
+
+// The length of a string or slice is always an i64. Its natural alignment
+// leaves four bytes of padding after a 32-bit data pointer.
+pub const VIEW_LEN_OFFSET: u64 = 8
 
 fn int(signed: bool, bits: u32) -> TyKind {
     TyKind.Int(IntTy { signed: signed, bits: bits })
@@ -357,13 +366,17 @@ impl Types {
     }
 
     pub fn new() -> Types {
+        Types.with_ptr_size(8)
+    }
+
+    pub fn with_ptr_size(bytes: u64) -> Types {
         var t = Types {
             has_world_types: false
             kinds: Vec(TyKind).new()
             map: Map(String, u32).new()
             adts: Vec(AdtDef).new()
             layouts: Map(u32, Layout).new()
-            ptr_size: 8
+            ptr_size: bytes
             needs_drop_cache: Map(u32, bool).new()
             has_linear_decls: false
             trait_names: Map(u32, String).new()
@@ -819,9 +832,21 @@ impl Types {
         self.needs_drop_cache = Map(u32, bool).new()
     }
 
+    // The target addresses bytes by signed pointer offsets. Array counts
+    // are i64 even on a 32-bit machine, including for zero-sized elements.
+    pub fn max_object_size(self) -> u64 {
+        if self.ptr_size == 4 { 2147483647 } else { 9223372036854775807 }
+    }
+
+    // Sema checks user types before handing them to the interpreter and
+    // code generators. Only complete, representable layouts enter the cache.
     pub fn layout(inout self, t: u32) -> Layout {
+        self.try_layout(t).expect("layout of an unchecked type")
+    }
+
+    pub fn try_layout(inout self, t: u32) -> Result(Layout, LayoutError) {
         match self.layouts.get(t) {
-            Some(l) => return l
+            Some(l) => return Ok(l)
             None => {}
         }
         let p = self.ptr_size
@@ -829,44 +854,60 @@ impl Types {
         let l = match k {
             Bool => Layout { size: 1, align: 1 }
             WorldId(_) => Layout { size: 4, align: 4 }
-            WorldArena(_, _, storage) => self.layout(storage)
+            WorldArena(_, _, storage) => self.try_layout(storage)?
             Int(i) => Layout { size: (i.bits / 8) as u64, align: (i.bits / 8) as u64 }
             Float(b) => Layout { size: (b / 8) as u64, align: (b / 8) as u64 }
             Never | Type => Layout { size: 0, align: 1 }
             Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => Layout { size: p, align: p }
-            Slice(_) | Str | Closure(_) | Dyn(_) | DynFn(_) => Layout { size: 2 * p, align: p }
-            Tuple(ts) => self.struct_layout(ts).0
-            Lambda(_, e, _) => self.layout(e)
+            Slice(_) | Str => Layout { size: VIEW_LEN_OFFSET + 8, align: 8 }
+            Closure(_) | Dyn(_) | DynFn(_) => Layout { size: 2 * p, align: p }
+            Tuple(ts) => self.fields_layout(ts, 0)?.0
+            Lambda(_, e, _) => self.try_layout(e)?
             Array(e, n) => {
-                let el = self.layout(e)
+                let el = self.try_layout(e)?
+                if n != 0 && el.size > self.max_object_size() / n {
+                    return Err(LayoutError.TooLarge)
+                }
                 Layout { size: el.size * n, align: el.align }
             }
             Adt(i) => {
                 let body = self.adts[i as i64].body.clone()
                 match body {
-                    Struct(fs) => self.struct_layout(field_types(fs)).0
-                    Enum(_) => self.enum_layout(t).0
-                    Pending => panic("layout of a type still being defined")
+                    Struct(fs) => self.fields_layout(field_types(fs), 0)?.0
+                    Enum(_) => self.try_enum_layout(t)?.0
+                    Pending => return Err(LayoutError.Pending)
                 }
             }
         }
         self.layouts.insert(t, l)
-        l
+        Ok(l)
     }
 
-    // Fields in declaration order, each at its natural alignment, as C does.
     pub fn struct_layout(inout self, ts: Vec(u32)) -> (Layout, Vec(u64)) {
-        var off: u64 = 0
-        var align: u64 = 1
+        self.fields_layout(ts, 0).expect("layout of unchecked fields")
+    }
+
+    // Fields in declaration order, each at its natural alignment, as C
+    // does. An enum variant starts with its tag. Rounding a valid offset
+    // can cross the signed limit, but still fits in u64.
+    fn fields_layout(
+        inout self, ts: Vec(u32), tag: u64
+    ) -> Result((Layout, Vec(u64)), LayoutError) {
+        let limit = self.max_object_size()
+        var off = tag
+        var align = max(tag, 1)
         var offs = Vec(u64).new()
         for f in ts {
-            let l = self.layout(f)
+            let l = self.try_layout(f)?
             off = round_up(off, l.align)
+            if off > limit || l.size > limit - off { return Err(LayoutError.TooLarge) }
             offs.push(off)
             off += l.size
             align = max(align, l.align)
         }
-        (Layout { size: round_up(off, align), align: align }, offs)
+        let size = round_up(off, align)
+        if size > limit { return Err(LayoutError.TooLarge) }
+        Ok((Layout { size, align }, offs))
     }
 
     pub fn field_offsets(inout self, t: u32) -> Vec(u64) {
@@ -881,12 +922,8 @@ impl Types {
                     _ => Vec(u64).new()
                 }
             }
-            Slice(_) | Str | Closure(_) | Dyn(_) | DynFn(_) => {
-                var v = Vec(u64).new()
-                v.push(0)
-                v.push(self.ptr_size)
-                v
-            }
+            Slice(_) | Str => pair_offsets(VIEW_LEN_OFFSET)
+            Closure(_) | Dyn(_) | DynFn(_) => pair_offsets(self.ptr_size)
             _ => Vec(u64).new()
         }
     }
@@ -937,6 +974,10 @@ impl Types {
     // A tag at offset 0, then each variant's fields laid out as a struct
     // after it.
     pub fn enum_layout(inout self, t: u32) -> (Layout, EnumLayout) {
+        self.try_enum_layout(t).expect("layout of an unchecked enum")
+    }
+
+    fn try_enum_layout(inout self, t: u32) -> Result((Layout, EnumLayout), LayoutError) {
         var vs = Vec(VariantDef).new()
         match self.variants(t) {
             Some(v) => vs = v.clone()
@@ -948,22 +989,18 @@ impl Types {
         var align = tag_size
         var fields = Vec(Vec(u64)).new()
         for v in vs {
-            var off = tag_size
-            var offs = Vec(u64).new()
-            for f in v.fields {
-                let l = self.layout(f)
-                off = round_up(off, l.align)
-                offs.push(off)
-                off += l.size
-                align = max(align, l.align)
-            }
-            size = max(size, off)
+            let (l, offs) = self.fields_layout(v.fields, tag_size)?
+            align = max(align, l.align)
+            size = max(size, l.size)
             fields.push(offs)
         }
-        (
-            Layout { size: round_up(size, align), align: align },
+        // Even the largest variant can need padding for another one's alignment.
+        size = round_up(size, align)
+        if size > self.max_object_size() { return Err(LayoutError.TooLarge) }
+        Ok((
+            Layout { size, align },
             EnumLayout { tag_bits: tag_bits, fields: fields }
-        )
+        ))
     }
 
     pub fn show(self, t: u32) -> String {
@@ -1109,10 +1146,43 @@ fn field_types(fs: Vec(FieldDef)) -> Vec(u32) {
     v
 }
 
+fn pair_offsets(second: u64) -> Vec(u64) {
+    var v = Vec(u64).new()
+    v.push(0)
+    v.push(second)
+    v
+}
+
 pub fn round_up(x: u64, a: u64) -> u64 {
     if a <= 1 {
         x
     } else {
         (x + a - 1) / a * a
+    }
+}
+
+#[test]
+fn target_pointer_layout() {
+    for bytes in [4 as u64, 8 as u64] {
+        var t = Types.with_ptr_size(bytes)
+        let sig = Sig { c_abi: false, variadic: false, params: Vec(u32).new(), ret: UNIT }
+        let fp = t.intern(TyKind.FnPtr(sig.clone()))
+        let closure = t.intern(TyKind.Closure(sig.clone()))
+        let dynamic = t.intern(TyKind.DynFn(sig))
+        let slice = t.intern(TyKind.Slice(I64))
+        for ty in [BYTES, fp, t.refty(U8), t.refmut(U8)] {
+            let l = t.layout(ty)
+            assert(l.size == bytes && l.align == bytes, "pointer layout")
+        }
+        for ty in [closure, dynamic] {
+            let l = t.layout(ty)
+            assert(l.size == 2 * bytes && l.align == bytes, "pointer pair layout")
+            assert(t.field_offsets(ty)[1] == bytes, "pointer pair offset")
+        }
+        for ty in [slice, STR] {
+            let l = t.layout(ty)
+            assert(l.size == 16 && l.align == 8, "view layout")
+            assert(t.field_offsets(ty)[1] == 8, "i64 length alignment")
+        }
     }
 }

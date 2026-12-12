@@ -1,0 +1,519 @@
+// WebAssembly binary encoding. Functions get stable IDs as the MIR walk
+// discovers them. Only at serialization do imports move ahead of definitions.
+import std.mem
+
+pub const I32: u8 = 0x7f
+pub const I64: u8 = 0x7e
+pub const F32: u8 = 0x7d
+pub const F64: u8 = 0x7c
+pub const VOID: u8 = 0x40
+
+pub const STACK: u32 = 0
+pub const ARGC: u32 = 1
+pub const ARGV: u32 = 2
+pub const HEAP: u32 = 3
+
+fn unsigned(inout out: Vec(u8), value: u32) {
+    var n = value
+    while n >= 128 {
+        out.push((n as u8 & 127) | 128)
+        n >>= 7
+    }
+    out.push(n as u8)
+}
+
+fn signed(inout out: Vec(u8), value: i64) {
+    var n = value
+    while n < -64 || n >= 64 {
+        out.push((n as u8 & 127) | 128)
+        n >>= 7
+    }
+    out.push(n as u8 & 127)
+}
+
+fn blob(inout out: Vec(u8), bytes: [u8]) {
+    unsigned(&out, bytes.len as u32)
+    out.extend_from_slice(bytes)
+}
+
+fn name(inout out: Vec(u8), text: str) {
+    blob(&out, text.as_bytes())
+}
+
+fn section(inout out: Vec(u8), id: u8, body: Vec(u8)) {
+    out.push(id)
+    blob(&out, body.as_slice())
+}
+
+const CALL: u8 = 0x10
+const GET: u8 = 0x20
+const SET: u8 = 0x21
+const TEE: u8 = 0x22
+const UNUSED: u32 = 0xffffffff
+
+// Keep symbolic indices separate until imports and the compact local
+// declaration list are final. Consecutive references may share an offset.
+struct Reference {
+    offset: i64
+    op: u8
+    id: u32
+}
+
+pub struct Code {
+    params: u32
+    locals: Vec(u8)
+    scratch_ids: Vec((u8, u32, u32))
+    bytes: Vec(u8)
+    refs: Vec(Reference)
+}
+
+impl Code {
+    pub fn new(params: u32) -> Code {
+        Code {
+            params,
+            locals: Vec(u8).new(),
+            scratch_ids: Vec((u8, u32, u32)).new(),
+            bytes: Vec(u8).new(),
+            refs: Vec(Reference).new()
+        }
+    }
+
+    pub fn local(inout self, ty: u8) -> u32 {
+        let i = self.params + self.locals.len() as u32
+        self.locals.push(ty)
+        i
+    }
+
+    // These locals are live for one operation. Scalar operations use
+    // indices 0..7 and wide operations use 8..15 so they can nest.
+    pub fn scratch(inout self, ty: u8, index: u32) -> u32 {
+        for (t, n, id) in self.scratch_ids {
+            if ty == t && index == n { return id }
+        }
+        let id = self.local(ty)
+        self.scratch_ids.push((ty, index, id))
+        id
+    }
+
+    pub fn op(inout self, x: u8) { self.bytes.push(x) }
+    pub fn u(inout self, n: u32) { unsigned(&self.bytes, n) }
+    pub fn raw(inout self, bytes: [u8]) { self.bytes.extend_from_slice(bytes) }
+
+    pub fn i32_const(inout self, n: i32) {
+        self.op(0x41)
+        signed(&self.bytes, n as i64)
+    }
+
+    pub fn i64_const(inout self, n: i64) {
+        self.op(0x42)
+        signed(&self.bytes, n)
+    }
+
+    fn reference(inout self, op: u8, id: u32) {
+        self.refs.push(Reference { offset: self.bytes.len(), op, id })
+    }
+
+    pub fn get(inout self, i: u32) {
+        // local.set followed by local.get can keep the value on the stack.
+        if !self.refs.is_empty() {
+            let last = self.refs.len() - 1
+            let r = self.refs[last]
+            if r.offset == self.bytes.len() && r.op == SET && r.id == i {
+                self.refs[last].op = TEE
+                return
+            }
+        }
+        self.reference(GET, i)
+    }
+
+    pub fn set(inout self, i: u32) { self.reference(SET, i) }
+    pub fn tee(inout self, i: u32) { self.reference(TEE, i) }
+    pub fn global_get(inout self, i: u32) { self.op(0x23); self.u(i) }
+    pub fn global_set(inout self, i: u32) { self.op(0x24); self.u(i) }
+
+    // A host can catch a guest trap and call an export again. Abandon
+    // all active frames before a compiler-generated trap.
+    pub fn trap(inout self, stack_bytes: u32) {
+        self.i32_const(stack_bytes as i32)
+        self.global_set(STACK)
+        self.op(0)
+    }
+
+    pub fn enter_frame(inout self, size: u32, stack_bytes: u32) -> u32 {
+        if size == 0 { return 0 }
+        let base = self.local(I32)
+        // Check before subtracting so the pointer cannot wrap into the heap.
+        self.global_get(STACK)
+        self.i32_const(size as i32)
+        self.raw([0x4d, 0x04, VOID])
+        self.trap(stack_bytes)
+        self.op(0x0b)
+        self.global_get(STACK)
+        self.i32_const(size as i32)
+        self.op(0x6b)
+        self.tee(base)
+        self.global_set(STACK)
+        base
+    }
+
+    pub fn leave_frame(inout self, base: u32, size: u32) {
+        if size == 0 { return }
+        self.get(base)
+        self.add_offset(size)
+        self.global_set(STACK)
+    }
+
+    pub fn call(inout self, id: u32) { self.reference(CALL, id) }
+
+    pub fn indirect(inout self, sig: u32) {
+        self.op(0x11)
+        self.u(sig)
+        self.u(0)
+    }
+
+    pub fn memory(inout self, op: u8, align: u32, offset: u32) {
+        self.op(op)
+        self.u(align)
+        self.u(offset)
+    }
+
+    pub fn copy(inout self) { self.raw([0xfc, 10, 0, 0]) }
+    pub fn fill(inout self) { self.raw([0xfc, 11, 0]) }
+
+    pub fn add_offset(inout self, n: u32) {
+        if n == 0 { return }
+        self.i32_const(n as i32)
+        self.op(0x6a)
+    }
+
+    // Only local.get needs a stored value. Eliminate write-only locals
+    // and coalesce declarations of the same type into at most four groups.
+    fn declarations(self, inout out: Vec(u8)) -> Vec(u32) {
+        var ids = Vec(u32).filled(self.params as i64 + self.locals.len(), UNUSED)
+        for r in self.refs {
+            if r.op == GET { ids[r.id as i64] = r.id }
+        }
+        let start = out.len()
+        out.push(0)
+        var next = self.params
+        for ty in [I32, I64, F32, F64] {
+            let first = next
+            for i, t in self.locals {
+                let id = self.params as i64 + i
+                if t == ty && ids[id] != UNUSED {
+                    ids[id] = next
+                    next += 1
+                }
+            }
+            if next > first {
+                out[start] += 1
+                unsigned(&out, next - first)
+                out.push(ty)
+            }
+        }
+        ids
+    }
+
+    fn body(self, indices: Vec(u32)) -> Vec(u8) {
+        var out = Vec(u8).with_capacity(self.bytes.len() + 2 * self.refs.len() + 1)
+        let locals = self.declarations(&out)
+        var pos = 0
+        for r in self.refs {
+            if pos < r.offset { out.extend_from_slice(self.bytes.as_slice()[pos..r.offset]) }
+            pos = r.offset
+            let index = if r.op == CALL { indices[r.id as i64] } else { locals[r.id as i64] }
+            if index == UNUSED {
+                if r.op == SET { out.push(0x1a) }
+            } else {
+                out.push(r.op)
+                unsigned(&out, index)
+            }
+        }
+        out.extend_from_slice(self.bytes.as_slice()[pos..])
+        out.push(0x0b)
+        out
+    }
+}
+
+struct Function {
+    sig: u32
+    imported: String
+    code: Option(Code)
+}
+
+pub struct Module {
+    pub stack_bytes: u32
+    signatures: Vec(Vec(u8))
+    functions: Vec(Function)
+    exports: Vec((String, u32))
+    table: Vec(u32)
+    slots: Map(u32, u32)
+    imports: Map(String, u32)
+    segments: Vec((u32, Vec(u8)))
+    base: i64
+    pub data: Vec(u8)
+}
+
+impl Module {
+    pub fn new(stack_bytes: u32) -> Module {
+        Module {
+            stack_bytes,
+            signatures: Vec(Vec(u8)).new(),
+            functions: Vec(Function).new(),
+            exports: Vec((String, u32)).new(),
+            table: Vec(u32).new(),
+            slots: Map(u32, u32).new(),
+            imports: Map(String, u32).new(),
+            segments: Vec((u32, Vec(u8))).new(),
+            // Two null terminators for argv and envp before command startup.
+            base: stack_bytes as i64 + 16,
+            data: Vec(u8).new()
+        }
+    }
+
+    pub fn signature(inout self, params: [u8], result: u8) -> u32 {
+        var bytes = Vec(u8).new()
+        bytes.push(0x60)
+        blob(&bytes, params)
+        if result == VOID {
+            bytes.push(0)
+        } else {
+            bytes.push(1)
+            bytes.push(result)
+        }
+        for i, sig in self.signatures {
+            if sig == bytes { return i as u32 }
+        }
+        let id = self.signatures.len() as u32
+        self.signatures.push(bytes)
+        id
+    }
+
+    pub fn function(inout self, sig: u32) -> u32 {
+        let id = self.functions.len() as u32
+        self.functions.push(Function { sig, imported: String.new(), code: None })
+        id
+    }
+
+    pub fn wasi(inout self, symbol: str, sig: u32) -> u32 {
+        match self.imports.get(symbol.to_string()) {
+            Some(id) if self.functions[id as i64].sig == sig => return id
+            _ => {}
+        }
+        let id = self.function(sig)
+        self.functions[id as i64].imported = symbol.to_string()
+        self.imports.insert(symbol.to_string(), id)
+        id
+    }
+
+    pub fn define(inout self, id: u32, sink code: Code) {
+        self.functions[id as i64].code = Some(code)
+    }
+
+    pub fn expose(inout self, symbol: str, id: u32) {
+        self.exports.push((symbol.to_string(), id))
+    }
+
+    // Table slot zero stays null. Function pointers are these slot numbers.
+    pub fn address(inout self, id: u32) -> u32 {
+        match self.slots.get(id) { Some(n) => return n, None => {} }
+        self.table.push(id)
+        let slot = self.table.len() as u32
+        self.slots.insert(id, slot)
+        slot
+    }
+
+    // Linear memory is initially zero. Keep long zero-filled regions out
+    // of both the compiler's buffers and the module's data segments.
+    fn flush_data(inout self) {
+        let base = self.base
+        self.base += self.data.len()
+        while !self.data.is_empty() && self.data[self.data.len() - 1] == 0 { self.data.pop() }
+        if !self.data.is_empty() {
+            self.segments.push((base as u32, mem.replace(&self.data, Vec(u8).new())))
+        }
+    }
+
+    pub fn zeros(inout self, count: u32) {
+        if count > 16 || self.data.is_empty() {
+            self.flush_data()
+            self.base += count as i64
+        } else {
+            for _ in 0..count { self.data.push(0) }
+        }
+    }
+
+    pub fn align_data(inout self, alignment: u32) -> u32 {
+        let end = self.base + self.data.len()
+        let rem = end % alignment as i64
+        if rem > 0 { self.zeros(alignment - rem as u32) }
+        (self.base + self.data.len()) as u32
+    }
+
+    pub fn finish(inout self) -> Result(Vec(u8), String) {
+        let heap = self.align_data(16)
+        self.flush_data()
+        if self.base > 4294967295 {
+            return Err("wasm32 static storage exceeds the 4 GiB address space".to_string())
+        }
+        var out = Vec(u8).new()
+        out.extend_from_slice([0, 97, 115, 109, 1, 0, 0, 0])
+        var sigs = Vec(u8).new()
+        unsigned(&sigs, self.signatures.len() as u32)
+        for sig in self.signatures { sigs.extend_from_slice(sig.as_slice()) }
+        section(&out, 1, sigs)
+        var imported: u32 = 0
+        for f in self.functions { if !f.imported.is_empty() { imported += 1 } }
+        let defined = self.functions.len() as u32 - imported
+        var imports = Vec(u8).new()
+        var functions = Vec(u8).new()
+        unsigned(&imports, imported)
+        unsigned(&functions, defined)
+        var indices = Vec(u32).new()
+        var next_import: u32 = 0
+        var next = imported
+        for f in self.functions {
+            if f.imported.is_empty() {
+                indices.push(next)
+                next += 1
+                unsigned(&functions, f.sig)
+            } else {
+                indices.push(next_import)
+                next_import += 1
+                name(&imports, "wasi_snapshot_preview1")
+                name(&imports, f.imported.as_str())
+                imports.push(0)
+                unsigned(&imports, f.sig)
+            }
+        }
+        if imported > 0 { section(&out, 2, imports) }
+        section(&out, 3, functions)
+        var table = Vec(u8).new()
+        table.extend_from_slice([1, 0x70, 0])
+        unsigned(&table, self.table.len() as u32 + 1)
+        section(&out, 4, table)
+        var memory = Vec(u8).new()
+        memory.extend_from_slice([1, 0])
+        unsigned(&memory, ((self.base + 65535) / 65536) as u32)
+        section(&out, 5, memory)
+        var globals = Vec(u8).new()
+        globals.extend_from_slice([4, I32, 1, 0x41])
+        signed(&globals, self.stack_bytes as i32 as i64)
+        globals.extend_from_slice([0x0b, I64, 1, 0x42, 0, 0x0b, I32, 1, 0x41])
+        signed(&globals, self.stack_bytes as i32 as i64)
+        globals.extend_from_slice([0x0b, I32, 0, 0x41])
+        signed(&globals, heap as i32 as i64)
+        globals.push(0x0b)
+        section(&out, 6, globals)
+        var exports = Vec(u8).new()
+        unsigned(&exports, self.exports.len() as u32 + 1)
+        name(&exports, "memory")
+        exports.extend_from_slice([2, 0])
+        for (symbol, id) in self.exports {
+            name(&exports, symbol.as_str())
+            exports.push(0)
+            unsigned(&exports, indices[id as i64])
+        }
+        section(&out, 7, exports)
+        if !self.table.is_empty() {
+            var elements = Vec(u8).new()
+            elements.extend_from_slice([1, 0, 0x41, 1, 0x0b])
+            unsigned(&elements, self.table.len() as u32)
+            for id in self.table { unsigned(&elements, indices[id as i64]) }
+            section(&out, 9, elements)
+        }
+        var code = Vec(u8).new()
+        unsigned(&code, defined)
+        for f in self.functions {
+            if f.imported.is_empty() {
+                match f.code {
+                    Some(c) => blob(&code, c.body(indices).as_slice())
+                    None => panic("missing WebAssembly function body")
+                }
+            }
+        }
+        section(&out, 10, code)
+        if !self.segments.is_empty() {
+            var data = Vec(u8).new()
+            unsigned(&data, self.segments.len() as u32)
+            for (base, bytes) in self.segments {
+                data.extend_from_slice([0, 0x41])
+                signed(&data, base as i32 as i64)
+                data.push(0x0b)
+                blob(&data, bytes.as_slice())
+            }
+            section(&out, 11, data)
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn scratch_locals() {
+    var c = Code.new(2)
+    let base = c.local(I32)
+    let first = c.scratch(I32, 0)
+    let wide = c.scratch(I64, 0)
+    let second = c.scratch(I32, 1)
+    assert(base == 2 && first == 3 && wide == 4 && second == 5, "distinct locals")
+    for _ in 0..128 {
+        assert(c.scratch(I32, 0) == first, "reused local")
+        assert(c.scratch(I64, 0) == wide, "reused wide local")
+    }
+    assert(c.local(I32) == 6, "no additional scratch slots")
+}
+
+#[test]
+fn leb_boundaries() {
+    var out = Vec(u8).new()
+    for value in [-65, -64, -1, 0, 63, 64] { signed(&out, value) }
+    assert(out.as_slice() == [0xbf as u8, 0x7f, 0x40, 0x7f, 0, 63, 0xc0, 0][..], "signed LEB")
+    out.clear()
+    unsigned(&out, 624485)
+    assert(out.as_slice() == [0xe5 as u8, 0x8e, 0x26][..], "unsigned LEB")
+}
+
+#[test]
+fn compact_locals() {
+    var c = Code.new(1)
+    let a = c.local(I64)
+    let temp = c.local(F32)
+    let b = c.local(I32)
+    let d = c.local(I64)
+    let mut_unused = c.local(I32)
+    c.get(0)
+    c.set(b)
+    c.i64_const(7)
+    c.set(a)
+    c.get(a)
+    c.set(d)
+    c.get(d)
+    c.op(0x1a)
+    c.get(a)
+    c.op(0x1a)
+    c.get(b)
+    c.set(mut_unused)
+    let bytes = c.body(Vec(u32).new())
+    // The unused float, d and the write-only integer need no declarations.
+    // a still needs to be stored. Parameters keep their original indices.
+    assert(bytes.as_slice() == [
+        2 as u8, 1, I32, 1, I64, GET, 0, SET, 1, 0x42, 7, TEE, 2,
+        0x1a, GET, 2, 0x1a, GET, 1, 0x1a, 0x0b
+    ][..], "local declarations and stack forwarding")
+    assert(temp == 2, "logical indices do not change")
+}
+
+#[test]
+fn call_separates_locals() {
+    var c = Code.new(1)
+    c.i32_const(2)
+    c.set(0)
+    c.call(0)
+    c.get(0)
+    var indices = Vec(u32).new()
+    indices.push(130)
+    let bytes = c.body(indices)
+    assert(bytes.as_slice() == [
+        0 as u8, 0x41, 2, SET, 0, CALL, 0x82, 1, GET, 0, 0x0b
+    ][..], "a call between local accesses blocks forwarding")
+}

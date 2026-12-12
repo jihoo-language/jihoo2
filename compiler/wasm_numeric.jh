@@ -1,0 +1,323 @@
+// Scalar WebAssembly operations. The operands are already on the stack.
+// Narrow integers always occupy an i32 with their high bits extended.
+import lex
+import mir
+import types
+import wasm_binary as bin
+
+pub struct Helpers {
+    pub overflow: u32
+    pub zero: u32
+    pub fmod: u32
+}
+
+// Booleans, opaque IDs and pointers use unsigned i32 operations.
+fn integer(ts: types.Types, ty: u32) -> types.IntTy {
+    ts.int(ty).unwrap_or(types.IntTy { signed: false, bits: 32 })
+}
+
+fn normalize(inout c: bin.Code, i: types.IntTy) {
+    if i.bits >= 32 { return }
+    if i.signed {
+        c.op(if i.bits == 8 { 0xc0 } else { 0xc1 }) // i32.extend8_s, i32.extend16_s
+    } else {
+        c.i32_const((1 << i.bits) - 1)
+        c.op(0x71) // i32.and
+    }
+}
+
+fn check(inout c: bin.Code, panic_id: u32) {
+    c.op(0x04) // if
+    c.op(bin.VOID)
+    c.call(panic_id)
+    c.op(0x00) // unreachable
+    c.op(0x0b)
+}
+
+fn float_op(inout c: bin.Code, op: lex.Op, single: bool, fmod: u32) {
+    if op == lex.Op.Rem {
+        c.call(fmod)
+        return
+    }
+    let code: u8 = match op {
+        Eq => 0x5b
+        Ne => 0x5c
+        Lt => 0x5d
+        Gt => 0x5e
+        Le => 0x5f
+        Ge => 0x60
+        Add => 0x92
+        Sub => 0x93
+        Mul => 0x94
+        Div => 0x95
+        _ => panic("invalid WebAssembly float operation")
+    }
+    c.op(if single { code } else if op.is_compare() { code + 6 } else { code + 14 })
+}
+
+fn compare(op: lex.Op, i: types.IntTy) -> u8 {
+    let code: u8 = match op {
+        Eq => 0x46
+        Ne => 0x47
+        Lt => if i.signed { 0x48 } else { 0x49 }
+        Gt => if i.signed { 0x4a } else { 0x4b }
+        Le => if i.signed { 0x4c } else { 0x4d }
+        Ge => if i.signed { 0x4e } else { 0x4f }
+        _ => panic("invalid WebAssembly comparison")
+    }
+    if i.bits == 64 { code + 0x0b } else { code }
+}
+
+fn int_op(op: lex.Op, i: types.IntTy) -> u8 {
+    let code: u8 = match op {
+        Add | AddWrap => 0x6a
+        Sub | SubWrap => 0x6b
+        Mul | MulWrap => 0x6c
+        Div => if i.signed { 0x6d } else { 0x6e }
+        Rem => if i.signed { 0x6f } else { 0x70 }
+        And | LogAnd => 0x71
+        Or | LogOr => 0x72
+        Xor => 0x73
+        Shl => 0x74
+        Shr => if i.signed { 0x75 } else { 0x76 }
+        _ => panic("invalid WebAssembly integer operation")
+    }
+    if i.bits == 64 { code + 0x12 } else { code }
+}
+
+// Widen the operands and compare with the re-extended result.
+// Even unsigned 32-bit multiplication fits in the full 64-bit bit pattern.
+fn overflowing_small(inout c: bin.Code, op: lex.Op, i: types.IntTy) {
+    let tmp = c.scratch(bin.I32, 0)
+    let ext: u8 = if i.signed { 0xac } else { 0xad }
+    let wide = i.bits == 32
+    if wide {
+        c.set(tmp)
+        c.op(ext)
+        c.get(tmp)
+        c.op(ext)
+    }
+    let full = c.scratch(if wide { bin.I64 } else { bin.I32 }, 1)
+    let bits: u32 = if wide { 64 } else { 32 }
+    c.op(int_op(op, types.IntTy { signed: i.signed, bits }))
+    c.tee(full)
+    if wide { c.op(0xa7) } // i32.wrap_i64
+    normalize(&c, i)
+    c.tee(tmp)
+    c.get(tmp)
+    if wide { c.op(ext) }
+    c.get(full)
+    c.op(if wide { 0x52 } else { 0x47 }) // ne
+}
+
+fn mul_overflow(inout c: bin.Code, a: u32, b: u32, r: u32, signed: bool) {
+    // The quotient recovers the original operand exactly iff the product
+    // fit. Handle both trapping divisors before emitting i64.div_s.
+    c.get(b)
+    c.op(0x50) // i64.eqz
+    c.op(0x04)
+    c.op(bin.I32)
+    c.i32_const(0)
+    c.op(0x05)
+    if signed {
+        c.get(b)
+        c.i64_const(-1)
+        c.op(0x51) // i64.eq
+        c.op(0x04)
+        c.op(bin.I32)
+        c.get(a)
+        c.i64_const(-9223372036854775808)
+        c.op(0x51)
+        c.op(0x05)
+    }
+    c.get(r)
+    c.get(b)
+    c.op(if signed { 0x7f } else { 0x80 }) // i64.div_s, i64.div_u
+    c.get(a)
+    c.op(0x52) // i64.ne
+    if signed { c.op(0x0b) }
+    c.op(0x0b)
+}
+
+fn overflowing64(inout c: bin.Code, op: lex.Op, i: types.IntTy) {
+    let b = c.scratch(bin.I64, 0)
+    let a = c.scratch(bin.I64, 1)
+    if !i.signed && op != lex.Op.Mul {
+        if op == lex.Op.Add {
+            c.tee(b)
+            c.op(0x7c) // i64.add
+            c.tee(a)
+        } else {
+            c.set(b)
+            c.tee(a)
+            c.get(b)
+            c.op(0x7d) // i64.sub
+        }
+        c.get(a)
+        c.get(b)
+        c.op(0x54) // i64.lt_u
+        return
+    }
+    let r = c.scratch(bin.I64, 2)
+    c.set(b)
+    c.tee(a)
+    c.get(b)
+    c.op(int_op(op, i))
+    c.tee(r)
+    if op == lex.Op.Mul {
+        mul_overflow(&c, a, b, r, i.signed)
+    } else {
+        // Addition overflows if r differs in sign from both operands.
+        // Subtraction overflows if a differs in sign from both b and r.
+        c.get(a)
+        c.get(r)
+        c.op(0x85) // i64.xor
+        c.get(b)
+        c.get(if op == lex.Op.Add { r } else { a })
+        c.op(0x85)
+        c.op(0x83) // i64.and
+        c.i64_const(0)
+        c.op(0x53) // i64.lt_s
+    }
+}
+
+fn divide(inout c: bin.Code, op: lex.Op, i: types.IntTy, zero: u32) {
+    let wide = i.bits == 64
+    let ty = if wide { bin.I64 } else { bin.I32 }
+    let b = c.scratch(ty, 0)
+    c.tee(b)
+    c.op(if wide { 0x50 } else { 0x45 }) // eqz
+    check(&c, zero)
+    // MIN / -1 wraps to MIN. rem_s already yields zero for MIN % -1.
+    if op == lex.Op.Div && i.signed && i.bits >= 32 {
+        let a = c.scratch(ty, 1)
+        c.set(a)
+        c.get(b)
+        if wide { c.i64_const(-1) } else { c.i32_const(-1) }
+        c.op(if wide { 0x51 } else { 0x46 }) // eq
+        c.op(0x04)
+        c.op(ty)
+        if wide { c.i64_const(0) } else { c.i32_const(0) }
+        c.get(a)
+        c.op(int_op(lex.Op.Sub, i))
+        c.op(0x05)
+        c.get(a)
+        c.get(b)
+        c.op(int_op(op, i))
+        c.op(0x0b)
+    } else {
+        c.get(b)
+        c.op(int_op(op, i))
+        if op == lex.Op.Div && i.signed { normalize(&c, i) }
+    }
+}
+
+// A reporting operation leaves the wrapped result then an i32 overflow flag.
+pub fn binary(
+    inout c: bin.Code, ts: types.Types, op: lex.Op, ty: u32, rhs: u32,
+    checked: bool, report: bool, h: Helpers
+) {
+    if ts.is_float(ty) {
+        float_op(&c, op, ty == types.F32, h.fmod)
+        return
+    }
+    let i = integer(ts, ty)
+    if op.is_compare() {
+        c.op(compare(op, i))
+        return
+    }
+    match op {
+        Div | Rem => divide(&c, op, i, h.zero)
+        Add | Sub | Mul if checked || report => {
+            if i.bits == 64 {
+                overflowing64(&c, op, i)
+            } else {
+                overflowing_small(&c, op, i)
+            }
+            if !report { check(&c, h.overflow) }
+        }
+        And | Or | Xor | LogAnd | LogOr => c.op(int_op(op, i))
+        Shl | Shr => {
+            if rhs != ty { cast(&c, ts, rhs, ty) }
+            // WebAssembly already masks shift counts to the lane width.
+            if i.bits < 32 {
+                c.i32_const(i.bits as i32 - 1)
+                c.op(0x71)
+            }
+            c.op(int_op(op, i))
+            if op == lex.Op.Shl { normalize(&c, i) }
+        }
+        _ => {
+            c.op(int_op(op, i))
+            normalize(&c, i)
+        }
+    }
+}
+
+pub fn unary(
+    inout c: bin.Code, ts: types.Types, op: mir.UnOp, ty: u32, checked: bool, h: Helpers
+) {
+    if ts.is_float(ty) {
+        c.op(if ty == types.F32 { 0x8c } else { 0x9a }) // neg
+    } else if ty == types.BOOL {
+        c.op(0x45) // i32.eqz
+    } else {
+        let i = integer(ts, ty)
+        if i.bits == 64 { c.i64_const(-1) } else { c.i32_const(-1) }
+        // Unary negation wraps for MIN, including in checked builds.
+        c.op(int_op(match op { Neg => lex.Op.Mul, Not => lex.Op.Xor }, i))
+        normalize(&c, i)
+    }
+}
+
+fn float_to_int(inout c: bin.Code, single: bool, i: types.IntTy) {
+    // trunc_sat maps NaN to zero and clamps to the i32 or i64 range.
+    c.op(0xfc)
+    var code: u32 = if single { 0 } else { 2 }
+    if !i.signed { code += 1 }
+    if i.bits == 64 { code += 4 }
+    c.u(code)
+    if i.bits >= 32 { return }
+    let tmp = c.scratch(bin.I32, 0)
+    let limit: i32 = 1 << (i.bits - i.signed as u32)
+    c.tee(tmp)
+    c.i32_const(limit - 1)
+    c.get(tmp)
+    c.i32_const(limit - 1)
+    c.op(if i.signed { 0x4c } else { 0x4d }) // i32.le_s, i32.le_u
+    c.op(0x1b) // select
+    if i.signed {
+        c.tee(tmp)
+        c.i32_const(-limit)
+        c.get(tmp)
+        c.i32_const(-limit)
+        c.op(0x4e) // i32.ge_s
+        c.op(0x1b)
+    }
+}
+
+pub fn cast(inout c: bin.Code, ts: types.Types, from: u32, to: u32) {
+    if from == to { return }
+    if ts.is_float(from) {
+        if ts.is_float(to) {
+            c.op(if to == types.F32 { 0xb6 } else { 0xbb }) // demote, promote
+        } else {
+            float_to_int(&c, from == types.F32, integer(ts, to))
+        }
+        return
+    }
+    let a = integer(ts, from)
+    if ts.is_float(to) {
+        var code: u8 = if to == types.F32 { 0xb2 } else { 0xb7 }
+        if !a.signed { code += 1 }
+        if a.bits == 64 { code += 2 }
+        c.op(code)
+        return
+    }
+    let b = integer(ts, to)
+    if a.bits == 64 && b.bits < 64 { c.op(0xa7) } // i32.wrap_i64
+    if a.bits < 64 && b.bits == 64 {
+        c.op(if a.signed { 0xac } else { 0xad }) // i64.extend_i32_s, i64.extend_i32_u
+    }
+    if b.bits <= a.bits || a.signed && !b.signed { normalize(&c, b) }
+}

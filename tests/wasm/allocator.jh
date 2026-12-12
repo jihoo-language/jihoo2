@@ -1,0 +1,151 @@
+//> allocator ok
+import std.sys
+
+unsafe fn reuse() {
+    let a = sys.alloc_bytes(1)
+    let b = sys.alloc_bytes(20)
+    let c = sys.alloc_bytes(36)
+    let large = sys.alloc_bytes(524288)
+    let guard = sys.alloc_bytes(16)
+    *guard = 5
+    sys.free_bytes(c)
+    sys.free_bytes(a)
+    sys.free_bytes(b)
+    // The three blocks form a single 144-byte span including headers.
+    let whole = sys.alloc_bytes(128)
+    assert(whole == a, "coalesce adjacent blocks on both sides")
+    sys.free_bytes(whole)
+    let left = sys.alloc_bytes(16)
+    let right = sys.alloc_bytes(92)
+    assert(left == whole && right == whole + 32, "split free block")
+    sys.free_bytes(left)
+    sys.free_bytes(right)
+    sys.free_bytes(large)
+    assert(*guard == 5, "nearby allocations intact")
+    let grown = sys.realloc_bytes(guard, 600000)
+    assert(guard == grown && *grown == 5, "grow top block in place")
+    let small = sys.alloc_bytes(16)
+    *small = 42
+    let moved = sys.realloc_bytes(small, 1000000)
+    assert(moved != small && *grown == 5 && *moved == 42, "move and preserve data")
+    sys.free_bytes(grown)
+    sys.free_bytes(moved)
+    let next = sys.alloc_bytes(65536)
+    assert(next == a, "reclaim top after coalescing")
+    sys.free_bytes(next)
+}
+
+unsafe fn resize_neighbors() {
+    let a = sys.alloc_bytes(64)
+    let gap = sys.alloc_bytes(128)
+    let guard = sys.alloc_bytes(4096)
+    for i in 0..64 { a[i] = i as u8 }
+    *guard = 42
+    sys.free_bytes(gap)
+    let grown = sys.realloc_bytes(a, 112)
+    assert(grown == a, "grow into an adjacent free block")
+    for i in 0..64 { assert(grown[i] == i as u8, "in-place grow preserves the prefix") }
+    let rest = sys.alloc_bytes(80)
+    assert(rest == grown + 128, "reuse the remainder of a growth")
+    sys.free_bytes(rest)
+    let smaller = sys.realloc_bytes(grown, 32)
+    let merged = sys.alloc_bytes(160)
+    assert(merged == smaller + 48, "merge a released tail into its free neighbor")
+    assert(*guard == 42 && smaller[31] == 31, "resize preserves both sides")
+    let top = sys.realloc_bytes(guard, 16)
+    let next = sys.alloc_bytes(16)
+    assert(top == guard && next == top + 32, "shrink the top of the heap")
+    sys.free_bytes(top)
+    sys.free_bytes(merged)
+    sys.free_bytes(next)
+    sys.free_bytes(smaller)
+}
+
+unsafe fn similar_sizes() {
+    // Distinct sizes in one free list, separated by live values.
+    let small = sys.alloc_bytes(272)
+    let a = sys.alloc_bytes(16)
+    let large = sys.alloc_bytes(368)
+    let b = sys.alloc_bytes(16)
+    *a = 11
+    *b = 22
+    sys.free_bytes(large)
+    sys.free_bytes(small)
+    let p = sys.alloc_bytes(352)
+    let q = sys.alloc_bytes(272)
+    assert(p == large && q == small, "skip smaller candidates and reuse them later")
+    p[351] = 7
+    q[271] = 9
+    assert(*a == 11 && *b == 22, "no undersized split")
+    sys.free_bytes(q)
+    let fresh = sys.alloc_bytes(352)
+    sys.free_bytes(p)
+    let fit = sys.alloc_bytes(352)
+    assert(fit == p, "a newly freed block satisfies a previous miss")
+    sys.free_bytes(fit)
+    sys.free_bytes(a)
+    sys.free_bytes(b)
+    sys.free_bytes(fresh)
+}
+
+fn symbols() {
+    var names = Vec(String).new()
+    var ids = Map(String, i64).new()
+    for i in 0..4096 {
+        let name = "symbol_" + i.to_string().as_str()
+        ids.insert(name.clone(), i)
+        names.push(name)
+    }
+    for i, name in names {
+        assert(ids[name] == i, "interleaved Vec and Map growth")
+        if i % 2 == 0 { ids.remove(name) }
+    }
+    for i, name in names {
+        if i % 2 == 0 { ids.insert(name.clone(), i) }
+    }
+    for i, name in names { assert(ids[name] == i, "reused map storage") }
+}
+
+unsafe fn mixed_sizes() {
+    var slots = [null as *u8; 128]
+    var sizes = [0; 128]
+    var seed: u32 = 1234567
+    for _ in 0..20000 {
+        seed = seed *% 1664525 +% 1013904223
+        let i = (seed >> 16) as i64 % 128
+        let size = (seed >> 8) as i64 % 4096 + 1
+        let old = sizes[i]
+        let p = slots[i]
+        if p != null {
+            assert(*p == i as u8 && p[old - 1] == i as u8, "nonoverlapping buffers")
+            if seed & 1 == 0 {
+                sys.free_bytes(p)
+                slots[i] = null
+                continue
+            }
+        }
+        let q = sys.realloc_bytes(p, size)
+        assert(q as i64 % 16 == 0, "16-byte alignment")
+        if p != null {
+            assert(*q == i as u8, "first byte preserved")
+            if size >= old { assert(q[old - 1] == i as u8, "last byte preserved") }
+        }
+        slots[i] = q
+        sizes[i] = size
+        q[0] = i as u8
+        q[size - 1] = i as u8
+    }
+    for p in slots { sys.free_bytes(p) }
+}
+
+fn main() {
+    unsafe {
+        reuse()
+        resize_neighbors()
+        similar_sizes()
+        mixed_sizes()
+        symbols()
+        reuse()
+    }
+    println("allocator ok")
+}

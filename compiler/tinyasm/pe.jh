@@ -1,5 +1,6 @@
 // Single-unit PE32+ images for UEFI. File offsets match RVAs, so fixups
 // can use the final section layout directly.
+import coff
 import elf
 import std.mem
 import elf_link_input as io
@@ -40,10 +41,6 @@ impl Image {
         io.patch(&self.bytes, header + 36, flags, 4)
         start
     }
-}
-
-fn index(sec: elf.Section) -> i64 {
-    match sec { Text => 0, ReadOnly => 1, Data => 2 }
 }
 
 // Group DIR64 fixups by 4 KiB page. An ABSOLUTE padding entry aligns
@@ -91,13 +88,13 @@ pub fn executable(
     if entry == 0 { return Err(String.from("missing UEFI entry point")) }
     var sites = Vec(i64).new()
     for rel in relocs {
-        let at = starts[index(rel.section)] + rel.offset
+        let at = starts[coff.index(rel.section)?] + rel.offset
         let item = symbols[rel.symbol]
         match item.symbol.binding {
             External | Common => return Err("undefined UEFI symbol " + item.symbol.name.as_str())
             _ => {}
         }
-        let target = (starts[index(item.section)] + item.symbol.start) as u64
+        let target = (starts[coff.index(item.section)?] + item.symbol.start) as u64
         let pc = at as u64
         match rel.kind {
             Absolute => {

@@ -1,0 +1,36 @@
+// The wasm32 C ABI unwraps single scalars, even through nested arrays.
+struct Lane { v: [f32; 1] }
+struct Sample { lane: [Lane; 1] }
+struct Callback { apply: fnptr(Sample) -> Sample }
+struct Narrow { n: i8 }
+struct Flag { value: bool }
+struct Pointer { p: *i32 }
+struct Empty {}
+struct Pair { a: u8, b: u8 }
+struct Padded { pad: [u32; 0], value: u8 }
+
+extern fn twice(f: Callback, x: Sample) -> Sample
+extern fn inspect(e: Empty, f: Flag, x: Narrow, p: Pointer, pair: Pair, y: Padded) -> Pair
+
+fn increment(x: Sample) -> Sample {
+    Sample { lane: [Lane { v: [x.lane[0].v[0] + 1.25] }] }
+}
+
+export fn flip(f: Flag) -> Flag { Flag { value: !f.value } }
+export fn negate(x: Narrow) -> Narrow { Narrow { n: -x.n } }
+export fn add_one(x: Padded) -> Padded { Padded { pad: [], value: x.value + 1 } }
+
+fn main() {
+    let sample = Sample { lane: [Lane { v: [2.0] }] }
+    let result = unsafe { twice(Callback { apply: increment }, sample) }
+    assert(result.lane[0].v[0] == 4.5, "nested scalar callback")
+    var number: i32 = 42
+    let pair = Pair { a: 1, b: 2 }
+    let checked = unsafe {
+        inspect(Empty {}, Flag { value: false }, Narrow { n: -9 }, Pointer { p: &number },
+            pair, Padded { pad: [], value: 10 })
+    }
+    assert(checked.a == 10 && checked.b == 13, "C argument and result layout")
+    assert(pair.a == 1 && pair.b == 2, "value argument copied")
+    println("wasm32 C ABI passed")
+}

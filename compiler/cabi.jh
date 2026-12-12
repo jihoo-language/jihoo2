@@ -23,7 +23,7 @@ pub enum Mode {
     Ignore
     Scalar
     Direct(Vec(Part))
-    // For arguments: SysV uses byval, AAPCS64 and Win64 a caller-made copy.
+    // For arguments: SysV and wasm32 use byval, AAPCS64 and Win64 a caller-made copy.
     Indirect
 }
 
@@ -43,11 +43,13 @@ pub enum Abi {
     SysV
     Aapcs64
     Win64
+    Wasm32
 }
 
 pub fn abi(t: target.Target, p: target.Profile) -> Abi {
     match t {
         Aarch64 => Abi.Aapcs64
+        Wasm32 => Abi.Wasm32
         X86_64 => match p {
             Uefi => Abi.Win64
             _ => Abi.SysV
@@ -109,6 +111,10 @@ fn classify(
         return Mode.Scalar
     }
     match abi {
+        Wasm32 => {
+            if wide { return Mode.Scalar }
+            wasm_aggregate(&ts, t, l.size)
+        }
         // `i128` goes by reference and returns in XMM0, as clang's
         // `__int128` and LLVM's 128-bit helpers (`__divti3`) do.
         Win64 => {
@@ -178,6 +184,27 @@ fn classify(
     }
 }
 
+// The wasm32 C ABI unwraps a struct containing one scalar, including
+// nested structs and one-element arrays. The scalar must occupy the whole
+// object. Other fields of size zero can still introduce alignment padding.
+// A wrapped narrow integer has no signext or zeroext attribute.
+fn wasm_aggregate(inout ts: types.Types, t: u32, size: u64) -> Mode {
+    match ts.kind(t).clone() {
+        Bool => one("i1", size)
+        Int(i) => one(("i" + fmt.n(i.bits as i128)).as_str(), size)
+        Float(bits) => one(if bits == 32 { "float" } else { "double" }, size)
+        Ptr(_) | FnPtr(_) => one("ptr", size)
+        Array(e, 1) => wasm_aggregate(&ts, e, size)
+        Adt(_) => {
+            for f in ts.field_tys(t) {
+                if ts.layout(f).size == size { return wasm_aggregate(&ts, f, size) }
+            }
+            Mode.Indirect
+        }
+        _ => Mode.Indirect
+    }
+}
+
 fn eightbytes(inout ts: types.Types, t: u32, offset: u64, inout slots: Vec(Eight)) {
     let k = ts.kind(t).clone()
     match k {
@@ -229,5 +256,55 @@ pub fn hfa(ts: types.Types, t: u32) -> (u32, u32) {
             (bits, n)
         }
         _ => (0, 0)
+    }
+}
+
+fn test_struct(inout ts: types.Types, fields: [u32]) -> u32 {
+    let t = ts.new_adt("Test".to_string(), 0)
+    let i = ts.adt_index(t).unwrap()
+    var fs = Vec(types.FieldDef).new()
+    for ty in fields {
+        fs.push(types.FieldDef { name: String.new(), ty, public: true })
+    }
+    ts.adts[i as i64].body = types.AdtBody.Struct(fs)
+    t
+}
+
+#[test]
+fn wasm32_calling_convention() {
+    var ts = types.Types.with_ptr_size(4)
+    let abi = abi(target.Target.Wasm32, target.Profile.Wasi)
+    let empty = test_struct(&ts, [])
+    let pair = test_struct(&ts, [types.U8, types.U8])
+    let aligned = ts.intern(types.TyKind.Array(types.I32, 0))
+    let padded = test_struct(&ts, [aligned, types.U8])
+    let array_pair = ts.intern(types.TyKind.Array(types.F32, 2))
+    let floats = test_struct(&ts, [array_pair])
+    let aggregate_result = types.Sig {
+        c_abi: true, variadic: false, params: Vec(u32).new(), ret: pair
+    }
+    assert(indirect(plan(&ts, abi, aggregate_result, aggregate_result.params).ret), "struct result")
+    let callback = ts.intern(types.TyKind.FnPtr(aggregate_result))
+    for (ty, name) in [
+        (types.BOOL, "i1"), (types.U8, "i8"), (types.I16, "i16"), (types.I128, "i128"),
+        (types.F32, "float"), (types.F64, "double"), (types.BYTES, "ptr"), (callback, "ptr")
+    ] {
+        let inner = test_struct(&ts, [ty])
+        let array = ts.intern(types.TyKind.Array(inner, 1))
+        let wrapper = test_struct(&ts, [empty, array])
+        let sig = types.Sig {
+            c_abi: true, variadic: false,
+            params: [ty, wrapper, pair, padded, floats, empty].to_vec(),
+            ret: wrapper
+        }
+        let p = plan(&ts, abi, sig, sig.params)
+        let Direct(result) = p.ret else { panic("wrapped result") }
+        let Scalar = p.args[0] else { panic("plain scalar") }
+        let Direct(arg) = p.args[1] else { panic("wrapped argument") }
+        let Ignore = p.args[5] else { panic("empty struct") }
+        assert(result.len() == 1 && result[0].ty == name, "result coercion")
+        assert(arg.len() == 1 && arg[0].ty == name, "argument coercion")
+        assert(arg[0].offset == 0 && arg[0].size == ts.layout(ty).size, "scalar layout")
+        for i in 2..5 { assert(indirect(p.args[i]), "argument by value in memory") }
     }
 }

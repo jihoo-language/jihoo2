@@ -1,0 +1,211 @@
+// Reuse stack storage only across disjoint MIR storage lifetimes.
+import check
+import diag
+import mir
+import types
+
+pub const MEMORY: u32 = 0xffffffff
+
+// Candidates have explicit storage markers and are never addressed.
+// Borrowing or taking the address of a field pins its entire local.
+// A destructor also receives the address of its value.
+fn candidates(body: mir.Body, regs: Vec(u32)) -> Vec(i64) {
+    var marks = Vec(u8).filled(body.locals.len(), 0)
+    for block in body.blocks {
+        for stmt in block.stmts {
+            match stmt {
+                StorageLive(l) => marks[l as i64] |= 1
+                StorageDead(l) => marks[l as i64] |= 2
+                Assign(_, Ref(p) | RefMut(p) | Addr(p), _) |
+                    Drop(p, _) => marks[p.local as i64] |= 4
+                _ => {}
+            }
+        }
+    }
+    var ids = Vec(i64).filled(body.locals.len(), -1)
+    var next = 0
+    for i, local in body.locals {
+        if (local.kind == mir.LocalKind.Temp || local.kind == mir.LocalKind.Var) &&
+            regs[i] == MEMORY && marks[i] == 3 {
+            ids[i] = next
+            next += 1
+        }
+    }
+    ids
+}
+
+fn bit(i: i64) -> u64 {
+    (1 as u64) << (i as u64)
+}
+
+// A plain write can initialize a local in generated MIR. Count it as
+// live even if the path skipped its StorageLive. Only StorageDead
+// releases the slot, never a move or a last use.
+fn start(inout overlap: Vec(u64), inout live: u64, i: i64) {
+    if i >= 0 && i < 64 {
+        overlap[i] |= live
+        live |= bit(i)
+    }
+}
+
+// A live range conflicts with every range that might already be open.
+// Track at most 64 candidates per pass to bound scratch space on large
+// functions. Locals in different batches always have distinct storage.
+fn conflicts(body: mir.Body, order: Vec(u32), ids: Vec(i64), first: i64) -> Vec(u64) {
+    var overlap = Vec(u64).filled(64, 0)
+    var entry = Vec(u64).filled(body.blocks.len(), 0)
+    var pending = Vec(bool).filled(body.blocks.len(), true)
+    var changed = true
+    while changed {
+        changed = false
+        for id in order {
+            if !pending[id as i64] { continue }
+            pending[id as i64] = false
+            let block = body.blocks[id as i64]
+            var live = entry[id as i64]
+            for stmt in block.stmts {
+                match stmt {
+                    StorageLive(l) => start(&overlap, &live, ids[l as i64] - first)
+                    Assign(p, _, _) => start(&overlap, &live, ids[p.local as i64] - first)
+                    StorageDead(l) => {
+                        let i = ids[l as i64] - first
+                        if i >= 0 && i < 64 { live &= !bit(i) }
+                    }
+                    _ => {}
+                }
+            }
+            match block.term {
+                Call(_, _, p, _, _) => start(&overlap, &live, ids[p.local as i64] - first)
+                _ => {}
+            }
+            for next in check.succs(block.term) {
+                let b = next as i64
+                if live & !entry[b] != 0 {
+                    entry[b] |= live
+                    pending[b] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    overlap
+}
+
+// A conflict is recorded at the later start, which can be either
+// member of the pair. Test both directions when adding a new occupant.
+struct Slot {
+    offset: u64
+    size: u64
+    members: u64
+    blocked: u64
+}
+
+// Return offsets by local and the aligned frame size. Use the smallest
+// compatible slot. Fresh slots preserve the original allocation order.
+pub fn allocate(
+    inout ts: types.Types,
+    body: mir.Body,
+    regs: Vec(u32),
+    order: Vec(u32)
+) -> (Vec(u32), u64) {
+    let ids = candidates(body, regs)
+    var offsets = Vec(u32).filled(body.locals.len(), 0)
+    var slots = Vec(Slot).new()
+    var overlap = Vec(u64).new()
+    var size: u64 = 0
+    for i, local in body.locals {
+        if regs[i] != MEMORY { continue }
+        let layout = ts.layout(local.ty)
+        let bytes = max(layout.size, 1)
+        let offset = types.round_up(size, layout.align)
+        if ids[i] >= 0 {
+            let index = ids[i] % 64
+            if index == 0 {
+                overlap = conflicts(body, order, ids, ids[i])
+                slots.clear()
+            }
+            let mask = bit(index)
+            var best = -1
+            for j, slot in slots {
+                if slot.size < bytes || slot.offset % layout.align != 0 { continue }
+                if slot.blocked & mask != 0 || slot.members & overlap[index] != 0 { continue }
+                if best < 0 || slot.size < slots[best].size { best = j }
+            }
+            if best >= 0 {
+                offsets[i] = slots[best].offset as u32
+                slots[best].members |= mask
+                slots[best].blocked |= overlap[index]
+                continue
+            }
+            slots.push(Slot {
+                offset, size: bytes,
+                members: mask, blocked: overlap[index]
+            })
+        }
+        offsets[i] = offset as u32
+        size = offset + bytes
+    }
+    (offsets, types.round_up(size, 16))
+}
+
+#[test]
+fn stack_storage_lifetimes() {
+    let span = diag.Span.new(0, 0, 0)
+    var locals = Vec(mir.LocalDecl).new()
+    for i in 0..9 {
+        locals.push(mir.LocalDecl {
+            ty: types.U128, name: None, span, mutable: true,
+            kind: if i == 0 { mir.LocalKind.Ret } else { mir.LocalKind.Temp },
+            scope_end: 0
+        })
+    }
+    var blocks = Vec(mir.Block).new()
+    var stmts = Vec(mir.Stmt).new()
+    stmts.push(mir.Stmt.StorageLive(1))
+    stmts.push(mir.Stmt.StorageDead(1))
+    stmts.push(mir.Stmt.StorageLive(2))
+    stmts.push(mir.Stmt.StorageLive(3))
+    stmts.push(mir.Stmt.StorageDead(3))
+    stmts.push(mir.Stmt.StorageDead(2))
+    for i in 4..7 {
+        let p = mir.Place.local(i as u32)
+        stmts.push(mir.Stmt.StorageLive(i as u32))
+        stmts.push(match i {
+            4 => mir.Stmt.Assign(mir.Place.local(0), mir.Rvalue.Addr(p), span)
+            5 => mir.Stmt.Assign(mir.Place.local(0), mir.Rvalue.Ref(p), span)
+            _ => mir.Stmt.Drop(p, span)
+        })
+        stmts.push(mir.Stmt.StorageDead(i as u32))
+    }
+    blocks.push(mir.Block { stmts, term: mir.Term.Goto(1) })
+    // The overlap between 7 and 8 appears only on the back edge.
+    var loop_stmts = Vec(mir.Stmt).new()
+    loop_stmts.push(mir.Stmt.StorageLive(7))
+    loop_stmts.push(mir.Stmt.StorageDead(7))
+    loop_stmts.push(mir.Stmt.StorageLive(8))
+    var targets = Vec(mir.SwitchTarget).new()
+    targets.push(mir.SwitchTarget { value: 1, block: 1 })
+    blocks.push(mir.Block {
+        stmts: loop_stmts,
+        term: mir.Term.Switch(mir.Operand.Const(mir.Const.Bool(true)), targets, 2)
+    })
+    var exit = Vec(mir.Stmt).new()
+    exit.push(mir.Stmt.StorageDead(8))
+    blocks.push(mir.Block { stmts: exit, term: mir.Term.Return })
+    let body = mir.Body { locals, blocks, arg_count: 0 }
+    var ts = types.Types.new()
+    let (offsets, _) = allocate(
+        &ts,
+        body,
+        Vec(u32).filled(9, MEMORY),
+        [0 as u32, 1, 2][..].to_vec()
+    )
+    assert(offsets[1] == offsets[2], "reuse disjoint storage")
+    assert(offsets[2] != offsets[3], "keep overlapping storage separate")
+    assert(offsets[7] != offsets[8], "preserve loop-carried storage")
+    for i in [0, 4, 5, 6] {
+        for j in 0..offsets.len() {
+            assert(i == j || offsets[i] != offsets[j], "dedicated return and addressable slots")
+        }
+    }
+}

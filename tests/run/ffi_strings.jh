@@ -1,0 +1,22 @@
+// The integer aliases and C strings are also usable without libc.
+import std.ffi
+
+fn main() {
+    assert(size_of(ffi.c_schar) == 1 && size_of(ffi.c_uchar) == 1, "char")
+    assert(size_of(ffi.c_short) == 2 && size_of(ffi.c_ushort) == 2, "short")
+    assert(size_of(ffi.c_int) == 4 && size_of(ffi.c_uint) == 4, "int")
+    assert(size_of(ffi.c_longlong) == 8 && size_of(ffi.c_ulonglong) == 8, "long long")
+    assert(size_of(ffi.size_t) == size_of(*u8), "size_t")
+    assert(size_of(ffi.ptrdiff_t) == size_of(*u8), "ptrdiff_t")
+    assert(size_of(ffi.intptr_t) == size_of(*u8) && size_of(ffi.uintptr_t) == size_of(*u8), "pointer")
+    assert(ffi.c_string("a\0b").is_err(), "embedded zero")
+    for text in ["", "hello", "서울"] {
+        let c = ffi.c_string(text).unwrap()
+        assert(c.len() == text.len + 1 && c.as_str()[text.len] == 0, "terminator")
+        let copy = unsafe { ffi.copy_c_string(c.as_str().ptr) }
+        drop(c)
+        assert(copy == text, "owned copy")
+    }
+    println("C strings passed")
+}
+//> C strings passed

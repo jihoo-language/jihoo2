@@ -1,0 +1,136 @@
+import std.env
+import std.fs
+import std.os
+import std.sys
+
+fn paths() {
+    assert(fs.write_file("a\0b", "") == Err(os.Error.InvalidInput), "NUL in open")
+    assert(fs.create_dir("a\0b") == Err(os.Error.InvalidInput), "NUL in mkdir")
+    assert(sys.open_raw("bad\0name", 0, 0) == -22, "raw NUL")
+    assert(sys.unlink_raw("bad\0name") == -22, "raw unlink NUL")
+    assert(sys.rmdir_raw("bad\0name") == -22, "raw rmdir NUL")
+    assert(sys.open_raw("", 0, 0) == -2, "empty path")
+    assert(fs.remove_dir("../outside") == Err(os.Error.PermissionDenied), "parent traversal")
+    assert(fs.remove_file("/data/../x") == Err(os.Error.PermissionDenied), "absolute traversal")
+    assert(fs.create_dir("/dataset") == Err(os.Error.PermissionDenied), "mount boundary")
+}
+
+fn files() {
+    fs.write_file("relative", "one").unwrap()
+    fs.append_bytes("./relative", "two".as_bytes()).unwrap()
+    assert(fs.read_file(".//./relative").unwrap() == "onetwo", "relative preopen")
+    fs.write_file("/data/marker", "outer").unwrap()
+    fs.write_file("/data//./nested/marker", "inner").unwrap()
+    assert(fs.read_file("/data/marker").unwrap() == "outer", "parent mount")
+    assert(fs.read_file("/data/nested/marker").unwrap() == "inner", "nested mount")
+    assert(fs.read_dir("/data/nested").unwrap().len() == 1, "mount root")
+    assert(fs.read_dir(".").unwrap().len() == 1, "relative mount root")
+    assert(fs.read_file("/data/nested").unwrap_err() == os.Error.IsADirectory, "read directory")
+    assert(fs.read_file("/data/marker/.").unwrap_err() == os.Error.NotADirectory, "file with dot")
+    assert(fs.read_file("/data/marker/").unwrap_err() == os.Error.NotADirectory, "file with slash")
+    assert(fs.remove_dir("/data/nested/.") == Err(os.Error.PermissionDenied), "remove mount")
+    assert(fs.remove_file("/data/marker/.").is_err(), "unlink dot")
+    let unicode = "/data/서울 café"
+    fs.write_file(unicode, "한국어").unwrap()
+    assert(fs.read_file(unicode).unwrap() == "한국어", "UTF-8 name and contents")
+    fs.remove_file(unicode).unwrap()
+    let p = "/data/binary"
+    fs.write_bytes(p, [255 as u8, 0, 1][..]).unwrap()
+    let b = fs.read_bytes(p).unwrap()
+    assert(b.len() == 3 && b[0] == 255 && b[1] == 0 && b[2] == 1, "binary data")
+    fs.write_file(p, "x").unwrap()
+    assert(fs.read_file(p).unwrap() == "x", "truncate")
+    let exclusive = os.File.open_with(p, os.WRITE | os.CREATE | os.EXCLUSIVE, 0o600)
+    assert(exclusive.unwrap_err() == os.Error.AlreadyExists, "exclusive create")
+    assert(fs.read_dir(p).unwrap_err() == os.Error.NotADirectory, "list regular file")
+    fs.remove_file(p).unwrap()
+    assert(fs.read_file(p).unwrap_err() == os.Error.NotFound, "missing file")
+    assert(fs.remove_file(p) == Err(os.Error.NotFound), "unlink missing file")
+}
+
+fn streams() {
+    let path = "/data/stream"
+    var writer = os.File.open_with(path, os.READ_WRITE | os.CREATE | os.EXCLUSIVE, 0o600).unwrap()
+    writer.write_all("abcdef".as_bytes()).unwrap()
+    // A live descriptor can immediately follow the last preopened directory.
+    var first = os.File.open(path).unwrap()
+    var second = os.File.open(path).unwrap()
+    var bytes = Vec(u8).new()
+    assert(writer.read_to_end(&bytes) == Ok(0), "read at writer's current position")
+    first.read_exact(&bytes, 2).unwrap()
+    assert(first.read_exact(&bytes, 8) == Err(os.Error.UnexpectedEof), "short read")
+    assert(bytes.as_slice() == "abcdef".as_bytes(), "partial read retained")
+    assert(first.read_to_end(&bytes) == Ok(0), "repeat EOF")
+    assert(second.read_to_end(&bytes) == Ok(6), "independent read position")
+    assert(bytes.as_slice() == "abcdefabcdef".as_bytes(), "read appends")
+    fs.remove_file(path).unwrap()
+}
+
+fn directories() {
+    let dir = "/data/list"
+    fs.create_dir(dir).unwrap()
+    assert(fs.create_dir(dir) == Err(os.Error.AlreadyExists), "mkdir existing")
+    assert(fs.create_dir("/data/other/.") == Err(os.Error.InvalidInput), "mkdir final dot")
+    assert(fs.remove_dir("/data/list/.//") == Err(os.Error.InvalidInput), "rmdir final dot")
+    assert(fs.read_dir(dir).unwrap().is_empty(), "new directory")
+    for i in 0..400 {
+        let name = dir + "/entry-" + (1000 + i).to_string().as_str()
+        fs.write_file(name.as_str(), "x").unwrap()
+    }
+    assert(fs.remove_dir(dir) == Err(os.Error.NotEmpty), "nonempty directory")
+    for _ in 0..2 {
+        let names = fs.read_dir(dir).unwrap()
+        assert(names.len() == 400, "multi-buffer directory")
+        for i, name in names {
+            assert(name == "entry-" + (1000 + i).to_string().as_str(), "all entries in order")
+        }
+    }
+    for name in fs.read_dir(dir).unwrap() {
+        fs.remove_file((dir + "/" + name.as_str()).as_str()).unwrap()
+    }
+    fs.remove_dir(dir).unwrap()
+    assert(fs.read_dir(dir).unwrap_err() == os.Error.NotFound, "removed directory")
+}
+
+fn restricted() {
+    assert(fs.read_file("/read/marker").unwrap() == "outer", "file read without listing")
+    assert(fs.read_dir("/read").unwrap_err() == os.Error.PermissionDenied, "listing denied")
+    assert(fs.write_file("/read/marker", "bad") == Err(os.Error.PermissionDenied), "write denied")
+    assert(fs.read_dir("/list").unwrap().len() == 1, "listing without file reads")
+    assert(fs.read_file("/list/marker").is_err(), "file read denied")
+    assert(fs.read_file("/none/marker").unwrap_err() == os.Error.PermissionDenied, "no rights")
+    let rw = os.File.open_with("/write/relative", os.READ_WRITE | os.TRUNCATE, 0)
+    assert(rw.unwrap_err() == os.Error.PermissionDenied, "read-write needs both rights")
+    fs.append_bytes("/write/relative", "three".as_bytes()).unwrap()
+}
+
+fn roots() {
+    assert(fs.read_file("//./marker").unwrap() == "outer", "absolute root")
+    assert(fs.read_file("/nested/marker").unwrap() == "inner", "nested absolute root")
+    assert(fs.read_file("./assets//./marker").unwrap() == "inner", "relative named mount")
+    assert(fs.read_file("assets2/marker").unwrap_err() == os.Error.PermissionDenied, "prefix")
+    assert(fs.read_file("marker").unwrap_err() == os.Error.PermissionDenied, "no relative root")
+}
+
+fn main() {
+    let args = env.args()
+    if args.len() > 1 && args[1] == "restricted" { restricted(); return }
+    if args.len() > 1 && args[1] == "roots" { roots(); return }
+    paths()
+    if args.len() == 1 {
+        assert(
+            fs.read_file("relative").unwrap_err() == os.Error.PermissionDenied,
+            "no relative preopen"
+        )
+        assert(
+            fs.write_file("/data/file", "") == Err(os.Error.PermissionDenied),
+            "no absolute preopen"
+        )
+        println("no preopens ok")
+        return
+    }
+    files()
+    streams()
+    directories()
+    println("preopens ok")
+}

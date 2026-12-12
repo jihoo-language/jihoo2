@@ -1,0 +1,37 @@
+// WASI Preview 1 command startup. Keep argv, its terminating null pointer,
+// envp and its terminator together, as std.env expects on Linux.
+import std.mem
+import std.sys
+
+extern fn jihoo_wasi_args_sizes_get(argc: *u32, bytes: *u32) -> i32
+extern fn jihoo_wasi_args_get(argv: **u8, data: *u8) -> i32
+extern fn jihoo_wasi_environ_sizes_get(count: *u32, bytes: *u32) -> i32
+extern fn jihoo_wasi_environ_get(envp: **u8, data: *u8) -> i32
+extern fn jihoo_set_args(n: i64, argv: **u8)
+
+export fn jihoo_wasi_init() {
+    var argc: u32 = 0
+    var envc: u32 = 0
+    var args: u32 = 0
+    var env: u32 = 0
+    unsafe {
+        if jihoo_wasi_args_sizes_get(&argc, &args) != 0 ||
+            jihoo_wasi_environ_sizes_get(&envc, &env) != 0 { sys.exit(1) }
+        // The command owns these buffers for its entire lifetime.
+        let argv = mem.alloc(*u8, argc as i64 + envc as i64 + 2)
+        let envp = argv + (argc as i64 + 1)
+        let data = mem.alloc(u8, args as i64 + env as i64)
+        if (argc > 0 && jihoo_wasi_args_get(argv, data) != 0) ||
+            (envc > 0 && jihoo_wasi_environ_get(envp, data + args as i64) != 0) { sys.exit(1) }
+        *(argv + argc as i64) = null
+        *(envp + envc as i64) = null
+        jihoo_set_args(argc as i64, argv)
+    }
+}
+
+export fn jihoo_wasi_panic(message: *u8, len: i64) -> never {
+    sys.write_err("panic: ")
+    sys.write_err(unsafe { make_str(message, len) })
+    sys.write_err("\n")
+    sys.exit(132)
+}

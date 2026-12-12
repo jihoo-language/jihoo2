@@ -1,0 +1,46 @@
+const LIMIT: i64 = 9223372036854775807
+const BAD_SIZE = size_of([u64; LIMIT])
+
+// The fields fit individually. Each record fails for a different reason.
+struct Offset { data: [u8; LIMIT], tail: u16 }
+struct Tail { head: u16, data: [u8; LIMIT - 2] }
+enum Tagged { Bytes([u8; LIMIT]) }
+enum Aligned { Bytes([u8; LIMIT - 1]), Word(u16) }
+
+// The size of a pending type can be needed later through a pointer.
+struct Deferred { link: *[Deferred; LIMIT] }
+struct Cycle { data: [u8; size_of(Cycle)] }
+
+fn array() { let _ = [0 as u64; LIMIT] }
+fn nested() { let _ = size_of([[u8; LIMIT]; 2]) }
+fn tuple() { let _ = size_of(([u8; LIMIT], u8)) }
+fn constant() { let _ = BAD_SIZE }
+fn interpreted() { let _ = comptime { [0 as u64; LIMIT].len } }
+fn offset() { let _ = size_of(Offset) }
+fn tail() { let _ = align_of(Tail) }
+fn tagged() { let _ = size_of(Tagged) }
+fn aligned() { let _ = size_of(Aligned) }
+fn deferred() { let _ = size_of(Deferred) }
+fn cycle() { let _ = size_of(Cycle) }
+
+struct CompileTimeCycle {
+    data: [u8; comptime {
+        let empty: [CompileTimeCycle; 0] = []
+        empty.len
+    }]
+}
+
+fn interpreted_cycle() { let _ = size_of(CompileTimeCycle) }
+fn main() {}
+// error: layout_size.jh:2:26: type exceeds the target's maximum object size of 9223372036854775807 bytes
+// error: layout_size.jh:11:26: type exceeds the target's maximum object size
+// error: layout_size.jh:12:27: cannot compute the layout of a type still being defined
+// error: layout_size.jh:14:22: type exceeds the target's maximum object size
+// error: layout_size.jh:15:31: type exceeds the target's maximum object size
+// error: layout_size.jh:16:30: type exceeds the target's maximum object size
+// error: layout_size.jh:18:39: type exceeds the target's maximum object size
+// error: layout_size.jh:19:31: type exceeds the target's maximum object size
+// error: layout_size.jh:20:30: type exceeds the target's maximum object size
+// error: layout_size.jh:21:31: type exceeds the target's maximum object size
+// error: layout_size.jh:22:32: type exceeds the target's maximum object size
+// error: layout_size.jh:28:13: cannot compute the layout of a type still being defined

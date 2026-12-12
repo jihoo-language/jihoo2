@@ -469,6 +469,7 @@ pub struct Sema {
     pub other_impls: Vec(u32)
     computed_impls: Vec(u32)
     adt_insts: Map(String, u32)
+    pending_layouts: Vec((u32, Span))
     linear_instances: Vec((u32, Span))
     linear_forbidden_adts: Vec(u32)
     fn_insts: Map(String, u32)
@@ -534,6 +535,26 @@ pub fn ty_err(span: Span, msg: str) -> Diag {
     Diag.new(span, msg)
 }
 
+fn layout_error(ts: Types, e: types.LayoutError, span: Span) -> Diag {
+    match e {
+        Pending => ty_err(span, "cannot compute the layout of a type still being defined")
+        TooLarge => {
+            var msg = String.from("type exceeds the target's maximum object size of ")
+            ts.max_object_size().show(&msg)
+            msg.push_str(" bytes")
+            ty_err(span, msg.as_str())
+        }
+    }
+}
+
+// The interpreter and size queries need a concrete layout immediately.
+pub fn checked_layout(inout ts: Types, t: u32, span: Span) -> Result(types.Layout, Diag) {
+    match ts.try_layout(t) {
+        Ok(l) => Ok(l)
+        Err(e) => Err(layout_error(ts, e, span))
+    }
+}
+
 pub fn exact_int_float(magnitude: u128, negative: bool, ty: u32, span: Span) -> Result(f64, Diag) {
     let wide = magnitude as f64
     let f = if ty == types.F32 { wide as f32 as f64 } else { wide }
@@ -551,20 +572,10 @@ fn no_span() -> Span {
 
 impl Sema {
     pub fn new(a: load.Ast, tgt: target.Target, checked: bool, workers: i64) -> Sema {
-        var profile = target.Profile.Native
-        for at in a.modules[a.root as i64].ast.attrs {
-            match target.Profile.parse(at.as_str()) {
-                Some(p) => {
-                    profile = p
-                    break
-                }
-                None => {}
-            }
-        }
         Sema {
             workers,
             ast: &a
-            types: Types.new()
+            types: Types.with_ptr_size(if tgt.wasm() { 4 } else { 8 })
             history: history.History.new()
             divisor_markers: None
             mods: Vec(ModScope).new()
@@ -599,6 +610,7 @@ impl Sema {
             other_impls: Vec(u32).new()
             computed_impls: Vec(u32).new()
             adt_insts: Map(String, u32).new()
+            pending_layouts: Vec((u32, Span)).new()
             linear_instances: Vec((u32, Span)).new()
             linear_forbidden_adts: Vec(u32).new()
             fn_insts: Map(String, u32).new()
@@ -636,7 +648,7 @@ impl Sema {
             handler_decls: Vec(u32).new(),
             effect_decls: Vec((u32, i64)).new()
             panic_handler: None
-            profile: profile
+            profile: a.profile
             target: tgt
             checked: checked
             world_trusted_calls: Map(u32, Span).new()
@@ -1714,7 +1726,7 @@ impl Sema {
             Array(e, n) => {
                 let et = self.resolve_ty(e.deref(), env)?
                 let n = self.array_length(n.deref(), env)?
-                Ok(self.types.intern(TyKind.Array(et, n)))
+                self.aggregate_type(TyKind.Array(et, n), t.span)
             }
             Slice(e) => {
                 let et = self.resolve_ty(e.deref(), env)?
@@ -1725,7 +1737,7 @@ impl Sema {
                 for x in ts {
                     v.push(self.resolve_ty(x, env)?)
                 }
-                Ok(self.types.tuple(v))
+                self.aggregate_type(TyKind.Tuple(v), t.span)
             }
             Fn(ps, r) => self.resolve_fn_ty(ps, r, env, true, false, t.span)
             FnPtr(ps, r, v) => self.resolve_fn_ty(ps, r, env, false, v, t.span)
@@ -2172,7 +2184,7 @@ impl Sema {
             ArrayRepeat(el, n) => {
                 let Some(t) = self.try_expr_ty(el.deref(), env)? else { return Ok(None) }
                 let n = self.array_length(n.deref(), env)?
-                self.types.intern(TyKind.Array(t, n))
+                self.aggregate_type(TyKind.Array(t, n), e.span)?
             }
             Array(items) => {
                 if items.len() != 1 {
@@ -2189,7 +2201,7 @@ impl Sema {
                         None => return Ok(None)
                     }
                 }
-                self.types.tuple(v)
+                self.aggregate_type(TyKind.Tuple(v), e.span)?
             }
             _ => return Ok(None)
         }
@@ -2348,6 +2360,7 @@ impl Sema {
         // field begins a new descent check even on first instantiation.
         let previous_floor = self.family_floor
         self.family_floor = self.family_stack.len()
+        let pending = self.pending_layouts.len()
         let result = self.finish_adt_instance(t, decl, args, span)
         self.family_floor = previous_floor
         match result {
@@ -2356,6 +2369,7 @@ impl Sema {
                 Ok(t)
             }
             Err(e) => {
+                self.pending_layouts.truncate(pending)
                 self.adt_insts.remove(key)
                 self.adt_args_of.remove(t)
                 let idx = self.types.adt_index(t).unwrap() as i64
@@ -2396,6 +2410,12 @@ impl Sema {
                 "` contains itself; put the inner one in a `Box`").as_str()))
         }
         if self.family_stack.len() > 0 { self.check_family_type_size(t, span)? }
+        self.check_layout(t, span)?
+        if self.alias_scope == 0 && self.pending_layouts.len() > 0 {
+            for (ty, at) in mem.replace(&self.pending_layouts, Vec((u32, Span)).new()) {
+                checked_layout(&self.types, ty, at)?
+            }
+        }
         self.check_linear_args(t, decl, args, span)?
         var marked = self.adts[decl as i64].is_view
         for d in self.adts[decl as i64].derives {
@@ -2659,6 +2679,23 @@ impl Sema {
             }
         }
         false
+    }
+
+    // A pointer can name a type whose inline fields mention the outer
+    // declaration. Retry these layouts once its fields are complete.
+    fn check_layout(inout self, t: u32, span: Span) -> Result((), Diag) {
+        match self.types.try_layout(t) {
+            Ok(_) => {}
+            Err(Pending) if self.alias_scope != 0 => self.pending_layouts.push((t, span))
+            Err(e) => return Err(layout_error(self.types, e, span))
+        }
+        Ok(())
+    }
+
+    pub fn aggregate_type(inout self, sink k: TyKind, span: Span) -> Result(u32, Diag) {
+        let t = self.types.intern(k)
+        self.check_layout(t, span)?
+        Ok(t)
     }
 
     // Types exist only while compiling, and cannot be stored.
@@ -3601,7 +3638,11 @@ impl Sema {
                 symbol = decl.name.clone()
             }
             Export => {
-                linkage = if mname == "std.rt" { mir.Linkage.Runtime } else { mir.Linkage.Export }
+                linkage = if mname == "std.rt" || mname == "std.wasi" || mname == "std.wasm_rt" {
+                    mir.Linkage.Runtime
+                } else {
+                    mir.Linkage.Export
+                }
                 symbol = decl.name.clone()
             }
             Normal => {
@@ -4225,7 +4266,7 @@ impl Sema {
                         Type => return Err(ty_err(e.span, "types have no size"))
                         _ => {}
                     }
-                    let l = self.types.layout(t)
+                    let l = checked_layout(&self.types, t, e.span)?
                     let v = if name == "size_of" { l.size } else { l.align }
                     let rt = exp_int.unwrap_or(types.I64)
                     return Ok(TypedConst { c: Const.Int(v as i128, rt), ty: rt })

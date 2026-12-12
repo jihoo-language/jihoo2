@@ -1,0 +1,158 @@
+// Translate the wasm32 C ABI of an export to the internal convention.
+// Internal calls to the same function still use its original function ID.
+import cabi
+import types
+import wasm_binary as bin
+
+enum Pass {
+    Empty
+    Value(u8)
+    Address
+    // A register value whose internal representation is an address.
+    // The second field counts significant bits, including 1 for bool.
+    Packed(u8, u32)
+}
+
+fn wide(result: bool) -> Pass {
+    // LLVM lowers i128 to two i64 arguments or a leading result pointer.
+    if result { Pass.Address } else { Pass.Packed(bin.I64, 128) }
+}
+
+fn passing(ts: types.Types, t: u32, mode: cabi.Mode, result: bool) -> Pass {
+    match mode {
+        Ignore => Pass.Empty
+        Indirect => Pass.Address
+        Scalar => match ts.kind(t) {
+            Int(i) if i.bits == 128 => wide(result)
+            Int(i) if i.bits == 64 => Pass.Value(bin.I64)
+            Float(32) => Pass.Value(bin.F32)
+            Float(_) => Pass.Value(bin.F64)
+            _ => Pass.Value(bin.I32)
+        }
+        Direct(parts) => {
+            // cabi only unwraps an aggregate occupied by one scalar.
+            let p = parts[0]
+            let lane = match p.ty.as_str() {
+                "float" => bin.F32
+                "double" => bin.F64
+                "i64" => bin.I64
+                "i128" => return wide(result)
+                _ => bin.I32
+            }
+            let bits = if p.ty == "i1" { 1 as u32 } else { p.size as u32 * 8 }
+            Pass.Packed(lane, bits)
+        }
+    }
+}
+
+fn store(inout c: bin.Code, lane: u8, bits: u32, base: u32, offset: u32, arg: u32) {
+    c.get(base)
+    c.get(arg)
+    match bits {
+        1 => {
+            c.i32_const(1)
+            c.op(0x71) // i32.and
+            c.memory(0x3a, 0, offset)
+        }
+        8 => c.memory(0x3a, 0, offset)
+        16 => c.memory(0x3b, 1, offset)
+        32 => c.memory(if lane == bin.F32 { 0x38 } else { 0x36 }, 2, offset)
+        64 => c.memory(if lane == bin.F64 { 0x39 } else { 0x37 }, 3, offset)
+        128 => {
+            c.memory(0x37, 3, offset)
+            c.get(base)
+            c.get(arg + 1)
+            c.memory(0x37, 3, offset + 8)
+        }
+        _ => panic("invalid WebAssembly argument width")
+    }
+}
+
+fn load(inout c: bin.Code, lane: u8, bits: u32) {
+    // Wrapped narrow results have no extension requirement in the C ABI.
+    match bits {
+        1 | 8 => c.memory(0x2d, 0, 0)
+        16 => c.memory(0x2f, 1, 0)
+        32 => c.memory(if lane == bin.F32 { 0x2a } else { 0x28 }, 2, 0)
+        64 => c.memory(if lane == bin.F64 { 0x2b } else { 0x29 }, 3, 0)
+        _ => panic("invalid WebAssembly result width")
+    }
+}
+
+pub fn expose(
+    inout m: bin.Module, inout ts: types.Types, sig: types.Sig, symbol: str, id: u32
+) {
+    let plan = cabi.plan(&ts, cabi.Abi.Wasm32, sig, sig.params)
+    let ret = passing(ts, sig.ret, plan.ret, true)
+    var params = Vec(u8).new()
+    var result = bin.VOID
+    var size: u64 = 0
+    var adapt = false
+    match ret {
+        Empty => {}
+        Value(lane) => result = lane
+        Address => params.push(bin.I32)
+        Packed(lane, _) => {
+            adapt = true
+            result = lane
+            size = ts.layout(sig.ret).size
+        }
+    }
+    var args = Vec((Pass, u32, u32)).new()
+    for i, t in sig.params {
+        let mode = passing(ts, t, plan.args[i], false)
+        let index = params.len() as u32
+        var offset: u32 = 0
+        match mode {
+            Empty => adapt = true
+            Value(lane) => params.push(lane)
+            Address => params.push(bin.I32)
+            Packed(lane, bits) => {
+                adapt = true
+                params.push(lane)
+                if bits == 128 { params.push(bin.I64) }
+                let layout = ts.layout(t)
+                size = types.round_up(size, layout.align)
+                offset = size as u32
+                size += layout.size
+            }
+        }
+        args.push((mode, index, offset))
+    }
+    if !adapt {
+        m.expose(symbol, id)
+        return
+    }
+    let ty = m.signature(params.as_slice(), result)
+    let wrapper = m.function(ty)
+    var c = bin.Code.new(params.len() as u32)
+    let bytes = types.round_up(size, 16) as u32
+    let base = c.enter_frame(bytes, m.stack_bytes)
+    match ret {
+        Address => c.get(0)
+        Packed(_, _) => c.get(base)
+        _ => {}
+    }
+    for (mode, index, offset) in args {
+        match mode {
+            Empty => c.global_get(bin.STACK)
+            Value(_) | Address => c.get(index)
+            Packed(lane, bits) => {
+                store(&c, lane, bits, base, offset, index)
+                c.get(base)
+                c.add_offset(offset)
+            }
+        }
+    }
+    c.call(id)
+    match ret {
+        Packed(lane, bits) => {
+            c.get(base)
+            load(&c, lane, bits)
+        }
+        _ => {}
+    }
+    c.leave_frame(base, bytes)
+    m.define(wrapper, c)
+    m.expose(symbol, wrapper)
+}

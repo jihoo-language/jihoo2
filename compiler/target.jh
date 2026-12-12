@@ -5,6 +5,7 @@ import host
 pub enum Target {
     X86_64
     Aarch64
+    Wasm32
 }
 
 impl Target {
@@ -18,15 +19,20 @@ impl Target {
             Some(Target.X86_64)
         } else if s == "aarch64" || s == "aarch64-linux" || s == "arm64" {
             Some(Target.Aarch64)
+        } else if s == "wasm32" || s == "wasm32-wasip1" {
+            Some(Target.Wasm32)
         } else {
             None
         }
     }
 
+    pub fn wasm(self) -> bool { match self { Wasm32 => true, _ => false } }
+
     pub fn name(self) -> str {
         match self {
             X86_64 => "x86_64"
             Aarch64 => "aarch64"
+            Wasm32 => "wasm32"
         }
     }
 
@@ -34,6 +40,7 @@ impl Target {
         match self {
             X86_64 => "x86_64-unknown-linux-gnu"
             Aarch64 => "aarch64-unknown-linux-gnu"
+            Wasm32 => "wasm32-unknown-wasip1"
         }
     }
 
@@ -44,6 +51,7 @@ impl Target {
             Uefi => match self {
                 X86_64 => "x86_64-unknown-windows"
                 Aarch64 => "aarch64-unknown-windows"
+                Wasm32 => panic("UEFI requires a native architecture")
             }
             _ => self.triple()
         }
@@ -57,6 +65,7 @@ pub enum Profile {
     Native
     Freestanding
     Uefi
+    Wasi
 }
 
 impl Profile {
@@ -77,6 +86,7 @@ impl Profile {
             Native => "native"
             Freestanding => "freestanding"
             Uefi => "uefi"
+            Wasi => "wasi"
         }
     }
 
@@ -151,6 +161,7 @@ impl Codegen {
             // soft-float only keeps x87 out.
             a.push_str(match t {
                 X86_64 => "\"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-avx512f,+soft-float\""
+                Wasm32 => panic("general registers only requires a native architecture")
                 Aarch64 => "\"target-features\"=\"-neon,-fp-armv8\""
             })
         }

@@ -1,17 +1,16 @@
 // Private, content-addressed entries. A complete entry becomes visible by
 // rename, and the reader checks its size and digest before decoding it.
 import std.env
-import std.ffi
 import std.fs
-import std.libc
 import std.os as file
 import std.sha256
+import std.sys
+import std.sysno
 import os
 
-extern fn rename(from: *u8, to: *u8) -> i32
-extern fn fchmod(fd: i32, mode: u32) -> i32
-extern fn geteuid() -> u32
-extern fn statx(dir: i32, path: *u8, flags: i32, mask: u32, buf: *u64) -> i32
+const AT_SYMLINK_NOFOLLOW: i64 = 0x100
+const ENOENT: i64 = 2
+const EEXIST: i64 = 17
 
 pub struct Config {
     root: String
@@ -68,10 +67,9 @@ fn checksum(key: str, payload: [u8]) -> [u8; 32] {
 }
 
 fn make_dir(path: str) -> bool {
-    let Ok(name) = ffi.c_string(path) else { return false }
-    unsafe {
-        libc.mkdir(name.as_str().ptr, 0o700) == 0 || *libc.__errno_location() == 17
-    }
+    if path.contains("\0") { return false }
+    let r = sys.mkdir_raw(path, 0o700)
+    r == 0 || r == -EEXIST
 }
 
 struct Stage {
@@ -87,9 +85,12 @@ impl Stage {
     }
 
     fn commit(self, path: str) -> bool {
-        let Ok(from) = ffi.c_string(self.file.as_str()) else { return false }
-        let Ok(to) = ffi.c_string(path) else { return false }
-        unsafe { rename(from.as_str().ptr, to.as_str().ptr) == 0 }
+        let Some(from) = os.c_path(self.file.as_str()) else { return false }
+        let Some(to) = os.c_path(path) else { return false }
+        unsafe {
+            syscall(sysno.RENAMEAT, os.AT_FDCWD, from.as_str().ptr, os.AT_FDCWD, to.as_str().ptr) ==
+                0
+        }
     }
 }
 
@@ -106,13 +107,14 @@ pub fn materialize(path: str, bytes: [u8]) -> bool {
     var out = opened
     if out.write_all(bytes).is_err() { return false }
     var data = [0 as u64; 32]
-    if stat(path, 0x100, &data) == 0 {
+    let r = stat(path, AT_SYMLINK_NOFOLLOW, &data)
+    if r == 0 {
         // Replacing an existing output retains its permissions. Reject
         // special files and aliases just as at the first lookup.
         if !replaceable(path, data) { return false }
         let mode = (data[3] >> 32) as u32 & 0o777
-        if unsafe { fchmod(out.fd(), mode) } != 0 { return false }
-    } else if unsafe { *libc.__errno_location() != 2 } { return false }
+        if unsafe { syscall(sysno.FCHMOD, out.fd(), mode) } != 0 { return false }
+    } else if r != -ENOENT { return false }
     drop(out)
     stage.commit(path)
 }
@@ -142,21 +144,21 @@ pub fn read_bounded(path: str, limit: i64) -> Option(Vec(u8)) {
 }
 
 pub fn equal(a: [u8], b: [u8]) -> bool {
-    a.len == b.len && unsafe { libc.memcmp(a.ptr, b.ptr, a.len) == 0 }
+    a == b
 }
 
 // Linux statx has the same 256-byte layout on both hosts. Use the fields
 // through dev_minor (offset 140). Each timestamp is seconds and nanoseconds.
-fn stat(path: str, flags: i32, inout data: [u64; 32]) -> i32 {
-    let Ok(name) = ffi.c_string(path) else { return -1 }
-    unsafe { statx(-100, name.as_str().ptr, flags, 0x7ff, &data[0]) }
+// Return a negative error number, including EINVAL for an embedded zero.
+fn stat(path: str, flags: i64, inout data: [u64; 32]) -> i64 {
+    let Some(name) = os.c_path(path) else { return -22 }
+    unsafe { syscall(sysno.STATX, os.AT_FDCWD, name.as_str().ptr, flags, 0x7ff, &data[0]) }
 }
 
 pub fn ordinary_output(path: str) -> bool {
     var data = [0 as u64; 32]
-    if stat(path, 0x100, &data) != 0 {
-        return unsafe { *libc.__errno_location() == 2 }
-    }
+    let r = stat(path, AT_SYMLINK_NOFOLLOW, &data)
+    if r != 0 { return r == -ENOENT }
     replaceable(path, data)
 }
 
@@ -164,9 +166,11 @@ fn replaceable(path: str, data: [u64; 32]) -> bool {
     let mode = ((data[3] >> 32) & 0xffff) as u32
     let links = data[2] as u32
     let uid = (data[2] >> 32) as u32
-    let Ok(name) = ffi.c_string(path) else { return false }
-    (mode & 0xfe00) == 0x8000 && links == 1 &&
-        unsafe { uid == geteuid() && libc.access(name.as_str().ptr, 2) == 0 }
+    let Some(name) = os.c_path(path) else { return false }
+    (mode & 0xfe00) == 0x8000 && links == 1 && unsafe {
+        uid as i64 == syscall(sysno.GETEUID) &&
+            syscall(sysno.FACCESSAT, os.AT_FDCWD, name.as_str().ptr, 2) == 0
+    }
 }
 
 pub fn llvm_identity() -> Option(String) {

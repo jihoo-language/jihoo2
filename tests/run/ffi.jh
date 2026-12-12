@@ -40,6 +40,7 @@ export fn flip(x: bool) -> bool { !x }
 export fn decrement(x: i8) -> i8 { x - 1 }
 
 fn main() {
+    assert(size_of(ffi.c_long) == 8 && size_of(ffi.size_t) == 8, "Linux LP64")
     unsafe {
         println(ffi_i8(-100))
         println(ffi_u8(200))

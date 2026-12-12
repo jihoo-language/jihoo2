@@ -38,12 +38,14 @@ once the program has none.
 | `-O0` … `-O3` | optimization level (default `-O2`) |
 | `-g` | [line tables](#debug-information) for debuggers and profilers (`build`, `run`, `test`, `emit-llvm`, `emit-obj`) |
 | `--release` | integer overflow wraps instead of trapping |
+| `--freestanding` | select the [static Linux profile](../language/profiles.md) without editing the root file |
+| `--wasm-stack-size <bytes>` | reserve a multiple of 16 bytes for the WebAssembly stack in `build`, `run` and `test` (default 1048576) |
 | `--no-cache` | disable reads and writes for the [compiler caches](#compiler-caches) |
-| `--target x86_64\|aarch64` | the machine to compile for (Linux, or UEFI for a `#![uefi]` program) |
+| `--target x86_64\|aarch64\|wasm32` | target Linux, UEFI with `#![uefi]`, or [WebAssembly](../language/webassembly.md) with WASI Preview 1 |
 | `-I <dir>` | also look for modules in `<dir>` |
 | `-o <file>` | the output |
 | `--keep-ll` | keep the LLVM IR next to the output |
-| `--lib` | omit the entry point, using `check`, `emit-obj` or `emit-llvm` |
+| `--lib` | omit the entry point with `check`, `emit-obj`, `emit-llvm` or `build --target wasm32` |
 | `-mno-red-zone` | never keep data below the stack pointer ([kernels](../language/profiles.md#kernel-code-generation)) |
 | `-mgeneral-regs-only` | use no floating-point or vector registers, and reject floats ([kernels](../language/profiles.md#kernel-code-generation)) |
 | `--sanitize=address\|thread` | check memory or data races as a native program runs ([sanitizers](#sanitizers)) |
@@ -251,7 +253,8 @@ The standard library's tests run when one of its files is the one given:
 `jihoo test lib/std/string.jh`. A file of the library given to any command
 is that module (`std.string`), with the access to the library's private
 items it has when imported. Tests run in
-native and freestanding programs; UEFI programs cannot run here. Elsewhere,
+native and freestanding Linux programs and in a WASI runner for wasm32.
+UEFI programs cannot run here. Elsewhere,
 `#[test]` functions are ordinary functions, checked by `check` and `build`.
 With `-o`, the test program is kept; given the name of a test as its one
 argument, it runs it and exits with status 0, or with 2 for a name it does
@@ -434,7 +437,7 @@ jihoo lsp -I src --target aarch64
 
 `lsp` speaks the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/)
 on standard input and output, for editors that start it as a server. It
-takes no files; `-I` and `--target` apply to every document. It provides:
+takes no files; `-I`, `--target` and `--freestanding` apply to every document. It provides:
 
 - **Diagnostics.** Each open document is checked as `check --lib` would
   check it, with the editor's unsaved text used for every open document in
@@ -649,10 +652,11 @@ stores, bulk memory operations, atomic operations and fences.
 | variable | |
 |----------|---|
 | `JIHOO_LLVM` | path to LLVM 23's shared library; otherwise search `libLLVM-23.so`, `libLLVM.so.23.1`, `libLLVM.so` |
+| `JIHOO_WASM_RUNNER` | WASI Preview 1 runner for `run` and `test` (default `wasmtime`) |
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | external freestanding and UEFI linker. External UEFI links default to `ld.lld -flavor link` |
 | `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for Linux. Plain tinyasm host builds use the built-in linker when no driver is configured. |
-| `JIHOO_BACKEND` | `tinyasm` (default), `llvm` for the LLVM 23 C API, or `clang` for the IR-file pipeline |
+| `JIHOO_BACKEND` | `tinyasm` (default), `llvm` for the LLVM 23 C API on native hosts, `clang` for the IR-file pipeline, or `wasm` to require direct WebAssembly emission |
 | `JIHOO_CODEGEN_UNITS` | override the number of LLVM code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
 | `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
 | `JIHOO_CACHE_DIR` | optional local [compiler cache](#compiler-caches) directory |
@@ -697,6 +701,16 @@ an archive with `ar`, or build a shared library with `cc -shared`.
 uses the previous IR-file/clang pipeline (`JIHOO_CC` defaults to `clang`
 in that mode); the compiler does not silently fall back when LLVM is missing.
 
+### The WebAssembly backend
+
+`--target wasm32` (also `wasm32-wasip1`) automatically selects WASI
+Preview 1. With the default backend, standalone commands and libraries
+are emitted directly. The output suffix is `.wasm`. `-g`, `--keep-ll`,
+additional link inputs, `emit-obj` and the `clang` and `llvm` backend
+settings use the external clang driver for this target. See
+[WebAssembly](../language/webassembly.md) for the Node runner, file
+access and host-callable exports.
+
 ### The tinyasm backend
 
 Tinyasm is the default backend for `build`, `run`,
@@ -731,7 +745,8 @@ For freestanding x86-64 and AArch64 Linux, tinyasm links ELF objects
 within the compiler when `JIHOO_LINKER` and `JIHOO_LD` are unset. Set
 `JIHOO_LINKER=tinyasm` to use this linker even with `JIHOO_LD` configured. The linker creates a static executable with
 `_start` as its entry point and accepts additional relocatable `.o` inputs
-and `.a` archives. Use `-Ldir -lname` to find `libname.a`.
+and `.a` archives. Use `-Ldir -lname` to find `libname.a`. With no
+additional inputs the object goes straight to the linker in memory.
 
 ```sh
 JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo build examples/freestanding.jh -o sum

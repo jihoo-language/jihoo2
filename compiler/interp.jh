@@ -18,11 +18,15 @@ const MAX_STEPS: u64 = 1000000
 const MAX_MEMORY: u64 = 67108864
 const MAX_ALLOCATIONS: i64 = 1000000
 const MAX_DEPTH: u32 = 128
+// Keep null and the small dangling pointers used for empty buffers apart
+// from real allocations on a 32-bit target.
+const FIRST_ADDR32: u64 = 65536
 
 struct Allocation {
     bytes: Value
     initialized: Vec(bool)
     pointers: Vec(bool)
+    base32: u32
     live: bool
     readonly: bool
     // From the allocator (`std.sys.alloc_bytes`), so `free_bytes` may
@@ -124,6 +128,25 @@ fn view_field(t: Types, ty: u32, i: u32) -> u32 {
     panic("view element pointer type is interned")
 }
 
+// A raw pointer cast can change the apparent type of an indirect call.
+// Check before indexing argument locals or treating the return bytes as
+// the caller's type. Lifted closures take one extra environment pointer.
+fn matches_callee(t: Types, ty: u32, actual: types.Sig) -> bool {
+    match t.kind(ty) {
+        FnPtr(expected) => expected == actual
+        Closure(expected) => {
+            if actual.variadic || actual.ret != expected.ret ||
+                actual.params.len() != expected.params.len() + 1 ||
+                t.pointee(actual.params[0]).is_none() { return false }
+            for i, param in expected.params {
+                if param != actual.params[i + 1] { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 pub fn signed(t: Types, v: u128, ty: u32) -> i128 {
     match t.int(ty) {
         Some(i) => {
@@ -202,7 +225,7 @@ pub fn scalar_binary(t: Types, op: lex.Op, x: u128, y: u128, ty: u32, checked: b
     }
 
 // Reinterpret the host float's bits, rather than converting its value.
-// Both supported targets use IEEE floats and little-endian memory.
+// All supported targets use IEEE floats and little-endian memory.
 fn float_bytes(v: f64, ty: u32) -> Value {
     if ty == types.F32 {
         var x = v as f32
@@ -264,6 +287,9 @@ impl Interpreter {
         if n > MAX_MEMORY || self.used > MAX_MEMORY - n || self.memory.len() >= MAX_ALLOCATIONS {
             return Err(error(span, "compile-time evaluation exceeded its memory limit"))
         }
+        // Reserve a distinct one-past address, even for a zero-size allocation.
+        // MAX_MEMORY + 16 * MAX_ALLOCATIONS fits comfortably in 32 bits.
+        let base32 = FIRST_ADDR32 + types.round_up(self.used, 16) + self.memory.len() as u64 * 16
         self.used += n
         if self.profile {
             self.costs[self.current].bytes += n
@@ -276,11 +302,44 @@ impl Interpreter {
             bytes: zero(n),
             initialized: initialized,
             pointers: pointers,
+            base32: base32 as u32,
             live: true,
             readonly: readonly,
             heap: false
         })
         Ok((self.memory.len() as u64) << 32)
+    }
+
+    // Interpreter addresses carry an allocation number and an offset. A
+    // 64-bit pointer holds both directly. For a 32-bit pointer, translate
+    // only when storing or loading it, leaving bounds and lifetime checks
+    // relative to the original allocation even for pointer arithmetic.
+    fn pointer(self, addr: u64, size: u64, span: Span) -> Result(Value, Diag) {
+        if size == 8 { return Ok(integer(addr as u128, size)) }
+        let id = (addr >> 32) as i64 - 1
+        if id < 0 {
+            if addr >= FIRST_ADDR32 {
+                return Err(error(span, "invalid pointer during compile-time evaluation"))
+            }
+            return Ok(integer(addr as u128, size))
+        }
+        self.check(addr, 0, false, span)?
+        let packed = self.memory[id].base32 as u64 + (addr & 0xffffffff)
+        Ok(integer(packed as u128, size))
+    }
+
+    fn address(self, v: Value, span: Span) -> Result(u64, Diag) {
+        let packed = bits(v, span)? as u64
+        if v.len() == 8 || packed < FIRST_ADDR32 { return Ok(packed) }
+        var lo = 0
+        var hi = self.memory.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.memory[mid].base32 as u64 <= packed { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return Err(error(span, "invalid pointer during compile-time evaluation")) }
+        let off = packed - self.memory[lo - 1].base32 as u64
+        Ok((lo as u64 << 32) | off)
     }
 
     fn check(self, addr: u64, n: u64, write: bool, span: Span) -> Result((), Diag) {
@@ -476,8 +535,19 @@ impl Interpreter {
         self.read(addr, t.layout(ty).size, span)
     }
 
+    fn constant_view(self, addr: u64, len: i64, size: u64, span: Span) -> Result(Value, Diag) {
+        let ptr = self.pointer(addr, size, span)?
+        var v = zero(types.VIEW_LEN_OFFSET + 8)
+        put(&v, 0, ptr)
+        put(&v, types.VIEW_LEN_OFFSET, integer(len as u128, 8))
+        Ok(v)
+    }
+
     fn constant(inout self, inout t: Types, c: Const, ty: u32, span: Span) -> Result(Value, Diag) {
-        let n = t.layout(ty).size
+        let n = sema.checked_layout(&t, ty, span)?.size
+        if n > MAX_MEMORY {
+            return Err(error(span, "compile-time evaluation exceeded its memory limit"))
+        }
         Ok(match c {
             Int(v, _) => integer(v as u128, n)
             Float(v, ct) => float_bytes(v, ct)
@@ -491,17 +561,13 @@ impl Interpreter {
                 for b in s.as_str() { data.push(b) }
                 self.write(addr, data, span)?
                 self.memory[(addr >> 32) as i64 - 1].readonly = true
-                var v = integer(addr as u128, t.ptr_size)
-                for b in integer(s.len() as u128, t.ptr_size) { v.push(b) }
-                v
+                self.constant_view(addr, s.len(), t.ptr_size, span)?
             }
             Slice(b, len, _) => {
                 let addr = self.alloc(b.len() as u64, false, span)?
                 self.write(addr, b.clone(), span)?
                 self.memory[(addr >> 32) as i64 - 1].readonly = true
-                var v = integer(addr as u128, t.ptr_size)
-                for x in integer(len as u128, t.ptr_size) { v.push(x) }
-                v
+                self.constant_view(addr, len, t.ptr_size, span)?
             }
             Vtable(fs) => {
                 let addr = self.alloc(fs.len() as u64 * t.ptr_size, false, span)?
@@ -510,7 +576,7 @@ impl Interpreter {
                 self.write(addr, data, span)?
                 self.mark_pointer(addr, fs.len() as u64 * t.ptr_size)
                 self.memory[(addr >> 32) as i64 - 1].readonly = true
-                integer(addr as u128, t.ptr_size)
+                self.pointer(addr, t.ptr_size, span)?
             }
             Static(_, _) => return Err(error(
                 span,
@@ -533,8 +599,11 @@ impl Interpreter {
         for pr in p.proj {
             match pr {
                 Deref => {
-                    addr = bits(self.read_typed(&t, addr, ty, span)?, span)? as u64
+                    let ptr = self.read_typed(&t, addr, ty, span)?
+                    addr = self.address(ptr, span)?
                     ty = t.pointee(ty).unwrap()
+                    // A pointer itself can have a layout before its pointee does.
+                    sema.checked_layout(&t, ty, span)?
                     variant = None
                 }
                 Variant(v) => variant = Some(v)
@@ -561,7 +630,7 @@ impl Interpreter {
                     let id_ty = body.locals[l as i64].ty
                     let id = self.read_typed(&t, fr.locals[l as i64], id_ty, span)?
                     let index = bits(id, span)? as u64
-                    let data = bits(self.read(addr, t.ptr_size, span)?, span)? as u64
+                    let data = self.address(self.read(addr, t.ptr_size, span)?, span)?
                     ty = t.world_element(ty)
                     let stride = t.layout(ty).size
                     if stride != 0 {
@@ -641,7 +710,8 @@ impl Interpreter {
                 Static(_, ty) => ty
                 Bool(_) => types.BOOL
                 Str(_) => types.STR
-                Fn(_) => types.U64
+                // The function's interpreter ID is an opaque target pointer.
+                Fn(_) => types.BYTES
             }
         }
     }
@@ -722,7 +792,10 @@ impl Interpreter {
         span: Span
     ) -> Result(Value, Diag) {
         let n = t.layout(to).size
-        let from_pointer = t.is_ptr(from) || t.is_ref(from)
+        let from_pointer = match t.kind(from) {
+            Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => true
+            _ => false
+        }
         if from_pointer && t.is_int(to) && bits(v, span)? != 0 {
             return Err(error(span, "a compile-time pointer cannot be converted to an integer"))
         }
@@ -751,17 +824,9 @@ impl Interpreter {
     ) -> Result(Value, Diag) {
         match rv {
             Use(o) => self.operand(&t, body, fr, o, span)
-            Ref(p) => {
+            Ref(p) | RefMut(p) | Addr(p) => {
                 let (addr, _) = self.place(&t, body, fr, p, span)?
-                Ok(integer(addr as u128, t.ptr_size))
-            }
-            RefMut(p) => {
-                let (addr, _) = self.place(&t, body, fr, p, span)?
-                Ok(integer(addr as u128, t.ptr_size))
-            }
-            Addr(p) => {
-                let (addr, _) = self.place(&t, body, fr, p, span)?
-                Ok(integer(addr as u128, t.ptr_size))
+                self.pointer(addr, t.ptr_size, span)
             }
             Bin(op, a, b) => {
                 let at = Interpreter.op_ty(t, body, a)
@@ -829,9 +894,10 @@ impl Interpreter {
                 let bt = Interpreter.op_ty(t, body, b)
                 let av = self.operand(&t, body, fr, a, span)?
                 let bv = self.operand(&t, body, fr, b, span)?
-                let addr = bits(av, span)? as u64
+                let addr = self.address(av, span)?
                 let index = signed(t, bits(bv, span)?, bt)
-                let stride = t.layout(t.pointee(at).unwrap()).size
+                let elem = t.pointee(at).unwrap()
+                let stride = sema.checked_layout(&t, elem, span)?.size
                 let off = (addr & 0xffffffff) as i128 + index * stride as i128
                 if off < 0 || off > 0xffffffff { return Err(error(
                     span,
@@ -839,11 +905,12 @@ impl Interpreter {
                 )) }
                 let next = (addr & 0xffffffff00000000) | off as u64
                 self.check(next, 0, false, span)?
-                Ok(integer(next as u128, t.ptr_size))
+                self.pointer(next, t.ptr_size, span)
             }
             Repeat(a, n) => {
                 let av = self.operand(&t, body, fr, a, span)?
-                if n > MAX_MEMORY || (av.len() as u64 > 0 && n > MAX_MEMORY / av.len() as u64) {
+                if av.len() == 0 { return Ok(av) }
+                if n > MAX_MEMORY / av.len() as u64 {
                     return Err(error(span, "compile-time evaluation exceeded its memory limit"))
                 }
                 var out = Value.new()
@@ -862,10 +929,10 @@ impl Interpreter {
     ) -> Result(Value, Diag) {
         match i {
             Copy(ty) => {
-                let dst = bits(args[0], span)? as u64
-                let src = bits(args[1], span)? as u64
+                let dst = self.address(args[0], span)?
+                let src = self.address(args[1], span)?
                 let count = bits(args[2], span)?
-                let stride = t.layout(ty).size
+                let stride = sema.checked_layout(&t, ty, span)?.size
                 if count > MAX_MEMORY as u128 ||
                     count * stride as u128 > MAX_MEMORY as u128 { return Err(error(
                     span,
@@ -890,7 +957,7 @@ impl Interpreter {
                 Ok(Value.new())
             }
             Fill => {
-                let dst = bits(args[0], span)? as u64
+                let dst = self.address(args[0], span)?
                 let byte = bits(args[1], span)? as u8
                 let count = bits(args[2], span)?
                 if count > MAX_MEMORY as u128 { return Err(error(
@@ -985,7 +1052,7 @@ impl Interpreter {
         span: Span
     ) -> Result(Value, Diag) {
         if op == 2 {
-            let p = bits(args[0], span)? as u64
+            let p = self.address(args[0], span)?
             if p == 0 { return Ok(Value.new()) }
             self.release(p, span)?
             return Ok(Value.new())
@@ -998,7 +1065,7 @@ impl Interpreter {
         let addr = self.alloc(n as u64, false, span)?
         self.memory[(addr >> 32) as i64 - 1].heap = true
         if op == 1 {
-            let old = bits(args[0], span)? as u64
+            let old = self.address(args[0], span)?
             let id = (old >> 32) as i64 - 1
             self.release(old, span)?
             let keep = min(n as i64, self.memory[id].bytes.len())
@@ -1009,7 +1076,7 @@ impl Interpreter {
                 self.memory[dst].pointers[j] = self.memory[id].pointers[j]
             }
         }
-        Ok(integer(addr as u128, t.ptr_size))
+        self.pointer(addr, t.ptr_size, span)
     }
 
     fn release(inout self, addr: u64, span: Span) -> Result((), Diag) {
@@ -1044,7 +1111,7 @@ impl Interpreter {
         match hook {
             Some(f) => {
                 var args = Vec(Value).new()
-                args.push(integer(addr as u128, t.ptr_size))
+                args.push(self.pointer(addr, t.ptr_size, span)?)
                 let _ = self.call(&t, fns, f, args, checked, depth + 1, span)?
             }
             None => {}
@@ -1052,16 +1119,16 @@ impl Interpreter {
         let k = t.kind(ty).clone()
         match k {
             Dyn(_) | DynFn(_) => {
-                let data = bits(self.read_typed(&t, addr, types.BYTES, span)?, span)?
-                let vt = bits(self.read_typed(&t, addr +
-                    t.ptr_size, types.BYTES, span)?, span)? as u64
+                let data = self.read_typed(&t, addr, types.BYTES, span)?
+                let table = self.read_typed(&t, addr + t.ptr_size, types.BYTES, span)?
+                let vt = self.address(table, span)?
                 let f = bits(self.read(vt, t.ptr_size, span)?, span)?
                 if f == 0 || f > fns.len() as u128 { return Err(error(
                     span,
                     "invalid compile-time function pointer"
                 )) }
                 var args = Vec(Value).new()
-                args.push(integer(data, t.ptr_size))
+                args.push(data)
                 let _ = self.call(&t, fns, f as u32 - 1, args, checked, depth + 1, span)?
             }
             Array(el, n) => {
@@ -1126,6 +1193,9 @@ impl Interpreter {
             return Err(error(span, "invalid compile-time function pointer"))
         }
         let f = fns[id as i64]
+        if !f.sig.variadic && args.len() != f.sig.params.len() {
+            return Err(error(span, "incorrect number of arguments in a compile-time call"))
+        }
         let op = heap_op(f.symbol.as_str())
         let previous = self.current
         if self.profile {
@@ -1168,7 +1238,12 @@ impl Interpreter {
         self.max_depth = max(self.max_depth, depth + 1)
         self.tick(span)?
         var fr = Frame { locals: Vec(u64).new() }
-        for l in body.locals { fr.locals.push(self.alloc(t.layout(l.ty).size, false, l.span)?) }
+        // A compile-time expression may run while its enclosing type is
+        // still being defined, before deferred layouts can be completed.
+        for l in body.locals {
+            let size = sema.checked_layout(&t, l.ty, l.span)?.size
+            fr.locals.push(self.alloc(size, false, l.span)?)
+        }
         for i, arg in args {
             self.write_typed(&t, fr.locals[i + 1], arg, body.locals[i + 1].ty, span)?
         }
@@ -1229,7 +1304,15 @@ impl Interpreter {
                                 sp,
                                 "invalid compile-time function pointer"
                             )) }
-                            function = Some(v as u32 - 1)
+                            let id = v as u32 - 1
+                            let ty = Interpreter.op_ty(t, body, o)
+                            if !matches_callee(t, ty, fns[id as i64].sig) {
+                                return Err(error(
+                                    sp,
+                                    "incompatible compile-time function pointer signature"
+                                ))
+                            }
+                            function = Some(id)
                         }
                         Closure(o) => {
                             let v = self.operand(&t, body, fr, o, sp)?
@@ -1238,7 +1321,12 @@ impl Interpreter {
                                 sp,
                                 "invalid compile-time closure"
                             )) }
-                            function = Some(f as u32 - 1)
+                            let id = f as u32 - 1
+                            let ty = Interpreter.op_ty(t, body, o)
+                            if !matches_callee(t, ty, fns[id as i64].sig) {
+                                return Err(error(sp, "incompatible compile-time closure signature"))
+                            }
+                            function = Some(id)
                             values.push(part(v, t.ptr_size, t.ptr_size))
                         }
                         Intrinsic(_) => {}
@@ -1350,13 +1438,13 @@ impl Interpreter {
             Slice(el) => return self.persist_buffer(
                 &t,
                 v,
-                Buffer { ptr: 0, len: t.ptr_size, elem: el, view: ty },
+                Buffer { ptr: 0, len: types.VIEW_LEN_OFFSET, elem: el, view: ty },
                 span
             )
             Str => return self.persist_buffer(
                 &t,
                 v,
-                Buffer { ptr: 0, len: t.ptr_size, elem: types.U8, view: ty },
+                Buffer { ptr: 0, len: types.VIEW_LEN_OFFSET, elem: types.U8, view: ty },
                 span
             )
             _ => {}
@@ -1384,8 +1472,8 @@ impl Interpreter {
         b: Buffer,
         span: Span
     ) -> Result(sema.TypedConst, Diag) {
-        let addr = bits(part(v, b.ptr, t.ptr_size), span)? as u64
-        let len = signed(t, bits(part(v, b.len, t.ptr_size), span)?, types.I64)
+        let addr = self.address(part(v, b.ptr, t.ptr_size), span)?
+        let len = signed(t, bits(part(v, b.len, 8), span)?, types.I64)
         if len < 0 || len > MAX_MEMORY as i128 { return Err(error(
             span,
             "invalid compile-time length"
@@ -1394,7 +1482,10 @@ impl Interpreter {
             span,
             "the elements of this compile-time result contain a pointer, borrow or owned value"
         )) }
-        let size = t.layout(b.elem).size
+        let size = sema.checked_layout(&t, b.elem, span)?.size
+        if size > 0 && len as u64 > MAX_MEMORY / size {
+            return Err(error(span, "compile-time evaluation exceeded its memory limit"))
+        }
         for j in 0..len as i64 { self.validate(&t, addr + j as u64 * size, b.elem, span)? }
         let data = self.read(addr, len as u64 * size, span)?
         if b.view == types.STR {
@@ -1403,6 +1494,31 @@ impl Interpreter {
             return Ok(sema.TypedConst { c: Const.Str(s), ty: types.STR })
         }
         Ok(sema.TypedConst { c: Const.Slice(data, len as i64, b.view), ty: b.view })
+    }
+}
+
+#[test]
+fn interpreter_pointer_widths() {
+    let span = Span.new(0, 0, 0)
+    for bytes in [4 as u64, 8 as u64] {
+        var vm = Interpreter.new(false)
+        var t = Types.with_ptr_size(bytes)
+        let a = vm.alloc(17, false, span).unwrap()
+        let b = vm.alloc(0, false, span).unwrap()
+        let c = vm.alloc(3, false, span).unwrap()
+        for addr in [0 as u64, 16 as u64, a, a + 16, a + 17, b, c] {
+            let p = vm.pointer(addr, bytes, span).unwrap()
+            assert(p.len() as u64 == bytes, "pointer width")
+            assert(vm.address(p, span).unwrap() == addr, "preserve allocation and offset")
+        }
+        let past = vm.pointer(a + 17, bytes, span).unwrap()
+        let addr = vm.address(past, span).unwrap()
+        assert(vm.read(addr, 1, span).is_err(), "one-past pointer is out of bounds")
+        let s = vm.constant(&t, Const.Str("abc".to_string()), types.STR, span).unwrap()
+        assert(s.len() == 16 && bits(part(s, 8, 8), span).unwrap() == 3, "i64 string length")
+        let p = vm.address(part(s, 0, bytes), span).unwrap()
+        assert(vm.read(p + 1, 1, span).unwrap()[0] == 'b', "string data address")
+        assert(vm.write(p, zero(1), span).is_err(), "constant remains read-only")
     }
 }
 

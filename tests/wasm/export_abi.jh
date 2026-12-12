@@ -1,0 +1,41 @@
+// Exercise the C ABI presented to a host without linking any C code.
+struct Empty {}
+struct Flag { value: bool }
+struct Byte { value: i8 }
+struct Short { value: i16 }
+struct Word { value: i32 }
+struct Long { value: i64 }
+struct Lane { values: [f32; 1] }
+struct Sample { lanes: [Lane; 1] }
+struct Double { value: f64 }
+struct Pointer { p: *u8 }
+struct Wide { value: u128 }
+struct Pair { a: i32, b: i32 }
+struct Padded { pad: [u32; 0], value: u8 }
+
+export fn ignored(first: Empty, x: i32, last: Empty) -> i32 { x }
+export fn empty(x: Empty) -> Empty { x }
+export fn flip(x: Flag) -> Flag { Flag { value: !x.value } }
+export fn negate(x: Byte) -> Byte { Byte { value: -x.value } }
+export fn small(x: Short) -> Short { Short { value: x.value + 3 } }
+export fn pointer(x: Pointer) -> Pointer { x }
+export fn sample(x: Sample) -> Sample {
+    Sample { lanes: [Lane { values: [x.lanes[0].values[0] + 0.25] }] }
+}
+
+export fn combine(e: Empty, a: Byte, b: Double, c: Short, d: Long, x: Sample) -> Double {
+    Double {
+        value: a.value as f64 + b.value + c.value as f64 + d.value as f64 +
+            x.lanes[0].values[0] as f64
+    }
+}
+
+export fn pair(x: Pair, y: Word, e: Empty, z: Padded) -> Pair {
+    Pair { a: x.a + y.value, b: x.b - z.value as i32 }
+}
+
+export fn padded(x: Padded) -> Padded { Padded { pad: [], value: x.value + 1 } }
+export fn big(x: Long, y: Long) -> Long { Long { value: x.value +% y.value } }
+export fn wide(x: Wide) -> Wide { x }
+export fn plain(x: i128) -> i128 { x }
+export fn constant() -> i128 { -17 }

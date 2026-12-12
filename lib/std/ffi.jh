@@ -1,15 +1,23 @@
-// C interoperation on native Linux. Addresses obtained from a library are
-// valid only until that library is dropped.
+// C types and zero-terminated strings on all targets. Dynamic loading
+// requires native Linux. A symbol is valid until its Library is dropped.
 
-import std.libc
+import std.cstr
+import std.c_types
 
 pub type c_schar = i8
 pub type c_uchar = u8
+pub type c_short = i16
+pub type c_ushort = u16
 pub type c_int = i32
 pub type c_uint = u32
-pub type c_long = i64
-pub type c_ulong = u64
-pub type size_t = u64
+pub type c_long = c_types.Long
+pub type c_ulong = c_types.ULong
+pub type c_longlong = i64
+pub type c_ulonglong = u64
+pub type size_t = c_types.UIntPtr
+pub type ptrdiff_t = c_types.IntPtr
+pub type intptr_t = c_types.IntPtr
+pub type uintptr_t = c_types.UIntPtr
 
 extern fn dlopen(path: *u8, flags: i32) -> *u8
 extern fn dlsym(handle: *u8, name: *u8) -> *u8
@@ -31,7 +39,7 @@ pub fn c_string(s: str) -> Result(String, String) {
 
 // `p` must address a readable zero-terminated string for this call.
 pub unsafe fn copy_c_string(p: *u8) -> String {
-    String.from(make_str(p, libc.strlen(p)))
+    String.from(cstr.view(p))
 }
 
 fn loader_error() -> String {

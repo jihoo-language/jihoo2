@@ -1,5 +1,5 @@
 # Package and smoke-test both native Linux archives before publishing either.
-# Archives contain the LLVM compiler and the compiler built with tinyasm.
+# Archives include a static compiler for Linux systems without glibc.
 # Existing release assets are never replaced: bootstrap/SHA256SUMS pins the seed.
 name: Release
 
@@ -100,6 +100,14 @@ jobs:
             result/bin/jihoo build --release compiler/main.jh -o out/release/tinyasm-stage1
             out/release/tinyasm-stage1 build --release compiler/main.jh -o out/release/jihoo-tinyasm
             cmp out/release/tinyasm-stage1 out/release/jihoo-tinyasm
+            unset JIHOO_LD JIHOO_CC JIHOO_LINKER
+            out/release/jihoo-tinyasm build --release --freestanding compiler/main.jh -o out/release/static-stage1
+            out/release/static-stage1 build --release --freestanding compiler/main.jh -o out/release/jihoo-static
+            cmp out/release/static-stage1 out/release/jihoo-static
+            readelf -l out/release/jihoo-static > out/release/headers
+            if grep -E "INTERP|DYNAMIC" out/release/headers; then exit 1; fi
+            out/release/jihoo-static build --target wasm32 --release --wasm-stack-size 33554432 \
+              compiler/main.jh -o out/release/jihoo.wasm
           '
       - name: package
         run: |
@@ -107,6 +115,9 @@ jobs:
           mkdir -p "$name/bin" "$name/share/jihoo"
           install -m755 result/bin/jihoo "$name/bin/jihoo"
           install -m755 out/release/jihoo-tinyasm "$name/bin/jihoo-tinyasm"
+          install -m755 out/release/jihoo-static "$name/bin/jihoo-static"
+          install -m644 out/release/jihoo.wasm "$name/share/jihoo/jihoo.wasm"
+          install -m755 scripts/wasi.cjs "$name/share/jihoo/wasi.cjs"
           cp -r result/share/jihoo/lib "$name/share/jihoo/lib"
           chmod -R u+w "$name"
           cp LICENSE README.md "$name/"
@@ -144,9 +155,19 @@ jobs:
             test "$("$1" run hello.jh)" = "Hello, jihoo!"
             test "$("$1" run freestanding.jh)" = "Hello, jihoo!"
           ' smoke "../$name/bin/jihoo" "$EXPECTED_VERSION"
+          env -i PATH=/no-tools "../$name/bin/jihoo-static" build --freestanding hello.jh -o static-hello
+          test "$(./static-hello)" = "Hello, jihoo!"
           # Code generation, with LLVM 23 from the dev shell; the archive's
           # modules, found above its binary, not the checkout's.
           cd "$GITHUB_WORKSPACE"
+          graft develop --locked -t site -q -c bash -euo pipefail -c '
+            cd out/smoke/work
+            share=../$1/share/jihoo
+            test "$(node --no-warnings "$share/wasi.cjs" "$share/jihoo.wasm" --version)" = "jihoo $2"
+            node --no-warnings "$share/wasi.cjs" --dir .=. --dir "lib=$share/lib" \
+              --env JIHOO_PATH=lib "$share/jihoo.wasm" build hello.jh -o hello.wasm
+            test "$(node --no-warnings "$share/wasi.cjs" hello.wasm)" = "Hello, jihoo!"
+          ' smoke "$name" "$EXPECTED_VERSION"
           # shellcheck disable=SC2016
           graft develop --locked -q -c bash -euo pipefail -c '
             cd "$1"
@@ -213,6 +234,6 @@ jobs:
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "jihoo $TAG" --notes "The Linux archives include bin/jihoo and bin/jihoo-tinyasm."
+              --title "jihoo $TAG" --notes "The Linux archives include bin/jihoo, bin/jihoo-tinyasm, bin/jihoo-static and the WASI compiler in share/jihoo."
           # Deliberately no --clobber: seed archives are immutable.
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" jihoo-*.tar.gz*

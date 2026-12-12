@@ -33,6 +33,7 @@ pub enum Section {
     Text
     ReadOnly
     Data
+    Bss
 }
 
 pub struct ObjectSymbol {
@@ -91,13 +92,14 @@ const DATA: u32 = 3
 const SYMTAB: u32 = 6
 const STRTAB: u32 = 7
 const SHSTRTAB: u32 = 8
-const SECTION_COUNT: u64 = 10
+const BSS: u32 = 10
 
 fn section_index(sec: Section) -> u32 {
     match sec {
         Text => TEXT
         ReadOnly => RODATA
         Data => DATA
+        Bss => BSS
     }
 }
 
@@ -215,16 +217,18 @@ pub fn object_extra(
     text: [u8], rodata: [u8], data: [u8], symbols: [ObjectSymbol], relocations: [Relocation],
     extra: [ExtraSection]
 ) -> Result(Vec(u8), String) {
-    object_for(Machine.X86_64, text, rodata, data, symbols, relocations, extra)
+    object_for(Machine.X86_64, text, rodata, data, 0, symbols, relocations, extra)
 }
 
 pub fn object_for(
-    machine: Machine, text: [u8], rodata: [u8], data: [u8], symbols: [ObjectSymbol],
+    machine: Machine, text: [u8], rodata: [u8], data: [u8], bss_size: i64, symbols: [ObjectSymbol],
     relocations: [Relocation], extra: [ExtraSection]
 ) -> Result(Vec(u8), String) {
     let arm = machine == Machine.Aarch64
     let absolute: u64 = if arm { 257 } else { 1 }
-    if SECTION_COUNT as i64 + 2 * extra.len >= 0xFF00 {
+    if bss_size < 0 { return Err(String.from("invalid ELF .bss size")) }
+    let first_extra = if bss_size > 0 { BSS + 1 } else { BSS }
+    if first_extra as i64 + 2 * extra.len >= 0xFF00 {
         return Err(String.from("too many ELF sections"))
     }
     var names = Vec(u8).new()
@@ -233,7 +237,7 @@ pub fn object_for(
     symtab.resize(24, 0) // STN_UNDEF
     if extra.len > 0 {
         section_symbol(&symtab, TEXT)
-        for i in 0..extra.len { section_symbol(&symtab, SECTION_COUNT as u32 + i as u32) }
+        for i in 0..extra.len { section_symbol(&symtab, first_extra + i as u32) }
     }
     var indices = Vec(u32).new()
     indices.resize(symbols.len, 0)
@@ -247,6 +251,10 @@ pub fn object_for(
                 Text => text.len
                 ReadOnly => rodata.len
                 Data => data.len
+                Bss => {
+                    if bss_size == 0 { return Err(String.from("missing ELF .bss section")) }
+                    bss_size
+                }
             }
             let common = match sym.binding { Common => true, _ => false }
             if sym.name.is_empty() || sym.start < 0 || sym.size < 0 ||
@@ -340,6 +348,7 @@ pub fn object_for(
     let strtab_name = add_name(&section_names, ".strtab")
     let shstrtab_name = add_name(&section_names, ".shstrtab")
     let stack_name = add_name(&section_names, ".note.GNU-stack")
+    let bss_name: u32 = if bss_size > 0 { add_name(&section_names, ".bss") } else { 0 }
 
     var out = Vec(u8).new()
     out.resize(64, 0)
@@ -401,6 +410,11 @@ pub fn object_for(
     section_header(&out, strtab_name, 3, 0, str, 0, 0, 1, 0)
     section_header(&out, shstrtab_name, 3, 0, shstr, 0, 0, 1, 0)
     section_header(&out, stack_name, 1, 0, (offset, 0), 0, 0, 1, 0)
+    if bss_size > 0 {
+        // SHT_NOBITS follows the initialized data in memory only.
+        let at = (writable.0 + writable.1 + 31) / 32 * 32
+        section_header(&out, bss_name, 8, 3, (at, bss_size as u64), 0, 0, 32, 0)
+    }
 
     for sec in sections {
         let (kind, flags, align, entsize): (u64, u64, u64, u64) = match sec.kind {
@@ -410,7 +424,7 @@ pub fn object_for(
         }
         section_header(&out, sec.name, kind, flags, sec.contents, 0, 0, align, entsize)
     }
-    var count = SECTION_COUNT + extra.len as u64
+    var count = first_extra as u64 + extra.len as u64
     for i, sec in sections {
         match sec.relocations_name {
             Some(name) => {
@@ -421,7 +435,7 @@ pub fn object_for(
                     0x40,
                     sec.relocations,
                     SYMTAB,
-                    SECTION_COUNT as u32 + i as u32,
+                    first_extra + i as u32,
                     8,
                     24
                 )

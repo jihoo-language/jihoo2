@@ -18,8 +18,13 @@ enum Tag {
 }
 
 fn main() {
+    // The pointees fit the target's byte offsets but their bit sizes exceed u64.
+    let raw: *[u8; 9223372036854775807] = null
+    let record: *Large = null
     let pair = Pair { left: 21, right: Tag.Nothing }
     // A shadowed name: the second `pair` is in a lexical block of its own.
     let pair = Pair { left: pair.left, right: Tag.Number(1) }
     println(twice(pair.left))
 }
+
+struct Large { bytes: [u8; 9223372036854775806], tail: u8 }

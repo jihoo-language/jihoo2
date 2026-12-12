@@ -1,0 +1,5 @@
+// ILP32 for wasm32.
+pub type Long = i32
+pub type ULong = u32
+pub type IntPtr = i32
+pub type UIntPtr = u32

@@ -1,0 +1,68 @@
+// Optional clang and wasm-ld path for WebAssembly objects and linked builds.
+// No WASI sysroot is required. std.wasi supplies the command runtime.
+import std.env
+import std.fs
+import std.process
+import os
+
+pub const DEFAULT_STACK: u32 = 1048576
+
+pub fn compile(
+    ir: str, out: str, opt: str, stack_bytes: u32, object: bool, library: bool, link: Vec(str)
+) -> Result((), String) {
+    if object && !link.is_empty() { return Err("emit-obj takes no link inputs".to_string()) }
+    let dir = os.make_temp_dir(os.temp_dir().as_str(), "jihoo-wasm-")?
+    let path = os.join(dir.as_str(), "module.ll")
+    let result = match fs.write_file(path.as_str(), ir) {
+        Ok(_) => invoke(path.as_str(), out, opt, stack_bytes, object, library, link)
+        Err(e) => Err("cannot write " + path.as_str() + ": " + e.to_string().as_str())
+    }
+    os.remove(path.as_str())
+    fs.remove_dir(dir.as_str())
+    result
+}
+
+fn invoke(
+    path: str, out: str, opt: str, stack_bytes: u32, object: bool, library: bool, link: Vec(str)
+) -> Result((), String) {
+    let cc = env.get("JIHOO_CC").unwrap_or("clang")
+    let stack_flag = "-Wl,--stack-first,-z,stack-size=" + stack_bytes.to_string().as_str()
+    var args = Vec(str).new()
+    args.push("--target=wasm32-unknown-wasip1")
+    args.push(opt)
+    args.push("-mbulk-memory")
+    args.push("-ffunction-sections")
+    args.push("-ffreestanding")
+    args.push(path)
+    if object {
+        args.push("-c")
+    } else {
+        args.push("-nostdlib")
+        args.push(stack_flag.as_str())
+        args.push(if library { "-Wl,--no-entry" } else { "-Wl,--entry=_start" })
+        for l in link { args.push(l) }
+    }
+    args.push("-o")
+    args.push(out)
+    let output = match process.output(cc, args.as_slice()) {
+        Ok(o) => o
+        Err(e) => return Err(
+            "cannot run " + cc + ": " + e.to_string().as_str() + " (set JIHOO_CC to clang)"
+        )
+    }
+    if !output.status.success() { return Err(cc + " failed:\n" + output.stderr.as_str()) }
+    Ok(())
+}
+
+// All host imports use the published WASI names. Other external symbols
+// remain ordinary linker inputs, so misspellings produce link errors.
+pub fn import_attributes(symbol: str) -> String {
+    let prefix = "jihoo_wasi_"
+    if !symbol.starts_with(prefix) { return String.new() }
+    " \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"" +
+        symbol[prefix.len..] + "\""
+}
+
+// These definitions use the wasm32 LLVM intrinsics directly. An address
+// at __heap_base is the first byte after the stack and static storage.
+pub const MEMORY = "@__heap_base = external global i8\ndeclare i32 @llvm.wasm.memory.size.i32(i32)\ndeclare i32 @llvm.wasm.memory.grow.i32(i32, i32)\ndefine internal ptr @jihoo_heap_base() {\n  ret ptr @__heap_base\n}\ndefine internal i32 @jihoo_memory_size() {\n  %n = call i32 @llvm.wasm.memory.size.i32(i32 0)\n  ret i32 %n\n}\ndefine internal i32 @jihoo_memory_grow(i32 %n) {\n  %old = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 %n)\n  ret i32 %old\n}\ndefine internal void @jihoo_set_args(i64 %n, ptr %v) {\n  store i64 %n, ptr @jihoo.argc\n  store ptr %v, ptr @jihoo.argv\n  ret void\n}\n"

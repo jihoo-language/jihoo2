@@ -45,10 +45,27 @@ JIHOO_COMPILER=out/jihoo2 jihoo run tests/runner.jh
 ## The seed and releases
 
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
-the compiler of that tag with `graft build` on x86_64 and aarch64 (Debian forky;
-the binary needs glibc 2.38 or later), smoke-tests the archive, and attaches
-`jihoo-vX.Y.Z-<arch>-linux.tar.gz` (`bin/jihoo` and `share/jihoo/lib`) to
-the release. The binary is not patched: it uses the system's dynamic loader.
+the compiler of that tag with `graft build` on x86_64 and aarch64, smoke-tests
+the archive, and attaches `jihoo-vX.Y.Z-<arch>-linux.tar.gz` to the release.
+The native binaries `bin/jihoo` and `bin/jihoo-tinyasm` use the system loader.
+The workflow also builds `bin/jihoo-static` twice with tinyasm and
+`--freestanding`, compares the executables byte for byte and checks that
+the ELF has no interpreter or dynamic segment. All three binaries search
+`share/jihoo/lib` for the bundled modules. The archive also contains
+`share/jihoo/jihoo.wasm` and `share/jihoo/wasi.cjs`. The release workflow
+uses this runner to build and run a program with the packaged WASI compiler.
+
+For a local static compiler, start with a compiler built from this checkout.
+The 0.4.1 seed predates the command-line flag.
+
+```sh
+env -u JIHOO_LD out/dev-jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
+out/jihoo-static run --freestanding examples/hello.jh
+```
+
+Static builds select `compiler/backend.jh`. The compiler can write LLVM IR
+and invoke clang. The in-process LLVM backend needs dynamic loading and
+is available only in native builds via `compiler/backend.native.jh`.
 
 `compiler/`, and the parts of `lib/std` it imports, may use only what the
 seed knows. To use a new language feature or library function in the
@@ -81,6 +98,23 @@ not used: its extra download service would reintroduce an external
 dependency. These released binaries remain a trusted bootstrap input;
 vendoring them does not prove their correspondence with source or remove
 the compiler's other trust assumptions.
+
+## WebAssembly
+
+The compiler also runs as a [WASI command](../language/webassembly.md#run-the-compiler-inside-wasi).
+For a focused check, start with a compiler built from this checkout and
+Node.js 24 on `PATH`.
+
+```sh
+python3 tests/wasm_host.py --compiler out/dev-jihoo --selfhost
+```
+
+This builds a WASI compiler on Linux with the default 1 MiB linear stack. It checks
+the version, dependency manifest and diagnostics, then compares the
+WebAssembly module and two freestanding ELF images produced from the
+same input on both hosts. With `--selfhost`, the WASI compiler compiles
+its own sources and the test compares both modules byte for byte. WASI
+uses one worker and reports peak linear memory in `--time-passes`.
 
 ## History
 
@@ -249,8 +283,8 @@ far, each fixed in the Rust compiler with a test:
   sema 16 MiB of stack built at `-O1` or `-O2` and 48 MiB at `-O0` (every
   temporary has its own stack slot), more than the 8 MiB a main thread
   usually gets. Like the Rust compiler it runs on a thread with a 256 MiB
-  stack (`os.with_stack`, over libc's `pthread_create`; jihoo has no
-  threads of its own yet). `tests/run/deep_nesting.jh` is code as deep as
+  stack (`std.os_thread.with_stack` uses pthreads for native builds and
+  Linux `clone` for freestanding builds). `tests/run/deep_nesting.jh` is code as deep as
   the parser accepts, and `tests/fail/nested_too_deeply.jh` one level more.
 - Writing the code generator also met two limits, left as they are:
   string literals cannot span lines (long texts use `\n`), and `Map` has

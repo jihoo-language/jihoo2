@@ -1465,6 +1465,11 @@ impl Tests {
         } else { Err(tinyasm.stdout.as_str() + tinyasm.stderr.as_str()) }
         self.check("backend: tinyasm", tinyasm_result)
 
+        let wasm = exec("python3", ["tests/wasm.py", "--compiler", self.compiler.as_str()])
+        self.check("backend: wasm32", if wasm.status.success() {
+            Ok(())
+        } else { Err(wasm.stdout.as_str() + wasm.stderr.as_str()) })
+
         let tinyld = exec("python3", ["tests/tinyld.py", "--compiler", self.compiler.as_str()])
         let tinyld_result: Result((), String) = if tinyld.status.success() {
             Ok(())

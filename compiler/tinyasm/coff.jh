@@ -18,11 +18,12 @@ fn le(inout bytes: Vec(u8), value: u64, width: i64) {
     for i in 0..width { bytes.push((value >> (8 * i)) as u8) }
 }
 
-fn index(section: elf.Section) -> i64 {
+pub fn index(section: elf.Section) -> Result(i64, String) {
     match section {
-        Text => 0
-        ReadOnly => 1
-        Data => 2
+        Text => Ok(0)
+        ReadOnly => Ok(1)
+        Data => Ok(2)
+        Bss => Err(String.from("UEFI globals require initialized storage"))
     }
 }
 
@@ -125,7 +126,7 @@ pub fn object(
         symbol_count += match entry.symbol.binding { Weak => 3, _ => 1 }
     }
     for rel in relocs {
-        let i = index(rel.section)
+        let i = index(rel.section)?
         let (kind, width): (u64, i64) = match rel.kind {
             Call => (if arm { 3 } else { 4 }, 4)
             Address => if arm { (4, 8) } else { (4, 4) }
@@ -183,7 +184,7 @@ pub fn object(
     for sec in sections { header(&headers, &strings, sec) }
     for i, entry in symbols {
         let sym = entry.symbol
-        let sec = index(entry.section)
+        let sec = index(entry.section)?
         let size = sections[sec].size
         let common = match sym.binding { Common => true, _ => false }
         if sym.name.is_empty() || sym.start < 0 || sym.size < 0 ||

@@ -1,0 +1,18 @@
+const LIMIT: i64 = if size_of(*u8) == 4 { 2147483647 } else { 9223372036854775807 }
+const MAX_BYTES = size_of([u8; LIMIT])
+const EMPTY_LEN = comptime { [(); 9223372036854775807].len }
+
+struct Frame { link: *Group }
+struct Group { members: [Frame; 2] }
+struct Padded { word: u16, bytes: [u8; LIMIT - 3] }
+enum Aligned { Bytes([u8; LIMIT - 2]), Word(u16) }
+
+fn main() {
+    assert(MAX_BYTES == LIMIT, "largest byte array")
+    assert(size_of([(); 9223372036854775807]) == 0, "zero-sized elements")
+    assert(EMPTY_LEN == 9223372036854775807, "compile-time repeat of zero-sized elements")
+    assert(size_of(Padded) == LIMIT - 1, "largest aligned struct")
+    assert(size_of(Aligned) == LIMIT - 1, "largest aligned enum")
+    assert(size_of(Frame) == size_of(*u8), "recursive pointer")
+    assert(size_of(Group) == 2 * size_of(Frame), "deferred field layout")
+}

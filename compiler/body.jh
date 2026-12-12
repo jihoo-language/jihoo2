@@ -1036,7 +1036,13 @@ impl sema.Sema {
                             panic("world binder")
                         }
                         fb.env.push(w.as_str(), CVal.World(decl))
-                        let elem = self.resolve_ty(elem, fb.env)?
+                        let elem = match self.resolve_ty(elem, fb.env) {
+                            Ok(t) => t
+                            Err(d) => return Err(d.note(
+                                Some(span),
+                                "while resolving the element type of this world arena"
+                            ))
+                        }
                         let arena = self.world_arena(elem, decl, span)?
                         fb.push_scope(false)
                         let local = fb.declare(a.as_str(), arena, true, VarKind.Owned, span)
@@ -2758,7 +2764,7 @@ impl sema.Sema {
             tys.push(v.ty)
             ops.push(self.operand(&fb, v, it.span)?)
         }
-        let t = self.types.tuple(tys)
+        let t = self.aggregate_type(TyKind.Tuple(tys), span)?
         Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.Struct(t), ops), t, span))
     }
 
@@ -2809,7 +2815,7 @@ impl sema.Sema {
                     "the type of an empty array must be known: write `let a: [T; 0] = []`"
                 ))
             }
-            let t = self.types.intern(TyKind.Array(et, 0))
+            let t = self.aggregate_type(TyKind.Array(et, 0), span)?
             return Ok(val_op(Operand.Const(Const.Zst(t)), t))
         }
         var ops = Vec(Operand).new()
@@ -2823,7 +2829,7 @@ impl sema.Sema {
             et = Some(v.ty)
             ops.push(self.operand(&fb, v, it.span)?)
         }
-        let t = self.types.intern(TyKind.Array(et.unwrap(), items.len() as u64))
+        let t = self.aggregate_type(TyKind.Array(et.unwrap(), items.len() as u64), span)?
         Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.Array(t), ops), t, span))
     }
 
@@ -2861,7 +2867,7 @@ impl sema.Sema {
         }
         let et = v.ty
         let o = self.operand(&fb, v, el.span)?
-        let t = self.types.intern(TyKind.Array(et, n))
+        let t = self.aggregate_type(TyKind.Array(et, n), span)?
         Ok(self.rvalue(&fb, Rvalue.Repeat(o, n), t, span))
     }
 
@@ -5597,7 +5603,7 @@ impl sema.Sema {
                 } else { self.types.refty(c.ty) })
             }
         }
-        let env_t = self.types.tuple(env_fields.clone())
+        let env_t = self.aggregate_type(TyKind.Tuple(env_fields.clone()), span)?
         // The lifted function. A `move fn` keeps one function and one type
         // however many times its expression is lowered (a closure's body is
         // lowered twice to find its result type), so that a type seen

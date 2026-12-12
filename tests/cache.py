@@ -53,12 +53,14 @@ def object_cache(compiler, tmp):
         out = tmp / "output.o"
         flags = ("emit-obj", main, "--target", target, "-o", out, "--time-passes")
 
-        def emit(*extra, hit=False):
+        def emit(*extra, hit=False, mode=None):
             result = okay(call(compiler, *flags, *extra, JIHOO_CACHE_DIR=cache))
             names, _ = phases(result.stderr.decode())
             assert ("LLVM cache" in names) == hit, names
             assert ("LLVM parse" in names) != hit, names
             assert out.read_bytes() == objects[0]
+            if mode is not None:
+                assert out.stat().st_mode & 0o777 == mode
             out.unlink()
 
         emit("--no-cache")
@@ -67,6 +69,10 @@ def object_cache(compiler, tmp):
         entry, = (cache / "objects").iterdir()
         original = entry.read_bytes()
         emit(hit=True)
+        # Restoring over an ordinary file keeps its permissions.
+        out.write_bytes(b"old")
+        out.chmod(0o640)
+        emit(hit=True, mode=0o640)
         emit("--no-cache")
         clang = okay(call(compiler, *flags, JIHOO_CACHE_DIR=cache, JIHOO_BACKEND="clang"))
         assert "LLVM parse" in phases(clang.stderr.decode())[0]
@@ -103,6 +109,33 @@ def object_cache(compiler, tmp):
         executables.append(exe)
     assert payloads[0] == payloads[1] == payloads[2]
     assert executables[0] == executables[1] == executables[2]
+
+
+def executable_output(compiler, tmp):
+    # The built-in linker and cache share the same atomic output code.
+    # Refuse aliases so a successful rename cannot break another name.
+    out = tmp / "program"
+    alias = tmp / "another-name"
+
+    def build():
+        return call(compiler, "build", "examples/freestanding.jh", "-o", out,
+                    JIHOO_BACKEND="tinyasm", JIHOO_LINKER="tinyasm")
+
+    okay(build())
+    assert os.access(out, os.X_OK)
+    image = out.read_bytes()
+    out.replace(alias)
+    alias.write_bytes(b"original")
+    out.symlink_to(alias.name)
+    assert build().returncode == 1
+    assert out.is_symlink() and alias.read_bytes() == b"original"
+    out.unlink()
+    os.link(alias, out)
+    assert build().returncode == 1
+    assert out.samefile(alias) and alias.read_bytes() == b"original"
+    alias.unlink()
+    okay(build())
+    assert out.read_bytes() == image
 
 
 def dependencies(compiler, tmp):
@@ -242,6 +275,7 @@ def main():
     compiler = parser.parse_args().compiler.resolve()
     with tempfile.TemporaryDirectory(prefix="jihoo-cache-") as temp:
         tmp = Path(temp)
+        executable_output(compiler, tmp)
         dependencies(compiler, tmp)
         # LLVM caching deliberately requires an explicit shared-library path.
         # The development environment supplies it.

@@ -1,0 +1,6 @@
+// No other job can make progress while the only thread waits.
+pub unsafe fn wait(word: *u32, expected: u32) {
+    panic("cannot wait for another thread on wasm32")
+}
+
+pub unsafe fn wake(word: *u32, count: i64) {}

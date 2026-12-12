@@ -17,6 +17,7 @@ import mir
 import target
 import types
 import cabi
+import wasm
 
 type Op = lex.Op
 type Target = target.Target
@@ -113,6 +114,13 @@ struct FnCx {
     blocks: Vec((u32, u32, i64))
 }
 
+struct ArrayLoop {
+    id: String
+    i: String
+    inext: String
+    element: String
+}
+
 impl FnCx {
     fn new(tmp: i64) -> FnCx {
         FnCx {
@@ -148,6 +156,47 @@ impl FnCx {
             if !l.ends_with(":") { self.body.push_str(self.dbg.as_str()) }
             self.body.push('\n')
         }
+    }
+
+    // A counted loop for a nonempty array. Its body must stay in this block.
+    // Count elements so even zero-sized values run their destructor once each.
+    fn array_loop(inout self, dst: str, es: u64) -> ArrayLoop {
+        let id = self.id()
+        let i = self.t()
+        let inext = self.t()
+        let cur = self.label.clone()
+        self.line(fmt.f("br label %{}.head", [id.as_str()]).as_str())
+        self.block((id.as_str() + ".head").as_str())
+        self.line(fmt.f(
+            "{} = phi i64 [ 0, %{} ], [ {}, %{}.head ]",
+            [i.as_str(), cur.as_str(), inext.as_str(), id.as_str()]
+        ).as_str())
+        let off = self.t()
+        self.line(fmt.f(
+            "{} = mul i64 {}, {}",
+            [off.as_str(), i.as_str(), fmt.n(es as i128).as_str()]
+        ).as_str())
+        let p = self.t()
+        self.line(fmt.f(
+            "{} = getelementptr inbounds i8, ptr {}, i64 {}",
+            [p.as_str(), dst, off.as_str()]
+        ).as_str())
+        ArrayLoop { id, i, inext, element: p }
+    }
+
+    fn finish_array_loop(inout self, sink info: ArrayLoop, n: u64) {
+        let ArrayLoop { id, i, inext, .. } = info
+        self.line(fmt.f("{} = add i64 {}, 1", [inext.as_str(), i.as_str()]).as_str())
+        let c = self.t()
+        self.line(fmt.f(
+            "{} = icmp ult i64 {}, {}",
+            [c.as_str(), inext.as_str(), fmt.n(n as i128).as_str()]
+        ).as_str())
+        self.line(fmt.f(
+            "br i1 {}, label %{}.head, label %{}.done",
+            [c.as_str(), id.as_str(), id.as_str()]
+        ).as_str())
+        self.block((id.as_str() + ".done").as_str())
     }
 
     // A temporary of `size` bytes, allocated once at the function's entry.
@@ -356,7 +405,7 @@ impl Gen {
         // the executable (0x04: Python text, its name, a newline, the text).
         let script = mem.replace(&self.dbg.gdb_script, String.new())
         let elf = match self.p.profile {
-            Uefi => false
+            Uefi | Wasi => false
             _ => true
         }
         if self.debugging && script.len() > 0 && elf {
@@ -440,6 +489,17 @@ impl Gen {
         for f in self.p.fns {
             if f.body.is_some() && !is_internal(f.linkage) {
                 self.declared_names.insert(f.symbol.clone(), true)
+            }
+        }
+        if self.p.target.wasm() {
+            self.out.push_str(wasm.MEMORY)
+            for name in [
+                "jihoo_heap_base",
+                "jihoo_memory_size",
+                "jihoo_memory_grow",
+                "jihoo_set_args"
+            ] {
+                self.declared_names.insert(name.to_string(), true)
             }
         }
         self.debug_start()
@@ -704,7 +764,25 @@ impl Gen {
         }
         let k = self.p.types.kind(t).clone()
         let name = esc(self.p.types.show(t).as_str())
-        let bits = self.size(t) * 8
+        // LLVM debug sizes and field offsets count bits in a u64. Keep
+        // array bounds without an explicit bit size if it would overflow.
+        // An oversized record may also have unrepresentable offsets.
+        let size = self.size(t)
+        let bits = if size <= 0x1fff_ffff_ffff_ffff {
+            size * 8
+        } else {
+            match k {
+                Array(_, _) => 0 as u64
+                _ => {
+                    let n = self.md(fmt.f(
+                        "!DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", flags: DIFlagFwdDecl)",
+                        [name.as_str()]
+                    ).as_str())
+                    self.dtypes.insert(t, n)
+                    return n
+                }
+            }
+        }
         let n = match k {
             Bool => self.dbasic("bool", 8, "DW_ATE_boolean")
             WorldId(_) => self.dbasic("WorldId", 32, "DW_ATE_unsigned")
@@ -743,7 +821,7 @@ impl Gen {
                 let len = self.dbasic("i64", 64, "DW_ATE_signed")
                 var ms = Vec(i64).new()
                 ms.push(self.dmember(n, "data_ptr", data, word, 0))
-                ms.push(self.dmember(n, "length", len, 64, word))
+                ms.push(self.dmember(n, "length", len, 64, types.VIEW_LEN_OFFSET * 8))
                 self.md_at(n, fmt.f(
                     "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", size: {}, elements: {})",
                     [name.as_str(), fmt.n(bits as i128).as_str(), Gen.dlist(ms).as_str()]
@@ -997,14 +1075,18 @@ impl Gen {
             Indirect => {
                 var ty = String.from("ptr")
                 match self.abi() {
-                    SysV => if attrs {
+                    SysV | Wasm32 => if attrs {
                         let size = self.size(t)
                         let align = self.align(t)
                         ty = fmt.f(
                             "ptr byval([{} x i8]) align {}",
                             [
                                 fmt.n(size as i128).as_str(),
-                                fmt.n((if align < 8 { 8 as u64 } else { align }) as i128).as_str()
+                                fmt.n((if align < 8 && !self.p.target.wasm() {
+                                    8 as u64
+                                } else {
+                                    align
+                                }) as i128).as_str()
                             ]
                         )
                     }
@@ -1086,11 +1168,18 @@ impl Gen {
         let symbol = self.p.fns[f as i64].symbol.clone()
         if self.p.fns[f as i64].body.is_none() {
             if sig.variadic { params.push(String.from("...")) }
+            let attrs = if self.p.target.wasm() { wasm.import_attributes(symbol.as_str()) }
+            else { String.new() }
             self.declare(
                 symbol.as_str(),
                 fmt.f(
-                    "declare {} {}({})",
-                    [rty.as_str(), sym(symbol.as_str()).as_str(), join(params, ", ").as_str()]
+                    "declare {} {}({}){}",
+                    [
+                        rty.as_str(),
+                        sym(symbol.as_str()).as_str(),
+                        join(params, ", ").as_str(),
+                        attrs.as_str()
+                    ]
                 ).as_str()
             )
             return
@@ -1098,7 +1187,15 @@ impl Gen {
         var names = Vec(String).new()
         for i, ty in params { names.push(ty.as_str() + " %p" + fmt.n(i as i128).as_str()) }
         let linkage = if is_internal(self.p.fns[f as i64].linkage) { "internal " } else { "" }
-        let attrs = if sig.ret == types.NEVER { " cold noreturn" } else { "" }
+        var attrs = String.from(if sig.ret == types.NEVER { " cold noreturn" } else { "" })
+        if self.p.target.wasm() {
+            match self.p.fns[f as i64].linkage {
+                Export => attrs.push_str(
+                    (" \"wasm-export-name\"=\"" + symbol.as_str() + "\"").as_str()
+                )
+                _ => {}
+            }
+        }
         var cx = FnCx.new(0)
         let dbg = self.debug_function(&cx, f)
         let first_loc = mem.replace(&cx.dbg, String.new())
@@ -1109,7 +1206,7 @@ impl Gen {
                 rty.as_str(),
                 sym(symbol.as_str()).as_str(),
                 join(names, ", ").as_str(),
-                attrs,
+                attrs.as_str(),
                 dbg.as_str()
             ]
         ).as_str())
@@ -1253,7 +1350,7 @@ impl Gen {
                     // SysV byval also promises at least eight-byte source
                     // alignment, even for a naturally byte-aligned struct.
                     let copy = cabi.indirect(mode) &&
-                        match self.abi() { SysV => align < 8, _ => true }
+                        match self.abi() { SysV => align < 8, Wasm32 => false, _ => true }
                     let slot_align = if copy && align < 8 { 8 as u64 } else { align }
                     var ptr: Option(String) = if copy { None } else { mem_of(v) }
                     if ptr.is_none() {
@@ -1949,7 +2046,8 @@ impl Gen {
             // The table's first function drops the value and frees it.
             Dyn(_) | DynFn(_) => {
                 cx.line("%data = load ptr, ptr %p")
-                cx.line("%vtp = getelementptr inbounds i8, ptr %p, i64 8")
+                cx.line(fmt.f("%vtp = getelementptr inbounds i8, ptr %p, i64 {}",
+                    [fmt.n(self.p.types.ptr_size as i128).as_str()]).as_str())
                 cx.line("%vt = load ptr, ptr %vtp")
                 cx.line("%destroy = load ptr, ptr %vt")
                 cx.line("call void %destroy(ptr %data)")
@@ -1965,10 +2063,12 @@ impl Gen {
             Lambda(_, e, _) => self.call_drop(&cx, e, "%p")
             WorldArena(_, _, storage) => self.call_drop(&cx, storage, "%p")
             Array(e, n) => {
-                let es = self.size(e)
-                for i in 0..n {
-                    let p = self.gep(&cx, "%p", i * es)
-                    self.call_drop(&cx, e, p.as_str())
+                if n == 1 {
+                    self.call_drop(&cx, e, "%p")
+                } else if n > 1 && self.p.types.needs_drop(e) {
+                    let loop_info = cx.array_loop("%p", self.size(e))
+                    self.call_drop(&cx, e, loop_info.element.as_str())
+                    cx.finish_array_loop(loop_info, n)
                 }
             }
             Adt(_) => {
@@ -2177,39 +2277,9 @@ impl Gen {
             }
             return
         }
-        // A loop.
-        let id = cx.id()
-        let i = cx.t()
-        let inext = cx.t()
-        let cur = cx.label.clone()
-        cx.line(fmt.f("br label %{}.head", [id.as_str()]).as_str())
-        cx.block((id.as_str() + ".head").as_str())
-        cx.line(fmt.f(
-            "{} = phi i64 [ 0, %{} ], [ {}, %{}.head ]",
-            [i.as_str(), cur.as_str(), inext.as_str(), id.as_str()]
-        ).as_str())
-        let off = cx.t()
-        cx.line(fmt.f(
-            "{} = mul i64 {}, {}",
-            [off.as_str(), i.as_str(), fmt.n(es as i128).as_str()]
-        ).as_str())
-        let p = cx.t()
-        cx.line(fmt.f(
-            "{} = getelementptr inbounds i8, ptr {}, i64 {}",
-            [p.as_str(), dst, off.as_str()]
-        ).as_str())
-        self.store(&cx, e, v, p.as_str())
-        cx.line(fmt.f("{} = add i64 {}, 1", [inext.as_str(), i.as_str()]).as_str())
-        let c = cx.t()
-        cx.line(fmt.f(
-            "{} = icmp ult i64 {}, {}",
-            [c.as_str(), inext.as_str(), fmt.n(n as i128).as_str()]
-        ).as_str())
-        cx.line(fmt.f(
-            "br i1 {}, label %{}.head, label %{}.done",
-            [c.as_str(), id.as_str(), id.as_str()]
-        ).as_str())
-        cx.block((id.as_str() + ".done").as_str())
+        let loop_info = cx.array_loop(dst, es)
+        self.store(&cx, e, v, loop_info.element.as_str())
+        cx.finish_array_loop(loop_info, n)
     }
 
     fn aggregate(
@@ -2268,7 +2338,8 @@ impl Gen {
                 let lv = self.operand(&cx, body, ops[1])
                 let lt = self.operand_ty(body, ops[1])
                 let lv = self.imm(&cx, lv, lt)
-                let p2 = self.gep(&cx, dst, 8)
+                let offset = if is_view { types.VIEW_LEN_OFFSET } else { self.p.types.ptr_size }
+                let p2 = self.gep(&cx, dst, offset)
                 cx.line(fmt.f(
                     "store {} {}, ptr {}",
                     [if is_view { "i64" } else { "ptr" }, lv.as_str(), p2.as_str()]
@@ -2693,7 +2764,8 @@ impl Gen {
                 let (cptr, _) = self.place(&cx, body, cp)
                 let fp = cx.t()
                 cx.line(fmt.f("{} = load ptr, ptr {}", [fp.as_str(), cptr.as_str()]).as_str())
-                let ep = self.gep(&cx, cptr.as_str(), 8)
+                let offset = self.p.types.ptr_size
+                let ep = self.gep(&cx, cptr.as_str(), offset)
                 let env = cx.t()
                 cx.line(fmt.f("{} = load ptr, ptr {}", [env.as_str(), ep.as_str()]).as_str())
                 var params = Vec(u32).new()
@@ -3155,6 +3227,18 @@ impl Gen {
                 self.freestanding_start(start.as_str())
             }
             Uefi => self.uefi_main(call.as_str())
+            Wasi => {
+                self.declare(
+                    "jihoo_wasi_proc_exit",
+                    "declare void @jihoo_wasi_proc_exit(i32) \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"proc_exit\""
+                )
+                self.out.push_str("define void @_start() {\nentry:\n")
+                if self.declared_names.contains("jihoo_wasi_init".to_string()) {
+                    self.out.push_str("  call void @jihoo_wasi_init()\n")
+                }
+                self.out.push_str(call.as_str())
+                self.out.push_str("  %ok = icmp eq i32 %code, 0\n  br i1 %ok, label %done, label %exit\nexit:\n  call void @jihoo_wasi_proc_exit(i32 %code)\n  unreachable\ndone:\n  ret void\n}\n\n")
+            }
         }
     }
 
@@ -3164,6 +3248,7 @@ impl Gen {
         let (exit_asm, cons) = syscall_asm(self.p.target, 2)
         let exit_no = match self.p.target {
             X86_64 => "231"
+            Wasm32 => panic("native assembly on WebAssembly")
             Aarch64 => "94"
         }
         self.out.push_str(fmt.f(
@@ -3208,6 +3293,21 @@ impl Gen {
             None => {}
         }
         match self.p.profile {
+            Wasi => {
+                self.out.push_str(
+                    "define internal void @jihoo.panic(ptr %m, i64 %n) cold noreturn {\nentry:\n"
+                )
+                if self.p.entry.is_some() && self.declared_names.contains(
+                    "jihoo_wasi_panic".to_string()
+                ) {
+                    self.out.push_str("  call void @jihoo_wasi_panic(ptr %m, i64 %n)\n")
+                } else {
+                    self.out.push_str("  call void @llvm.trap()\n")
+                }
+                self.out.push_str("  unreachable\n}\n\n")
+                self.declare_runtime()
+                return
+            }
             Uefi => {
                 self.uefi_runtime()
                 return
@@ -3219,6 +3319,7 @@ impl Gen {
         let (nl, _) = self.str_global("\n")
         let write_no = match self.p.target {
             X86_64 => "1"
+            Wasm32 => panic("native assembly on WebAssembly")
             Aarch64 => "64"
         }
         let w = wasm.as_str()
@@ -3345,7 +3446,7 @@ fn icmp(op: Op, signed: bool) -> str {
 // there too, so a trap exits with 132 on every target.
 fn trap_call(t: Target) -> str {
     match t {
-        X86_64 => "call void @llvm.trap()"
+        X86_64 | Wasm32 => "call void @llvm.trap()"
         Aarch64 => "call void asm sideeffect \"udf #0\", \"\"()"
     }
 }
@@ -3359,6 +3460,7 @@ fn syscall_asm(t: Target, n: i64) -> (String, String) {
                 regs.push(r)
             }
         }
+        Wasm32 => panic("native assembly on WebAssembly")
         Aarch64 => {
             for r in ["{x8}", "{x0}", "{x1}", "{x2}", "{x3}", "{x4}", "{x5}"] {
                 regs.push(r)
@@ -3374,6 +3476,7 @@ fn syscall_asm(t: Target, n: i64) -> (String, String) {
     }
     match t {
         X86_64 => (String.from("syscall"), "={rax}," + ins.as_str() + ",~{rcx},~{r11},~{memory}")
+        Wasm32 => panic("native assembly on WebAssembly")
         Aarch64 => (String.from("svc #0"), "={x0}," + ins.as_str() + ",~{memory}")
     }
 }
@@ -3387,6 +3490,7 @@ fn ignore_sigpipe(t: Target) -> String {
     let (asm, cons) = syscall_asm(t, 5)
     let no = match t {
         X86_64 => "13"
+        Wasm32 => panic("native assembly on WebAssembly")
         Aarch64 => "134"
     }
     fmt.f(
@@ -3401,6 +3505,7 @@ fn ignore_sigpipe(t: Target) -> String {
 fn start_asm(t: Target) -> str {
     match t {
         X86_64 => ".globl _start\\0A_start:\\0A  xor %rbp, %rbp\\0A  mov %rsp, %rdi\\0A  and $-16, %rsp\\0A  call jihoo.start\\0A  hlt\\0A.globl jihoo_clone\\0Ajihoo_clone:\\0A  and $-16, %rsi\\0A  sub $16, %rsi\\0A  mov %r9, (%rsi)\\0A  mov %r8, 8(%rsi)\\0A  mov %rcx, %r10\\0A  xor %r8d, %r8d\\0A  mov $56, %eax\\0A  syscall\\0A  test %rax, %rax\\0A  jnz 1f\\0A  xor %ebp, %ebp\\0A  pop %rdi\\0A  pop %rax\\0A  call *%rax\\0A  xor %edi, %edi\\0A  mov $60, %eax\\0A  syscall\\0A  hlt\\0A1:\\0A  ret\\0A"
+        Wasm32 => panic("native assembly on WebAssembly")
         Aarch64 => ".globl _start\\0A_start:\\0A  mov x29, #0\\0A  mov x30, #0\\0A  mov x0, sp\\0A  bl jihoo.start\\0A  brk #0\\0A.globl jihoo_clone\\0Ajihoo_clone:\\0A  and x1, x1, #-16\\0A  stp x5, x4, [x1, #-16]!\\0A  mov x4, x3\\0A  mov x3, xzr\\0A  mov x8, #220\\0A  svc #0\\0A  cbnz x0, 1f\\0A  mov x29, xzr\\0A  mov x30, xzr\\0A  ldp x0, x1, [sp], #16\\0A  blr x1\\0A  mov x0, xzr\\0A  mov x8, #93\\0A  svc #0\\0A  brk #0\\0A1:\\0A  ret\\0A"
     }
 }
@@ -3414,6 +3519,7 @@ const EFI_ERROR = "-9223372036854775808"
 fn chkstk_asm(t: Target) -> str {
     match t {
         X86_64 => ".globl __chkstk\\0A__chkstk:\\0A  push %rcx\\0A  push %rax\\0A  cmp $0x1000, %rax\\0A  lea 24(%rsp), %rcx\\0A  jb 1f\\0A2:\\0A  sub $0x1000, %rcx\\0A  test %rcx, (%rcx)\\0A  sub $0x1000, %rax\\0A  cmp $0x1000, %rax\\0A  ja 2b\\0A1:\\0A  sub %rax, %rcx\\0A  test %rcx, (%rcx)\\0A  pop %rax\\0A  pop %rcx\\0A  ret\\0A"
+        Wasm32 => panic("native assembly on WebAssembly")
         Aarch64 => ".globl __chkstk\\0A__chkstk:\\0A  lsl x16, x15, #4\\0A  mov x17, sp\\0A1:\\0A  sub x17, x17, #4096\\0A  subs x16, x16, #4096\\0A  ldr xzr, [x17]\\0A  b.gt 1b\\0A  ret\\0A"
     }
 }

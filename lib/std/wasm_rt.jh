@@ -1,0 +1,104 @@
+// LLVM's wasm32 libcalls pass a 128-bit integer low half first and write
+// a 128-bit result through a leading pointer. Use only wrapping i64-width
+// arithmetic here. Even checked i64 multiplication can call __multi3.
+
+// Upper half of a 64 by 64 bit product given its low word.
+fn high_product(a: u64, b: u64, low: u64) -> u64 {
+    let mask: u64 = 0xffffffff
+    let x = a & mask
+    let y = b & mask
+    let u = a >> 32
+    let v = b >> 32
+    // Count both carries explicitly. LLVM folds the usual sum of 32-bit
+    // limbs back into a wide multiply, which would call __multi3.
+    let (middle, overflow) = overflowing_add(u *% y, x *% v)
+    let carry = (overflow as u64 << 32) | ((low < x *% y) as u64)
+    u *% v +% (middle >> 32) +% carry
+}
+
+export fn __multi3(out: *u64, a: u64, ah: u64, b: u64, bh: u64) {
+    let low = a *% b
+    let high = high_product(a, b, low)
+    unsafe {
+        out[0] = low
+        out[1] = high +% a *% bh +% ah *% b
+    }
+}
+
+fn negate(lo: u64, hi: u64) -> (u64, u64) {
+    (0 -% lo, !hi +% ((lo == 0) as u64))
+}
+
+// Checked products work on magnitudes. If both high words are nonzero,
+// their product alone exceeds 128 bits. Otherwise only one cross product
+// can contribute to the high word. Test it against the remaining space
+// before adding it, using one ordinary 64-bit division at most.
+export fn jihoo_wasm_mul_overflow(
+    out: *u64, a: u64, ah: u64, b: u64, bh: u64, signed: bool, report: bool
+) -> bool {
+    let neg_a = signed && (ah as i64) < 0
+    let neg_b = signed && (bh as i64) < 0
+    let negative = neg_a != neg_b
+    let (x, xh) = if neg_a { negate(a, ah) } else { (a, ah) }
+    let (y, yh) = if neg_b { negate(b, bh) } else { (b, bh) }
+    let low = x *% y
+    let base = high_product(x, y, low)
+    var overflow = xh != 0 && yh != 0
+    if !overflow {
+        if xh != 0 { overflow = y > (!base) / xh }
+        else if yh != 0 { overflow = x > (!base) / yh }
+    }
+    let high = base +% x *% yh +% xh *% y
+    let top: u64 = 1 << 63
+    // Only a negative product may have magnitude exactly 2^127.
+    if signed && high >= top && !(negative && high == top && low == 0) {
+        overflow = true
+    }
+    if report || !overflow {
+        let (lo, hi) = if negative { negate(low, high) } else { (low, high) }
+        unsafe { out[0] = lo; out[1] = hi }
+    }
+    overflow
+}
+
+// LLVM passes a separate C int for the overflow flag.
+export fn __muloti4(out: *u64, a: u64, ah: u64, b: u64, bh: u64, flag: *i32) {
+    let overflow = jihoo_wasm_mul_overflow(out, a, ah, b, bh, true, true)
+    unsafe { *flag = overflow as i32 }
+}
+
+export fn __ashlti3(out: *u64, lo: u64, hi: u64, n: i32) {
+    unsafe {
+        if n >= 64 {
+            out[0] = 0
+            out[1] = lo << (n - 64)
+        } else {
+            out[0] = lo << n
+            out[1] = if n == 0 { hi } else { (hi << n) | (lo >> (64 - n)) }
+        }
+    }
+}
+
+export fn __lshrti3(out: *u64, lo: u64, hi: u64, n: i32) {
+    unsafe {
+        if n >= 64 {
+            out[0] = hi >> (n - 64)
+            out[1] = 0
+        } else {
+            out[0] = if n == 0 { lo } else { (lo >> n) | (hi << (64 - n)) }
+            out[1] = hi >> n
+        }
+    }
+}
+
+export fn __ashrti3(out: *u64, lo: u64, hi: i64, n: i32) {
+    unsafe {
+        if n >= 64 {
+            out[0] = (hi >> (n - 64)) as u64
+            out[1] = (hi >> 63) as u64
+        } else {
+            out[0] = if n == 0 { lo } else { (lo >> n) | (hi as u64 << (64 - n)) }
+            out[1] = (hi >> n) as u64
+        }
+    }
+}

@@ -27,9 +27,9 @@ fn main() {
 ## Files per target and profile
 
 `import a` prefers, in order, `a.<target>.<profile>.jh`,
-`a.<profile>.jh`, `a.<target>.jh` and `a.jh`, where the target is `x86_64`
-or `aarch64` and the profile `native`, `freestanding` or `uefi`
-([Profiles](profiles.md)). This is how `std.sys` talks to libc in one
-profile, to the kernel in another and to firmware in the third, with one
-interface.
+`a.<profile>.jh`, `a.<target>.jh` and `a.jh`. The native machine names
+are `x86_64` and `aarch64`, with profiles `native`, `freestanding` and
+`uefi`. [WebAssembly](webassembly.md) uses target `wasm32` and profile
+`wasi`. This lets `std.sys` use the same interface with libc, the Linux
+kernel, firmware or a WASI host. See [Profiles](profiles.md).
 

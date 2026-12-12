@@ -142,6 +142,11 @@ the runner. Its suites:
   statically and as a shared library, with aggregate and 128-bit signatures;
   objects cross-compiled with no C
   compiler; link errors; and a missing LLVM.
+  `tests/wasm.py` checks direct wasm32 emission, LLVM IR, relocatable
+  objects and C input linking. With Node.js 24 on `PATH`, it also runs
+  the generated commands, library exports and WASI filesystem tests.
+  [WASI self-hosting](self-hosting.md#webassembly) has a separate focused
+  test in `tests/wasm_host.py`.
 - **selfhost**: the compiler builds `compiler/main.jh`, and the compiler it
   builds writes the same `emit-llvm` output, errors included, for every
   `.jh` file in the checkout on both targets

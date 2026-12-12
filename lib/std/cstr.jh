@@ -1,0 +1,7 @@
+// The caller must keep a readable zero-terminated byte string alive
+// and unchanged for the lifetime of the returned view.
+pub unsafe fn view(p: *u8) -> str {
+    var n = 0
+    while *(p + n) != 0 { n += 1 }
+    make_str(p, n)
+}

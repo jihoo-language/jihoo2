@@ -1,0 +1,285 @@
+// WASI Preview 1 paths are relative to a directory descriptor. Only
+// directories explicitly preopened by the host have guest path names.
+import std.mem
+import std.os
+import std.sys
+
+struct Prestat {
+    kind: u8
+    len: u32
+}
+
+struct Fdstat {
+    kind: u8
+    flags: u16
+    rights: u64
+    inheriting: u64
+}
+
+extern fn jihoo_wasi_fd_prestat_get(fd: i32, stat: *Prestat) -> i32
+extern fn jihoo_wasi_fd_prestat_dir_name(fd: i32, name: *u8, len: u32) -> i32
+extern fn jihoo_wasi_fd_fdstat_get(fd: i32, stat: *Fdstat) -> i32
+extern fn jihoo_wasi_path_open(
+    dir: i32, lookup: i32, path: *u8, len: u32, flags: i32,
+    rights: u64, inheriting: u64, fdflags: i32, fd: *i32
+) -> i32
+extern fn jihoo_wasi_path_create_directory(dir: i32, path: *u8, len: u32) -> i32
+extern fn jihoo_wasi_path_remove_directory(dir: i32, path: *u8, len: u32) -> i32
+extern fn jihoo_wasi_path_unlink_file(dir: i32, path: *u8, len: u32) -> i32
+extern fn jihoo_wasi_fd_readdir(fd: i32, buf: *u8, len: u32, cookie: u64, used: *u32) -> i32
+
+const FD_READ: u64 = 2
+const FD_WRITE: u64 = 64
+const FD_READDIR: u64 = 16384
+const DIRECTORY: u8 = 3
+
+// Remove redundant separators and "." before matching a mount. Never
+// resolve a parent traversal against a different host directory.
+pub fn normalize(path: str) -> Result(String, i64) {
+    if path.len == 0 { return Err(-2) }
+    if path.contains("\0") { return Err(-22) }
+    var out = String.with_capacity(path.len)
+    if path.starts_with("/") { out.push('/') }
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { return Err(-13) }
+        if !out.is_empty() && !out.ends_with("/") { out.push('/') }
+        out.push_str(part)
+    }
+    if out.is_empty() { out.push('.') }
+    Ok(out)
+}
+
+// The start of the relative part of a path, or -1 on a nonmatch.
+fn relative(path: str, mount: str) -> i64 {
+    if mount == "." { return if path.starts_with("/") { -1 } else { 0 } }
+    if !path.starts_with(mount) { return -1 }
+    if mount == "/" || mount.len == path.len { return mount.len }
+    if path[mount.len] == '/' { mount.len + 1 } else { -1 }
+}
+
+// A final "." names an existing directory. Removing that component
+// could turn mkdir("dir/.") or rmdir("dir/.") into a change to "dir".
+fn final_dot(path: str) -> bool {
+    var end = path.len
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    end > 0 && path[end - 1] == '.' && (end == 1 || path[end - 2] == '/')
+}
+
+struct Path {
+    dir: i32
+    name: String
+}
+
+fn resolve(path: str) -> Result(Path, i64) {
+    let name = normalize(path)?
+    let s = name.as_str()
+    var dir: i32 = -1
+    var start = -1
+    // Preopens are numbered consecutively after the standard streams.
+    var fd: i32 = 3
+    loop {
+        var stat = Prestat { kind: 0, len: 0 }
+        let status = unsafe { jihoo_wasi_fd_prestat_get(fd, &stat) }
+        // The first descriptor after the preopens may be in use by an
+        // ordinary file. Hosts report BADF, INVAL or NOTSUP in this case.
+        if status == 8 || status == 28 || status == 58 { break }
+        if status != 0 { return Err(sys.wasi_result(status)) }
+        if stat.kind == 0 && stat.len > 0 {
+            if stat.len > 2147483647 { return Err(-36) }
+            var buf = Vec(u8).filled(stat.len as i64, 0)
+            let code = unsafe { jihoo_wasi_fd_prestat_dir_name(fd, &buf[0], stat.len) }
+            if code != 0 { return Err(sys.wasi_result(code)) }
+            let guest = unsafe { make_str(&buf[0], stat.len as i64) }
+            let mount = normalize(guest)?
+            let at = relative(s, mount.as_str())
+            if at > start {
+                start = at
+                dir = fd
+            }
+        }
+        fd += 1
+    }
+    if dir < 0 { return Err(-13) }
+    var rest = if start == s.len { String.from(".") } else { String.from(s[start..]) }
+    // Some hosts drop a trailing "/." even on ordinary files. A final
+    // slash preserves the requirement that the last component be a directory.
+    if rest != "." && (path.ends_with("/") || final_dot(path)) { rest.push('/') }
+    Ok(Path { dir, name: rest })
+}
+
+pub fn open(path: str, flags: i32) -> i64 {
+    let p = match resolve(path) { Ok(p) => p, Err(e) => return e }
+    let s = p.name.as_str()
+    let access = flags & 3
+    if access == 3 { return -22 }
+    var oflags: i32 = 0
+    if flags & os.CREATE != 0 { oflags |= 1 }
+    if flags & os.EXCLUSIVE != 0 { oflags |= 4 }
+    if flags & os.TRUNCATE != 0 { oflags |= 8 }
+    var fdflags: i32 = 0
+    if flags & os.APPEND != 0 { fdflags |= 1 }
+    if flags & os.NONBLOCK != 0 { fdflags |= 4 }
+    var stat = unsafe { zeroed(Fdstat) }
+    let status = unsafe { jihoo_wasi_fd_fdstat_get(p.dir, &stat) }
+    if status != 0 { return sys.wasi_result(status) }
+    var rights = FD_WRITE
+    if access == os.READ {
+        // std.fs.read_dir opens the directory with the same flags as a
+        // file. Either kind of read may be granted independently.
+        rights = (FD_READ | FD_READDIR) & stat.inheriting
+        if rights == 0 { return -13 }
+        if rights == FD_READDIR { oflags |= 2 }
+    } else {
+        // A write, especially a truncating one, must never be downgraded
+        // to a partial grant.
+        if access == os.READ_WRITE { rights |= FD_READ }
+        if rights & stat.inheriting != rights { return -13 }
+    }
+    var fd: i32 = -1
+    let code = unsafe {
+        jihoo_wasi_path_open(p.dir, 0, s.ptr, s.len as u32, oflags, rights, 0, fdflags, &fd)
+    }
+    if code == 0 { fd as i64 } else { sys.wasi_result(code) }
+}
+
+pub fn read_error(fd: i32, code: i32) -> i64 {
+    // Directories lack FD_READ. Some runtimes report this as BADF or
+    // NOTCAPABLE instead of ISDIR when reading bytes from a directory.
+    if code == 8 || code == 76 {
+        var stat = unsafe { zeroed(Fdstat) }
+        if unsafe { jihoo_wasi_fd_fdstat_get(fd, &stat) } == 0 && stat.kind == DIRECTORY {
+            return -21
+        }
+    }
+    sys.wasi_result(code)
+}
+
+pub fn mkdir(path: str) -> i64 {
+    let p = match resolve(path) { Ok(p) => p, Err(e) => return e }
+    let s = p.name.as_str()
+    if s != "." && final_dot(path) { return -22 }
+    sys.wasi_result(unsafe { jihoo_wasi_path_create_directory(p.dir, s.ptr, s.len as u32) })
+}
+
+pub fn remove(path: str, directory: bool) -> i64 {
+    let p = match resolve(path) { Ok(p) => p, Err(e) => return e }
+    let s = p.name.as_str()
+    if s == "." { return -13 }
+    if directory && final_dot(path) { return -22 }
+    sys.wasi_result(unsafe {
+        if directory {
+            jihoo_wasi_path_remove_directory(p.dir, s.ptr, s.len as u32)
+        } else {
+            jihoo_wasi_path_unlink_file(p.dir, s.ptr, s.len as u32)
+        }
+    })
+}
+
+// WASI expects the caller to save a directory stream's position. The
+// single-threaded runtime keeps one cookie per directory being read.
+struct Cursor {
+    fd: i32
+    done: bool
+    position: u64
+    next: *Cursor
+}
+
+static CURSORS: *Cursor = null
+
+unsafe fn cursor(fd: i32) -> Result(*Cursor, i64) {
+    var current = CURSORS
+    while current != null {
+        if (*current).fd == fd { return Ok(current) }
+        current = (*current).next
+    }
+    var stat = zeroed(Fdstat)
+    let code = jihoo_wasi_fd_fdstat_get(fd, &stat)
+    if code != 0 { return Err(sys.wasi_result(code)) }
+    if stat.kind != DIRECTORY { return Err(-20) }
+    let p = mem.alloc(Cursor, 1)
+    write(p, Cursor { fd, done: false, position: 0, next: CURSORS })
+    CURSORS = p
+    Ok(p)
+}
+
+pub unsafe fn forget_cursor(fd: i32) {
+    var link = &CURSORS
+    while *link != null {
+        let p = *link
+        if (*p).fd == fd {
+            *link = (*p).next
+            mem.dealloc(p, 1)
+            return
+        }
+        link = &(*p).next
+    }
+}
+
+struct Dirent {
+    next: u64
+    inode: u64
+    len: u32
+    kind: u8
+}
+
+fn file_type(kind: u8) -> u8 {
+    match kind {
+        1 => 6
+        2 => 2
+        3 => 4
+        4 => 8
+        5 | 6 => 12
+        7 => 10
+        _ => 0
+    }
+}
+
+// Convert each complete record in place for std.fs. A WASI header uses
+// 24 bytes. Its Linux counterpart plus the name terminator needs only 20.
+pub unsafe fn read_dir(fd: i32, buf: *u8, n: i64) -> i64 {
+    if n < 24 || n > 2147483647 { return -22 }
+    let c = match cursor(fd) { Ok(c) => c, Err(e) => return e }
+    if (*c).done { return 0 }
+    var used: u32 = 0
+    let code = jihoo_wasi_fd_readdir(fd, buf, n as u32, (*c).position, &used)
+    if code != 0 { return sys.wasi_result(code) }
+    let size = used as i64
+    if size > n { return -5 }
+    var at = 0
+    var out = 0
+    var cookie = (*c).position
+    while size - at >= 24 {
+        // WASI records are packed, so a header can be unaligned.
+        var entry = zeroed(Dirent)
+        mem_copy(&entry as *u8, buf + at, 24)
+        let len = entry.len as i64
+        if len > size - at - 24 { break }
+        if len == 0 { return -5 }
+        let last = size < n && at + 24 + len == size
+        if !last && (entry.next == cookie || entry.next == 0) { return -5 }
+        if len > 65535 - 20 { return -36 }
+        for i in 0..len {
+            let byte = buf[at + 24 + i]
+            if byte == 0 || byte == '/' { return -5 }
+        }
+        let record = len + 20
+        var fields = [entry.inode, entry.next]
+        mem_copy(buf + out, &fields[0] as *u8, 16)
+        buf[out + 16] = record as u8
+        buf[out + 17] = (record >> 8) as u8
+        buf[out + 18] = file_type(entry.kind)
+        mem_copy(buf + out + 19, buf + at + 24, len)
+        buf[out + 19 + len] = 0
+        cookie = entry.next
+        out += record
+        at += 24 + len
+    }
+    // A short buffer is the WASI end marker. Only a full buffer can
+    // truncate an entry, which we retry using the last complete cookie.
+    if size < n && at != size { return -5 }
+    if size > 0 && out == 0 { return -36 }
+    (*c).position = cookie
+    (*c).done = size < n
+    out
+}

@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Client:
-    def __init__(self, compiler, encodings, prepare_support=False, diagnostic_version_support=None):
+    def __init__(self, compiler, encodings, prepare_support=False, diagnostic_version_support=None, options=()):
         self.process = subprocess.Popen(
-            [str(compiler), "lsp"], cwd=ROOT, stdin=subprocess.PIPE,
+            [str(compiler), "lsp", *options], cwd=ROOT, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.next_id = 0
         self.notifications = []
@@ -401,6 +401,28 @@ def reversible_symbols(compiler, directory):
     ]}], signature
 
     client.close()
+
+
+def target_profiles(compiler, directory):
+    path = directory / "profile_root.jh"
+    for variant in ["native", "freestanding", "wasm32.wasi"]:
+        (directory / f"platform.{variant}.jh").write_text("pub fn selected() -> i64 { 42 }\n")
+    text = "import platform\nfn main() { println(platform.selected()) }\n"
+    for variant, options in [("native", []), ("freestanding", ["--freestanding"]),
+                             ("wasm32.wasi", ["--target", "wasm32"])]:
+        client = Client(compiler, [], options=options)
+        try:
+            client.notify("textDocument/didOpen", {"textDocument": {
+                "uri": uri(path), "languageId": "jihoo", "version": 1, "text": text,
+            }})
+            assert not client.diagnostics(uri(path))
+            location = client.request("textDocument/definition", {
+                "textDocument": {"uri": uri(path)},
+                "position": position(text, text.index("selected"), False),
+            })
+            assert location["uri"] == uri(directory / f"platform.{variant}.jh"), location
+        finally:
+            client.close()
 
 
 def effect_diagnostics(compiler, directory):
@@ -821,6 +843,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="jihoo-lsp-") as directory:
         directory = Path(directory)
         mixed_line_endings(compiler, directory)
+        target_profiles(compiler, directory)
         helper = directory / "helper.jh"
         helper.write_text("pub fn twice(x: i64) -> i64 { x * 2 }\n")
         main_file = directory / "main.jh"

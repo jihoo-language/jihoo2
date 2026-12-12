@@ -83,8 +83,17 @@ jobs:
           arch: ${{ matrix.arch }}
       - name: Bootstrap (seed, stage 1, stage 2)
         run: graft task bootstrap --locked
+      - name: Prepare the pinned Node runtime for WASI
+        run: |
+          graft develop --locked -t site -q -c bash -ec '
+            mkdir -p out/wasm-tools
+            cp -L "$(command -v node)" out/wasm-tools/node
+          '
+          echo "$PWD/out/wasm-tools" >> "$GITHUB_PATH"
       - name: tests/runner.jh, every suite
         run: graft task test --locked
+      - name: Rebuild the compiler inside WASI
+        run: graft develop --locked -q -c python3 tests/wasm_host.py --compiler out/jihoo --selfhost
       - name: Fusion benchmark checks
         run: graft develop --locked -q -c python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
       - name: Compilation baseline checks

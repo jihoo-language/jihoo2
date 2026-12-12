@@ -150,7 +150,7 @@ impl sema.Sema {
         if n == "size_of" || n == "align_of" {
             arity(args, 1, n, span)?
             let t = self.expr_ty(args[0], env)?
-            let l = self.types.layout(t)
+            let l = sema.checked_layout(&self.types, t, span)?
             var rt = types.I64
             match exp {
                 Some(x) => if self.types.is_int(x) { rt = x }
@@ -480,6 +480,9 @@ impl sema.Sema {
             )?))
         }
         if n == "syscall" {
+            if self.target.wasm() {
+                return Err(Diag.new(span, "`syscall` is not available on wasm32"))
+            }
             need_unsafe(fb, n, span)?
             if args.len() == 0 || args.len() > 7 {
                 return Err(Diag.new(span, "`syscall` takes the number and up to 6 arguments"))

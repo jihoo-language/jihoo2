@@ -1,0 +1,185 @@
+// Convert reachable MIR blocks to WebAssembly's nested control flow.
+// A forward branch exits a block, a back edge continues a loop. Graphs
+// that enter the middle of a loop use a dispatch table instead.
+import check
+import mir
+import wasm_binary as bin
+
+type Code = bin.Code
+
+struct Label {
+    pos: u32
+    first: u32
+    end: u32
+    opens: u32
+    closes: u32
+    depth: u32
+    forward: u32
+    back: u32
+}
+
+pub struct Flow {
+    pub order: Vec(u32)
+    labels: Vec(Label)
+    outer: u32
+    remaining: u32
+    dispatch: bool
+    pc: u32
+}
+
+// Use an explicit stack so long chains of calls do not recurse in the compiler.
+fn reverse_postorder(body: mir.Body) -> Vec(u32) {
+    var seen = Vec(bool).new()
+    for _ in body.blocks { seen.push(false) }
+    var stack = Vec((u32, bool)).new()
+    var order = Vec(u32).new()
+    stack.push((0, false))
+    while !stack.is_empty() {
+        let (id, visited) = stack.pop().unwrap()
+        if visited {
+            order.push(id)
+        } else if !seen[id as i64] {
+            seen[id as i64] = true
+            stack.push((id, true))
+            for next in check.succs(body.blocks[id as i64].term) {
+                stack.push((next, false))
+            }
+        }
+    }
+    order.reverse()
+    order
+}
+
+pub fn plan(body: mir.Body, inout c: Code) -> Flow {
+    let order = reverse_postorder(body)
+    let n = order.len() as u32
+    var labels = Vec(Label).new()
+    for _ in body.blocks {
+        labels.push(Label {
+            pos: 0, first: n, end: 0, opens: 0, closes: 0, depth: 0, forward: 0, back: 0
+        })
+    }
+    for i, id in order { labels[id as i64].pos = i as u32 }
+    for i, id in order {
+        let term = body.blocks[id as i64].term
+        let multi = match term { Switch(_, arms, _) => arms.len() > 1, _ => false }
+        for next in check.succs(term) {
+            let j = next as i64
+            if labels[j].pos <= i as u32 {
+                labels[j].end = i as u32 + 1
+            } else if (multi || labels[j].pos != i as u32 + 1) && labels[j].first == n {
+                labels[j].first = i as u32
+            }
+        }
+    }
+    var flow = Flow { order, labels, outer: 0, remaining: 0, dispatch: false, pc: 0 }
+    if !flow.nest() {
+        flow.dispatch = true
+        flow.pc = c.local(bin.I32)
+    }
+    flow
+}
+
+impl Flow {
+    fn nest(inout self) -> bool {
+        let n = self.order.len() as u32
+        var loops = Vec(u32).new()
+        // Count the forward labels to open inside each loop. A jump
+        // originating outside the containing loop cannot reach that label.
+        for pos, id in self.order {
+            let i = id as i64
+            while !loops.is_empty() {
+                let header = loops[loops.len() - 1] as i64
+                if self.labels[header].end > pos as u32 { break }
+                loops.pop()
+                self.labels[i].closes += 1
+            }
+            let first = self.labels[i].first
+            if first < n {
+                if loops.is_empty() {
+                    self.outer += 1
+                } else {
+                    let header = loops[loops.len() - 1] as i64
+                    if first < self.labels[header].pos { return false }
+                    self.labels[header].opens += 1
+                }
+            }
+            if self.labels[i].end != 0 { loops.push(id) }
+        }
+        var depth = self.outer
+        for id in self.order {
+            let i = id as i64
+            depth -= self.labels[i].closes
+            if self.labels[i].first < n {
+                self.labels[i].forward = depth
+                depth -= 1
+            }
+            if self.labels[i].end != 0 {
+                depth += 1
+                self.labels[i].back = depth
+                depth += self.labels[i].opens
+            }
+            self.labels[i].depth = depth
+        }
+        self.remaining = depth
+        true
+    }
+
+    pub fn start(self, inout c: Code) {
+        if self.dispatch {
+            let n = self.order.len() as u32
+            c.raw([0x03, bin.VOID])
+            for _ in 0..n { c.raw([0x02, bin.VOID]) }
+            c.get(self.pc)
+            c.op(0x0e)
+            c.u(n)
+            for i in 0..n { c.u(i) }
+            c.u(0)
+        } else {
+            for _ in 0..self.outer { c.raw([0x02, bin.VOID]) }
+        }
+    }
+
+    pub fn begin(self, inout c: Code, id: u32) {
+        if self.dispatch { c.op(0x0b); return }
+        let label = self.labels[id as i64]
+        for _ in 0..label.closes { c.op(0x0b) }
+        if label.forward != 0 { c.op(0x0b) }
+        if label.back != 0 {
+            c.raw([0x03, bin.VOID])
+            for _ in 0..label.opens { c.raw([0x02, bin.VOID]) }
+        }
+    }
+
+    pub fn finish(self, inout c: Code) {
+        let count = if self.dispatch { 1 as u32 } else { self.remaining }
+        for _ in 0..count { c.op(0x0b) }
+        if count > 0 { c.op(0) }
+    }
+
+    pub fn follows(self, at: u32, next: u32) -> bool {
+        self.labels[at as i64].pos + 1 == self.labels[next as i64].pos
+    }
+
+    pub fn jump(self, inout c: Code, at: u32, next: u32, conditional: bool) {
+        if !conditional && self.follows(at, next) { return }
+        let src = self.labels[at as i64]
+        let dst = self.labels[next as i64]
+        let op: u8 = if conditional { 0x0d } else { 0x0c }
+        if !self.dispatch {
+            let target = if dst.pos > src.pos { dst.forward } else { dst.back }
+            c.op(op)
+            c.u(src.depth - target)
+        } else if dst.pos > src.pos {
+            c.op(op)
+            c.u(dst.pos - src.pos - 1)
+        } else {
+            if conditional { c.raw([0x04, bin.VOID]) }
+            c.i32_const(dst.pos as i32)
+            c.set(self.pc)
+            c.op(0x0c)
+            c.u(self.order.len() as u32 - src.pos - 1 + conditional as u32)
+            if conditional { c.op(0x0b) }
+        }
+    }
+}

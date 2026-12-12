@@ -1,0 +1,91 @@
+// File and path operations shared by the compiler hosts.
+import std.os as file
+import std.sys
+
+// Keep a scratch buffer on the stack so a small source file
+// retains only its own bytes. Dropping the file closes it on every path.
+pub fn read_file(comptime capacity: i64, path: str) -> Result(String, String) {
+    let f = match file.File.open(path) {
+        Ok(f) => f
+        Err(e) => return Err(e.to_string())
+    }
+    var out = String.new()
+    var buf = [0 as u8; capacity]
+    loop {
+        let n = unsafe { sys.read_raw(f.fd(), &buf[0], buf[..].len) }
+        if n == -4 { continue }
+        if n < 0 { return Err(file.Error.from_code((0 - n) as i32).to_string()) }
+        if n == 0 { return Ok(out) }
+        out.push_str(unsafe { make_str(&buf[0], n) })
+    }
+}
+
+// The directory part: "" for a bare name, "/" for a file at the root.
+pub fn parent(path: str) -> str {
+    var end = path.len
+    while end > 1 && path[end - 1] == '/' {
+        end -= 1
+    }
+    var i = end
+    while i > 0 && path[i - 1] != '/' {
+        i -= 1
+    }
+    if i == 0 {
+        return path[0..0]
+    }
+    // drop the separators before the name, but keep a lone root
+    var j = i - 1
+    while j > 0 && path[j - 1] == '/' {
+        j -= 1
+    }
+    if j == 0 {
+        return path[0..1]
+    }
+    path[0..j]
+}
+
+// `dir/rel`; just `rel` when `dir` is empty.
+pub fn join(dir: str, rel: str) -> String {
+    var s = String.from(dir)
+    if dir.len > 0 && dir[dir.len - 1] != '/' {
+        s.push('/')
+    }
+    s.push_str(rel)
+    s
+}
+
+// A private directory name has 64 random bits. Only a successful mkdir
+// gives us ownership, so never reuse an existing path, even after a race.
+fn create_temp_dir(
+    parent: str,
+    prefix: str,
+    comptime draw: fn() -> Result([u8; 8], file.Error)
+) -> Result(String, file.Error) {
+    if parent.contains("\0") || prefix.contains("\0") { return Err(InvalidInput) }
+    let hex = "0123456789abcdef"
+    for _ in 0..128 {
+        let random = draw()?
+        var path = join(parent, prefix)
+        for byte in random {
+            path.push(hex[(byte >> 4) as i64])
+            path.push(hex[(byte & 15) as i64])
+        }
+        let r = sys.mkdir_raw(path.as_str(), 0o700)
+        if r == 0 { return Ok(path) }
+        if r != -17 { return Err(file.Error.from_code((0 - r) as i32)) }
+    }
+    Err(AlreadyExists)
+}
+
+pub fn make_temp_dir(
+    parent: str,
+    prefix: str,
+    comptime draw: fn() -> Result([u8; 8], file.Error)
+) -> Result(String, String) {
+    match create_temp_dir(parent, prefix, draw) {
+        Ok(path) => Ok(path)
+        Err(e) => Err(
+            "cannot create a temporary directory in " + parent + ": " + e.to_string().as_str()
+        )
+    }
+}

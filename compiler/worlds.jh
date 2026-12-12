@@ -132,13 +132,7 @@ impl sema.Sema {
 
     pub fn world_arena(inout self, elem: u32, w: u32, span: Span) -> Result(u32, Diag) {
         self.world_data(elem, w, false, span)?
-        var checked = Set(u32).new()
-        if !self.world_layout_fits(elem, &checked) {
-            return Err(Diag.new(
-                span,
-                "world arena element layout exceeds the signed byte-size limit"
-            ))
-        }
+        sema.checked_layout(&self.types, elem, span)?
         let Some(m) = sema.at(self.ast).world_storage else {
             return Err(Diag.new(span, "worlds require the standard arena runtime"))
         }
@@ -148,67 +142,6 @@ impl sema.Sema {
         let args = [sema.CVal.Type(elem)].to_vec()
         let storage = self.adt_instance(d, args, span)?
         Ok(self.types.intern(types.TyKind.WorldArena(elem, w, storage)))
-    }
-
-    // Validate affine byte offsets before asking the general layout engine
-    // for this element's stride. Pointer fields stop the inline walk.
-    fn world_layout_fits(inout self, t: u32, inout checked: Set(u32)) -> bool {
-        if checked.contains(t) { return true }
-        let limit: u64 = 9223372036854775807
-        match self.types.kind(t).clone() {
-            Array(e, n) => {
-                if !self.world_layout_fits(e, &checked) { return false }
-                if n != 0 && self.types.layout(e).size > limit / n { return false }
-            }
-            Tuple(ts) => if !self.world_fields_fit(ts, 0, &checked) { return false }
-            Adt(i) => {
-                let body = self.types.adts[i as i64].body.clone()
-                match body {
-                    Struct(_) => {
-                        let fields = self.types.field_tys(t)
-                        if !self.world_fields_fit(fields, 0, &checked) { return false }
-                    }
-                    Enum(vs) => {
-                        let tag: u64 = if vs.len() <= 256 { 1 } else { 4 }
-                        var align = tag
-                        for v in vs {
-                            if !self.world_fields_fit(v.fields, tag, &checked) { return false }
-                            for f in v.fields { align = max(align, self.types.layout(f).align) }
-                        }
-                        // A variant is rounded to the alignment of the whole enum.
-                        for v in vs {
-                            var end = tag
-                            for f in v.fields {
-                                let l = self.types.layout(f)
-                                end = types.round_up(end, l.align) + l.size
-                            }
-                            if types.round_up(end, align) > limit { return false }
-                        }
-                    }
-                    Pending => return false
-                }
-            }
-            _ => {}
-        }
-        checked.insert(t)
-        true
-    }
-
-    fn world_fields_fit(
-        inout self, fields: Vec(u32), start: u64, inout checked: Set(u32)
-    ) -> bool {
-        let limit: u64 = 9223372036854775807
-        var end = start
-        var align: u64 = 1
-        for f in fields {
-            if !self.world_layout_fits(f, &checked) { return false }
-            let l = self.types.layout(f)
-            let offset = types.round_up(end, l.align)
-            if offset > limit || l.size > limit - offset { return false }
-            end = offset + l.size
-            align = max(align, l.align)
-        }
-        types.round_up(end, align) <= limit
     }
 
     pub fn world_runtime(self, name: str) -> Option(u32) {

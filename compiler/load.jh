@@ -40,6 +40,8 @@ pub struct ModuleAst {
 pub struct Ast {
     pub modules: Vec(ModuleAst)
     pub root: u32
+    // The same profile controls module resolution, manifests and code generation.
+    pub profile: target.Profile
     pub prelude: Option(u32)
     // Standard modules that encode computed type indices, if loaded.
     pub history: Option(u32)
@@ -57,7 +59,7 @@ pub struct Ast {
     // `Eq`, `Ord`, `Hash`, `Show` and `Clone` use its bodies.
     pub derive: Option(u32)
     // The function the program starts in: `main`, or for `jihoo test` the
-    // harness `load_tests` adds.
+    // harness the loader adds.
     pub entry: String
     // For `jihoo test`, the root's `#[test]` functions, in order.
     pub tests: Vec(String)
@@ -69,8 +71,7 @@ pub const TEST_ENTRY = "__jihoo_tests"
 struct Loader {
     search: Vec(String)
     target: String
-    // `native`, `freestanding` or `uefi`.
-    profile: String
+    profile: target.Profile
     // By canonical path.
     by_path: Map(String, u32)
     modules: Vec(ModuleAst)
@@ -96,7 +97,7 @@ struct SourceCache {
 }
 
 struct ParsedFile {
-    profile: str
+    profile: target.Profile
     digest: String
     imports: Vec(Wanted)
     tests: Vec(String)
@@ -152,14 +153,14 @@ impl SourceCache {
         let digest = sha256.hex(sha256.digest(source.as_bytes())[..])
         let id = sources.add(path.to_string(), source)
         var parsed = ParsedFile {
-            profile: "native", digest, imports: Vec(Wanted).new(),
+            profile: target.Profile.Native, digest, imports: Vec(Wanted).new(),
             tests: Vec(String).new(), error: None
         }
         match lex.lex(id, sources.files[id as i64].text.as_str()) {
             Ok(tokens) => {
-                parsed.profile = profile_of_tokens(tokens.as_slice())
                 match parse.parse_module(id, tokens) {
                     Ok(module) => {
+                        parsed.profile = profile_of(module)
                         parsed.imports = import_requests(module)
                         parsed.tests = test_names(module)
                     }
@@ -273,22 +274,15 @@ pub fn load(
     sink search: Vec(String),
     target: str,
     inout sources: diag.Sources,
-    no_prelude: bool
-) -> Result(Ast, Diag) {
-    load_with(root, search, target, &sources, no_prelude, Map(String, String).new())
-}
-
-// Loads a program for `jihoo test`: its root module also gets a harness,
-// the entry, that runs the `#[test]` function its argument names and
-// returns 0, or returns 2 for a name it does not know.
-pub fn load_tests(
-    root: str,
-    sink search: Vec(String),
-    target: str,
-    inout sources: diag.Sources
+    no_prelude: bool,
+    tests: bool,
+    freestanding: bool
 ) -> Result(Ast, Diag) {
     var cache = SourceCache.new(false)
-    load_all(root, search, target, &sources, false, Map(String, String).new(), true, &cache)
+    load_all(
+        root, search, target, &sources, no_prelude && !tests, Map(String, String).new(),
+        tests, freestanding, &cache
+    )
 }
 
 // The key of a file in an overlay: its canonical path, or the path itself
@@ -307,41 +301,28 @@ pub fn load_with(
     sink search: Vec(String),
     target: str,
     inout sources: diag.Sources,
-    no_prelude: bool,
+    freestanding: bool,
     overlay: Map(String, String)
 ) -> Result(Ast, Diag) {
     var cache = SourceCache.new(false)
-    load_all(root, search, target, &sources, no_prelude, overlay, false, &cache)
+    load_all(root, search, target, &sources, false, overlay, false, freestanding, &cache)
 }
 
 fn load_all(
     root: str,
     sink search: Vec(String),
-    target: str,
+    arch: str,
     inout sources: diag.Sources,
     no_prelude: bool,
     overlay: Map(String, String),
     tests: bool,
+    freestanding: bool,
     inout cache: SourceCache
 ) -> Result(Ast, Diag) {
-    // The profile decides which files the standard library's modules come
-    // from, so it is read from the root's attributes first.
-    let profile = if cache.batch {
-        let key = cache.key(root)
-        match cache.open(root, key, &sources) {
-            Ok(id) => cache.files[id as i64].profile
-            Err(_) => "native"
-        }
-    } else {
-        match read(root, overlay) {
-            Ok(text) => profile_of(text.as_str())
-            Err(_) => "native"
-        }
-    }
     var l = Loader {
         search,
-        target: target.to_string(),
-        profile: profile.to_string(),
+        target: arch.to_string(),
+        profile: if freestanding { target.Profile.Freestanding } else { target.Profile.Native },
         by_path: Map(String, u32).new(),
         modules: Vec(ModuleAst).new()
     }
@@ -414,9 +395,10 @@ fn load_all(
     let erasure = l.standard_module("std/erasure", &cache)
     let pebble = l.standard_module("std/pebble", &cache)
     match l {
-        Loader { modules, .. } => Ok(Ast {
+        Loader { modules, profile, .. } => Ok(Ast {
             modules: modules,
             root: root_idx,
+            profile,
             prelude: prelude,
             history: history,
             divisor: divisor,
@@ -434,28 +416,14 @@ fn load_all(
     }
 }
 
-// Read module attributes as tokens, just as the parser does. Whitespace
-// inside an attribute and leading block comments must not change profiles.
-fn profile_of(text: str) -> str {
-    let tokens = match lex.lex(0, text) {
-        Ok(t) => t
-        Err(_) => return "native"
-    }
-    profile_of_tokens(tokens.as_slice())
-}
-
-fn profile_of_tokens(tokens: [lex.Token]) -> str {
-    var i = 0
-    while i + 3 < tokens.len && tokens[i].tok == lex.Tok.HashBang {
-        if tokens[i + 1].tok != lex.Tok.LBracket || tokens[i + 2].tok != lex.Tok.Ident ||
-            tokens[i + 3].tok != lex.Tok.RBracket { return "native" }
-        match target.Profile.parse(tokens[i + 2].text.as_str()) {
-            Some(p) => return p.name()
+fn profile_of(module: ast.Module) -> target.Profile {
+    for name in module.attrs {
+        match target.Profile.parse(name.as_str()) {
+            Some(p) => return p
             None => {}
         }
-        i += 4
     }
-    "native"
+    target.Profile.Native
 }
 
 impl Loader {
@@ -626,7 +594,7 @@ impl Loader {
 
     fn find_in(self, dir: str, rel: str, inout cache: SourceCache) -> Option(String) {
         let base = os.join(dir, rel)
-        cache.find(base.as_str(), self.target.as_str(), self.profile.as_str())
+        cache.find(base.as_str(), self.target.as_str(), self.profile.name())
     }
 
     fn standard_module(self, rel: str, inout cache: SourceCache) -> Option(u32) {
@@ -684,6 +652,29 @@ impl Loader {
             let module = parse.parse_module(file, toks)?
             let wanted = import_requests(module)
             (module, wanted)
+        }
+        // Select the profile from the parsed root before resolving even
+        // its first import. This also keeps unsaved buffers and manifests
+        // consistent without reading or lexing the root a second time.
+        if self.modules.is_empty() {
+            let declared = if cache.batch { cache.files[module.file as i64].profile }
+            else { profile_of(module) }
+            let start = Span.new(module.file, 0, 0)
+            if self.target == "wasm32" {
+                if self.profile.bare() || declared.bare() {
+                    return Err(Diag.new(
+                        start,
+                        "wasm32 selects WASI and cannot use the freestanding Linux or UEFI profile"
+                    ))
+                }
+                self.profile = target.Profile.Wasi
+            } else if self.profile.bare() {
+                if declared.name() == "uefi" {
+                    return Err(Diag.new(start, "--freestanding conflicts with #![uefi]"))
+                }
+            } else {
+                self.profile = declared
+            }
         }
         let idx = self.modules.len() as u32
         self.by_path.insert(key, idx)
@@ -786,10 +777,6 @@ fn manifest_text(
             "sha256", json.text(sum.as_str())
         ))
     }
-    let root_file = a.modules[a.root as i64].ast.file as i64
-    let profile = if cache.batch { cache.files[root_file].profile } else {
-        profile_of(sources.files[root_file].text.as_str())
-    }
     var implicit = Vec(json.Json).new()
     for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure, a.pebble] {
         implicit.push(match slot { Some(id) => json.int(id as i64), None => json.Json.Null })
@@ -797,7 +784,7 @@ fn manifest_text(
     var tests = Vec(json.Json).new()
     for name in a.tests { tests.push(json.text(name.as_str())) }
     json.obj().with("schema", json.int(1)).with("target", json.text(tgt.name())).with(
-        "profile", json.text(profile)
+        "profile", json.text(a.profile.name())
     ).with("root", json.int(a.root as i64)).with("modules", json.Json.Arr(modules)).with(
         "files", json.Json.Arr(files)
     ).with("implicit", json.Json.Arr(implicit)).with("tests", json.Json.Arr(tests)).with(
@@ -810,7 +797,8 @@ pub fn manifest_batch(
     search: Vec(String),
     tgt: target.Target,
     tests: bool,
-    no_prelude: bool
+    no_prelude: bool,
+    freestanding: bool
 ) {
     var cache = SourceCache.new(true)
     var sources = diag.Sources.new()
@@ -824,6 +812,7 @@ pub fn manifest_batch(
             no_prelude && !tests,
             overlay,
             tests,
+            freestanding,
             &cache
         ) {
             Ok(a) => print(manifest_text(a, sources, tgt, &cache))

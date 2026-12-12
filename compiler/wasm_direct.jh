@@ -1,0 +1,1093 @@
+// Checked MIR to a standalone wasm32 module. All addresses are offsets into
+// linear memory. A function owns a stack frame for its addressable locals.
+// Aggregate values travel by address and are copied to the callee's frame.
+import std.mem
+import std.float
+import mir
+import lex
+import types
+import wasm_binary as bin
+import wasm_exports
+import wasm_flow
+import wasm_slots
+import wasm_numeric as num
+import wasm_wide as big
+
+type Code = bin.Code
+type Op = lex.Op
+type Body = mir.Body
+type Operand = mir.Operand
+type Ty = types.TyKind
+
+enum Job {
+    Function(u32, u32)
+    Drop(u32, u32)
+}
+
+struct Emitter {
+    p: mir.Program
+    m: bin.Module
+    jobs: Vec(Job)
+    symbols: Map(String, u32)
+    ids: Map(u32, u32)
+    drops: Map(u32, u32)
+    statics: Vec(u32)
+    strings: Map(String, u32)
+    views: Map(u32, u32)
+    failures: Map(String, u32)
+    error: String
+}
+
+pub fn emit(sink program: mir.Program, stack_bytes: u32) -> Result(Vec(u8), String) {
+    var e = Emitter {
+        p: program,
+        m: bin.Module.new(stack_bytes),
+        jobs: Vec(Job).new(),
+        symbols: Map(String, u32).new(),
+        ids: Map(u32, u32).new(),
+        drops: Map(u32, u32).new(),
+        statics: Vec(u32).new(),
+        strings: Map(String, u32).new(),
+        views: Map(u32, u32).new(),
+        failures: Map(String, u32).new(),
+        error: String.new()
+    }
+    e.start()
+    while e.error.is_empty() && !e.jobs.is_empty() {
+        let job = e.jobs.pop().unwrap()
+        match job {
+            Function(f, id) => e.function(f, id)
+            Drop(t, id) => e.glue(t, id)
+        }
+    }
+    if !e.error.is_empty() { return Err(e.error.clone()) }
+    e.m.finish()
+}
+
+// The WebAssembly numeric types of register values. Other values are
+// represented by a pointer, including integers wider than one register.
+fn wide(ts: types.Types, t: u32) -> bool {
+    match ts.kind(t) { Int(i) => i.bits == 128, _ => false }
+}
+
+fn scalar(ts: types.Types, t: u32) -> bool { ts.is_scalar(t) && !wide(ts, t) }
+
+fn value_type(ts: types.Types, t: u32) -> u8 {
+    match ts.kind(t) {
+        Float(n) => if n == 32 { bin.F32 } else { bin.F64 }
+        Int(i) if i.bits == 64 => bin.I64
+        _ => bin.I32
+    }
+}
+
+fn load_value(inout c: Code, ts: types.Types, t: u32) {
+    match ts.kind(t) {
+        Bool => c.memory(0x2d, 0, 0)
+        Int(i) => match i.bits {
+            8 => c.memory(if i.signed { 0x2c } else { 0x2d }, 0, 0)
+            16 => c.memory(if i.signed { 0x2e } else { 0x2f }, 1, 0)
+            32 => c.memory(0x28, 2, 0)
+            64 => c.memory(0x29, 3, 0)
+            _ => {}
+        }
+        Float(32) => c.memory(0x2a, 2, 0)
+        Float(_) => c.memory(0x2b, 3, 0)
+        WorldId(_) | Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => c.memory(0x28, 2, 0)
+        _ => {}
+    }
+}
+
+fn store_scalar(inout c: Code, ts: types.Types, t: u32) {
+    match ts.kind(t) {
+        Bool => c.memory(0x3a, 0, 0)
+        Int(i) => match i.bits {
+            8 => c.memory(0x3a, 0, 0)
+            16 => c.memory(0x3b, 1, 0)
+            32 => c.memory(0x36, 2, 0)
+            64 => c.memory(0x37, 3, 0)
+            _ => panic("not a scalar store")
+        }
+        Float(32) => c.memory(0x38, 2, 0)
+        Float(_) => c.memory(0x39, 3, 0)
+        _ => c.memory(0x36, 2, 0)
+    }
+}
+
+fn little(inout bytes: Vec(u8), n: u128, size: u32) {
+    for i in 0..size { bytes.push((n >> (8 * i)) as u8) }
+}
+
+impl Emitter {
+    fn fail(inout self, sink msg: String) {
+        if self.error.is_empty() { self.error = msg }
+    }
+
+    fn size(inout self, t: u32) -> u32 { self.p.types.layout(t).size as u32 }
+
+    fn store(inout self, inout c: Code, t: u32) {
+        if scalar(self.p.types, t) {
+            store_scalar(&c, self.p.types, t)
+        } else {
+            c.i32_const(self.size(t) as i32)
+            c.copy()
+        }
+    }
+
+    fn save(inout self, inout c: Code, t: u32, reg: u32) {
+        if reg == MEMORY { self.store(&c, t) } else { c.set(reg) }
+    }
+
+    fn indirect_return(inout self, t: u32) -> bool {
+        !scalar(self.p.types, t) && self.size(t) != 0
+    }
+
+    fn signature(inout self, sig: types.Sig, closure: bool) -> u32 {
+        var params = Vec(u8).new()
+        if self.indirect_return(sig.ret) { params.push(bin.I32) }
+        if closure { params.push(bin.I32) }
+        for t in sig.params { params.push(value_type(self.p.types, t)) }
+        let result = if scalar(self.p.types, sig.ret) {
+            value_type(self.p.types, sig.ret)
+        } else { bin.VOID }
+        self.m.signature(params.as_slice(), result)
+    }
+
+    fn runtime(inout self, symbol: str) -> u32 {
+        let key = symbol.to_string()
+        let Some(f) = self.symbols.get(key) else {
+            self.fail("missing wasm32 runtime function " + symbol)
+            return 0
+        }
+        let id = f as u32
+        self.require(id)
+    }
+
+    fn require(inout self, f: u32) -> u32 {
+        match self.ids.get(f) { Some(id) => return id, None => {} }
+        let symbol = self.p.fns[f as i64].symbol.clone()
+        let sig = self.p.fns[f as i64].sig.clone()
+        let ty = self.signature(sig, false)
+        let external = match self.p.fns[f as i64].linkage { Extern => true, _ => false }
+        if external {
+            match self.symbols.get(symbol) {
+                Some(other) => {
+                    let defined = other as u32
+                    return self.require(defined)
+                }
+                None => {}
+            }
+            let prefix = "jihoo_wasi_"
+            if symbol.as_str().starts_with(prefix) {
+                let id = self.m.wasi(symbol.as_str()[prefix.len..], ty)
+                self.ids.insert(f, id)
+                return id
+            }
+        }
+        let id = self.m.function(ty)
+        self.ids.insert(f, id)
+        if external {
+            var c = Code.new(sig.params.len() as u32)
+            match symbol.as_str() {
+                "jihoo_memory_size" => c.raw([0x3f, 0])
+                "jihoo_memory_grow" => { c.get(0); c.raw([0x40, 0]) }
+                "jihoo_heap_base" => c.global_get(bin.HEAP)
+                "jihoo_set_args" => {
+                    c.get(0)
+                    c.global_set(bin.ARGC)
+                    c.get(1)
+                    c.global_set(bin.ARGV)
+                }
+                _ => self.fail("undefined WebAssembly symbol: " + symbol.as_str())
+            }
+            self.m.define(id, c)
+        } else {
+            self.jobs.push(Job.Function(f, id))
+        }
+        id
+    }
+
+    fn start(inout self) {
+        for i, f in self.p.fns {
+            match f.linkage {
+                Runtime | Export => { self.symbols.insert(f.symbol.clone(), i as u32); }
+                _ => {}
+            }
+        }
+        self.statics = Vec(u32).filled(self.p.statics.len(), 0)
+        for i in 0..self.p.fns.len() {
+            let exported = match self.p.fns[i].linkage { Export => true, _ => false }
+            if exported {
+                let symbol = self.p.fns[i].symbol.clone()
+                if symbol == "memory" || (self.p.entry.is_some() && symbol == "_start") {
+                    self.fail("duplicate WebAssembly export: " + symbol.as_str())
+                    return
+                }
+                let id = self.require(i as u32)
+                wasm_exports.expose(&self.m, &self.p.types, self.p.fns[i].sig, symbol.as_str(), id)
+            }
+        }
+        let Some(main) = self.p.entry else { return }
+        let sig = self.m.signature([], bin.VOID)
+        let entry = self.m.function(sig)
+        self.m.expose("_start", entry)
+        var c = Code.new(0)
+        if self.symbols.contains("jihoo_wasi_init".to_string()) {
+            c.call(self.runtime("jihoo_wasi_init"))
+        }
+        let ret = self.p.fns[main as i64].sig.ret
+        c.call(self.require(main))
+        if scalar(self.p.types, ret) {
+            if value_type(self.p.types, ret) == bin.I64 { c.op(0xa7) }
+            let status = c.local(bin.I32)
+            c.tee(status)
+            c.raw([0x04, bin.VOID])
+            c.get(status)
+            let exit_sig = self.m.signature([bin.I32], bin.VOID)
+            c.call(self.m.wasi("proc_exit", exit_sig))
+            c.raw([0, 0x0b])
+        }
+        self.m.define(entry, c)
+    }
+
+    fn text(inout self, s: str) -> u32 {
+        match self.strings.get(s.to_string()) { Some(p) => return p, None => {} }
+        let p = self.m.align_data(1)
+        self.m.data.extend_from_slice(s.as_bytes())
+        self.m.data.push(0)
+        self.strings.insert(s.to_string(), p)
+        p
+    }
+
+    // Only reachable functions require storage for the statics they refer
+    // to. Imported modules may carry large unused tables or allocator state.
+    fn static_address(inout self, id: u32) -> u32 {
+        let i = id as i64
+        if self.statics[i] == 0 {
+            let t = self.p.statics[i].ty
+            let init = self.p.statics[i].value.clone()
+            self.statics[i] = self.data(init, t)
+        }
+        self.statics[i]
+    }
+
+    fn string_view(inout self, s: str) -> u32 {
+        let ptr = self.text(s)
+        match self.views.get(ptr) { Some(p) => return p, None => {} }
+        let p = self.m.align_data(8)
+        little(&self.m.data, ptr as u128, 8)
+        little(&self.m.data, s.len as u128, 8)
+        self.views.insert(ptr, p)
+        p
+    }
+
+    // Constants used as values have a real address, so that a borrow
+    // of a literal and a borrow of a local use the same lowering.
+    fn data(inout self, value: mir.Const, t: u32) -> u32 {
+        let layout = self.p.types.layout(t)
+        let size = layout.size as u32
+        let mut_ptr = match value {
+            Str(s) => self.text(s.as_str())
+            Slice(b, _, _) => {
+                let p = self.m.align_data(16)
+                self.m.data.extend_from_slice(b.as_slice())
+                p
+            }
+            _ => 0 as u32
+        }
+        let p = self.m.align_data(layout.align as u32)
+        let start = self.m.data.len()
+        match value {
+            Int(n, _) => little(&self.m.data, n as u128, size)
+            Float(x, _) => {
+                let bits = if size == 4 { (x as f32).to_bits() as u64 } else { x.to_bits() }
+                little(&self.m.data, bits as u128, size)
+            }
+            Bool(v) => self.m.data.push(v as u8)
+            Fn(f) => {
+                let id = self.require(f)
+                let slot = self.m.address(id)
+                little(&self.m.data, slot as u128, 4)
+            }
+            Bytes(b, _) => self.m.data.extend_from_slice(b.as_slice())
+            Str(s) => {
+                little(&self.m.data, mut_ptr as u128, 8)
+                little(&self.m.data, s.len() as u128, 8)
+            }
+            Slice(_, n, _) => {
+                little(&self.m.data, mut_ptr as u128, 8)
+                little(&self.m.data, n as u128, 8)
+            }
+            Zeroed(_) | Null(_) | Zst(_) => {}
+            _ => self.fail("unsupported wasm32 initializer".to_string())
+        }
+        let used = self.m.data.len() - start
+        if used < max(size, 1) as i64 { self.m.zeros(max(size, 1) - used as u32) }
+        p
+    }
+
+    fn constant(inout self, inout c: Code, v: mir.Const) -> u32 {
+        let t = match v {
+            Int(n, t) => {
+                if wide(self.p.types, t) { c.i32_const(self.data(v, t) as i32) }
+                else if value_type(self.p.types, t) == bin.I64 { c.i64_const(n as i64) }
+                else { c.i32_const(n as i32) }
+                t
+            }
+            Float(x, t) => {
+                let bits = if t == types.F32 { (x as f32).to_bits() as u64 } else { x.to_bits() }
+                c.op(if t == types.F32 { 0x43 } else { 0x44 })
+                for i in 0..self.size(t) { c.op((bits >> (8 * i)) as u8) }
+                t
+            }
+            Bool(b) => { c.i32_const(b as i32); types.BOOL }
+            Str(s) => { c.i32_const(self.string_view(s.as_str()) as i32); types.STR }
+            Fn(f) => {
+                let id = self.require(f)
+                c.i32_const(self.m.address(id) as i32)
+                self.p.types.intern(Ty.FnPtr(self.p.fns[f as i64].sig.clone()))
+            }
+            Vtable(fs) => {
+                var entries = Vec(u32).new()
+                for f in fs {
+                    let id = self.require(f)
+                    entries.push(self.m.address(id))
+                }
+                c.i32_const(self.m.align_data(4) as i32)
+                for id in entries { little(&self.m.data, id as u128, 4) }
+                types.BYTES
+            }
+            Static(i, t) => { c.i32_const(self.static_address(i) as i32); t }
+            Null(t) | Zst(t) => { c.i32_const(0); t }
+            Zeroed(t) if scalar(self.p.types, t) => {
+                match self.p.types.kind(t) {
+                    Float(32) => c.raw([0x43, 0, 0, 0, 0])
+                    Float(_) => c.raw([0x44, 0, 0, 0, 0, 0, 0, 0, 0])
+                    Int(i) if i.bits == 64 => c.i64_const(0)
+                    _ => c.i32_const(0)
+                }
+                t
+            }
+            Zeroed(t) | Bytes(_, t) | Slice(_, _, t) => {
+                c.i32_const(self.data(v, t) as i32)
+                load_value(&c, self.p.types, t)
+                t
+            }
+        }
+        t
+    }
+}
+
+// WebAssembly locals do not have addresses. A borrow of the pointer
+// itself needs storage, while a borrow through a pointer does not.
+const MEMORY: u32 = wasm_slots.MEMORY
+
+fn registers(ts: types.Types, body: Body) -> Vec(u32) {
+    var regs = Vec(u32).new()
+    for l in body.locals {
+        regs.push(if scalar(ts, l.ty) { 0 } else { MEMORY })
+    }
+    for block in body.blocks {
+        for stmt in block.stmts {
+            match stmt {
+                Assign(_, r, _) => match r {
+                    Ref(p) | RefMut(p) | Addr(p) => {
+                        if p.proj.is_empty() { regs[p.local as i64] = MEMORY }
+                    }
+                    _ => {}
+                }
+                Drop(p, _) => if p.proj.is_empty() { regs[p.local as i64] = MEMORY }
+                _ => {}
+            }
+        }
+    }
+    regs
+}
+
+struct Frame {
+    base: u32
+    flow: wasm_flow.Flow
+    offsets: Vec(u32)
+    regs: Vec(u32)
+    size: u32
+}
+
+impl Frame {
+    fn reg(self, p: mir.Place) -> u32 {
+        if p.proj.is_empty() { self.regs[p.local as i64] } else { MEMORY }
+    }
+
+    fn address(self, inout c: Code, local: u32) {
+        c.get(self.base)
+        c.add_offset(self.offsets[local as i64])
+    }
+
+    fn read(self, inout c: Code, ts: types.Types, b: Body, l: u32) {
+        let reg = self.regs[l as i64]
+        if reg == MEMORY {
+            self.address(&c, l)
+            load_value(&c, ts, b.locals[l as i64].ty)
+        } else {
+            c.get(reg)
+        }
+    }
+}
+
+fn tag_load(inout c: Code, bits: u32) {
+    if bits == 8 { c.memory(0x2d, 0, 0) } else { c.memory(0x28, 2, 0) }
+}
+
+fn scaled(inout c: Code, width: u8, stride: u32) {
+    if width == bin.I64 { c.op(0xa7) }
+    if stride != 1 { c.i32_const(stride as i32); c.op(0x6c) }
+    c.op(0x6a)
+}
+
+impl Emitter {
+    fn panic_for(inout self, message: str) -> u32 {
+        match self.failures.get(message.to_string()) {
+            Some(id) => return id
+            None => {}
+        }
+        let sig = self.m.signature([], bin.VOID)
+        let id = self.m.function(sig)
+        self.failures.insert(message.to_string(), id)
+        var c = Code.new(0)
+        match self.p.panic_handler {
+            Some(f) => {
+                c.i32_const(self.string_view(message) as i32)
+                c.call(self.require(f))
+            }
+            None => if self.p.entry.is_some() && self.symbols.contains(
+                "jihoo_wasi_panic".to_string()
+            ) {
+                c.i32_const(self.text(message) as i32)
+                c.i64_const(message.len)
+                c.call(self.runtime("jihoo_wasi_panic"))
+            }
+        }
+        c.trap(self.m.stack_bytes)
+        self.m.define(id, c)
+        id
+    }
+
+    fn drop_id(inout self, t: u32) -> u32 {
+        match self.drops.get(t) { Some(id) => return id, None => {} }
+        let sig = self.m.signature([bin.I32], bin.VOID)
+        let id = self.m.function(sig)
+        self.drops.insert(t, id)
+        self.jobs.push(Job.Drop(t, id))
+        id
+    }
+
+    fn drop_field(inout self, inout c: Code, t: u32, offset: u64) {
+        if !self.p.types.needs_drop(t) { return }
+        c.get(0)
+        c.add_offset(offset as u32)
+        c.call(self.drop_id(t))
+    }
+
+    fn glue(inout self, t: u32, id: u32) {
+        var c = Code.new(1)
+        let drop_fn = match self.p.drop_impls.get(t) { Some(f) => Some(f as u32), None => None }
+        match drop_fn {
+            Some(f) => { c.get(0); c.call(self.require(f)) }
+            None => {}
+        }
+        match self.p.types.kind(t).clone() {
+            Dyn(_) | DynFn(_) => {
+                c.get(0)
+                c.memory(0x28, 2, 0)
+                c.get(0)
+                c.memory(0x28, 2, 4)
+                c.memory(0x28, 2, 0)
+                c.indirect(self.m.signature([bin.I32], bin.VOID))
+            }
+            Lambda(_, e, _) | WorldArena(_, _, e) => self.drop_field(&c, e, 0)
+            Array(e, n) => if n > 0 && self.p.types.needs_drop(e) {
+                // A zero-sized element can still have a destructor.
+                let left = c.local(bin.I64)
+                c.i64_const(n as i64)
+                c.set(left)
+                c.raw([0x03, bin.VOID])
+                c.get(0)
+                c.call(self.drop_id(e))
+                c.get(0)
+                c.add_offset(self.size(e))
+                c.set(0)
+                c.get(left)
+                c.i64_const(1)
+                c.op(0x7d)
+                c.tee(left)
+                c.raw([0x50, 0x45, 0x0d, 0, 0x0b])
+            }
+            _ => {
+                if self.p.types.variants(t).is_some() {
+                    let (_, layout) = self.p.types.enum_layout(t)
+                    for v, offsets in layout.fields {
+                        c.get(0)
+                        tag_load(&c, layout.tag_bits)
+                        c.i32_const(v as i32)
+                        c.raw([0x46, 0x04, bin.VOID])
+                        for i, off in offsets {
+                            let ty = self.p.types.variants(t).unwrap()[v].fields[i]
+                            self.drop_field(&c, ty, off)
+                        }
+                        c.op(0x0b)
+                    }
+                } else {
+                    let offsets = self.p.types.field_offsets(t)
+                    for i, ty in self.p.types.field_tys(t) {
+                        self.drop_field(&c, ty, offsets[i])
+                    }
+                }
+            }
+        }
+        self.m.define(id, c)
+    }
+
+    fn place(inout self, inout c: Code, b: Body, frame: Frame, p: mir.Place) -> u32 {
+        let reg = frame.regs[p.local as i64]
+        if reg == MEMORY { frame.address(&c, p.local) }
+        else { c.get(reg) }
+        var t = b.locals[p.local as i64].ty
+        var variant: Option(u32) = None
+        for index, pr in p.proj {
+            match pr {
+                Deref => {
+                    if index != 0 || reg == MEMORY { c.memory(0x28, 2, 0) }
+                    t = self.p.types.pointee(t).unwrap()
+                }
+                Variant(v) => variant = Some(v)
+                Field(i) => match variant {
+                    Some(v) => {
+                        let (_, layout) = self.p.types.enum_layout(t)
+                        c.add_offset(layout.fields[v as i64][i as i64] as u32)
+                        t = self.p.types.variants(t).unwrap()[v as i64].fields[i as i64]
+                        variant = None
+                    }
+                    None => {
+                        c.add_offset(self.p.types.field_offsets(t)[i as i64] as u32)
+                        t = match self.p.types.kind(t).clone() {
+                            Slice(e) => if i == 0 { self.p.types.ptr(e) } else { types.I64 }
+                            Str => if i == 0 { types.BYTES } else { types.I64 }
+                            Closure(_) => types.BYTES
+                            _ => self.p.types.field_tys(t)[i as i64]
+                        }
+                    }
+                }
+                WorldBuffer => t = self.p.types.world_storage(t)
+                WorldElem(l) => {
+                    c.memory(0x28, 2, 0)
+                    frame.read(&c, self.p.types, b, l)
+                    t = self.p.types.world_element(t)
+                    scaled(&c, bin.I32, self.size(t))
+                }
+                Index(l) => {
+                    let it = b.locals[l as i64].ty
+                    frame.read(&c, self.p.types, b, l)
+                    t = match self.p.types.kind(t) {
+                        Array(e, _) => e,
+                        _ => panic("expected array")
+                    }
+                    let width = value_type(self.p.types, it)
+                    scaled(&c, width, self.size(t))
+                }
+            }
+        }
+        t
+    }
+
+    fn destination(inout self, inout c: Code, b: Body, frame: Frame, p: mir.Place) -> (u32, u32) {
+        let reg = frame.reg(p)
+        if reg == MEMORY { (self.place(&c, b, frame, p), reg) }
+        else { (b.locals[p.local as i64].ty, reg) }
+    }
+
+    fn operand(inout self, inout c: Code, b: Body, frame: Frame, o: Operand) -> u32 {
+        match o {
+            Copy(p) | Move(p) => {
+                if p.proj.is_empty() {
+                    frame.read(&c, self.p.types, b, p.local)
+                    return b.locals[p.local as i64].ty
+                }
+                let t = self.place(&c, b, frame, p)
+                load_value(&c, self.p.types, t)
+                t
+            }
+            Const(v) => self.constant(&c, v)
+        }
+    }
+
+    fn function(inout self, f: u32, id: u32) {
+        let sig = self.p.fns[f as i64].sig.clone()
+        let body = mem.replace(&self.p.fns[f as i64].body, None).unwrap()
+        let sret = self.indirect_return(sig.ret)
+        let params = sig.params.len() as u32 + sret as u32
+        var c = Code.new(params)
+        var regs = registers(self.p.types, body)
+        for i, l in body.locals {
+            if regs[i] != MEMORY {
+                regs[i] = if i > 0 && i <= body.arg_count {
+                    i as u32 - 1 + sret as u32
+                } else {
+                    c.local(value_type(self.p.types, l.ty))
+                }
+            }
+        }
+        let flow = wasm_flow.plan(body, &c)
+        let (offsets, size) = wasm_slots.allocate(&self.p.types, body, regs, flow.order)
+        if size >= self.m.stack_bytes as u64 {
+            self.fail("wasm32 stack frame exceeds --wasm-stack-size in " +
+                self.p.fns[f as i64].name.as_str())
+            return
+        }
+        let base = c.enter_frame(size as u32, self.m.stack_bytes)
+        let frame = Frame { base, flow, offsets, regs, size: size as u32 }
+        for i, t in sig.params {
+            if frame.regs[i + 1] != MEMORY {
+                // Foreign callers may leave the high bits unspecified.
+                if self.size(t) < 4 {
+                    let reg = frame.regs[i + 1]
+                    c.get(reg)
+                    if t == types.BOOL { c.i32_const(1); c.op(0x71) }
+                    else { num.cast(&c, self.p.types, types.U32, t) }
+                    c.set(reg)
+                }
+                continue
+            }
+            frame.address(&c, i as u32 + 1)
+            c.get(i as u32 + sret as u32)
+            self.store(&c, t)
+        }
+
+        frame.flow.start(&c)
+        for index in frame.flow.order {
+            frame.flow.begin(&c, index)
+            for stmt in body.blocks[index as i64].stmts {
+                match stmt {
+                    Assign(dst, value, _) => self.assign(&c, body, frame, dst, value)
+                    Drop(p, _) => {
+                        let t = self.place(&c, body, frame, p)
+                        if self.p.types.needs_drop(t) { c.call(self.drop_id(t)) }
+                        else { c.op(0x1a) }
+                    }
+                    _ => {}
+                }
+            }
+            self.term(&c, body, frame, body.blocks[index as i64].term, index, sig.ret)
+        }
+        frame.flow.finish(&c)
+        self.m.define(id, c)
+    }
+}
+
+impl Emitter {
+    fn helpers(inout self, op: Op, t: u32) -> num.Helpers {
+        var h = num.Helpers { overflow: 0, zero: 0, fmod: 0 }
+        if self.p.types.is_float(t) {
+            if op == Op.Rem {
+                h.fmod = self.runtime(if t == types.F32 { "fmodf" } else { "fmod" })
+            }
+        } else {
+            match op {
+                Div | Rem => h.zero = self.panic_for("division by zero")
+                Add | Sub | Mul if self.p.checked => h.overflow = self.panic_for("integer overflow")
+                _ => {}
+            }
+        }
+        h
+    }
+
+    fn wide_helpers(inout self, names: Vec(String), op: Op, t: u32) -> big.Helpers {
+        let h = self.helpers(op, t)
+        var runtime = Map(String, u32).new()
+        for name in names { runtime.insert(name.clone(), self.runtime(name.as_str())); }
+        big.Helpers { overflow: h.overflow, zero: h.zero, runtime }
+    }
+
+    fn assign(inout self, inout c: Code, b: Body, frame: Frame, dst: mir.Place, r: mir.Rvalue) {
+        let (t, reg) = self.destination(&c, b, frame, dst)
+        match r {
+            Use(Const(Zeroed(_))) if !scalar(self.p.types, t) => {
+                c.i32_const(0)
+                c.i32_const(self.size(t) as i32)
+                c.fill()
+            }
+            Use(o) => {
+                self.operand(&c, b, frame, o)
+                self.save(&c, t, reg)
+            }
+            Ref(p) | RefMut(p) | Addr(p) => {
+                self.place(&c, b, frame, p)
+                self.save(&c, t, reg)
+            }
+            Bin(op, x, y) => {
+                let a = self.operand(&c, b, frame, x)
+                var rhs = self.operand(&c, b, frame, y)
+                if wide(self.p.types, a) {
+                    let names = big.required_binary(a, op, self.p.checked, false)
+                    let h = self.wide_helpers(names, op, a)
+                    big.binary(&c, self.p.types, op, a, rhs, self.p.checked, false, h)
+                    if op.is_compare() { self.save(&c, t, reg) }
+                    return
+                }
+                if wide(self.p.types, rhs) {
+                    // Shift counts are masked to the left operand's width.
+                    c.memory(0x28, 2, 0)
+                    rhs = types.U32
+                }
+                let h = self.helpers(op, a)
+                num.binary(&c, self.p.types, op, a, rhs, self.p.checked, false, h)
+                self.save(&c, t, reg)
+            }
+            Un(op, x) => {
+                let a = self.operand(&c, b, frame, x)
+                if wide(self.p.types, a) {
+                    let h = self.wide_helpers(Vec(String).new(), Op.Xor, a)
+                    big.unary(&c, self.p.types, op, a, self.p.checked, h)
+                    return
+                }
+                let h = self.helpers(Op.Xor, a)
+                num.unary(&c, self.p.types, op, a, self.p.checked, h)
+                self.save(&c, t, reg)
+            }
+            Cast(x, to, _) => {
+                let from = self.operand(&c, b, frame, x)
+                if wide(self.p.types, from) || wide(self.p.types, to) {
+                    let h = self.wide_helpers(big.required_cast(from, to), Op.Xor, from)
+                    big.cast(&c, self.p.types, from, to, h)
+                    if !wide(self.p.types, to) { self.save(&c, t, reg) }
+                    return
+                }
+                num.cast(&c, self.p.types, from, to)
+                self.save(&c, t, reg)
+            }
+            Offset(ptr, index) => {
+                let pt = self.operand(&c, b, frame, ptr)
+                let it = self.operand(&c, b, frame, index)
+                let e = self.p.types.pointee(pt).unwrap()
+                let width = value_type(self.p.types, it)
+                scaled(&c, width, self.size(e))
+                self.save(&c, t, reg)
+            }
+            Discriminant(p) => {
+                let ty = self.place(&c, b, frame, p)
+                tag_load(&c, self.p.types.enum_layout(ty).1.tag_bits)
+                if value_type(self.p.types, t) == bin.I64 { c.op(0xad) }
+                self.save(&c, t, reg)
+            }
+            Aggregate(kind, ops) => {
+                let base = c.scratch(bin.I32, 21)
+                c.set(base)
+                var offsets = Vec(u64).new()
+                var stride: u64 = 0
+                match kind {
+                    Variant(_, v) => {
+                        let (_, layout) = self.p.types.enum_layout(t)
+                        c.get(base)
+                        c.i32_const(v as i32)
+                        if layout.tag_bits == 8 { c.memory(0x3a, 0, 0) }
+                        else { c.memory(0x36, 2, 0) }
+                        offsets = layout.fields[v as i64].clone()
+                    }
+                    Array(_) => {
+                        let e = match self.p.types.kind(t) { Array(e, _) => e, _ => panic("array") }
+                        stride = self.size(e) as u64
+                    }
+                    _ => offsets = self.p.types.field_offsets(t)
+                }
+                for i, o in ops {
+                    c.get(base)
+                    c.add_offset(
+                        (if offsets.is_empty() { i as u64 * stride } else { offsets[i] }) as u32
+                    )
+                    let field = self.operand(&c, b, frame, o)
+                    self.store(&c, field)
+                }
+            }
+            Repeat(o, n) => {
+                if n == 0 || self.size(t) == 0 { c.op(0x1a); return }
+                let ptr = c.scratch(bin.I32, 21)
+                c.set(ptr)
+                let e = self.operand(&c, b, frame, o)
+                let stride = self.size(e)
+                let value = c.scratch(value_type(self.p.types, e), 22)
+                c.set(value)
+                if stride == 1 {
+                    c.get(ptr)
+                    c.get(value)
+                    c.i32_const(n as i32)
+                    c.fill()
+                    return
+                }
+                let left = c.scratch(bin.I32, 23)
+                c.i32_const(n as i32)
+                c.set(left)
+                c.raw([0x03, bin.VOID])
+                c.get(ptr)
+                c.get(value)
+                self.store(&c, e)
+                c.get(ptr)
+                c.add_offset(stride)
+                c.set(ptr)
+                c.get(left)
+                c.i32_const(1)
+                c.op(0x6b)
+                c.tee(left)
+                c.raw([0x0d, 0, 0x0b])
+            }
+        }
+    }
+}
+
+impl Emitter {
+    fn term(inout self, inout c: Code, b: Body, frame: Frame, term: mir.Term, at: u32, ret: u32) {
+        match term {
+            Goto(next) => frame.flow.jump(&c, at, next, false)
+            Return => {
+                if self.indirect_return(ret) {
+                    c.get(0)
+                    frame.address(&c, 0)
+                    self.store(&c, ret)
+                } else if scalar(self.p.types, ret) {
+                    frame.read(&c, self.p.types, b, 0)
+                }
+                c.leave_frame(frame.base, frame.size)
+                c.op(0x0f)
+            }
+            Unreachable | Pending => c.op(0)
+            Assert(test, msg, next, _) => {
+                self.operand(&c, b, frame, test)
+                c.raw([0x45, 0x04, bin.VOID])
+                c.call(self.panic_for(msg.as_str()))
+                c.raw([0, 0x0b])
+                frame.flow.jump(&c, at, next, false)
+            }
+            Switch(o, targets, otherwise) => {
+                let t = self.operand(&c, b, frame, o)
+                let ty = value_type(self.p.types, t)
+                let value = c.scratch(ty, 21)
+                let one = targets.len() == 1
+                if !one || wide(self.p.types, t) { c.set(value) }
+                for arm in targets {
+                    if !one || wide(self.p.types, t) { c.get(value) }
+                    let invert = one && frame.flow.follows(at, arm.block)
+                    if wide(self.p.types, t) {
+                        c.memory(0x29, 3, 0)
+                        c.i64_const(arm.value as i64)
+                        c.op(0x51)
+                        c.get(value)
+                        c.memory(0x29, 3, 8)
+                        c.i64_const((arm.value >> 64) as i64)
+                        c.raw([0x51, 0x71])
+                        if invert { c.op(0x45) }
+                    } else if ty == bin.I64 {
+                        if arm.value == 0 && !invert { c.op(0x50) }
+                        else {
+                            c.i64_const(arm.value as i64)
+                            c.op(if invert { 0x52 } else { 0x51 })
+                        }
+                    } else if arm.value == 0 {
+                        if !invert { c.op(0x45) }
+                    } else {
+                        c.i32_const(arm.value as i32)
+                        c.op(if invert { 0x47 } else { 0x46 })
+                    }
+                    if invert {
+                        if frame.flow.follows(at, otherwise) { c.op(0x1a) }
+                        else { frame.flow.jump(&c, at, otherwise, true) }
+                        return
+                    }
+                    frame.flow.jump(&c, at, arm.block, true)
+                }
+                frame.flow.jump(&c, at, otherwise, false)
+            }
+            Call(callee, args, dst, next, _) => {
+                self.call(&c, b, frame, callee, args, dst)
+                frame.flow.jump(&c, at, next, false)
+            }
+        }
+    }
+
+    fn call(inout self, inout c: Code, b: Body, frame: Frame, callee: mir.Callee,
+        args: Vec(Operand), dst: mir.Place) {
+            let (t, reg) = self.destination(&c, b, frame, dst)
+            let mut_result = self.size(t) > 0
+            let direct = match callee {
+                Fn(f) => Some(self.require(f))
+                Intrinsic(i) => {
+                    self.intrinsic(&c, b, frame, i, args, t, reg)
+                    return
+                }
+                _ => None
+            }
+            if !mut_result { c.op(0x1a) }
+            var fp: u32 = 0
+            var ty: u32 = 0
+            match callee {
+                Closure(o) => {
+                    let ct = self.operand(&c, b, frame, o)
+                    let Closure(sig) = self.p.types.kind(ct).clone() else { panic("closure") }
+                    ty = self.signature(sig, true)
+                    let pair = c.scratch(bin.I32, 21)
+                    fp = c.scratch(bin.I32, 22)
+                    c.tee(pair)
+                    c.memory(0x28, 2, 0)
+                    c.set(fp)
+                    c.get(pair)
+                    c.memory(0x28, 2, 4)
+                }
+                Ptr(o) => {
+                    let pt = self.operand(&c, b, frame, o)
+                    let FnPtr(sig) = self.p.types.kind(pt).clone() else {
+                        panic("function pointer")
+                    }
+                    ty = self.signature(sig, false)
+                    fp = c.scratch(bin.I32, 22)
+                    c.set(fp)
+                }
+                _ => {}
+            }
+            for o in args { self.operand(&c, b, frame, o); }
+            match direct {
+                Some(id) => c.call(id)
+                None => { c.get(fp); c.indirect(ty) }
+            }
+            if scalar(self.p.types, t) { self.save(&c, t, reg) }
+        }
+}
+
+impl Emitter {
+    fn intrinsic(inout self, inout c: Code, b: Body, frame: Frame, i: mir.Intrinsic,
+        args: Vec(Operand), t: u32, reg: u32) {
+            if self.size(t) == 0 { c.op(0x1a) }
+            let dst = c.scratch(bin.I32, 16)
+            match i {
+                Overflowing(_, _) => c.tee(dst)
+                _ => {}
+            }
+            for arg in args { self.operand(&c, b, frame, arg); }
+            match i {
+                Trap => { c.trap(self.m.stack_bytes); return }
+                Argc => c.global_get(bin.ARGC)
+                Argv => c.global_get(bin.ARGV)
+                Copy(e) => {
+                    c.op(0xa7)
+                    let stride = self.size(e)
+                    if stride != 1 { c.i32_const(stride as i32); c.op(0x6c) }
+                    c.copy()
+                    return
+                }
+                Fill => { c.op(0xa7); c.fill(); return }
+                Sqrt(ty) => c.op(if ty == types.F32 { 0x91 } else { 0x9f })
+                Ceil(ty) => c.op(if ty == types.F32 { 0x8d } else { 0x9b })
+                Floor(ty) => c.op(if ty == types.F32 { 0x8e } else { 0x9c })
+                Trunc(ty) => c.op(if ty == types.F32 { 0x8f } else { 0x9d })
+                Round(ty) => c.call(self.runtime(if ty == types.F32 { "roundf" } else { "round" }))
+                Copysign(ty) => c.op(if ty == types.F32 { 0x98 } else { 0xa6 })
+                Abs(ty) => {
+                    if self.p.types.is_float(ty) {
+                        c.op(if ty == types.F32 { 0x8b } else { 0x99 })
+                    } else if wide(self.p.types, ty) {
+                        big.absolute(&c)
+                        return
+                    } else {
+                        let width = value_type(self.p.types, ty)
+                        let x = c.scratch(width, 17)
+                        c.tee(x)
+                        if width == bin.I64 { c.i64_const(0); c.op(0x53) }
+                        else { c.i32_const(0); c.op(0x48) }
+                        c.raw([0x04, width])
+                        if width == bin.I64 { c.i64_const(0) } else { c.i32_const(0) }
+                        c.get(x)
+                        c.op(if width == bin.I64 { 0x7d } else { 0x6b })
+                        c.op(0x05)
+                        c.get(x)
+                        c.op(0x0b)
+                        if self.size(ty) < 4 { num.cast(&c, self.p.types, types.U32, ty) }
+                    }
+                }
+                Overflowing(op, ty) => {
+                    if wide(self.p.types, ty) {
+                        let names = big.required_binary(ty, op, false, true)
+                        let h = self.wide_helpers(names, op, ty)
+                        big.binary(&c, self.p.types, op, ty, ty, false, true, h)
+                        return
+                    }
+                    let h = num.Helpers { overflow: 0, zero: 0, fmod: 0 }
+                    num.binary(&c, self.p.types, op, ty, ty, false, true, h)
+                    let flag = c.scratch(bin.I32, 17)
+                    c.set(flag)
+                    store_scalar(&c, self.p.types, ty)
+                    c.get(dst)
+                    c.get(flag)
+                    c.memory(0x3a, 0, self.size(ty))
+                    return
+                }
+                // WASI Preview 1 has one execution thread and no shared memory.
+                AtomicLoad(ty) | VolatileLoad(ty) => load_value(&c, self.p.types, ty)
+                AtomicStore(ty) | VolatileStore(ty) => { self.store(&c, ty); return }
+                Fence => return
+                AtomicCas(ty) | AtomicRmw(_, ty) => {
+                    if wide(self.p.types, ty) {
+                        big.atomic(&c, i)
+                        if t == types.BOOL { self.save(&c, t, reg) }
+                        return
+                    }
+                    let width = value_type(self.p.types, ty)
+                    let new = c.scratch(width, 17)
+                    let old = c.scratch(width, 18)
+                    let ptr = c.scratch(bin.I32, 19)
+                    c.set(new)
+                    match i {
+                        AtomicCas(_) => c.set(old)
+                        _ => {}
+                    }
+                    c.tee(ptr)
+                    load_value(&c, self.p.types, ty)
+                    match i {
+                        AtomicCas(_) => {
+                            c.get(old)
+                            c.op(if width == bin.I64 { 0x51 } else { 0x46 })
+                            let yes = c.scratch(bin.I32, 20)
+                            c.tee(yes)
+                            c.raw([0x04, bin.VOID])
+                            c.get(ptr)
+                            c.get(new)
+                            store_scalar(&c, self.p.types, ty)
+                            c.op(0x0b)
+                            c.get(yes)
+                        }
+                        AtomicRmw(op, _) => {
+                            c.set(old)
+                            c.get(ptr)
+                            if op == "swap" {
+                                c.get(new)
+                            } else {
+                                c.get(old)
+                                c.get(new)
+                                let kind = match op.as_str() {
+                                    "add" => Op.AddWrap
+                                    "sub" => Op.SubWrap
+                                    "xor" => Op.Xor
+                                    "or" => Op.Or
+                                    "and" => Op.And
+                                    _ => panic("unknown atomic operation")
+                                }
+                                let h = num.Helpers { overflow: 0, zero: 0, fmod: 0 }
+                                num.binary(&c, self.p.types, kind, ty, ty, false, false, h)
+                            }
+                            store_scalar(&c, self.p.types, ty)
+                            c.get(old)
+                        }
+                        _ => {}
+                    }
+                }
+                Asm(_, _, _) | Syscall | EfiImage | EfiSystemTable => {
+                    self.fail("target-specific intrinsic is unavailable on wasm32".to_string())
+                    return
+                }
+            }
+            self.save(&c, t, reg)
+        }
+}

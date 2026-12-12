@@ -1,0 +1,20 @@
+// The WASI runtime uses one thread. A job completes before start returns.
+
+pub unsafe fn start(f: *fn()) -> u64 {
+    let job = read(f)
+    job()
+    0
+}
+
+pub unsafe fn start_raw(entry: fnptr(*u8), arg: *u8) -> u64 {
+    entry(arg)
+    0
+}
+
+pub unsafe fn wait(t: u64) {}
+
+pub fn with_stack(size: i64, job: fn()) {
+    job()
+}
+
+pub fn cpu_count() -> i64 { 1 }

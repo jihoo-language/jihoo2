@@ -1,0 +1,377 @@
+// Standard streams and process exit use WASI Preview 1. The compiler
+// supplies the three linear-memory helpers without a C runtime.
+import std.rt
+import std.wasi
+import std.wasi_fs
+import std.wasm_rt
+
+struct IoVec {
+    data: *u8
+    len: u32
+}
+
+extern fn jihoo_wasi_fd_read(fd: i32, iov: *IoVec, count: u32, n: *u32) -> i32
+extern fn jihoo_wasi_fd_write(fd: i32, iov: *IoVec, count: u32, n: *u32) -> i32
+extern fn jihoo_wasi_fd_close(fd: i32) -> i32
+extern fn jihoo_wasi_proc_exit(code: i32)
+
+extern fn jihoo_memory_size() -> i32
+extern fn jihoo_memory_grow(pages: i32) -> i32
+extern fn jihoo_heap_base() -> *u8
+
+pub const SIGPIPE: i32 = 13
+pub const EPIPE: i64 = 32
+const ENOSYS: i64 = 38
+
+// Translate the WASI error numbers to the ones used by std.os.Error.
+pub fn wasi_result(code: i32) -> i64 {
+    match code {
+        0 => 0
+        2 | 76 => -13
+        6 => -11
+        8 => -9
+        10 => -16
+        20 => -17
+        27 => -4
+        28 => -22
+        31 => -21
+        33 => -24
+        37 => -36
+        44 => -2
+        48 => -12
+        51 => -28
+        52 | 58 => 0 - ENOSYS
+        54 => -20
+        55 => -39
+        63 => -1
+        64 => 0 - EPIPE
+        69 => -30
+        _ => -5
+    }
+}
+
+fn io_result(done: u32, n: i64) -> i64 {
+    if done as i64 > n { return -5 }
+    done as i64
+}
+
+pub unsafe fn read_raw(fd: i32, buf: *u8, n: i64) -> i64 {
+    if n < 0 || n > 4294967295 { return -22 }
+    if n == 0 { return 0 }
+    var vec = IoVec { data: buf, len: n as u32 }
+    var done: u32 = 0
+    let code = jihoo_wasi_fd_read(fd, &vec, 1, &done)
+    if code != 0 { return wasi_fs.read_error(fd, code) }
+    io_result(done, n)
+}
+
+pub unsafe fn write_raw(fd: i32, buf: *u8, n: i64) -> i64 {
+    if n < 0 || n > 4294967295 { return -22 }
+    if n == 0 { return 0 }
+    var vec = IoVec { data: buf, len: n as u32 }
+    var done: u32 = 0
+    let code = jihoo_wasi_fd_write(fd, &vec, 1, &done)
+    if code != 0 { return wasi_result(code) }
+    io_result(done, n)
+}
+
+pub unsafe fn read_fd(fd: i32, buf: *u8, n: i64) -> i64 {
+    read_raw(fd, buf, n)
+}
+
+pub fn write_fd(fd: i32, s: str) -> i64 {
+    var done = 0
+    while done < s.len {
+        let n = unsafe { write_raw(fd, s.ptr + done, s.len - done) }
+        if n == -4 { continue }
+        if n <= 0 {
+            if n == 0 - EPIPE && (fd == 1 || fd == 2) { die_of_sigpipe() }
+            return -1
+        }
+        done += n
+    }
+    done
+}
+
+pub fn write_err(s: str) {
+    write_fd(2, s)
+}
+
+pub fn close_raw(fd: i32) -> i64 {
+    unsafe { wasi_fs.forget_cursor(fd) }
+    wasi_result(unsafe { jihoo_wasi_fd_close(fd) })
+}
+
+pub fn close(fd: i32) {
+    close_raw(fd)
+}
+
+pub fn exit(code: i32) -> never {
+    unsafe { jihoo_wasi_proc_exit(code) }
+    trap()
+}
+
+pub fn abort() -> never { exit(134) }
+
+pub fn die_of_sigpipe() -> never { exit(128 + SIGPIPE) }
+
+pub unsafe fn reset_sigpipe() {}
+
+// The physical block chain and 64 free lists share each 16-byte header.
+// The left neighbor is always available, and the right one starts after
+// this block. Coalescing never needs to walk the heap in address order.
+const PAGE: i64 = 65536
+const LIMIT: i64 = 4294967296
+const HEADER: i64 = 16
+const BINS: i64 = 64
+
+struct Block {
+    // Total bytes including the header. The low bit marks a free block.
+    span: u32
+    left: *Block
+    prev: *Block
+    next: *Block
+}
+
+static TOP: i64 = 0
+static LAST: *Block = null
+static COMMITTED: i64 = 0
+static FREE: [*Block; BINS] = zeroed([*Block; BINS])
+static NONEMPTY: u64 = 0
+// The last request that scanned a nonempty list without finding a fit.
+// Inserting any block large enough to change the answer clears the hint.
+static MISSED: i64 = LIMIT
+
+fn no_memory() -> never {
+    write_err("out of memory\n")
+    abort()
+}
+
+fn block_size(n: i64) -> i64 {
+    // Every byte offset into one object must fit a signed 32-bit index.
+    if n < 0 || n > 2147483647 { no_memory() }
+    HEADER + ((max(n, 1) + 15) & -16)
+}
+
+unsafe fn grow(end: i64) {
+    // Check the full address before narrowing. A heap that fills linear
+    // memory can end one byte beyond the largest representable pointer.
+    if end > LIMIT { no_memory() }
+    if end > COMMITTED {
+        let pages = (end + PAGE - 1) >> 16
+        let extra = pages - jihoo_memory_size() as i64
+        if extra > 0 && jihoo_memory_grow(extra as i32) < 0 { no_memory() }
+        COMMITTED = pages * PAGE
+    }
+    TOP = end
+}
+
+// Exact payload sizes through 256 bytes, then two bins per power of two.
+// The largest possible free span still fits in bin 63.
+fn bin(size: i64) -> i64 {
+    let bytes = size - HEADER
+    if bytes <= 256 { return (bytes >> 4) - 1 }
+    var units = (bytes - 1) >> 7
+    var index = 16
+    while units >= 4 {
+        units >>= 1
+        index += 2
+    }
+    index + units - 2
+}
+
+unsafe fn span(b: *Block) -> i64 {
+    ((*b).span & 0xfffffff0) as i64
+}
+
+unsafe fn insert(b: *Block, size: i64) {
+    let i = bin(size)
+    let next = FREE[i]
+    (*b).span = size as u32 | 1
+    (*b).prev = null
+    (*b).next = next
+    if next != null { (*next).prev = b }
+    FREE[i] = b
+    if size >= MISSED { MISSED = LIMIT }
+    NONEMPTY |= 1 as u64 << i
+}
+
+unsafe fn unlink(b: *Block) {
+    let prev = (*b).prev
+    let next = (*b).next
+    if prev == null {
+        let i = bin(span(b))
+        FREE[i] = next
+        if next == null { NONEMPTY &= !(1 as u64 << i) }
+    } else {
+        (*prev).next = next
+    }
+    if next != null { (*next).prev = prev }
+}
+
+unsafe fn find(need: i64) -> *Block {
+    if NONEMPTY == 0 { return null }
+    let i = bin(need)
+    // Only our own bin can contain a block smaller than the request.
+    var b = FREE[i]
+    if b != null && need != MISSED {
+        loop {
+            if span(b) >= need { return b }
+            b = (*b).next
+            if b == null { break }
+        }
+        MISSED = need
+    }
+    var available = (NONEMPTY >> i) >> 1
+    if available == 0 { return null }
+    var larger = i + 1
+    while available & 255 == 0 {
+        available >>= 8
+        larger += 8
+    }
+    while available & 1 == 0 {
+        available >>= 1
+        larger += 1
+    }
+    FREE[larger]
+}
+
+// Take all or part of an unlinked free span. Free spans never reach TOP,
+// so there is always an occupied block to the right.
+unsafe fn occupy(b: *Block, size: i64, need: i64) {
+    let right = (b as i64 + size) as *Block
+    let rest = size - need
+    if rest >= HEADER + 16 {
+        let tail = (b as i64 + need) as *Block
+        (*b).span = need as u32
+        (*tail).left = b
+        (*right).left = tail
+        insert(tail, rest)
+    } else {
+        (*b).span = size as u32
+        (*right).left = b
+    }
+}
+
+pub unsafe fn alloc_bytes(n: i64) -> *u8 {
+    let need = block_size(n)
+    let reuse = find(need)
+    if reuse != null {
+        unlink(reuse)
+        occupy(reuse, span(reuse), need)
+        return reuse as *u8 + HEADER
+    }
+    if TOP == 0 { TOP = (jihoo_heap_base() as i64 + 15) & -16 }
+    let base = TOP
+    grow(base + need)
+    let b = base as *Block
+    (*b).span = need as u32
+    (*b).left = LAST
+    LAST = b
+    b as *u8 + HEADER
+}
+
+// The left neighbor is already occupied or absent. Merge to the right
+// and return any free suffix directly to the top of the heap.
+unsafe fn release(b: *Block, bytes: i64) {
+    let end = b as i64 + bytes
+    if end == TOP {
+        TOP = b as i64
+        LAST = (*b).left
+        return
+    }
+    var size = bytes
+    let right = end as *Block
+    if (*right).span & 1 != 0 {
+        unlink(right)
+        size += span(right)
+    }
+    let after = (b as i64 + size) as *Block
+    (*after).left = b
+    insert(b, size)
+}
+
+pub unsafe fn free_bytes(p: *u8) {
+    if p == null { return }
+    let b = (p - HEADER) as *Block
+    let left = (*b).left
+    if left != null && (*left).span & 1 != 0 {
+        unlink(left)
+        release(left, span(left) + span(b))
+    } else {
+        release(b, span(b))
+    }
+}
+
+pub unsafe fn realloc_bytes(p: *u8, n: i64) -> *u8 {
+    if p == null { return alloc_bytes(n) }
+    let need = block_size(n)
+    let b = (p - HEADER) as *Block
+    let old = span(b)
+    if need == old { return p }
+    if b == LAST {
+        grow(b as i64 + need)
+        (*b).span = need as u32
+        return p
+    }
+    if need < old {
+        if old - need >= HEADER + 16 {
+            let tail = (b as i64 + need) as *Block
+            (*b).span = need as u32
+            (*tail).left = b
+            release(tail, old - need)
+        }
+        return p
+    }
+    let right = (b as i64 + old) as *Block
+    if (*right).span & 1 != 0 && old + span(right) >= need {
+        unlink(right)
+        occupy(b, old + span(right), need)
+        return p
+    }
+    let q = alloc_bytes(n)
+    mem_copy(q, p, old - HEADER)
+    free_bytes(p)
+    q
+}
+
+// Files are relative to preopens. Polling, pipes and child processes are
+// unavailable in this profile.
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+pub fn open_read(path: str) -> i32 {
+    let fd = open_raw(path, 0, 0)
+    if fd < 0 { -1 } else { fd as i32 }
+}
+
+pub fn open_write(path: str) -> i32 {
+    let fd = open_raw(path, 0x241, 0o644)
+    if fd < 0 { -1 } else { fd as i32 }
+}
+
+pub fn is_executable(path: str) -> bool { false }
+pub fn remove_file(path: str) -> bool { unlink_raw(path) == 0 }
+pub unsafe fn read_dir_fd(fd: i32, buf: *u8, n: i64) -> i64 {
+    let bytes = read_dir_raw(fd, buf, n)
+    if bytes < 0 { -1 } else { bytes }
+}
+
+pub fn open_raw(path: str, flags: i32, mode: i32) -> i64 { wasi_fs.open(path, flags) }
+pub fn fcntl_raw(fd: i32, cmd: i32, arg: i64) -> i64 { 0 - ENOSYS }
+pub unsafe fn poll_raw(fds: *PollFd, n: i64, timeout_ms: i64) -> i64 { 0 - ENOSYS }
+pub fn pipe_raw(inout fds: [i32; 2]) -> i64 { 0 - ENOSYS }
+pub unsafe fn read_dir_raw(fd: i32, buf: *u8, n: i64) -> i64 { wasi_fs.read_dir(fd, buf, n) }
+pub fn unlink_raw(path: str) -> i64 { wasi_fs.remove(path, false) }
+pub fn mkdir_raw(path: str, mode: i32) -> i64 { wasi_fs.mkdir(path) }
+pub fn rmdir_raw(path: str) -> i64 { wasi_fs.remove(path, true) }
+pub unsafe fn fork_raw() -> i64 { 0 - ENOSYS }
+
+pub unsafe fn spawn_raw(path: *u8, argv: **u8, envp: **u8, stdio: [i32; 3], report: i32) -> i64 {
+    0 - ENOSYS
+}
+
+pub fn wait_raw(pid: i32, inout status: i32) -> i64 { 0 - ENOSYS }

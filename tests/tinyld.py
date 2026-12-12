@@ -119,6 +119,52 @@ def static(compile, directory, env):
     assert exe.read_bytes() == data
 
 
+def zero_statics(compile, directory):
+    source = directory / "globals.jh"
+    source.write_text(
+        "static HEAD: u32 = 0\n"
+        "static WORD: str = \"ready\"\n"
+        "static BIG: [u8; 1048576] = zeroed([u8; 1048576])\n"
+        "static NEG: f64 = -0.0\n"
+        "static END: [u8; 7] = [0; 7]\n"
+        "static EMPTY: str = \"\"\n"
+        "fn main() {\n"
+        "    unsafe {\n"
+        "        assert(HEAD == 0 && BIG[0] == 0 && BIG[1048575] == 0 && END[6] == 0, \"zero\")\n"
+        "        HEAD = 12\n"
+        "        BIG[1048575] = 34\n"
+        "        END[0] = 56\n"
+        "        assert(HEAD == 12 && BIG[0] == 0 && BIG[1048575] == 34 && END[0] == 56, \"overlap\")\n"
+        "        assert(NEG.to_bits() == 0x8000000000000000, \"negative zero\")\n"
+        "        assert(EMPTY.len == 0 && EMPTY.as_bytes().ptr != null, \"empty view\")\n"
+        "        println(WORD)\n"
+        "    }\n"
+        "}\n"
+    )
+    obj = directory / "globals.o"
+    compile("emit-obj", "-g", source, "-o", obj)
+    sections = run(["readelf", "-WS", obj]).stdout.splitlines()
+    assert any(b".bss " in line and b"NOBITS" in line for line in sections)
+    assert obj.stat().st_size < 1048576
+
+    exe = directory / "globals"
+    for options in [[], ["-pie"], ["--freestanding"]]:
+        compile("build", "-g", *options, source, "-o", exe)
+        assert exe.stat().st_size < 1048576
+        assert run([exe]).stdout == b"ready\n"
+        assert b"globals.jh" in run(["readelf", "--debug-dump=decodedline", exe]).stdout
+
+    # Reject an impossible image before allocating its initialized data.
+    for profile in ["", "#![uefi]\n"]:
+        source.write_text(
+            profile + "const LEN: i64 = 9223372036854775807\n"
+            "static HUGE: [u8; LEN] = zeroed([u8; LEN])\n"
+            "fn main() { unsafe { println(HUGE[0]) } }\n"
+        )
+        result = compile("emit-obj", source, "-o", obj, status=1)
+        assert b"static storage is too large" in result.stderr
+
+
 def native(compile, directory, env):
     hello = directory / "hello"
     compile("build", "examples/hello.jh", "-o", hello)
@@ -322,6 +368,7 @@ def test(compiler, directory):
         return run([compiler, *args], env=env, status=status)
 
     static(compile, directory, env)
+    zero_statics(compile, directory)
     native(compile, directory, env)
     versions(compile, directory, env)
     thread_local(compile, directory, env)

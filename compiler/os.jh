@@ -1,142 +1,100 @@
-// What the compiler asks of the system beyond `std`: whether files exist,
-// canonical paths, where the compiler itself is, its process id, removing
-// files, a large stack, and the system's reasons for failing, worded as
-// Rust's `io::Error` words them.
+// Extra operating system services used by the compiler on Linux.
 
 import std.env
-import std.libc
+import std.fs
+import std.os as file
+import os_shared as shared
+import std.sysno
 
-extern fn realpath(path: *u8, resolved: *u8) -> *u8
-extern fn readlink(path: *u8, buf: *u8, n: i64) -> i64
-extern fn strerror(e: i32) -> *u8
-extern fn __errno_location() -> *i32
-extern fn getpid() -> i32
-extern fn unlink(path: *u8) -> i32
-extern fn mkdtemp(path: *u8) -> *u8
-extern fn pthread_attr_init(attr: *u64) -> i32
-extern fn pthread_attr_setstacksize(attr: *u64, n: i64) -> i32
-extern fn pthread_create(t: *u64, attr: *u64, f: fnptr(*u8) -> *u8, arg: *u8) -> i32
-extern fn pthread_join(t: u64, result: **u8) -> i32
+pub const AT_FDCWD: i64 = -100
 
-// `s` as a C string: its bytes and a 0.
-fn c_str(s: str) -> String {
-    var c = String.with_capacity(s.len + 1)
-    c.push_str(s)
-    c.push(0)
-    c
-}
-
-unsafe fn from_c(p: *u8) -> String {
-    String.from(make_str(p, libc.strlen(p)))
-}
-
-// "No such file or directory (os error 2)": the reason the last call
-// failed.
-pub fn last_error() -> String {
-    let e = unsafe { *__errno_location() }
-    var s = unsafe { from_c(strerror(e)) }
-    s.push_str(" (os error ")
-    e.show(&s)
-    s.push_str(")")
-    s
+// An embedded zero would make the system open a different file.
+pub fn c_path(path: str) -> Option(String) {
+    if path.contains("\0") { return None }
+    Some(path + "\0")
 }
 
 pub fn exists(path: str) -> bool {
-    let c = c_str(path)
-    unsafe { libc.access(c.as_str().ptr, 0) == 0 }
+    let Some(name) = c_path(path) else { return false }
+    unsafe { syscall(sysno.FACCESSAT, AT_FDCWD, name.as_str().ptr, 0) == 0 }
 }
 
-// The absolute path with no `.`, `..` or symbolic links, if the file is there.
+fn read_link(path: str, inout buf: [u8; 4096]) -> i64 {
+    let Some(name) = c_path(path) else { return -2 }
+    unsafe { syscall(sysno.READLINKAT, AT_FDCWD, name.as_str().ptr, &buf[0], buf[..].len) }
+}
+
+// Resolve a path one component at a time. In particular, follow a symlink
+// before applying any following `..`. This also works without /proc.
 pub fn canonical(path: str) -> Option(String) {
-    let c = c_str(path)
-    var buf = [0 as u8; 4097]
-    let r = unsafe { realpath(c.as_str().ptr, &buf[0]) }
-    if r == null {
-        return None
+    // Check the original path, including trailing slashes and components
+    // before `..` which must name directories.
+    if !exists(path) { return None }
+    var buf = [0 as u8; 4096]
+    var resolved = String.from("/")
+    if !path.starts_with("/") {
+        let n = unsafe { syscall(sysno.GETCWD, &buf[0], buf[..].len) }
+        // The count includes the zero terminator.
+        if n < 2 || buf[0] != '/' { return None }
+        resolved = String.from(unsafe { make_str(&buf[0], n - 1) })
     }
-    Some(unsafe { from_c(&buf[0]) })
+    var pending = path.to_string()
+    var links = 0
+    var i = 0
+    while i < pending.len() {
+        let s = pending.as_str()
+        var end = i
+        while end < s.len && s[end] != '/' { end += 1 }
+        let component = s[i..end]
+        i = end + 1
+        if component.is_empty() || component == "." { continue }
+        if component == ".." {
+            resolved = parent(resolved.as_str()).to_string()
+            continue
+        }
+        let next = join(resolved.as_str(), component)
+        let n = read_link(next.as_str(), &buf)
+        if n == -22 {
+            // EINVAL means the component exists and is not a symbolic link.
+            resolved = next
+            continue
+        }
+        if n <= 0 || n >= buf[..].len || links == 40 { return None }
+        links += 1
+        let dest = unsafe { make_str(&buf[0], n) }
+        if dest.starts_with("/") { resolved = String.from("/") }
+        pending = dest + s[end..]
+        i = 0
+    }
+    Some(resolved)
 }
 
-// The path of the running program.
 pub fn current_exe() -> Option(String) {
     var buf = [0 as u8; 4096]
-    let n = unsafe { readlink("/proc/self/exe\0".ptr, &buf[0], 4096) }
-    if n < 0 {
-        return None
-    }
+    let n = read_link("/proc/self/exe", &buf)
+    if n <= 0 || n >= buf[..].len { return None }
     Some(String.from(unsafe { make_str(&buf[0], n) }))
 }
 
-// A whole file, or the system's reason it cannot be read.
-pub fn read_file(path: str) -> Result(String, String) {
-    let c = c_str(path)
-    let fd = unsafe { libc.open(c.as_str().ptr, 0, 0) }
-    if fd < 0 {
-        return Err(last_error())
-    }
-    var out = String.new()
-    var buf = [0 as u8; 65536]
-    loop {
-        let n = unsafe { libc.read(fd, &buf[0], 65536) }
-        if n < 0 {
-            let e = last_error()
-            unsafe { libc.close(fd) }
-            return Err(e)
-        }
-        if n == 0 {
-            break
-        }
-        out.push_str(unsafe { make_str(&buf[0], n) })
-    }
-    unsafe { libc.close(fd) }
-    Ok(out)
-}
+pub fn read_file(path: str) -> Result(String, String) { shared.read_file(65536, path) }
+pub fn parent(path: str) -> str { shared.parent(path) }
+pub fn join(dir: str, rel: str) -> String { shared.join(dir, rel) }
 
-// ---- paths, as Rust's `Path` treats them ----
-
-// The directory part: "" for a bare name, "/" for a file at the root.
-pub fn parent(path: str) -> str {
-    var end = path.len
-    while end > 1 && path[end - 1] == '/' {
-        end -= 1
-    }
-    var i = end
-    while i > 0 && path[i - 1] != '/' {
-        i -= 1
-    }
-    if i == 0 {
-        return path[0..0]
-    }
-    // drop the separators before the name, but keep a lone root
-    var j = i - 1
-    while j > 0 && path[j - 1] == '/' {
-        j -= 1
-    }
-    if j == 0 {
-        return path[0..1]
-    }
-    path[0..j]
-}
-
-// `dir/rel`; just `rel` when `dir` is empty.
-pub fn join(dir: str, rel: str) -> String {
-    var s = String.from(dir)
-    if dir.len > 0 && dir[dir.len - 1] != '/' {
-        s.push('/')
-    }
-    s.push_str(rel)
-    s
-}
-
-// This process's id.
 pub fn pid() -> i32 {
-    unsafe { getpid() }
+    unsafe { syscall(sysno.GETPID) as i32 }
 }
 
-// Removes a file; whether it went is not reported.
+pub fn exit_child() -> never {
+    unsafe { syscall(sysno.EXIT_GROUP, 0) }
+    trap()
+}
+
+pub fn cancel_child(pid: i32) {
+    unsafe { syscall(sysno.KILL, pid, 9) }
+}
+
 pub fn remove(path: str) {
-    let c = c_str(path)
-    unsafe { unlink(c.as_str().ptr) }
+    fs.remove_file(path)
 }
 
 // Where temporary files go: `TMPDIR`, else `/tmp` (as Rust's
@@ -148,31 +106,56 @@ pub fn temp_dir() -> String {
     }
 }
 
-pub fn make_temp_dir(parent: str, prefix: str) -> Result(String, String) {
-    let template = join(parent, (prefix + "XXXXXX").as_str())
-    let path = c_str(template.as_str())
-    let created = unsafe { mkdtemp(path.as_str().ptr) }
-    if created == null {
-        return Err(
-            "cannot create a temporary directory in " + parent + ": " + last_error().as_str()
-        )
+fn random_bytes() -> Result([u8; 8], file.Error) {
+    var random = [0 as u8; 8]
+    var done = 0
+    while done < random[..].len {
+        let n = unsafe { syscall(sysno.GETRANDOM, &random[done], random[..].len - done, 0) }
+        if n == -4 { continue }
+        if n < 0 { return Err(file.Error.from_code((0 - n) as i32)) }
+        if n == 0 { return Err(Io) }
+        done += n
     }
-    Ok(unsafe { from_c(created) })
+    Ok(random)
 }
 
-// Runs `f` on a thread with a stack of `size` bytes and waits for it; on
-// this thread if no thread can be made. (Rust's `thread::Builder` with
-// `stack_size`: the main thread's stack is the system's, often 8 MiB.)
-pub fn with_stack(size: i64, f: fnptr(*u8) -> *u8) {
-    // pthread_attr_t: 56 bytes on x86_64, 64 on aarch64
-    var attr = [0 as u64; 8]
-    var t: u64 = 0
-    unsafe {
-        if pthread_attr_init(&attr[0]) != 0 || pthread_attr_setstacksize(&attr[0], size) != 0 ||
-            pthread_create(&t, &attr[0], f, null) != 0 {
-            f(null)
-            return
+pub fn make_temp_dir(parent: str, prefix: str) -> Result(String, String) {
+    shared.make_temp_dir(parent, prefix, random_bytes)
+}
+
+#[test]
+fn canonical_paths() {
+    let cwd = canonical(".").unwrap()
+    assert(cwd.starts_with("/"), "absolute directory")
+    assert(canonical("././/") == Some(cwd.clone()), "redundant separators")
+    assert(canonical("/../../").unwrap() == "/", "the root has no parent")
+    assert(canonical(".\0tail").is_none() && canonical("").is_none(), "invalid paths")
+    // Linux exposes the running program through both a relative symbolic
+    // link (/proc/self) and an absolute one (exe).
+    match current_exe() {
+        Some(path) => {
+            let real = canonical(path.as_str()).unwrap()
+            assert(canonical("/proc/self/exe").unwrap() == real, "follow symbolic links")
         }
-        pthread_join(t, null)
+        None => {}
     }
+}
+
+#[test]
+fn temporary_files() {
+    let root = make_temp_dir(temp_dir().as_str(), "jihoo-os-").unwrap()
+    let a = make_temp_dir(root.as_str(), "a-").unwrap()
+    let b = make_temp_dir(root.as_str(), "a-").unwrap()
+    assert(a != b && exists(a.as_str()) && exists(b.as_str()), "unique directories")
+    let src = join(a.as_str(), "source.jh")
+    let contents = "ab\0c".repeat(17000)
+    fs.write_file(src.as_str(), contents.as_str()).unwrap()
+    assert(read_file(src.as_str()).unwrap() == contents, "several reads")
+    assert(canonical((src.as_str() + "/..").as_str()).is_none(), "not a directory")
+    assert(make_temp_dir(src.as_str(), "bad-").is_err(), "invalid parent")
+    remove(src.as_str())
+    assert(read_file(src.as_str()) == Err(file.Error.NotFound.to_string()), "missing source")
+    fs.remove_dir(a.as_str()).unwrap()
+    fs.remove_dir(b.as_str()).unwrap()
+    fs.remove_dir(root.as_str()).unwrap()
 }

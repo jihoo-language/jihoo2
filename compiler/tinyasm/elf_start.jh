@@ -58,5 +58,5 @@ pub fn object(machine: elf.Machine) -> Result(Vec(u8), String) {
             section: elf.Section.Text, offset: call, symbol: 2, kind: elf.RelocKind.Call,
         },
     ]
-    elf.object_for(machine, text.as_slice(), [], [], symbols, relocs, [])
+    elf.object_for(machine, text.as_slice(), [], [], 0, symbols, relocs, [])
 }

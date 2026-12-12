@@ -1,0 +1,11 @@
+// Keep one addressable array live across each call.
+export fn sum(n: i32) -> i32 {
+    let frame = [n; 512]
+    if n == 0 { return frame[0] }
+    sum(n - 1) + frame[n as i64 % 512]
+}
+
+export fn checked(n: i32) -> i32 {
+    let frame = [n; 512]
+    frame[0] + 1
+}

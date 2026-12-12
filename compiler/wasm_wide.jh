@@ -1,0 +1,435 @@
+// Direct wasm32 lowering of i128 and u128. A wide operand is an address
+// pointing to the low i64 followed by the high i64. Wide results take
+// a destination address before the operands. Scalar results stay on the stack.
+
+import lex
+import mir
+import types
+import wasm_binary as bin
+import wasm_numeric as num
+
+type Code = bin.Code
+type Op = lex.Op
+
+pub struct Helpers {
+    pub overflow: u32
+    pub zero: u32
+    pub runtime: Map(String, u32)
+}
+
+fn wide(t: u32) -> bool { t == types.I128 || t == types.U128 }
+
+fn binary_name(ty: u32, op: Op) -> str {
+    let signed = ty == types.I128
+    match op {
+        Div => if signed { "__divti3" } else { "__udivti3" }
+        Rem => if signed { "__modti3" } else { "__umodti3" }
+        Mul | MulWrap => "__multi3"
+        Shl => "__ashlti3"
+        Shr => if signed { "__ashrti3" } else { "__lshrti3" }
+        _ => ""
+    }
+}
+
+fn cast_name(from: u32, to: u32) -> str {
+    if wide(from) {
+        if to == types.F32 {
+            return if from == types.I128 { "__floattisf" } else { "__floatuntisf" }
+        }
+        if to == types.F64 {
+            return if from == types.I128 { "__floattidf" } else { "__floatuntidf" }
+        }
+    }
+    if wide(to) {
+        if from == types.F32 { return if to == types.I128 { "__fixsfti" } else { "__fixunssfti" } }
+        if from == types.F64 { return if to == types.I128 { "__fixdfti" } else { "__fixunsdfti" } }
+    }
+    ""
+}
+
+// Resolve only the runtime symbols this operation will call.
+pub fn required_binary(ty: u32, op: Op, checked: bool, report: bool) -> Vec(String) {
+    var names = Vec(String).new()
+    if wide(ty) {
+        let name = if op == Op.Mul && (checked || report) {
+            "jihoo_wasm_mul_overflow"
+        } else { binary_name(ty, op) }
+        if name.len > 0 { names.push(name.to_string()) }
+    }
+    names
+}
+
+pub fn required_cast(from: u32, to: u32) -> Vec(String) {
+    var names = Vec(String).new()
+    let name = cast_name(from, to)
+    if name.len > 0 { names.push(name.to_string()) }
+    names
+}
+
+fn runtime(h: Helpers, name: str) -> u32 {
+    h.runtime.get(name.to_string()).expect("missing wasm32 integer helper")
+}
+
+// Scratch indices 8 through 15 are reserved for wide operations.
+fn take(inout c: Code, index: u32) -> u32 {
+    let p = c.scratch(bin.I32, index)
+    c.set(p)
+    p
+}
+
+fn load(inout c: Code, p: u32, off: u32) {
+    c.get(p)
+    c.memory(0x29, 3, off) // i64.load
+}
+
+struct Words { lo: u32, hi: u32 }
+
+fn words(inout c: Code, index: u32) -> Words {
+    Words { lo: c.scratch(bin.I64, index), hi: c.scratch(bin.I64, index + 1) }
+}
+
+fn read(inout c: Code, p: u32, index: u32) -> Words {
+    let x = words(&c, index)
+    load(&c, p, 0)
+    c.set(x.lo)
+    load(&c, p, 8)
+    c.set(x.hi)
+    x
+}
+
+fn write(inout c: Code, dst: u32, x: Words) {
+    c.get(dst)
+    c.get(x.lo)
+    c.memory(0x37, 3, 0)
+    c.get(dst)
+    c.get(x.hi)
+    c.memory(0x37, 3, 8)
+}
+
+fn panic_if(inout c: Code, id: u32) {
+    c.raw([0x04, bin.VOID])
+    c.call(id)
+    c.raw([0x00, 0x0b]) // unreachable, end
+}
+
+// The overflow flag is on top. A reporting operation returns (T, bool).
+fn overflow(inout c: Code, dst: u32, report: bool, h: Helpers) {
+    if report {
+        let flag = take(&c, 12)
+        c.get(dst)
+        c.get(flag)
+        c.memory(0x3a, 0, 16)
+    } else {
+        panic_if(&c, h.overflow)
+    }
+}
+
+// Compare the high halves with the operand's signedness. The low halves
+// break ties as unsigned words even for signed operands.
+fn compare(inout c: Code, a: Words, b: Words, op: Op, signed: bool) {
+    let code: u8 = match op {
+        Eq => 0x51
+        Ne => 0x52
+        Lt => 0x54
+        Gt => 0x56
+        Le => 0x58
+        Ge => 0x5a
+        _ => panic("invalid wide comparison")
+    }
+    c.get(a.lo)
+    c.get(b.lo)
+    c.op(code)
+    c.get(a.hi)
+    c.get(b.hi)
+    if op == Op.Eq || op == Op.Ne {
+        c.op(code)
+        c.op(if op == Op.Eq { 0x71 } else { 0x72 }) // i32.and, i32.or
+    } else {
+        c.op(if signed { code - 1 } else { code })
+        c.get(a.hi)
+        c.get(b.hi)
+        c.op(0x51) // i64.eq
+        c.op(0x1b) // select
+    }
+}
+
+fn sum(inout c: Code, a: Words, b: Words, sub: bool) -> Words {
+    let code: u8 = if sub { 0x7d } else { 0x7c }
+    let r = words(&c, 12)
+    c.get(a.lo)
+    c.get(b.lo)
+    c.op(code)
+    c.set(r.lo)
+    c.get(a.hi)
+    c.get(b.hi)
+    c.op(code)
+    // Borrow if a.lo < b.lo. Carry if the wrapped sum is below a.lo.
+    c.get(if sub { a.lo } else { r.lo })
+    c.get(if sub { b.lo } else { a.lo })
+    c.op(0x54) // i64.lt_u
+    c.op(0xad) // i64.extend_i32_u
+    c.op(code)
+    c.set(r.hi)
+    r
+}
+
+fn add_sub(
+    inout c: Code, dst: u32, a: Words, b: Words, op: Op, signed: bool,
+    checked: bool, report: bool, h: Helpers
+) {
+    let sub = op == Op.Sub || op == Op.SubWrap
+    let r = sum(&c, a, b, sub)
+    if (checked || report) && (op == Op.Add || op == Op.Sub) {
+        if signed {
+            // For addition the result must differ in sign from both operands.
+            // For subtraction the left operand must differ from both others.
+            c.get(a.hi)
+            c.get(r.hi)
+            c.op(0x85) // i64.xor
+            c.get(b.hi)
+            c.get(if sub { a.hi } else { r.hi })
+            c.op(0x85)
+            c.op(0x83) // i64.and
+            c.i64_const(0)
+            c.op(0x53) // i64.lt_s
+        } else if sub {
+            compare(&c, a, b, Op.Lt, false)
+        } else {
+            compare(&c, r, a, Op.Lt, false)
+        }
+        overflow(&c, dst, report, h)
+    }
+    write(&c, dst, r)
+}
+
+fn bitwise(inout c: Code, dst: u32, x: Words, y: Words, op: Op) {
+    let code: u8 = if op == Op.And { 0x83 } else if op == Op.Or { 0x84 } else { 0x85 }
+    c.get(dst)
+    c.get(x.lo)
+    c.get(y.lo)
+    c.op(code)
+    c.memory(0x37, 3, 0)
+    c.get(dst)
+    c.get(x.hi)
+    c.get(y.hi)
+    c.op(code)
+    c.memory(0x37, 3, 8)
+}
+
+fn zero(inout c: Code, ptr: u32) {
+    load(&c, ptr, 0)
+    load(&c, ptr, 8)
+    c.op(0x84) // i64.or
+    c.op(0x50) // i64.eqz
+}
+
+// std.wasm_rt uses the compiler-rt signature with each half passed by value.
+fn product(inout c: Code, out: u32, a: u32, b: u32, h: Helpers) {
+    c.get(out)
+    load(&c, a, 0)
+    load(&c, a, 8)
+    load(&c, b, 0)
+    load(&c, b, 8)
+    c.call(runtime(h, "__multi3"))
+}
+
+fn checked_product(inout c: Code, dst: u32, a: u32, b: u32, ty: u32, report: bool, h: Helpers) {
+    c.get(dst)
+    load(&c, a, 0)
+    load(&c, a, 8)
+    load(&c, b, 0)
+    load(&c, b, 8)
+    c.i32_const((ty == types.I128) as i32)
+    c.i32_const(report as i32)
+    c.call(runtime(h, "jihoo_wasm_mul_overflow"))
+    overflow(&c, dst, report, h)
+}
+
+pub fn binary(
+    inout c: Code, ts: types.Types, op: Op, ty: u32, rhs: u32,
+    checked: bool, report: bool, h: Helpers
+) {
+    if op == Op.Shl || op == Op.Shr {
+        if wide(rhs) { c.memory(0x28, 2, 0) }
+        else if ts.int(rhs).unwrap().bits == 64 { c.op(0xa7) }
+        c.i32_const(127)
+        c.op(0x71) // shift modulo 128
+        let count = take(&c, 10)
+        let p = take(&c, 9)
+        load(&c, p, 0)
+        load(&c, p, 8)
+        c.get(count)
+        c.call(runtime(h, binary_name(ty, op)))
+        return
+    }
+    let b = take(&c, 10)
+    let a = take(&c, 9)
+    if op.is_compare() {
+        let x = read(&c, a, 8)
+        let y = read(&c, b, 10)
+        compare(&c, x, y, op, ty == types.I128)
+        return
+    }
+    let dst = take(&c, 8)
+    if op == Op.Div || op == Op.Rem {
+        zero(&c, b)
+        panic_if(&c, h.zero)
+        // std.rt takes both operands by address and writes to its first parameter.
+        c.get(dst)
+        c.get(a)
+        c.get(b)
+        c.call(runtime(h, binary_name(ty, op)))
+        return
+    }
+    if op == Op.Mul || op == Op.MulWrap {
+        if op == Op.Mul && (checked || report) {
+            checked_product(&c, dst, a, b, ty, report, h)
+        } else {
+            product(&c, dst, a, b, h)
+        }
+        return
+    }
+    let x = read(&c, a, 8)
+    let y = read(&c, b, 10)
+    match op {
+        Add | Sub | AddWrap | SubWrap => add_sub(
+            &c,
+            dst,
+            x,
+            y,
+            op,
+            ty == types.I128,
+            checked,
+            report,
+            h
+        )
+        And | Or | Xor => bitwise(&c, dst, x, y, op)
+        _ => panic("invalid wide integer operator")
+    }
+}
+
+// The direct WASI target has unshared memory and a single execution thread.
+// Read all operands before changing either the cell or the result.
+pub fn atomic(inout c: Code, i: mir.Intrinsic) {
+    let value = take(&c, 11)
+    let expected = match i {
+        AtomicCas(_) => take(&c, 10)
+        _ => 0 as u32
+    }
+    let ptr = take(&c, 9)
+    let old = read(&c, ptr, 8)
+    let new = read(&c, value, 10)
+    match i {
+        AtomicCas(_) => {
+            let test = read(&c, expected, 12)
+            let won = c.scratch(bin.I32, 12)
+            compare(&c, old, test, Op.Eq, false)
+            c.tee(won)
+            c.raw([0x04, bin.VOID])
+            write(&c, ptr, new)
+            c.op(0x0b)
+            c.get(won)
+        }
+        AtomicRmw(op, _) => {
+            let dst = take(&c, 8)
+            match op.as_str() {
+                "swap" => write(&c, ptr, new)
+                "add" | "sub" => {
+                    let result = sum(&c, old, new, op == "sub")
+                    write(&c, ptr, result)
+                }
+                "xor" => bitwise(&c, ptr, old, new, Op.Xor)
+                "or" => bitwise(&c, ptr, old, new, Op.Or)
+                "and" => bitwise(&c, ptr, old, new, Op.And)
+                _ => panic("invalid wide atomic operation")
+            }
+            write(&c, dst, old)
+        }
+        _ => panic("expected a wide atomic update")
+    }
+}
+
+fn negate(inout c: Code, dst: u32, x: Words) {
+    c.get(dst)
+    c.i64_const(0)
+    c.get(x.lo)
+    c.op(0x7d)
+    c.memory(0x37, 3, 0)
+    c.get(dst)
+    c.i64_const(0)
+    c.get(x.hi)
+    c.op(0x7d)
+    c.get(x.lo)
+    c.i64_const(0)
+    c.op(0x52)
+    c.op(0xad)
+    c.op(0x7d)
+    c.memory(0x37, 3, 8)
+}
+
+pub fn unary(inout c: Code, ts: types.Types, op: mir.UnOp, ty: u32, checked: bool, h: Helpers) {
+    let src = take(&c, 9)
+    let dst = take(&c, 8)
+    let x = read(&c, src, 8)
+    match op {
+        // Negating MIN wraps even in a checked build, as on the native backends.
+        Neg => negate(&c, dst, x)
+        Not => {
+            c.get(dst)
+            c.get(x.lo)
+            c.i64_const(-1)
+            c.op(0x85)
+            c.memory(0x37, 3, 0)
+            c.get(dst)
+            c.get(x.hi)
+            c.i64_const(-1)
+            c.op(0x85)
+            c.memory(0x37, 3, 8)
+        }
+    }
+}
+
+pub fn absolute(inout c: Code) {
+    let src = take(&c, 9)
+    let dst = take(&c, 8)
+    let x = read(&c, src, 8)
+    c.get(x.hi)
+    c.i64_const(0)
+    c.op(0x53)
+    c.raw([0x04, bin.VOID])
+    negate(&c, dst, x)
+    c.op(0x05)
+    write(&c, dst, x)
+    c.op(0x0b)
+}
+
+pub fn cast(inout c: Code, ts: types.Types, from: u32, to: u32, h: Helpers) {
+    if ts.is_float(from) || ts.is_float(to) {
+        c.call(runtime(h, cast_name(from, to)))
+        return
+    }
+    if wide(from) {
+        if wide(to) {
+            c.i32_const(16)
+            c.copy()
+        } else {
+            c.memory(0x29, 3, 0)
+            num.cast(&c, ts, types.U64, to)
+        }
+        return
+    }
+    let i = ts.int(from).unwrap_or(types.IntTy { signed: false, bits: 32 })
+    if i.bits < 64 { c.op(if i.signed { 0xac } else { 0xad }) }
+    let x = words(&c, 8)
+    c.set(x.lo)
+    let dst = take(&c, 8)
+    if i.signed {
+        c.get(x.lo)
+        c.i64_const(63)
+        c.op(0x87)
+    } else {
+        c.i64_const(0)
+    }
+    c.set(x.hi)
+    write(&c, dst, x)
+}

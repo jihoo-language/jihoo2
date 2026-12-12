@@ -1,0 +1,15 @@
+// WASI Preview 1 cannot preserve Unix permissions when replacing outputs.
+// Do not enable the Linux object cache on this host.
+import std.fs
+
+pub struct Config {}
+
+impl Config {
+    pub fn from_env(disabled: bool) -> Config { Config {} }
+}
+
+// A cross-compiled ELF image is a regular file in a preopened directory.
+// The recipient sets its executable bit on Linux.
+pub fn materialize_executable(path: str, bytes: [u8]) -> bool {
+    fs.write_bytes(path, bytes).is_ok()
+}

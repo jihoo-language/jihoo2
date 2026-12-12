@@ -1,0 +1,25 @@
+// Initialized data on both sides of a large implicit zero range.
+static PREFIX: str = "before"
+static SPACE: [u8; 67108881] = zeroed([u8; 67108881])
+static MIDDLE: i64 = 1234567890123
+static EMPTY: [i64; 1024] = zeroed([i64; 1024])
+static NEGATIVE: f64 = -0.0
+static SUFFIX: str = "after"
+
+fn main() {
+    unsafe {
+        assert(SPACE[0] == 0 && SPACE[67108880] == 0, "zero-filled range")
+        SPACE[0] = 1
+        SPACE[67108880] = 2
+        EMPTY[1023] = 3
+        assert(PREFIX == "before" && SUFFIX == "after", "string views")
+        assert(NEGATIVE.to_bits() == 0x8000000000000000, "negative zero")
+        assert(MIDDLE == 1234567890123 && EMPTY[0] == 0, "aligned data")
+        var local = zeroed([u8; 1000])
+        local[1] = SPACE[0] + SPACE[67108880]
+        assert(local[0] == 0 && local[1] as i64 == EMPTY[1023], "stack fill")
+        let heap = "x".repeat(5000)
+        assert(heap.len() == 5000 && EMPTY[1023] == 3, "heap follows statics")
+    }
+    println("statics ok")
+}

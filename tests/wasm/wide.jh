@@ -1,0 +1,73 @@
+// Both halves of a 128-bit value must survive arithmetic and updates to
+// the single-threaded WASI module's unshared memory.
+const WORD: u128 = 1 << 64
+const TOP: u128 = 1 << 127
+const MIN: i128 = TOP as i128
+
+fn arithmetic(lo: u128, high: u128, min: i128) {
+    assert(lo + 1 == high && high - 1 == lo, "carry and borrow")
+    assert(high > lo && min < -1 && (min + 1) > min, "compare high and low words")
+    assert(!lo == 0 -% high && -min == min && abs(min) == min, "complement and negation")
+    let (a, ao) = overflowing_mul(lo, lo)
+    assert(!ao && a == 1 -% (high << 1), "unsigned product at the word boundary")
+    let (b, bo) = overflowing_mul(high + 3, lo)
+    assert(bo && b == 2 * high - 3, "unsigned product wraps")
+    let (c, co) = overflowing_mul(min, -1)
+    assert(co && c == min, "MIN multiplied by -1")
+    let (d, dover) = overflowing_mul(min, 0)
+    assert(!dover && d == 0, "zero multiplier")
+    assert(min / -1 == min && min % -1 == 0, "signed division")
+    assert((lo << (high + 64)) >> 192 == lo, "wide shift count")
+    assert((min >> 127) == -1 && ((1 as u8) << (high + 9)) == 2, "masked shifts")
+    assert((high + 255) as i8 == -1 && (-1 as i8) as i128 == -1, "integer casts")
+    assert((high as f32) as u128 == high && (min as f64) as i128 == min, "float casts")
+}
+
+// For every power of two, check the products on either side of the
+// unsigned limit and the asymmetric bounds of the signed range.
+fn product_bounds() {
+    for shift in 1..128 {
+        let scale = (1 as u128) << shift
+        let limit = (0 -% (1 as u128)) >> shift
+        let (last, overflow) = overflowing_mul(limit, scale)
+        let (wrapped, exceeds) = overflowing_mul(limit + 1, scale)
+        assert(!overflow && last == 0 -% scale, "largest fitting multiple")
+        assert(exceeds && wrapped == 0, "next multiple overflows")
+        if shift < 127 {
+            let edge = (TOP >> shift) as i128
+            let (negative, below) = overflowing_mul(-edge, scale as i128)
+            let (positive, above) = overflowing_mul(edge, scale as i128)
+            assert(!below && negative == MIN, "negative limit is representable")
+            assert(above && positive == MIN, "positive limit wraps")
+        }
+    }
+}
+
+fn updates() {
+    var value: u128 = 0
+    var signed: i128 = MIN
+    unsafe {
+        atomic_store(&value, WORD - 1)
+        assert(atomic_add(&value, 1) == WORD - 1 && atomic_load(&value) == WORD, "carry")
+        assert(atomic_sub(&value, 1) == WORD && atomic_load(&value) == WORD - 1, "borrow")
+        assert(!atomic_cas(&value, WORD * 2 - 1, 0), "different high word")
+        assert(!atomic_cas(&value, WORD - 2, 0), "different low word")
+        assert(atomic_cas(&value, WORD - 1, TOP + 3), "replace both words")
+        assert(atomic_swap(&value, TOP + WORD) == TOP + 3, "exchange")
+        assert(atomic_or(&value, 7) == TOP + WORD, "bitwise or")
+        assert(atomic_and(&value, TOP + 1) == TOP + WORD + 7, "bitwise and")
+        assert(atomic_xor(&value, TOP + WORD + 3) == TOP + 1, "bitwise xor")
+        assert(atomic_load(&value) == WORD + 2, "final value")
+        assert(atomic_sub(&signed, 1) == MIN, "signed old value")
+        assert(atomic_add(&signed, 1) == MIN -% 1 && signed == MIN, "signed updates wrap")
+        fence()
+    }
+}
+
+fn main() {
+    arithmetic(WORD - 1, WORD, MIN)
+    product_bounds()
+    updates()
+    println("wide integers passed")
+}
+//> wide integers passed

@@ -1,6 +1,7 @@
 """End-to-end tests for the tinyasm backend without libLLVM."""
 
 import argparse
+import json
 import os
 import platform
 from pathlib import Path
@@ -178,7 +179,9 @@ def uefi(compile, directory, tool_env):
     check_pe(image, b"\x64\x86")
     dump = run(["objdump", "--dwarf=info", "--dwarf=decodedline", image])
     assert dump.stderr == b"", dump.stderr
-    assert re.search(rb"services\.jh\s+25\s+0x14[0-9a-f]+", dump.stdout)
+    deep = next(i for i, line in enumerate(Path(source).read_text().splitlines(), 1)
+                if line.startswith("fn deep("))
+    assert re.search(rf"services\.jh\s+{deep}\s+0x14[0-9a-f]+".encode(), dump.stdout), dump.stdout
     assert b"DW_OP_fbreg" in dump.stdout
 
     library = directory / "firmware_library.jh"
@@ -250,6 +253,29 @@ fn main() {
         assert failure.returncode != 0 and b"index out of bounds" in failure.stderr, failure
 
 
+def block_layout(compile, directory):
+    source = directory / "blocks.jh"
+    source.write_text("""\
+extern fn missing() -> i64
+
+export fn step(x: i64) -> i64 {
+    if x == 0 { return 42 } else { return x }
+    unsafe { missing() }
+}
+
+export fn twice(x: i64) -> i64 { step(step(x)) }
+fn main() { println(twice(0) + twice(4)) }
+""")
+    exe = directory / "blocks"
+    # The unreachable call must not require a definition at link time.
+    for options in [[], ["--freestanding"]]:
+        compile("build", "-O2", *options, source, "-o", exe)
+        assert run([exe]).stdout == b"46\n"
+    # The two calls form a straight line even with unused MIR blocks in between.
+    code = run(["objdump", "-d", "--disassemble=twice", exe]).stdout
+    assert b"<twice>:" in code and not re.search(rb"\t(?:jmp|ud2|b|udf)\b", code), code
+
+
 def optimized_lowering(compile, directory):
     source = directory / "optimized.jh"
     source.write_text("""\
@@ -273,6 +299,17 @@ fn spilled(
     a0 + a6 * 10 + a7 * 100 + (f0 + f8) as i64
 }
 
+enum Packet { Data(u8, i64, u16), Empty }
+
+// The hidden result pointer takes the first GP register. Float arguments
+// spill to the stack while the remaining GP registers are still available.
+fn packet(
+    f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64, f6: f64, f7: f64, f8: f64,
+    left: u8, n: i64, right: u16
+) -> Packet {
+    Packet.Data(left, n + (f0 + f8) as i64, right)
+}
+
 fn main() -> i32 {
     if env.args().len() > 1 { let _ = checked(-1) }
     var array = [[4, 5], [6, 7]]
@@ -281,7 +318,10 @@ fn main() -> i32 {
     }
     let sum = spilled(1, 10.0, 2, 20.0, 3, 30.0, 4, 40.0, 5, 50.0, 6, 60.0,
         7, 70.0, 80.0, 90.0, 8)
-    if sum == 971 { 0 } else { 2 }
+    if sum != 971 { return 2 }
+    let p = packet(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 13, 32, 601)
+    let Data(l, n, r) = p else { return 3 }
+    if l == 13 && n == 42 && r == 601 { 0 } else { 4 }
 }
 """)
     executable = directory / "optimized"
@@ -350,6 +390,39 @@ def sanitizers(compiler, directory):
     assert b"--sanitize needs a native program" in result.stderr
 
 
+def freestanding_flag(compiler, directory, env):
+    def compile(*args, status=0):
+        return run([compiler, *args, "--freestanding"], env=env, status=status)
+
+    source = directory / "static.jh"
+    source.write_text(
+        "import profile_choice\n"
+        "fn main() { println(profile_choice.answer()) }\n"
+        '#[test] fn profile() { assert(profile_choice.answer() == 42, "profile") }\n'
+    )
+    (directory / "profile_choice.jh").write_text("pub fn answer() -> i64 { 0 }\n")
+    (directory / "profile_choice.freestanding.jh").write_text("pub fn answer() -> i64 { 42 }\n")
+    manifest = json.loads(compile("deps", "--manifest", source).stdout)
+    assert manifest["profile"] == "freestanding"
+    assert any(m["path"].endswith("/sys.freestanding.jh") for m in manifest["modules"])
+    batch = compile("deps", "--manifest-batch", source, "examples/uefi.jh").stdout.splitlines()
+    assert json.loads(batch[0]) == manifest
+    assert "conflicts with #![uefi]" in json.loads(batch[1])["error"]
+    assert b"conflicts with #![uefi]" in compile("check", "examples/uefi.jh", status=1).stderr
+    assert b"1 passed" in compile("test", source).stdout
+    assert compile("run", "examples/freestanding.jh").stdout == b"5050\n"
+    assert compile("run", "tests/run/ffi_strings.jh").stdout == b"C strings passed\n"
+    for arch in ("x86_64", "aarch64"):
+        exe = directory / f"static-{arch}"
+        # The built-in linker can consume the object entirely in memory.
+        run([compiler, "build", "--target", arch, "--freestanding", source, "-o", exe],
+            env=dict(env, TMPDIR=str(directory / "missing")))
+        headers = run(["readelf", "-l", exe]).stdout
+        assert b"INTERP" not in headers and b"DYNAMIC" not in headers
+        if arch == platform.machine():
+            assert run([exe], env=env).stdout == b"42\n"
+
+
 def test(compiler, directory):
     scratch = directory / "scratch"
     scratch.mkdir()
@@ -374,6 +447,7 @@ def test(compiler, directory):
     standalone = {**tool_env, "PATH": "/no-tools"}
     for key in ("JIHOO_LD", "JIHOO_LINKER", "JIHOO_CC"):
         standalone.pop(key, None)
+    freestanding_flag(shutil.which(compiler), directory, standalone)
     for arch, machine_id in (("x86_64", b"\x64\x86"), ("aarch64", b"\x64\xaa")):
         image = directory / f"direct-{arch}.efi"
         run([shutil.which(compiler), "build", "-g", "--target", arch,
@@ -471,6 +545,7 @@ def test(compiler, directory):
         assert b"test result: ok." in port_tests.stdout
     debug_info(compile, directory)
     unused_functions(compile, directory)
+    block_layout(compile, directory)
     optimized_lowering(compile, directory)
     release_optimizations(compile, directory)
     assert not list(scratch.iterdir())

@@ -54,6 +54,7 @@ same on GitHub.
 
 - [Unsafe code and C](language/unsafe.md)
 - [Profiles and targets](language/profiles.md)
+- [WebAssembly](language/webassembly.md)
 
 ## Reference
 

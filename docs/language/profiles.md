@@ -1,17 +1,25 @@
 # Profiles and targets
 
-A program is compiled for one of three profiles, chosen by its root file:
+A program is compiled for one of four profiles.
 
-- **native** (the default): linked with the C library. `std.sys` uses
+- **native** is the default on Linux. It links with the C library. `std.sys` uses
   `malloc`, `write` and the other libc functions, and C functions can be
   called directly.
-- **freestanding** (`#![freestanding]` at the top of the root file): no C
+- **freestanding** (`#![freestanding]` or `--freestanding`): no C
   library. `std.sys` uses Linux system calls and its own allocator, and the
-  result is a small static executable. The whole standard library works the
-  same.
+  result is a small static executable. It supports collections, files, threads
+  and processes. Calls into libc and dynamic loading require a native build.
 - **uefi** (`#![uefi]`): a UEFI application, which firmware starts before
   any operating system. The result is a PE32+ image (`.efi`); `std.sys`
   uses the firmware's boot services ([below](#uefi)).
+- **wasi** (`--target wasm32`) builds a [WebAssembly](webassembly.md)
+  command or library for a WASI Preview 1 host. The built-in emitter
+  writes standalone modules without a C library or external tools.
+
+Use `jihoo run --freestanding examples/hello.jh` to run an ordinary root
+without libc. The option also applies to checking, test harnesses, dependency
+manifests and code generation. It selects the same modules as the source
+attribute and conflicts with `#![uefi]`.
 
 Module attributes follow the normal token and comment rules: spaces or line
 breaks between `#!`, `[`, `freestanding` and `]`, and leading block comments,
@@ -173,7 +181,8 @@ the options only keep the compiler from using them.
 
 ## Targets
 
-jihoo compiles for x86_64 and aarch64 Linux, and UEFI on both machines.
+jihoo compiles for x86_64 and aarch64 Linux, UEFI on both machines, and
+[wasm32](webassembly.md) with WASI Preview 1.
 `--target aarch64` (or `x86_64`) compiles for the other machine;
 freestanding and UEFI programs need nothing else for that, native ones need
 the other machine's C library.

@@ -1,0 +1,22 @@
+// WASI Preview 1 clocks return nanoseconds. Hosts may omit CPU accounting.
+import timing_report
+
+pub type Timer = timing_report.Timer
+
+extern fn jihoo_wasi_clock_time_get(clock: i32, precision: u64, time: *u64) -> i32
+extern fn jihoo_memory_size() -> i32
+
+fn clock(id: i32) -> i64 {
+    var time: u64 = 0
+    if unsafe { jihoo_wasi_clock_time_get(id, 1, &time) } != 0 { return 0 }
+    time as i64
+}
+
+pub fn now() -> i64 { clock(1) }
+pub fn cpu() -> i64 { clock(2) }
+
+// Linear memory only grows. Its current size in 64 KiB pages is also
+// the peak address space committed to this instance.
+pub fn peak_kib() -> i64 {
+    unsafe { jihoo_memory_size() } as i64 * 64
+}

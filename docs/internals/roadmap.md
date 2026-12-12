@@ -50,6 +50,12 @@ rule above: a reproducer the existing model cannot express.
 
 ## Next
 
+The compiler can now build itself as a static Linux executable with
+`--freestanding`. The [WebAssembly target](../language/webassembly.md)
+supports commands and exported libraries, with C ABI and runtime tests
+in `tests/wasm.py`. These paths keep the same ownership and effect checks
+as native builds.
+
 The unnumbered section below is the direction new work grows in; the numbered
 sections are maintenance and the record of what is done, with completion
 criteria rather than release dates. Safety and runtime performance checks apply

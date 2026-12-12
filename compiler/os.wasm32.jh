@@ -1,0 +1,49 @@
+// Compiler host services under WASI Preview 1. All filesystem operations
+// use the guest names of explicitly preopened directories.
+import os_shared as shared
+import std.env
+import std.fs
+import std.os as file
+import std.sys
+import std.wasi_fs
+
+extern fn jihoo_wasi_random_get(data: *u8, size: u32) -> i32
+
+pub fn exists(path: str) -> bool {
+    file.File.open(path).is_ok()
+}
+
+// A relative preopen and an absolute preopen can denote different trees.
+// Check the original name before removing redundant directory components.
+pub fn canonical(path: str) -> Option(String) {
+    if !exists(path) { return None }
+    wasi_fs.normalize(path).ok()
+}
+
+// WASI argv[0] need not be a path. The host supplies the library search
+// path through JIHOO_PATH or an explicit -I directory.
+pub fn current_exe() -> Option(String) { None }
+
+pub fn read_file(path: str) -> Result(String, String) { shared.read_file(8192, path) }
+pub fn parent(path: str) -> str { shared.parent(path) }
+pub fn join(dir: str, rel: str) -> String { shared.join(dir, rel) }
+pub fn remove(path: str) { fs.remove_file(path) }
+
+pub fn temp_dir() -> String { env.get("TMPDIR").unwrap_or(".").to_string() }
+
+fn random_bytes() -> Result([u8; 8], file.Error) {
+    var bytes = [0 as u8; 8]
+    let code = unsafe { jihoo_wasi_random_get(&bytes[0], 8) }
+    if code != 0 { return Err(file.Error.from_code((0 - sys.wasi_result(code)) as i32)) }
+    Ok(bytes)
+}
+
+pub fn make_temp_dir(parent: str, prefix: str) -> Result(String, String) {
+    shared.make_temp_dir(parent, prefix, random_bytes)
+}
+
+// WASI runs one command without a process ID. pipe and fork always fail,
+// so the LSP's child exit and cancellation branches are unreachable.
+pub fn pid() -> i32 { 1 }
+pub fn exit_child() -> never { trap() }
+pub fn cancel_child(pid: i32) { trap() }

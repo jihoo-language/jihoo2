@@ -48,6 +48,7 @@ const RCX = Operand.Reg(Register.RCX)
 const RBP = Operand.Reg(Register.RBP)
 const RSP = Operand.Reg(Register.RSP)
 const WIN_REGS = [Register.RCX, Register.RDX, Register.R8, Register.R9]
+const GP_ARGS: i64 = 6
 const ARG_REGS = [Register.RDI, Register.RSI, Register.RDX, Register.RCX, Register.R8, Register.R9]
 const ARM_ARGS = [
     Register.RDI, Register.RSI, Register.RDX, Register.RCX, Register.R8, Register.R9,
@@ -86,6 +87,8 @@ struct DataDef {
     name: String
     bytes: Vec(u8)
     pointers: Vec(DataPointer)
+    // An ELF .bss reservation has no initialized bytes or relocations.
+    bss_size: i64
 }
 
 struct TraceLocation {
@@ -149,7 +152,7 @@ impl Arguments {
             self.fp += 1
             return result
         }
-        if !floating && self.gp < 6 {
+        if !floating && self.gp < GP_ARGS {
             let result = ArgLocation.Gp(ARG_REGS[self.gp])
             self.gp += 1
             return result
@@ -227,6 +230,35 @@ fn inline_blocks(p: mir.Program, body: mir.Body) -> Option(Vec(u32)) {
         if assignments > 12 { return None }
     }
     if has_return { Some(blocks) } else { None }
+}
+
+// Follow each chain of calls and gotos in fallthrough order. Visit a switch's
+// default edge first so a multi-way test can fall through after its last case.
+// Only blocks reachable from entry are emitted, including reachable traps.
+fn block_order(body: mir.Body, optimize: bool) -> Vec(u32) {
+    var order = Vec(u32).with_capacity(body.blocks.len())
+    if !optimize || body.blocks.is_empty() {
+        for i in 0..body.blocks.len() { order.push(i as u32) }
+        return order
+    }
+    var seen = Vec(bool).filled(body.blocks.len(), false)
+    var pending = Vec(u32).new()
+    pending.push(0)
+    while !pending.is_empty() {
+        let block = pending.pop().unwrap()
+        if seen[block as i64] { continue }
+        seen[block as i64] = true
+        order.push(block)
+        match body.blocks[block as i64].term {
+            Goto(b) | Call(_, _, _, b, _) | Assert(_, _, b, _) => pending.push(b)
+            Switch(_, targets, otherwise) => {
+                for target in targets { pending.push(target.block) }
+                pending.push(otherwise)
+            }
+            Return | Unreachable | Pending => {}
+        }
+    }
+    order
 }
 
 fn array_initializers(body: mir.Body) -> Map(u32, u32) {
@@ -314,6 +346,16 @@ fn encode(
     root: str,
     optimize: bool, firmware: bool
 ) -> Result(Vec(u8), String) {
+    // Tinyasm uses PC-relative references with a signed 32-bit reach on
+    // x86_64. Check the shared code model before materializing UEFI data.
+    var static_size: u64 = 0
+    for init in p.statics {
+        let size = code.types.layout(init.ty).size
+        static_size = types.round_up(static_size, 16) + max(size, 1)
+        if static_size > 0x7FFF_FFFF {
+            return Err("tinyasm: static storage is too large at " + init.symbol.as_str())
+        }
+    }
     for init in p.statics { code.static_def(init)? }
     code.data.push(empty_data(String.from(".Ltinyasm.argc"), 8))
     code.data.push(empty_data(String.from(".Ltinyasm.argv"), 8))
@@ -486,13 +528,19 @@ impl ObjectFile {
         let offset = types.round_up(buf.len() as u64, align) as i64
         buf.resize(offset, 0)
         buf.extend_from_slice(bytes)
+        self.data_symbol(section, name, offset, bytes.len)
+    }
+
+    fn data_symbol(
+        inout self, section: elf.Section, sink name: String, offset: i64, size: i64
+    ) -> i64 {
         self.symbols.push(elf.ObjectSymbol {
             section: section,
             symbol: elf.Symbol {
                 name: name,
                 binding: elf.Binding.Local,
                 start: offset,
-                size: bytes.len
+                size: size
             },
         })
         offset
@@ -610,9 +658,21 @@ fn object_file(
     }
     file.data = file.symbols.len()
     var data = Vec(u8).new()
+    var bss_size = 0
     var offsets = Vec(i64).new()
+    let align: u64 = if code.address_sanitizer() { 32 } else { 16 }
     for def in code.data {
-        let align: u64 = if code.address_sanitizer() { 32 } else { 16 }
+        if def.bss_size > 0 {
+            // Preserve SymbolRef.Data indices across the two writable sections.
+            let offset = types.round_up(bss_size as u64, align) as i64
+            // AddressSanitizer redzones can extend the original layout.
+            if def.bss_size > 0x7FFF_FFFF - offset {
+                return Err(String.from("tinyasm: .bss is too large"))
+            }
+            offsets.push(file.data_symbol(elf.Section.Bss, def.name.clone(), offset, def.bss_size))
+            bss_size = offset + def.bss_size
+            continue
+        }
         offsets.push(file.blob(
             elf.Section.Data,
             &data,
@@ -647,7 +707,7 @@ fn object_file(
         return coff.object(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
             file.symbols.as_slice(), relocations.as_slice(), extra)
     }
-    elf.object_for(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
+    elf.object_for(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(), bss_size,
         file.symbols.as_slice(), relocations.as_slice(), extra)
 }
 
@@ -775,6 +835,8 @@ fn switch_comparison(body: mir.Body, block: mir.Block) -> i64 {
 }
 
 impl Code {
+    fn optimize_body(self) -> bool { self.optimize && !self.debug && !self.sanitizing() }
+
     fn put(inout self, sink ins: Instruction) {
         self.accumulator = None
         self.asm.add_instruction(ins)
@@ -1096,6 +1158,21 @@ impl Code {
         Ok(ty)
     }
 
+    // A reference or hidden result pointer can go directly into its final
+    // register once the place walker has resolved the base and index.
+    fn address_into(
+        inout self, body: mir.Body, f: Frame, place: mir.Place, dst: Register
+    ) -> u32 {
+        let (addr, ty) = self.place_memory(body, f, place)
+        if self.optimize_body() {
+            self.lea(dst, addr)
+        } else {
+            self.materialize_address(addr)
+            self.mov(reg(dst), R10)
+        }
+        ty
+    }
+
     fn materialize_address(inout self, addr: encoder.MemoryAddr) {
         if addr.base != Some(ADDRESS) || addr.index.is_some() || addr.disp != 0 {
             self.lea(ADDRESS, addr)
@@ -1279,7 +1356,7 @@ impl Code {
 
     fn inline_candidates(inout self, p: mir.Program) -> Result(Map(u32, InlineCallee), String) {
         var candidates = Map(u32, InlineCallee).new()
-        if !self.optimize || self.debug || self.sanitizing() { return Ok(candidates) }
+        if !self.optimize_body() { return Ok(candidates) }
         for id, f in p.fns {
             let Internal = f.linkage else { continue }
             let Some(body) = f.body else { continue }
@@ -1311,7 +1388,7 @@ impl Code {
         id: u32,
         candidates: Map(u32, InlineCallee)
     ) -> Result((), String) {
-        if self.optimize && !self.debug && !self.sanitizing() && !p.checked {
+        if self.optimize_body() && !p.checked {
             match tinyasm_recursion.lower(body, id) {
                 Some(loop_body) => return self.function_body(p, f, loop_body, id, candidates)
                 None => {}
@@ -1416,7 +1493,7 @@ impl Code {
         if frame.size + inline_size > 2147483632 { inline_size = 0 }
         let prefix = function_label(id)
         self.mark(prefix.clone())
-        let allocate = self.optimize && !self.arm && !self.uefi && !self.debug && !self.sanitizing()
+        let allocate = self.optimize_body() && !self.arm && !self.uefi
         var offsets = Vec(i32).new()
         if allocate && !p.checked {
             for slot in frame.slots { offsets.push(slot.offset) }
@@ -1442,22 +1519,23 @@ impl Code {
         self.sanitize_entry(body, frame)
         self.debug_location(f.span)
         if avx != 0 { vectorize.detect_avx(&self.asm, avx, prefix.as_str()) }
-        for i in 0..body.blocks.len() {
-            let block = body.blocks[i]
-            self.mark(block_label(prefix.as_str(), i as u32))
+        let order = block_order(body, self.optimize_body())
+        for ordinal, block_id in order {
+            let block = body.blocks[block_id as i64]
+            self.mark(block_label(prefix.as_str(), block_id))
             if !offsets.is_empty() {
-                match stores.detect(p, body, self.types, i as u32) {
+                match stores.detect(p, body, self.types, block_id) {
                     Some(plan) => self.counted_stores(frame, plan)
                     None => {}
                 }
                 if !self.general_regs_only {
-                    reduce.emit(&self.asm, p, body, self.types, offsets, i as u32, prefix.as_str())
-                    match plans.get(i as u32) {
+                    reduce.emit(&self.asm, p, body, self.types, offsets, block_id, prefix.as_str())
+                    match plans.get(block_id) {
                         Some(q) => vectorize.emit(
                             &self.asm,
                             q,
                             offsets,
-                            i as u32,
+                            block_id,
                             prefix.as_str(),
                             avx
                         )
@@ -1465,7 +1543,9 @@ impl Code {
                     }
                 }
             }
-            let fallthrough = if self.optimize { (i + 1) as u32 } else { 0xFFFF_FFFF }
+            let fallthrough = if self.optimize && ordinal + 1 < order.len() {
+                order[ordinal + 1]
+            } else { 0xFFFF_FFFF }
             let flags = self.emit_statements(body, frame, p.checked, block)?
             match block.term {
                 Call(Fn(callee), args, dst, next, _) => {
@@ -1860,19 +1940,22 @@ impl Code {
                 self.cast(f, from, ty)?
             }
             Ref(place) | RefMut(place) | Addr(place) => {
-                self.address(body, f, place)?
-                self.mov(RAX, R10)
+                self.address_into(body, f, place, A)
             }
             Aggregate(kind, ops) => {
-                let ty = self.address(body, f, dst)?
-                self.mov(RDX, R10)
+                let ty = self.address_into(body, f, dst, D)
                 return self.aggregate(body, f, kind, ops, ty)
             }
             Discriminant(place) => {
-                let ty = self.address(body, f, place)?
+                let (addr, ty) = self.place_memory(body, f, place)
                 let (_, en) = self.types.enum_layout(ty)
-                self.sanitize_access(ADDRESS, (en.tag_bits / 8) as i64, false)
-                self.put(Instruction.LoadInt((en.tag_bits / 8) as u8, false, A, base(ADDRESS, 0)))
+                var source = addr
+                if !self.optimize_body() {
+                    self.materialize_address(addr)
+                    self.sanitize_access(ADDRESS, (en.tag_bits / 8) as i64, false)
+                    source = base(ADDRESS, 0)
+                }
+                self.put(Instruction.LoadInt((en.tag_bits / 8) as u8, false, A, source))
             }
             Offset(pointer, count) => {
                 let ty = self.load(body, f, pointer, A, 0)?
@@ -1971,6 +2054,10 @@ impl Code {
             }
             _ => {
                 self.load(body, f, v, A, 0)?
+                if self.optimize_body() && self.width(ty) > 0 && off <= 2147483647 {
+                    self.write(base(D, off as i32), A, ty)
+                    return Ok(())
+                }
                 self.mov(R10, RDX)
                 self.add_offset(R10, off)
                 self.store_value(ty)
@@ -2160,7 +2247,8 @@ impl Code {
                 match inline_return {
                     Some(end) => {
                         self.load(body, f, mir.Operand.Copy(mir.Place.local(mir.RET)), A, 0)?
-                        self.jump(String.from(end))
+                        // The last inlined block already ends at the continuation.
+                        if fallthrough != 0xFFFF_FFFF { self.jump(String.from(end)) }
                         return Ok(())
                     }
                     None => {}
@@ -2246,7 +2334,7 @@ impl Code {
         }
         let sret = self.signature(sig)?
         let start = sret as i64 + closure as i64
-        let stack_size = if args.len() <= 6 - start {
+        let stack_size = if args.len() <= GP_ARGS - start {
             0
         } else if args.len() == sig.params.len() {
             var locations = Arguments { gp: start, fp: 0, stack: 0 }
@@ -2257,19 +2345,22 @@ impl Code {
         }
         if stack_size > 0 { self.put(Instruction.Sub(RSP, imm(stack_size))) }
         if sret {
-            self.address(body, f, dst)?
-            self.mov(RDI, R10)
+            self.address_into(body, f, dst, Register.RDI)
         }
         if closure {
             self.mov(reg(ARG_REGS[sret as i64]), stack(f.indirect + 8))
         }
         var outgoing = Arguments { gp: start, fp: 0, stack: 0 }
+        let direct = self.optimize_body()
         for i, arg in args {
-            let ty = self.load(body, f, arg, A, i)?
+            // The next unused GP register is also safe scratch for a float.
+            // Its slot advances only when the operand is a GP argument.
+            let value = if direct && outgoing.gp < GP_ARGS { ARG_REGS[outgoing.gp] } else { A }
+            let ty = self.load(body, f, arg, value, i)?
             match outgoing.next(self.types.is_float(ty)) {
-                Gp(r) => self.mov(reg(r), RAX)
-                Fp(r) => self.put(Instruction.FloatFromBits(ty == types.F32, r, A))
-                Stack(off) => self.mov(Operand.Mem(base(Register.RSP, off)), RAX)
+                Gp(r) => if r != value { self.mov(reg(r), reg(value)) }
+                Fp(r) => self.put(Instruction.FloatFromBits(ty == types.F32, r, value))
+                Stack(off) => self.mov(Operand.Mem(base(Register.RSP, off)), reg(value))
             }
         }
         if sig.variadic { self.mov(RAX, imm(outgoing.fp)) }
@@ -2930,7 +3021,22 @@ impl Code {
 fn empty_data(sink name: String, size: i64) -> DataDef {
     var bytes = Vec(u8).new()
     bytes.resize(size, 0)
-    DataDef { name: name, bytes: bytes, pointers: Vec(DataPointer).new() }
+    DataDef { name: name, bytes: bytes, pointers: Vec(DataPointer).new(), bss_size: 0 }
+}
+
+fn zero_initializer(value: mir.Const) -> bool {
+    match value {
+        Zeroed(_) | Zst(_) | Null(_) => true
+        Int(v, _) => v == 0
+        Bool(b) => !b
+        Float(v, _) => v.to_bits() == 0 // Preserve the sign bit of -0.0.
+        Bytes(bytes, _) => {
+            for byte in bytes { if byte != 0 { return false } }
+            true
+        }
+        // Even empty string and slice views need a pointer relocation.
+        _ => false
+    }
 }
 
 fn data_integer(inout data: DataDef, offset: i64, width: i64, value: u128) {
@@ -2949,7 +3055,16 @@ impl Code {
             ".Ltinyasm.unused." + self.data.len().to_string().as_str()
         } else { init.symbol.clone() }
         let size = self.types.layout(init.ty).size as i64
-        var def = empty_data(name, max(size, 1))
+        let storage = if self.address_sanitizer() && size > 0 {
+            asan_global_size(size)
+        } else { max(size, 1) }
+        if !self.uefi && zero_initializer(init.value) {
+            var def = empty_data(name, 0)
+            def.bss_size = storage
+            self.data.push(def)
+            return Ok(())
+        }
+        var def = empty_data(name, storage)
         match init.value {
             Zeroed(_) | Zst(_) | Null(_) => {}
             Int(v, _) => data_integer(&def, 0, size, v as u128)
@@ -2968,9 +3083,6 @@ impl Code {
             Str(text) => self.init_static_view(&def, text.as_str().as_bytes(), text.len())
             Slice(bytes, len, _) => self.init_static_view(&def, bytes.as_slice(), len)
             _ => return Err("unsupported static initializer " + init.symbol.as_str()),
-        }
-        if self.address_sanitizer() && size > 0 {
-            def.bytes.resize(asan_global_size(size), 0)
         }
         self.data.push(def)
         Ok(())
@@ -3821,8 +3933,7 @@ impl Code {
             }
         }
         if cabi.indirect(abi.result) {
-            self.address(body, f, dst)?
-            self.mov(reg(self.c_sret()), R10)
+            self.address_into(body, f, dst, self.c_sret())
         }
         for i, arg in abi.args {
             let source = stack(f.outgoing + (i * 8) as i32)

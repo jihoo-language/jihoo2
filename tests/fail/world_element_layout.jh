@@ -1,4 +1,5 @@
-// error: world arena element layout exceeds the signed byte-size limit
+// error: type exceeds the target's maximum object size of 9223372036854775807 bytes
+// error: while resolving the element type of this world arena
 
 fn main() {
     world W (items: [i64; 2305843009213693952]) {}

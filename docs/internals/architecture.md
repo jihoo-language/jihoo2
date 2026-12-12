@@ -14,6 +14,19 @@ a C driver for libc startup files. The LLVM path uses `ld.lld` for freestanding
 code and its COFF linker for UEFI. The compiler needs no LLVM headers or C++ shim to build.
 `JIHOO_BACKEND=clang` retains the previous pipeline for comparisons.
 
+[WebAssembly](../language/webassembly.md) uses 32-bit pointers with 64-bit
+lengths for strings and slices. The built-in emitter walks reachable
+functions and drop glue from the command entry and exported functions.
+It maps scalars to WebAssembly locals and keeps aggregates and addressable
+values on a downward-growing linear stack. The control-flow pass orders
+reachable MIR blocks in reverse postorder, using nested blocks for forward
+branches and loops for back edges. A dispatch table handles graphs with
+entries into the middle of loops. Large zero-filled statics take space in
+linear memory without adding data segments. The WASI runtime supplies
+explicit imports, an allocator and arithmetic helpers written in jihoo.
+For relocatable objects, C inputs and debug information, `wasm.jh` invokes
+clang and wasm-ld on LLVM IR.
+
 The default backend, tinyasm, takes checked MIR from the same frontend and emits
 an x86-64 or AArch64 ELF or COFF object directly. Plain host and freestanding
 Linux builds default to the in-process ELF linker when no driver is
@@ -28,9 +41,12 @@ The AArch64 encoder expands the shared register operations into ARMv8-A
 instructions and uses AArch64 relocations for calls and symbol addresses.
 
 Tinyasm folds stack offsets, field offsets and scaled indices into memory
-operands and reserves outgoing stack space for arguments that spill. With
+operands and reserves outgoing stack space for arguments that spill. Its
+ELF writer places zero-filled statics in `.bss`. With
 optimization enabled it also reuses comparison flags in branches, skips
-jumps to the next block and inlines small internal scalar functions. The
+jumps to the next block and inlines small internal scalar functions. It
+lays out reachable blocks in fallthrough order and emits many scalar call
+arguments directly into their destination registers. The
 inliner keeps bounds and overflow checks and supports short control-flow
 paths that call a diverging function such as `panic`. It is disabled for
 debug and sanitizer builds.
@@ -72,7 +88,10 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `effects.jh` | structural checks for `#[no_alloc]` and `#[no_panic]` |
 | `extent.jh` | exact shape and coordinate checks for certified slice access |
 | `llvm.jh` | MIR to LLVM IR text |
-| `backend.jh` | LLVM 23 C API: verification, optimization and object emission |
+| `backend.native.jh`, `backend.jh` | LLVM 23 C API on native Linux and availability diagnostics on other hosts |
+| `wasm_direct.jh`, `wasm_flow.jh`, `wasm_binary.jh` | checked MIR to structured WebAssembly and binary sections |
+| `wasm_numeric.jh`, `wasm_wide.jh`, `wasm_exports.jh` | scalar and 128-bit operations, C ABI export wrappers |
+| `wasm.jh` | LLVM IR support and the optional clang driver for wasm32 |
 | `tinyasm_backend.jh`, `tinyasm/` | x86-64 and AArch64 MIR lowering, instruction encoding and ELF or COFF emission |
 | `debug_source.jh`, `tinyasm_dwarf.jh` | shared source positions and tinyasm's DWARF line tables and stack variables |
 | `format.jh` | `jihoo fmt`: layout from tokens and parser list boundaries |

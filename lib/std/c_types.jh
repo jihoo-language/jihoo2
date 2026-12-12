@@ -1,0 +1,5 @@
+// LP64 on x86_64 and AArch64 Linux.
+pub type Long = i64
+pub type ULong = u64
+pub type IntPtr = i64
+pub type UIntPtr = u64

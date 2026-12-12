@@ -1,0 +1,5 @@
+// LLP64 for the UEFI Windows ABI.
+pub type Long = i32
+pub type ULong = u32
+pub type IntPtr = i64
+pub type UIntPtr = u64

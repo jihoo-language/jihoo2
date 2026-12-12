@@ -1,0 +1,34 @@
+static NEXT: i64 = 0
+static EMPTY_DROPS: i64 = 0
+
+struct Item { index: i64 }
+struct Empty {}
+
+impl Drop for Item {
+    fn drop(inout self) {
+        unsafe {
+            assert(self.index == NEXT, "array elements drop in order")
+            NEXT += 1
+        }
+    }
+}
+
+impl Drop for Empty {
+    fn drop(inout self) { unsafe { EMPTY_DROPS += 1 } }
+}
+
+fn main() {
+    {
+        var rows = unsafe { zeroed([[Item; 37]; 3]) }
+        for i in 0..rows.len {
+            for j in 0..rows[i].len {
+                rows[i][j].index = i * rows[i].len + j
+            }
+        }
+        let none: [Empty; 0] = []
+        let single = [Empty {}]
+        let many = unsafe { zeroed([Empty; 2048]) }
+    }
+    assert(unsafe { NEXT } == 111, "all rows dropped")
+    assert(unsafe { EMPTY_DROPS } == 2049, "zero-sized elements still need dropping")
+}

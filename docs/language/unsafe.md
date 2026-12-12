@@ -234,9 +234,18 @@ beyond the lifetime of the pointed-to data or code.
 `ffi.c_string(text)` returns an owned `String` with a trailing zero and
 rejects embedded zero bytes. Keep that string alive while C uses its
 `as_str().ptr`. `unsafe { ffi.copy_c_string(p) }` copies a readable,
-zero-terminated C string into a jihoo `String`. The module also defines
-Linux C aliases `c_schar`, `c_uchar`, `c_int`, `c_uint`, `c_long`, `c_ulong`
-and `size_t`.
+zero-terminated C string into a jihoo `String`. Both helpers work on
+all targets without libc.
+
+The integer aliases in `std.ffi` follow the target C ABI. The signed and
+unsigned pairs `c_schar` / `c_uchar`, `c_short` / `c_ushort`, `c_int` /
+`c_uint` and `c_longlong` / `c_ulonglong` occupy 1, 2, 4 and 8 bytes
+respectively. Other widths depend on the target.
+
+| Aliases | Linux | UEFI | wasm32 |
+|---|---:|---:|---:|
+| `c_long`, `c_ulong` | 8 | 4 | 4 |
+| `size_t`, `ptrdiff_t`, `intptr_t`, `uintptr_t` | 8 | 8 | 4 |
 
 ## Unsafe functions
 

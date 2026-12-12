@@ -1,0 +1,8 @@
+// No command entry point or host imports. The host owns the memory it passes.
+export fn add(a: i32, b: i32) -> i32 { a + b }
+
+export fn sum(p: *u8, n: u32) -> u64 {
+    var sum: u64 = 0
+    for i in 0..n as i64 { sum += unsafe { p[i] } as u64 }
+    sum
+}

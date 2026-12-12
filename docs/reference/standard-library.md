@@ -380,6 +380,7 @@ nodes.
 | `std.io` | printing and `BufRead`, `StrReader`, `BufReader`, `NonblockingLineReader` for buffered UTF-8 lines |
 | `std.fmt` | `format`, `write`, `print`, `println`, `eprintln` with patterns, and the `Format` trait ([formatting](#formatting)) |
 | `std.float` | exact decimal digits of floats: shortest, fixed and exponent forms |
+| `std.trig` | `sincos(x: f64)` returns the sine and cosine of an angle in radians. Native Linux uses libm. Other profiles use a Jihoo implementation. |
 | `std.utf8` | strict UTF-8 encoding, decoding, validation, scalar iteration and Unicode whitespace |
 | `std.thread` | `join(a, b)`, `each(lo, hi, f)`, `map(xs, f)`, `each_mut(&v, f)`, their `_uneven` forms, `cpu_count()`: work on several threads that borrows from the caller ([threads](../language/threads.md)) |
 | `std.arena` | `Arena(T)` and `Id(T)`, `Pool(T)` and `Handle(T)`, `Soa(T)`: data that refers to data by index ([data by index](../language/data-oriented.md)) |
@@ -395,7 +396,7 @@ nodes.
 | `std.process` | `run(program, args) -> Result(Exit, os.Error)`, which waits; `Exit` is `Code(i32)` or `Signal(i32)`, with `success()`; `output(program, args) -> Result(Output, os.Error)` also keeps what the program writes (`Output { status, stdout, stderr }`, its standard input empty); `find(program)` looks in `PATH`. A program not in `PATH` is `NotFound`, one that cannot start fails with the error number of `execve` (such as `PermissionDenied`), and a zero byte in the program or an argument is `InvalidInput` |
 | `std.sys` | the operating system: `write_fd`, `read_fd`, `open_read`, `open_write`, `close`, `exit`, `abort`, the allocator under `mem`, and `*_raw` calls returning `-errno` that `std.os` and `std.process` use (`spawn_raw` reports a failing `execve` through a pipe) |
 | `std.libc` | C library declarations (native programs) |
-| `std.ffi` | native Linux `Library.open`/`symbol` (unsafe), `c_string`, `copy_c_string` (unsafe), and C integer aliases; see [C interoperation](../language/unsafe.md#shared-libraries-and-c-strings) |
+| `std.ffi` | portable `c_string`, `copy_c_string` (unsafe) and target-specific C integer aliases, plus `Library.open`/`symbol` (unsafe) on native Linux. See [C interoperation](../language/unsafe.md#shared-libraries-and-c-strings) |
 | `std.sysno` | Linux system call numbers for the target |
 | `std.uefi` | UEFI programs: the firmware's tables and common services ([UEFI](#uefi)) |
 

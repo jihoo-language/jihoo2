@@ -115,6 +115,13 @@ struct Layout {
 
 fn align(n: i64, a: i64) -> i64 { (n + a - 1) & -a }
 
+// A standalone program needs no intermediate object on disk.
+pub fn standalone(machine: elf.Machine, sink object: Vec(u8)) -> Result(Vec(u8), String) {
+    var link = Linker.new(machine, false)
+    link.add(input.parse("<program>", object, machine, false)?)?
+    link.finish("")
+}
+
 pub fn executable(machine: elf.Machine, paths: Vec(String)) -> Result(Vec(u8), String) {
     var link = Linker.new(machine, false)
     for path in paths {
