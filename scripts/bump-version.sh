@@ -82,8 +82,10 @@ seed() {
   gh release view -R "$repo" "$tag" >/dev/null
   seed_tmp=$(mktemp -d)
   trap 'rm -rf -- "$seed_tmp"' EXIT
-  declare -A digests
-  # Finish both downloads and checksum checks before changing the checkout.
+  # Validate the complete candidate, including both ELF architectures,
+  # before replacing any part of the working seed.
+  mkdir "$seed_tmp/bootstrap"
+  echo "$version" > "$seed_tmp/bootstrap/VERSION"
   for arch in x86_64 aarch64; do
     archive=jihoo-$tag-$arch-linux.tar.gz
     gh release download -R "$repo" "$tag" --dir "$seed_tmp" \
@@ -94,14 +96,12 @@ seed() {
     [[ $digest =~ ^[0-9a-fA-F]{64}$ && $filename == "$archive" && -z $extra ]] || \
       { echo "invalid checksum record: $archive" >&2; exit 1; }
     (cd "$seed_tmp" && printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict)
-    digests[$arch]=$(sha256sum "$seed_tmp/$archive" | cut -d' ' -f1)
+    name=jihoo-$arch-linux.tar.gz
+    mv "$seed_tmp/$archive" "$seed_tmp/bootstrap/$name"
+    printf '%s  %s\n' "${digest,,}" "$name" >> "$seed_tmp/bootstrap/SHA256SUMS"
   done
-  : > bootstrap/SHA256SUMS
-  for arch in x86_64 aarch64; do
-    install -m644 "$seed_tmp/jihoo-$tag-$arch-linux.tar.gz" "bootstrap/jihoo-$arch-linux.tar.gz"
-    printf '%s  %s\n' "${digests[$arch]}" "jihoo-$arch-linux.tar.gz" >> bootstrap/SHA256SUMS
-  done
-  echo "$version" > bootstrap/VERSION
+  python3 tests/bootstrap_seed.py --root "$seed_tmp"
+  install -m644 "$seed_tmp/bootstrap/"* bootstrap/
   git diff --stat
   python3 tests/bootstrap_seed.py
   git add bootstrap/VERSION bootstrap/SHA256SUMS bootstrap/jihoo-*-linux.tar.gz

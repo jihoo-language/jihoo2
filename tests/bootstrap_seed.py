@@ -2,6 +2,7 @@
 """Check both vendored release archives against bootstrap/SHA256SUMS and
 bootstrap/VERSION, without network access or execution."""
 from pathlib import Path
+import argparse
 import hashlib
 import re
 import tarfile
@@ -45,6 +46,8 @@ def check(root=ROOT):
                 if not tar.getmember(f'{prefix}/{name}').isfile():
                     raise ValueError(f'{archive.name}: missing regular file {name}')
             binaries = ['jihoo']
+            if f'{prefix}/bin/jihoo-static' in tar.getnames():
+                binaries.append('jihoo-static')
             if alias not in tar.getnames():
                 binaries.append('jihoo-tinyasm')
             elif not tar.getmember(alias).issym():
@@ -63,4 +66,6 @@ def check(root=ROOT):
 
 
 if __name__ == '__main__':
-    check()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=ROOT, help='directory containing bootstrap/')
+    check(parser.parse_args().root)

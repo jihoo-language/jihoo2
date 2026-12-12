@@ -20,7 +20,7 @@ def sums(archives):
                    for arch, data in archives.items())
 
 
-def archive(version, arch, machine=None, alias=None):
+def archive(version, arch, machine=None, alias=None, static_machine=None):
     """Small, non-executable ELF-header fixture with the required release layout."""
     header = bytearray(20)
     header[:6] = b'\x7fELF\x02\x01'
@@ -39,6 +39,11 @@ def archive(version, arch, machine=None, alias=None):
             member.size = len(data)
             member.mode = 0o755 if name.startswith('bin/') else 0o644
             tar.addfile(member, io.BytesIO(data))
+        if static_machine is not None:
+            header[18:20] = static_machine.to_bytes(2, 'little')
+            member = tarfile.TarInfo(f'jihoo-v{version}-{arch}-linux/bin/jihoo-static')
+            member.size, member.mode = len(header), 0o755
+            tar.addfile(member, io.BytesIO(header))
         if alias:
             member = tarfile.TarInfo(f'jihoo-v{version}-{arch}-linux/bin/jihoo-llvm')
             member.type = tarfile.SYMTYPE
@@ -141,6 +146,14 @@ if args[1] == 'download':
                           *(f'bootstrap/jihoo-{arch}-linux.tar.gz' for arch in ARCHES)})
         self.assertEqual(self.git('status', '--porcelain').stdout, '')
 
+    def test_matching_checksum_with_wrong_architecture_does_not_modify_checkout(self):
+        path = self.assets / 'jihoo-v0.2.0-aarch64-linux.tar.gz'
+        data = archive('0.2.0', 'aarch64', machine=ARCHES['x86_64'], alias='jihoo-compat')
+        path.write_bytes(data)
+        (self.assets / (path.name + '.sha256')).write_text(
+            f'{hashlib.sha256(data).hexdigest()}  {path.name}\n')
+        self.assert_unchanged_failure('compiler architecture differs from aarch64-linux')
+
     def test_second_arch_checksum_mismatch_does_not_modify_checkout(self):
         path = self.assets / 'jihoo-v0.2.0-aarch64-linux.tar.gz'
         path.write_bytes(path.read_bytes() + b'tampered')
@@ -165,6 +178,14 @@ if args[1] == 'download':
         (self.repo / 'bootstrap/SHA256SUMS').write_text(sums({**self.old, 'aarch64': data}))
         result = self.run_command(sys.executable, 'tests/bootstrap_seed.py')
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_validator_checks_the_static_compiler_architecture(self):
+        data = archive('0.1.0', 'aarch64', alias='jihoo-compat', static_machine=ARCHES['x86_64'])
+        (self.repo / 'bootstrap/jihoo-aarch64-linux.tar.gz').write_bytes(data)
+        (self.repo / 'bootstrap/SHA256SUMS').write_text(sums({**self.old, 'aarch64': data}))
+        result = self.run_command(sys.executable, 'tests/bootstrap_seed.py')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('compiler architecture differs from aarch64-linux', result.stderr)
 
     def test_validator_rejects_unexpected_alias(self):
         data = archive('0.1.0', 'aarch64', alias='../jihoo')
