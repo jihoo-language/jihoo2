@@ -20,7 +20,8 @@ def sums(archives):
                    for arch, data in archives.items())
 
 
-def archive(version, arch, machine=None, alias=None, static_machine=None):
+def archive(version, arch, machine=None, alias=None, static_machine=None, *,
+            duplicate=False, omit=None):
     """Small, non-executable ELF-header fixture with the required release layout."""
     header = bytearray(20)
     header[:6] = b'\x7fELF\x02\x01'
@@ -29,8 +30,12 @@ def archive(version, arch, machine=None, alias=None, static_machine=None):
     with tarfile.open(fileobj=result, mode='w:gz') as tar:
         for name, data in {'LICENSE': b'test license\n',
                            'share/jihoo/lib/std/prelude.jh': b'// fixture\n',
+                           'share/jihoo/jihoo.wasm': b'\x00asm\x01\x00\x00\x00',
+                           'share/jihoo/wasi.cjs': b'// fixture\n',
                            'bin/jihoo': bytes(header),
                            'bin/jihoo-tinyasm': bytes(header)}.items():
+            if name == omit:
+                continue
             if alias and name == 'bin/jihoo-tinyasm':
                 if alias != 'jihoo-compat':
                     continue
@@ -39,6 +44,8 @@ def archive(version, arch, machine=None, alias=None, static_machine=None):
             member.size = len(data)
             member.mode = 0o755 if name.startswith('bin/') else 0o644
             tar.addfile(member, io.BytesIO(data))
+            if duplicate and name == 'bin/jihoo':
+                tar.addfile(member, io.BytesIO(data))
         if static_machine is not None:
             header[18:20] = static_machine.to_bytes(2, 'little')
             member = tarfile.TarInfo(f'jihoo-v{version}-{arch}-linux/bin/jihoo-static')
@@ -171,6 +178,31 @@ if args[1] == 'download':
             with self.subTest(record=record):
                 (self.assets / (name + '.sha256')).write_text(record)
                 self.assert_unchanged_failure('invalid checksum')
+
+    def test_native_seed_requires_the_released_driver_layout(self):
+        bootstrap = self.repo / 'bootstrap'
+        (bootstrap / 'VERSION').write_text('0.6.0\n')
+        for options, error in [
+            ({}, None),
+            ({'alias': 'jihoo'}, 'jihoo-llvm must point to jihoo-compat'),
+            ({'static_machine': None}, 'missing executable jihoo-static'),
+            ({'omit': 'share/jihoo/jihoo.wasm'}, 'missing regular file share/jihoo/jihoo.wasm'),
+            ({'duplicate': True}, 'duplicate member'),
+        ]:
+            with self.subTest(options=options):
+                pair = {}
+                for arch, machine in ARCHES.items():
+                    layout = {'alias': 'jihoo-compat', 'static_machine': machine, **options}
+                    pair[arch] = archive('0.6.0', arch, **layout)
+                for arch, data in pair.items():
+                    (bootstrap / f'jihoo-{arch}-linux.tar.gz').write_bytes(data)
+                (bootstrap / 'SHA256SUMS').write_text(sums(pair))
+                result = self.run_command(sys.executable, 'tests/bootstrap_seed.py')
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_validator_accepts_separate_compat_driver(self):
         data = archive('0.1.0', 'aarch64', alias='jihoo-compat')

@@ -26,6 +26,7 @@ def pins(root):
 
 def check(root=ROOT):
     version, hashes = pins(root)
+    native = tuple(map(int, version.split('.'))) >= (0, 6, 0)
     for system, machine in [('x86_64-linux', 62), ('aarch64-linux', 183)]:
         archive = root / 'bootstrap' / f'jihoo-{system}.tar.gz'
         if archive.name not in hashes:
@@ -36,28 +37,39 @@ def check(root=ROOT):
         prefix = f'jihoo-v{version}-{system}'
         with tarfile.open(archive, 'r:gz') as tar:
             alias = f'{prefix}/bin/jihoo-llvm'
+            members = {}
             for member in tar.getmembers():
+                if member.name in members:
+                    raise ValueError(f'{archive.name}: duplicate member {member.name!r}')
+                members[member.name] = member
                 if member.name == alias and member.issym() and member.linkname in ('jihoo', 'jihoo-compat'):
                     continue
                 parts = Path(member.name).parts
                 if not parts or parts[0] != prefix or '..' in parts or not (member.isfile() or member.isdir()):
                     raise ValueError(f'{archive.name}: unexpected member {member.name!r}')
-            for name in ['LICENSE', 'share/jihoo/lib/std/prelude.jh', 'bin/jihoo']:
-                if not tar.getmember(f'{prefix}/{name}').isfile():
-                    raise ValueError(f'{archive.name}: missing regular file {name}')
+            files = ['LICENSE', 'share/jihoo/lib/std/prelude.jh']
             binaries = ['jihoo']
-            if f'{prefix}/bin/jihoo-static' in tar.getnames():
+            if native:
+                if alias not in members or members[alias].linkname != 'jihoo-compat':
+                    raise ValueError(f'{archive.name}: jihoo-llvm must point to jihoo-compat')
+                files.extend(['share/jihoo/jihoo.wasm', 'share/jihoo/wasi.cjs'])
+            if native or f'{prefix}/bin/jihoo-static' in members:
                 binaries.append('jihoo-static')
-            if alias not in tar.getnames():
+            if alias not in members:
                 binaries.append('jihoo-tinyasm')
-            elif not tar.getmember(alias).issym():
+            elif not members[alias].issym():
                 raise ValueError(f'{archive.name}: expected a jihoo-llvm alias')
-            elif tar.getmember(alias).linkname == 'jihoo-compat':
+            elif members[alias].linkname == 'jihoo-compat':
                 binaries.append('jihoo-compat')
+            for name in files:
+                member = members.get(f'{prefix}/{name}')
+                if member is None or not member.isfile() or not member.size:
+                    raise ValueError(f'{archive.name}: missing regular file {name}')
             for binary in binaries:
-                compiler = tar.extractfile(f'{prefix}/bin/{binary}')
-                if compiler is None or not tar.getmember(f'{prefix}/bin/{binary}').mode & 0o111:
+                member = members.get(f'{prefix}/bin/{binary}')
+                if member is None or not member.isfile() or not member.mode & 0o111:
                     raise ValueError(f'{archive.name}: missing executable {binary}')
+                compiler = tar.extractfile(member)
                 header = compiler.read(20)
                 if (header[:6] != b'\x7fELF\x02\x01' or len(header) != 20 or
                         int.from_bytes(header[18:20], 'little') != machine):
