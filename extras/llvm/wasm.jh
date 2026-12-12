@@ -5,8 +5,6 @@ import std.fs
 import std.process
 import os
 
-pub const DEFAULT_STACK: u32 = 1048576
-
 pub fn compile(
     ir: str, out: str, opt: str, stack_bytes: u32, object: bool, library: bool, link: Vec(str)
 ) -> Result((), String) {

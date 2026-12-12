@@ -4,8 +4,8 @@
 // can be compared (docs/internals/self-hosting.md).
 
 import std.env
-import std.mem
 import std.fs
+import std.mem
 import std.os_thread
 import std.process
 // Supply wide arithmetic helpers even on hosts without libgcc_s.
@@ -29,11 +29,8 @@ import check
 import elab
 import fmt
 import format
-import llvm
-import wasm
 import wasm_direct
 import lsp
-import backend
 import cache
 import os
 import pat
@@ -46,13 +43,64 @@ import tinyasm.elf_link
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.5.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo deps --inputs-batch <files...>       list opened files per root, including errors\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR (jihoo-compat)\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output (jihoo-compat)\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
-fn main() {
-    // The parser and sema recurse once per level of nesting, and a frame
-    // can be large: give them room for the deepest code the parser
-    // accepts, as the Rust compiler does.
-    os_thread.with_stack(256 << 20, drive)
+// The optional compatibility driver shares the parser, frontend, native
+// linker, test harness and diagnostics. Only its entry point imports the IR
+// writer and LLVM C API.
+pub struct Output {
+    pub backend: str
+    pub opt: str
+    pub debug: bool
+    pub keep: bool
+    pub object: bool
+    pub library: bool
+    pub stack_bytes: u32
+    pub workers: i64
+    pub no_cache: bool
+    pub previous: Option(str)
+    pub time_passes: bool
+}
+
+pub trait Compatibility {
+    fn ir(self, sink prog: mir.Program, sources: diag.Sources, debug: bool, opt: str) -> String
+    fn compile(
+        self, sink prog: mir.Program, sources: diag.Sources, path: str, options: Output,
+        link: Vec(str), inout timer: timing.Timer
+    ) -> (Result((), String), Option(String))
+}
+
+fn main() { run(None) }
+
+pub fn run(extra: Option(dyn Compatibility)) {
+    // Leave enough stack for the parser and sema at the maximum nesting depth.
+    os_thread.with_stack(256 << 20, fn() { drive(extra) })
+}
+
+fn forward() -> never {
+    let Some(exe) = os.current_exe() else {
+        failure(diag.Kind.Backend, "this compiler cannot start jihoo-compat")
+    }
+    let path = os.join(os.parent(exe.as_str()), "jihoo-compat")
+    var args = Vec(str).new()
+    args.push("--from-jihoo")
+    // Preserve argv[0] to honor the jihoo-llvm alias. Only a compatibility
+    // binary consumes the marker, so an incorrect symlink cannot recurse.
+    let original = env.args()
+    args.extend_from_slice(original.as_slice())
+    match process.run(path.as_str(), args.as_slice()) {
+        Ok(process.Exit.Code(c)) => sys.exit(c)
+        Ok(process.Exit.Signal(s)) => sys.exit(128 + s)
+        Err(e) => failure(diag.Kind.Backend, ("cannot run " + path.as_str() + ": " +
+            e.to_string().as_str() + ". Build the optional driver with ./dev compat").as_str())
+    }
+}
+
+fn extension(extra: Option(dyn Compatibility)) -> ref dyn Compatibility {
+    match extra {
+        Some(x) => x
+        None => forward()
+    }
 }
 
 fn worker_budget() -> i64 {
@@ -62,14 +110,20 @@ fn worker_budget() -> i64 {
     min(max(count, 1), online)
 }
 
-fn drive() {
-    let args = env.args()
+fn drive(extra: Option(dyn Compatibility)) {
+    var args = env.args()
+    if extra.is_some() && args.len() > 2 && args[1] == "--from-jihoo" {
+        args.remove(0)
+        args.remove(0)
+    }
     if args.len() < 2 {
         if json_requested() { usage("no command") }
         fail(USAGE, 2)
     }
     let cmd = args[1]
+    let selected = selected_backend(args[0])
     if cmd == "--compiler-executable" {
+        if extra.is_none() && (selected == "llvm" || selected == "clang") { forward() }
         match os.current_exe() { Some(path) => println(path), None => {} }
         return
     }
@@ -247,7 +301,7 @@ fn drive() {
     if wasm_stack.is_some() && (!tgt.wasm() || (cmd != "build" && cmd != "run" && cmd != "test")) {
         usage("--wasm-stack-size requires build, run or test with --target wasm32")
     }
-    let stack_bytes = wasm_stack.unwrap_or(wasm.DEFAULT_STACK)
+    let stack_bytes = wasm_stack.unwrap_or(wasm_direct.DEFAULT_STACK)
     if target.Target.host().wasm() && (cmd == "run" || cmd == "test") {
         usage(
             "a WASI compiler cannot start child processes. Use build and run the output on the host"
@@ -316,13 +370,51 @@ fn drive() {
             usage("wasm32 does not support native kernel code generation options")
         }
     }
-    let selected = selected_backend()
-    if selected == "wasm" && !tgt.wasm() && (cmd == "run" || cmd == "build" ||
-        cmd == "test" || cmd == "emit-obj") {
-            usage("JIHOO_BACKEND=wasm requires --target wasm32")
+    let generate = cmd == "build" || cmd == "run" || cmd == "emit-obj" || cmd == "test"
+    let standalone = cmd != "emit-obj" && !debug && !keep_ll && link.is_empty()
+    let direct_wasm = tgt.wasm() && standalone && (selected == "tinyasm" || selected == "wasm")
+    let tinyasm = !tgt.wasm() && selected == "tinyasm"
+    if generate {
+        if selected == "wasm" {
+            if !tgt.wasm() { usage("JIHOO_BACKEND=wasm requires --target wasm32") }
+            if !standalone {
+                failure(
+                    diag.Kind.Backend,
+                    "the direct wasm backend needs a standalone build without -g or --keep-ll"
+                )
+            }
+        } else if selected != "tinyasm" && selected != "llvm" && selected != "clang" {
+            failure(
+                diag.Kind.Backend,
+                if tgt.wasm() { "unknown JIHOO_BACKEND for wasm32; use wasm or clang" }
+                else { "unknown JIHOO_BACKEND; use llvm, clang or tinyasm" }
+            )
         }
-    let tinyasm = !tgt.wasm() && selected == "tinyasm" &&
-        (cmd == "build" || cmd == "run" || cmd == "emit-obj" || cmd == "test")
+        if tgt.wasm() && !direct_wasm && target.Target.host().wasm() {
+            failure(
+                diag.Kind.Backend,
+                "this WebAssembly build requires an external clang driver on a Linux host"
+            )
+        }
+    }
+    if extra.is_none() && (
+        cmd == "emit-llvm" || (generate && (keep_ll || (!tinyasm && !direct_wasm)))
+    ) {
+        forward()
+    }
+    let options = Output {
+        backend: selected,
+        opt,
+        debug,
+        keep: keep_ll,
+        object: cmd == "emit-obj",
+        library,
+        stack_bytes,
+        workers,
+        no_cache,
+        previous: if out.is_some() { build_key } else { None },
+        time_passes
+    }
     var sources = diag.Sources.new()
     var timer = timing.Timer.start()
     let loaded = load.load(
@@ -431,7 +523,7 @@ fn drive() {
         report_times(timer, time_passes)
         print(text)
     } else if cmd == "emit-llvm" {
-        let ll = emit_ir(prog, sources, debug, opt)
+        let ll = extension(extra).ir(prog, sources, debug, opt)
         timer.lap("IR generation")
         report_times(timer, time_passes)
         match out {
@@ -457,28 +549,8 @@ fn drive() {
                 }
                 Err(e) => Err(e)
             }
-        } else if tgt.wasm() {
-            emit_wasm(
-                prog,
-                sources,
-                debug,
-                opt,
-                output.as_str(),
-                stack_bytes,
-                true,
-                library,
-                keep_ll,
-                link,
-                &timer
-            )
         } else {
-            let profile = prog.profile
-            let ll = emit_ir(prog, sources, debug, opt)
-            timer.lap("IR generation")
-            backend.object(
-                ll.as_str(), output.as_str(), opt, tgt, profile,
-                codegen.sanitize, workers, cache.Config.from_env(no_cache), &timer
-            )
+            extension(extra).compile(prog, sources, output.as_str(), options, link, &timer).0
         }
         match emitted {
             Ok(_) => {}
@@ -521,49 +593,24 @@ fn drive() {
         }
         let (linked, fingerprint): (Result((), String), Option(String)) = if tinyasm {
             (
-                link_tinyasm(prog, sources, file, debug, exe.as_str(), opt, link, keep_ll, &timer),
-                None
-            )
-        } else if tgt.wasm() {
-            (
-                emit_wasm(
+                link_tinyasm(
                     prog,
                     sources,
+                    file,
                     debug,
-                    opt,
                     exe.as_str(),
-                    stack_bytes,
-                    false,
-                    library,
-                    keep_ll,
+                    opt,
                     link,
+                    keep_ll,
+                    extra,
                     &timer
                 ),
                 None
             )
+        } else if direct_wasm {
+            (emit_wasm(prog, exe.as_str(), stack_bytes, &timer), None)
         } else {
-            let ll = emit_ir(prog, sources, debug, opt)
-            timer.lap("IR generation")
-            // The test runner supplies the key of a passing run. Status 3
-            // returns that key and skips the object emitter and linker.
-            let fingerprint = if env.get("JIHOO_LINKER") != Some("tinyasm") &&
-                build_key.is_some() && out.is_some() && !keep_ll &&
-                link.len() == 0 {
-                backend.build_key(ll.as_str(), opt, tgt, profile, codegen.sanitize)
-            } else { None }
-            match &fingerprint {
-                Some(key) => if build_key == Some(key.as_str()) {
-                    report_times(timer, time_passes)
-                    println(key)
-                    sys.exit(3)
-                }
-                None => {}
-            }
-            let linked = link_exe(
-                selected, ll.as_str(), exe.as_str(), opt, tgt, profile, codegen.sanitize,
-                link, keep_ll, workers, cache.Config.from_env(no_cache), &timer
-            )
-            (linked, fingerprint)
+            extension(extra).compile(prog, sources, exe.as_str(), options, link, &timer)
         }
         // The phases end before the program runs.
         report_times(timer, time_passes)
@@ -679,7 +726,7 @@ fn run_tests(
 }
 
 // Where the file name starts in a path.
-fn name_start(path: str) -> i64 {
+pub fn name_start(path: str) -> i64 {
     var start = 0
     for i in 0..path.len {
         if path[i] == '/' {
@@ -689,12 +736,9 @@ fn name_start(path: str) -> i64 {
     start
 }
 
-fn selected_backend() -> str {
+fn selected_backend(program: str) -> str {
     match env.get("JIHOO_BACKEND") { Some(name) => return name, None => {} }
-    let args = env.args()
-    if args.len() > 0 && (args[0] == "jihoo-llvm" || args[0].ends_with("/jihoo-llvm")) {
-        return "llvm"
-    }
+    if program == "jihoo-llvm" || program.ends_with("/jihoo-llvm") { return "llvm" }
     "tinyasm"
 }
 
@@ -711,52 +755,19 @@ fn file_stem(path: str) -> str {
 }
 
 // The path with its extension replaced (Rust's `with_extension`).
-fn with_extension(path: str, ext: str) -> String {
+pub fn with_extension(path: str, ext: str) -> String {
     path[0..name_start(path)] + file_stem(path) + "." + ext
 }
 
 fn emit_wasm(
-    sink prog: mir.Program,
-    sources: diag.Sources,
-    debug: bool,
-    opt: str,
-    output: str,
-    stack_bytes: u32,
-    object: bool,
-    library: bool,
-    keep: bool,
-    link: Vec(str),
-    inout timer: timing.Timer
+    sink prog: mir.Program, output: str, stack_bytes: u32, inout timer: timing.Timer
 ) -> Result((), String) {
-    let backend = selected_backend()
-    let standalone = !object && !debug && !keep && link.is_empty()
-    if backend == "wasm" && !standalone {
-        return Err(
-            "the direct wasm backend needs a standalone build without -g or --keep-ll".to_string()
-        )
+    let bytes = wasm_direct.emit(prog, stack_bytes)?
+    timer.lap("WebAssembly")
+    match fs.write_bytes(output, bytes.as_slice()) {
+        Ok(_) => Ok(())
+        Err(e) => Err("cannot write " + output + ": " + e.to_string().as_str())
     }
-    if backend != "wasm" && backend != "tinyasm" && backend != "llvm" && backend != "clang" {
-        return Err("unknown JIHOO_BACKEND for wasm32; use wasm or clang".to_string())
-    }
-    if standalone && (backend == "tinyasm" || backend == "wasm") {
-        let bytes = wasm_direct.emit(prog, stack_bytes)?
-        timer.lap("WebAssembly")
-        return match fs.write_bytes(output, bytes.as_slice()) {
-            Ok(_) => Ok(())
-            Err(e) => Err("cannot write " + output + ": " + e.to_string().as_str())
-        }
-    }
-    if target.Target.host().wasm() {
-        return Err(
-            "this WebAssembly build requires an external clang driver on a Linux host".to_string()
-        )
-    }
-    let ll = emit_ir(prog, sources, debug, opt)
-    timer.lap("IR generation")
-    if keep { keep_ir(output, ll.as_str())? }
-    let emitted = wasm.compile(ll.as_str(), output, opt, stack_bytes, object, library, link)
-    timer.lap("clang")
-    emitted
 }
 
 fn tinyasm_object(
@@ -774,25 +785,24 @@ fn tinyasm_object(
 }
 
 fn batch_link(
-    inout prog: Option(mir.Program), sources: diag.Sources, file: str, exe: str, opt: str
+    inout slot: Option(mir.Program), sources: diag.Sources, file: str, exe: str, opt: str
 ) -> Result((), String) {
+    let prog = mem.replace(&slot, None).unwrap()
     var timer = timing.Timer.start()
-    link_tinyasm(
-        mem.replace(&prog, None).unwrap(),
-        sources,
-        file,
-        false,
-        exe,
-        opt,
-        Vec(str).new(),
-        false,
-        &timer
-    )
+    link_tinyasm(prog, sources, file, false, exe, opt, Vec(str).new(), false, None, &timer)
 }
 
 fn link_tinyasm(
-    sink prog: mir.Program, sources: diag.Sources, root: str, debug: bool,
-    exe: str, opt: str, link: Vec(str), keep: bool, inout timer: timing.Timer
+    sink prog: mir.Program,
+    sources: diag.Sources,
+    root: str,
+    debug: bool,
+    exe: str,
+    opt: str,
+    link: Vec(str),
+    keep: bool,
+    extra: Option(dyn Compatibility),
+    inout timer: timing.Timer
 ) -> Result((), String) {
     var prog = prog
     let tgt = prog.target
@@ -802,7 +812,7 @@ fn link_tinyasm(
         env.get("JIHOO_LD").is_none() && env.get("JIHOO_LINKER").is_none()
     let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", firmware, &timer)?
     if keep {
-        let ll = emit_ir(prog, sources, debug, opt)
+        let ll = extension(extra).ir(prog, sources, debug, opt)
         timer.lap("IR generation")
         keep_ir(exe, ll.as_str())?
     }
@@ -844,7 +854,7 @@ fn link_tinyasm(
         Ok(_) => {
             var paths = Vec(String).new()
             paths.push(path.clone())
-            link_objects(paths, exe, opt, tgt, profile, sanitize, link, debug)
+            link_objects(paths, exe, opt, tgt, profile, sanitize, link, debug, true)
         }
         Err(e) => Err("cannot write " + path.as_str() + ": " + e.to_string().as_str())
     }
@@ -854,160 +864,7 @@ fn link_tinyasm(
     linked
 }
 
-// Writes the IR and has clang (`JIHOO_CC`) optimize and link it. If clang
-// fails, its messages, without warnings, are the error.
-fn link_exe(
-    selected: str,
-    ll: str,
-    exe: str,
-    opt: str,
-    tgt: target.Target,
-    profile: target.Profile,
-    sanitize: target.Sanitizer,
-    link: Vec(str),
-    keep: bool,
-    workers: i64,
-    storage: cache.Config,
-    inout timer: timing.Timer
-) -> Result((), String) {
-    if selected == "llvm" {
-        return link_object(
-            ll,
-            exe,
-            opt,
-            tgt,
-            profile,
-            sanitize,
-            link,
-            keep,
-            workers,
-            storage,
-            &timer
-        )
-    }
-    if selected != "clang" {
-        return Err(String.from("unknown JIHOO_BACKEND; use llvm, clang or tinyasm"))
-    }
-    if env.get("JIHOO_LINKER") == Some("tinyasm") {
-        return Err("JIHOO_LINKER=tinyasm requires the llvm or tinyasm backend".to_string())
-    }
-    let freestanding = match profile {
-        Native => false
-        Freestanding => true
-        Wasi => return Err(String.from("WASI requires wasm32"))
-        Uefi => return Err(String.from("JIHOO_BACKEND=clang does not build UEFI programs"))
-    }
-    var ll_path = String.new()
-    if keep {
-        ll_path = with_extension(exe, "ll")
-    } else {
-        let name = "jihoo-" + fmt.n(os.pid() as i128).as_str() + "-" +
-            exe[name_start(exe)..exe.len] + ".ll"
-        ll_path = os.join(os.temp_dir().as_str(), name.as_str())
-    }
-    match fs.write_file(ll_path.as_str(), ll) {
-        Ok(_) => {}
-        Err(e) => return Err("cannot write " + ll_path.as_str() + ": " + e.to_string().as_str())
-    }
-    let cc = match env.get("JIHOO_CC") {
-        Some(c) => c
-        None => "clang"
-    }
-    let flag = "-fsanitize=" + sanitize.name()
-    var c = Vec(str).new()
-    c.push(opt)
-    c.push("-w")
-    c.push("-target")
-    c.push(tgt.triple())
-    c.push("-x")
-    c.push("ir")
-    c.push(ll_path.as_str())
-    c.push("-x")
-    c.push("none")
-    if sanitize.name().len > 0 { c.push(flag.as_str()) }
-    if freestanding {
-        // sections per function, so that unused ones (the 128-bit helpers of
-        // std.rt) are left out
-        c.push("-nostdlib")
-        c.push("-static")
-        c.push("-fuse-ld=lld")
-        c.push("-ffunction-sections")
-        c.push("-Wl,--gc-sections")
-    }
-    for l in link {
-        c.push(l)
-    }
-    if !freestanding {
-        c.push("-lm")
-    }
-    c.push("-o")
-    c.push(exe)
-    let r = process.output(cc, c.as_slice())
-    if !keep {
-        os.remove(ll_path.as_str())
-    }
-    timer.lap("clang")
-    let o = match r {
-        Ok(o) => o
-        Err(e) => return Err(
-            "cannot run " + cc + ": " + e.to_string().as_str() + " (set JIHOO_CC to clang)"
-        )
-    }
-    if !o.status.success() {
-        var msg = cc + " failed:\n"
-        var first = true
-        for l in o.stderr.as_str().lines() {
-            if l.contains("warning:") {
-                continue
-            }
-            if !first {
-                msg.push('\n')
-            }
-            msg.push_str(l)
-            first = false
-        }
-        return Err(msg)
-    }
-    Ok(())
-}
-
-fn link_object(
-    ll: str,
-    exe: str,
-    opt: str,
-    tgt: target.Target,
-    profile: target.Profile,
-    sanitize: target.Sanitizer,
-    link: Vec(str),
-    keep: bool,
-    workers: i64,
-    storage: cache.Config,
-    inout timer: timing.Timer
-) -> Result((), String) {
-    if keep { keep_ir(exe, ll)? }
-    let name = "jihoo-" + fmt.n(os.pid() as i128).as_str() + "-" +
-        exe[name_start(exe)..exe.len] + "."
-    let stem = os.join(os.temp_dir().as_str(), name.as_str())
-    let objs = backend.objects(
-        ll,
-        stem.as_str(),
-        opt,
-        tgt,
-        profile,
-        sanitize,
-        workers,
-        storage,
-        &timer
-    )?
-    let r = link_objects(objs, exe, opt, tgt, profile, sanitize, link, false)
-    for o in objs {
-        os.remove(o.as_str())
-    }
-    timer.lap("link")
-    r
-}
-
-fn keep_ir(exe: str, ll: str) -> Result((), String) {
+pub fn keep_ir(exe: str, ll: str) -> Result((), String) {
     let path = with_extension(exe, "ll")
     match fs.write_file(path.as_str(), ll) {
         Ok(_) => Ok(())
@@ -1023,7 +880,7 @@ fn save_elf(exe: str, sink result: Result(Vec(u8), String)) -> Result((), String
     Ok(())
 }
 
-fn link_objects(
+pub fn link_objects(
     objs: Vec(String),
     exe: str,
     opt: str,
@@ -1031,7 +888,8 @@ fn link_objects(
     profile: target.Profile,
     sanitize: target.Sanitizer,
     link: Vec(str),
-    uefi_dwarf: bool
+    uefi_dwarf: bool,
+    tinyasm: bool
 ) -> Result((), String) {
     let freestanding = profile.bare()
     let uefi = match profile { Uefi => true, _ => false }
@@ -1039,7 +897,7 @@ fn link_objects(
     // A plain freestanding ELF build needs no external linker. Respect a
     // configured toolchain and keep UEFI on the COFF linker.
     let builtin = freestanding && !uefi && linker.is_none() && env.get("JIHOO_LD").is_none() &&
-        selected_backend() == "tinyasm"
+        tinyasm
     if builtin || linker == Some("tinyasm") {
         if uefi { return Err("the tinyasm linker requires a Linux program".to_string()) }
         if sanitize.name().len > 0 {
@@ -1320,16 +1178,6 @@ fn source_files(dir: str, inout files: Vec(String), inout visited: Vec(String)) 
 }
 
 // Both formats consume the same diagnostic, including its related notes.
-// The program's LLVM IR, with line tables when `-g` asked for them.
-fn emit_ir(sink prog: mir.Program, sources: diag.Sources, debug: bool, opt: str) -> String {
-    if !debug { return llvm.emit(prog) }
-    let dir = match env.get("PWD") {
-        Some(d) => d
-        None => "."
-    }
-    llvm.emit_debug(prog, llvm.debug_info(sources, dir, opt != "-O0"))
-}
-
 fn source_error(sources: diag.Sources, d: diag.Diag, json_errors: bool) -> never {
     // Before any source was read, the error is that the root file could not be.
     if sources.files.len() == 0 { failure(diag.Kind.Io, d.msg.as_str()) }

@@ -266,6 +266,10 @@ fn units_override() -> i64 {
     max(n, 1)
 }
 
+fn llvm_identity() -> Option(String) {
+    cache.library_identity(env.get("JIHOO_LLVM")?)
+}
+
 fn cached_objects(
     ir: str, out: str, split: bool, opt: str, tgt: target.Target,
     profile: target.Profile, sanitize: target.Sanitizer, workers: i64,
@@ -274,7 +278,7 @@ fn cached_objects(
     let units = if split { units_override() } else { 0 }
     let identity = if storage.enabled() && env.get("JIHOO_BACKEND") != Some("clang") &&
         (split || cache.ordinary_output(out)) {
-        cache.llvm_identity()
+        llvm_identity()
     } else { None }
     let Some(llvm) = identity else {
         return unsafe {
@@ -295,7 +299,7 @@ fn cached_objects(
     let paths = unsafe {
         emit_objects(ir, out, split, opt, tgt, profile, sanitize, workers, units, &timer)?
     }
-    if cache.llvm_identity().unwrap_or(String.new()) == llvm.as_str() {
+    if llvm_identity().unwrap_or(String.new()) == llvm.as_str() {
         save_objects(storage, key.as_str(), paths)
     }
     timer.lap("object store")
@@ -319,7 +323,7 @@ fn object_key(
 pub fn build_key(ir: str, opt: str, tgt: target.Target, profile: target.Profile,
     sanitize: target.Sanitizer) -> Option(String) {
         if env.get("JIHOO_BACKEND") != Some("llvm") { return None }
-        let llvm = cache.llvm_identity()?
+        let llvm = llvm_identity()?
         let objects = object_key(
             ir,
             true,

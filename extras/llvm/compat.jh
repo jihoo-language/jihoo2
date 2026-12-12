@@ -1,0 +1,238 @@
+// Optional compatibility executable. Build with -I compiler so this entry
+// can use the same driver and checked MIR as the standalone compiler.
+import std.env
+import std.fs
+import std.process
+import std.sys
+import main as driver
+import backend
+import cache
+import diag
+import fmt
+import llvm
+import mir
+import os
+import target
+import timing
+import wasm
+
+struct Compatibility {}
+
+fn main() { driver.run(Some(Compatibility {})) }
+
+impl driver.Compatibility for Compatibility {
+    fn ir(self, sink prog: mir.Program, sources: diag.Sources, debug: bool, opt: str) -> String {
+        if !debug { return llvm.emit(prog) }
+        let dir = env.get("PWD").unwrap_or(".")
+        llvm.emit_debug(prog, llvm.debug_info(sources, dir, opt != "-O0"))
+    }
+
+    fn compile(
+        self, sink prog: mir.Program, sources: diag.Sources, path: str, options: driver.Output,
+        link: Vec(str), inout timer: timing.Timer
+    ) -> (Result((), String), Option(String)) {
+        let tgt = prog.target
+        let profile = prog.profile
+        let sanitize = prog.codegen.sanitize
+        let opt = options.opt
+        let ll = self.ir(prog, sources, options.debug, opt)
+        timer.lap("IR generation")
+        if tgt.wasm() {
+            if options.keep {
+                match driver.keep_ir(path, ll.as_str()) {
+                    Ok(_) => {}
+                    Err(e) => return (Err(e), None)
+                }
+            }
+            let emitted = wasm.compile(
+                ll.as_str(),
+                path,
+                opt,
+                options.stack_bytes,
+                options.object,
+                options.library,
+                link
+            )
+            timer.lap("clang")
+            return (emitted, None)
+        }
+        if options.object {
+            let emitted = backend.object(
+                ll.as_str(), path, opt, tgt, profile,
+                sanitize, options.workers, cache.Config.from_env(options.no_cache), &timer
+            )
+            return (emitted, None)
+        }
+        // Status 3 lets the test runner reuse a passing result for the same IR.
+        let fingerprint = if env.get("JIHOO_LINKER") != Some("tinyasm") &&
+            options.previous.is_some() && !options.keep && link.is_empty() {
+            backend.build_key(ll.as_str(), opt, tgt, profile, sanitize)
+        } else { None }
+        match &fingerprint {
+            Some(key) => if options.previous == Some(key.as_str()) {
+                if options.time_passes { eprintln(timer.report()) }
+                println(key)
+                sys.exit(3)
+            }
+            None => {}
+        }
+        let linked = link_exe(
+            options.backend, ll.as_str(), path, opt, tgt, profile, sanitize, link,
+            options.keep, options.workers, cache.Config.from_env(options.no_cache), &timer
+        )
+        (linked, fingerprint)
+    }
+}
+
+// Writes the IR and has clang (`JIHOO_CC`) optimize and link it. If clang
+// fails, its messages, without warnings, are the error.
+fn link_exe(
+    selected: str,
+    ll: str,
+    exe: str,
+    opt: str,
+    tgt: target.Target,
+    profile: target.Profile,
+    sanitize: target.Sanitizer,
+    link: Vec(str),
+    keep: bool,
+    workers: i64,
+    storage: cache.Config,
+    inout timer: timing.Timer
+) -> Result((), String) {
+    if selected == "llvm" {
+        return link_object(
+            ll,
+            exe,
+            opt,
+            tgt,
+            profile,
+            sanitize,
+            link,
+            keep,
+            workers,
+            storage,
+            &timer
+        )
+    }
+    if selected != "clang" {
+        return Err(String.from("unknown JIHOO_BACKEND; use llvm, clang or tinyasm"))
+    }
+    if env.get("JIHOO_LINKER") == Some("tinyasm") {
+        return Err("JIHOO_LINKER=tinyasm requires the llvm or tinyasm backend".to_string())
+    }
+    let freestanding = match profile {
+        Native => false
+        Freestanding => true
+        Wasi => return Err(String.from("WASI requires wasm32"))
+        Uefi => return Err(String.from("JIHOO_BACKEND=clang does not build UEFI programs"))
+    }
+    var ll_path = String.new()
+    if keep {
+        ll_path = driver.with_extension(exe, "ll")
+    } else {
+        let name = "jihoo-" + fmt.n(os.pid() as i128).as_str() + "-" +
+            exe[driver.name_start(exe)..exe.len] + ".ll"
+        ll_path = os.join(os.temp_dir().as_str(), name.as_str())
+    }
+    match fs.write_file(ll_path.as_str(), ll) {
+        Ok(_) => {}
+        Err(e) => return Err("cannot write " + ll_path.as_str() + ": " + e.to_string().as_str())
+    }
+    let cc = match env.get("JIHOO_CC") {
+        Some(c) => c
+        None => "clang"
+    }
+    let flag = "-fsanitize=" + sanitize.name()
+    var c = Vec(str).new()
+    c.push(opt)
+    c.push("-w")
+    c.push("-target")
+    c.push(tgt.triple())
+    c.push("-x")
+    c.push("ir")
+    c.push(ll_path.as_str())
+    c.push("-x")
+    c.push("none")
+    if sanitize.name().len > 0 { c.push(flag.as_str()) }
+    if freestanding {
+        // sections per function, so that unused ones (the 128-bit helpers of
+        // std.rt) are left out
+        c.push("-nostdlib")
+        c.push("-static")
+        c.push("-fuse-ld=lld")
+        c.push("-ffunction-sections")
+        c.push("-Wl,--gc-sections")
+    }
+    for l in link {
+        c.push(l)
+    }
+    if !freestanding {
+        c.push("-lm")
+    }
+    c.push("-o")
+    c.push(exe)
+    let r = process.output(cc, c.as_slice())
+    if !keep {
+        os.remove(ll_path.as_str())
+    }
+    timer.lap("clang")
+    let o = match r {
+        Ok(o) => o
+        Err(e) => return Err(
+            "cannot run " + cc + ": " + e.to_string().as_str() + " (set JIHOO_CC to clang)"
+        )
+    }
+    if !o.status.success() {
+        var msg = cc + " failed:\n"
+        var first = true
+        for l in o.stderr.as_str().lines() {
+            if l.contains("warning:") {
+                continue
+            }
+            if !first {
+                msg.push('\n')
+            }
+            msg.push_str(l)
+            first = false
+        }
+        return Err(msg)
+    }
+    Ok(())
+}
+
+fn link_object(
+    ll: str,
+    exe: str,
+    opt: str,
+    tgt: target.Target,
+    profile: target.Profile,
+    sanitize: target.Sanitizer,
+    link: Vec(str),
+    keep: bool,
+    workers: i64,
+    storage: cache.Config,
+    inout timer: timing.Timer
+) -> Result((), String) {
+    if keep { driver.keep_ir(exe, ll)? }
+    let name = "jihoo-" + fmt.n(os.pid() as i128).as_str() + "-" +
+        exe[driver.name_start(exe)..exe.len] + "."
+    let stem = os.join(os.temp_dir().as_str(), name.as_str())
+    let objs = backend.objects(
+        ll,
+        stem.as_str(),
+        opt,
+        tgt,
+        profile,
+        sanitize,
+        workers,
+        storage,
+        &timer
+    )?
+    let r = driver.link_objects(objs, exe, opt, tgt, profile, sanitize, link, false, false)
+    for o in objs {
+        os.remove(o.as_str())
+    }
+    timer.lap("link")
+    r
+}

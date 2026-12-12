@@ -173,8 +173,7 @@ fn replaceable(path: str, data: [u64; 32]) -> bool {
     }
 }
 
-pub fn llvm_identity() -> Option(String) {
-    let path = env.get("JIHOO_LLVM")?
+pub fn library_identity(path: str) -> Option(String) {
     if !path.contains("/") { return None }
     let real = os.canonical(path)?
     var data = [0 as u64; 32]

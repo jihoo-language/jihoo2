@@ -13,6 +13,8 @@ import wasm_slots
 import wasm_numeric as num
 import wasm_wide as big
 
+pub const DEFAULT_STACK: u32 = 1048576
+
 type Code = bin.Code
 type Op = lex.Op
 type Body = mir.Body

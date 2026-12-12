@@ -138,38 +138,4 @@ impl Codegen {
     pub fn default() -> Codegen {
         Codegen { no_red_zone: false, general_regs_only: false, sanitize: Sanitizer.Off }
     }
-
-    // The LLVM function attributes for the profile and code generation options.
-    pub fn attributes(self, t: Target, profile: Profile) -> String {
-        var a = String.new()
-        if self.no_red_zone { a.push_str("noredzone") }
-        match self.sanitize {
-            Off => {}
-            Address => {
-                if a.len() > 0 { a.push(' ') }
-                a.push_str("sanitize_address")
-            }
-            Thread => {
-                if a.len() > 0 { a.push(' ') }
-                a.push_str("sanitize_thread")
-            }
-        }
-        if self.general_regs_only {
-            if a.len() > 0 { a.push(' ') }
-            // What Rust's x86_64-unknown-none and aarch64-unknown-none-softfloat
-            // turn off. Programs have no floats here (sema rejects them), so
-            // soft-float only keeps x87 out.
-            a.push_str(match t {
-                X86_64 => "\"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-avx512f,+soft-float\""
-                Wasm32 => panic("general registers only requires a native architecture")
-                Aarch64 => "\"target-features\"=\"-neon,-fp-armv8\""
-            })
-        }
-        if profile.bare() {
-            if a.len() > 0 { a.push(' ') }
-            // Keep LLVM from introducing libc calls in bare programs.
-            a.push_str("\"no-builtins\"")
-        }
-        a
-    }
 }
