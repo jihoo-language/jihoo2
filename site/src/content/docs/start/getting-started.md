@@ -11,10 +11,10 @@ For a local project, start with a Linux release.
 ## Install
 
 The [Linux archives](https://github.com/jihoo-language/jihoo2/releases) include
-the standard library. The native compiler needs glibc 2.38 or later.
-
-In builds from the current source, `jihoo` generates machine code and links
-ordinary Linux programs without GCC or LLVM. The optional `jihoo-llvm` driver uses LLVM 23.
+the standard library. From 0.6.0, `jihoo` generates machine code and links
+ordinary programs on glibc Linux without a C compiler, external linker or
+LLVM. Use `jihoo-static` for a Linux host without glibc. The optional
+`jihoo-llvm` driver uses LLVM 23.
 
 The older 0.5.0 archive uses different names. Its `jihoo-tinyasm` needs a
 C linker driver, binutils and libc development files. Its `jihoo` uses LLVM.

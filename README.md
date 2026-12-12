@@ -66,9 +66,12 @@ fn main() {
 
 The [Linux releases](https://github.com/jihoo-language/jihoo2/releases)
 include the compiler and its standard library for x86_64 and aarch64.
-The native binaries require glibc 2.38 or later. In the published v0.5.0
-archive, use `bin/jihoo-tinyasm` for development without LLVM. That release
-uses a C driver and libc development files to link native programs.
+Starting with 0.6.0, add the archive's `bin/` directory to your `PATH` and
+run `jihoo --version`. Keep `share/jihoo/` under the same prefix so the
+compiler can find its library. The native `jihoo` compiler runs on glibc
+Linux and links ordinary programs itself. The archive also includes
+`jihoo-static` for Linux without glibc, a WASI compiler and the optional
+`jihoo-compat` driver for LLVM users.
 
 ## Build from source
 
@@ -142,8 +145,8 @@ C and UEFI builds use a COFF toolchain. See the
 
 ## Status
 
-The current jihoo2 release is
-[v0.5.0](https://github.com/jihoo-language/jihoo2/releases/tag/v0.5.0).
+The [latest release](https://github.com/jihoo-language/jihoo2/releases/latest)
+includes Linux downloads for x86_64 and aarch64 with SHA-256 checksums.
 
 jihoo2 continues jihoo's development line after 0.5.0 without the dependent
 core, with versions starting again at 0.1.0
