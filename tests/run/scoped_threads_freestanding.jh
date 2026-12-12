@@ -3,6 +3,8 @@
 import std.thread
 import std.sync
 
+struct Pair { x: i64, y: i64 }
+
 #[view]
 struct Report {
     text: str
@@ -104,6 +106,17 @@ fn main() {
     println(drops.load())
     //> result dropped
     //> 1
+
+    // The lifted worker and its fnptr must agree on register returns.
+    thread.scope(fn(s) {
+        let x = 39
+        let h = s.spawn(fn() { Pair { x: x, y: 3 } })
+        let pair = h.join()
+        println(pair.x)
+        println(pair.y)
+    })
+    //> 39
+    //> 3
 
     // An inner scope can borrow independently of the outer workers.
     thread.scope(fn(s) {

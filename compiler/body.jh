@@ -6969,6 +6969,12 @@ impl sema.Sema {
         cargs.push(CVal.Type(result))
         let id = self.instance(h.imp, cargs, span)?
         let sig = self.out[id as i64].sig.clone()
+        // The lifted environment and `*E` are both pointers, but spawn_env's
+        // fnptr uses the C return convention for C-compatible results.
+        let FnPtr(entry) = self.types.kind(sig.params[2]) else {
+            return Err(err(span, "expected a function pointer for the scoped thread entry"))
+        }
+        self.out[lf as i64].sig.c_abi = entry.c_abi
         var ops = Vec(Operand).new()
         ops.push(self.borrow_op(&fb, p, true, sig.params[0], span))
         ops.push(self.operand(&fb, captures, a.span)?)
@@ -6978,7 +6984,6 @@ impl sema.Sema {
         // anchors every handle (and any borrowed result) to this frame.
         let checkpoint = fb.thread_scopes[0].2
         ops.push(self.borrow_op(&fb, Place.local(checkpoint), false, sig.params[3], span))
-        // The entry has the same pointer ABI as the lifted closure's env.
         let v = self.emit_call(&fb, mir.Callee.Fn(id), ops, sig.ret, span)?
         match exp {
             Some(t) => self.coerce(&fb, v, t, span)
