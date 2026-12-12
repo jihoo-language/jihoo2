@@ -4,14 +4,14 @@ import nav from '../generated/nav.json';
 
 export const GITHUB = 'https://github.com/jihoo-language/jihoo2';
 // scripts/bump-version.sh keeps the release links and install commands in sync.
-export const RELEASE = '0.5.0';
+export const RELEASE = '0.6.0';
 export const RELEASE_URL = `${GITHUB}/releases/tag/v${RELEASE}`;
 
 export function install(arch: 'x86_64' | 'aarch64') {
   const name = `jihoo-v${RELEASE}-${arch}-linux`;
   return `curl -fsSL ${GITHUB}/releases/download/v${RELEASE}/${name}.tar.gz | tar xz
 export PATH="$PWD/${name}/bin:$PATH"
-jihoo-tinyasm --version`;
+jihoo --version`;
 }
 
 export type NavPage = { label: string; slug: string; badge?: string };

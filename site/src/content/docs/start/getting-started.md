@@ -23,9 +23,9 @@ On x86_64 Linux, run these commands in your shell. On ARM64 Linux, choose
 [Linux aarch64](../../#install) and copy the commands for that architecture.
 
 ```sh
-curl -fsSL https://github.com/jihoo-language/jihoo2/releases/download/v0.5.0/jihoo-v0.5.0-x86_64-linux.tar.gz | tar xz
-export PATH="$PWD/jihoo-v0.5.0-x86_64-linux/bin:$PATH"
-jihoo-tinyasm --version
+curl -fsSL https://github.com/jihoo-language/jihoo2/releases/download/v0.6.0/jihoo-v0.6.0-x86_64-linux.tar.gz | tar xz
+export PATH="$PWD/jihoo-v0.6.0-x86_64-linux/bin:$PATH"
+jihoo --version
 ```
 
 The `export` applies to the current shell. Keep the extracted directory
@@ -50,14 +50,14 @@ The first command checks the program. The second compiles it and prints
 `Hello, jihoo2!`.
 
 ```sh
-jihoo-tinyasm check hello.jh
-jihoo-tinyasm run hello.jh
+jihoo check hello.jh
+jihoo run hello.jh
 ```
 
 Use `build` to keep an executable you can run again.
 
 ```sh
-jihoo-tinyasm build hello.jh -o hello
+jihoo build hello.jh -o hello
 ./hello
 ```
 
