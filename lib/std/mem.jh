@@ -2,22 +2,35 @@
 
 import std.sys
 
+// A collection's element count may fit even when its byte count wraps.
+// Keep this check in release builds before handing the size to any allocator.
+fn allocation_bytes(n: i64, stride: i64) -> i64 {
+    let (bytes, overflow) = overflowing_mul(n, stride)
+    if n < 0 || stride < 0 || overflow { panic("capacity overflow") }
+    bytes
+}
+
 // Room for n values of type T, not initialized. Never null.
 pub unsafe fn alloc(comptime T: type, n: i64) -> *T {
-    if size_of(T) == 0 || n == 0 {
+    let bytes = allocation_bytes(n, size_of(T))
+    if bytes == 0 {
         return align_of(T) as *T
     }
-    sys.alloc_bytes(n * size_of(T)) as *T
+    sys.alloc_bytes(bytes) as *T
 }
 
 pub unsafe fn realloc(comptime T: type, p: *T, old: i64, n: i64) -> *T {
+    if old < 0 { panic("capacity overflow") }
+    let bytes = allocation_bytes(n, size_of(T))
     if size_of(T) == 0 {
         return p
     }
-    if old == 0 {
-        return alloc(T, n)
+    if bytes == 0 {
+        if old != 0 { sys.free_bytes(p as *u8) }
+        return align_of(T) as *T
     }
-    sys.realloc_bytes(p as *u8, n * size_of(T)) as *T
+    if old == 0 { return sys.alloc_bytes(bytes) as *T }
+    sys.realloc_bytes(p as *u8, bytes) as *T
 }
 
 pub unsafe fn dealloc(comptime T: type, p: *T, n: i64) {
@@ -105,7 +118,9 @@ fn allocation() {
         let r = realloc(i64, null, 0, 4)
         *(r + 3) = 7
         assert(*(r + 3) == 7, "realloc from nothing")
-        dealloc(r, 4)
+        let empty = realloc(r, 4, 0)
+        assert(empty != null && (empty as i64) % 8 == 0, "realloc to nothing")
+        dealloc(empty, 0)
         let d = dyn_box(String.from("boxed"))
         dyn_drop(String, d)
     }

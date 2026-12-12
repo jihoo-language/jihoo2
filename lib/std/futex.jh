@@ -1,0 +1,13 @@
+// Sleep and wake on a process-private Linux futex.
+import std.sysno
+
+const WAIT_PRIVATE: i64 = 128
+const WAKE_PRIVATE: i64 = 129
+
+pub unsafe fn wait(word: *u32, expected: u32) {
+    syscall(sysno.FUTEX, word, WAIT_PRIVATE, expected, 0, 0, 0)
+}
+
+pub unsafe fn wake(word: *u32, count: i64) {
+    syscall(sysno.FUTEX, word, WAKE_PRIVATE, count, 0, 0, 0)
+}

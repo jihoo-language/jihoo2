@@ -1,0 +1,128 @@
+// Sine and cosine of a single angle in radians, with shared range reduction.
+import std.float
+
+// floor(2^1280 * 2/pi), least significant limb first. Even the largest
+// finite f64 leaves over 250 bits of precision after multiplication.
+const TWO_OVER_PI: [u32; 40] = [
+    0x9af4361d, 0xf0cfbc20, 0xfc7b6bab, 0x56033046, 0x1f8d5d08,
+    0x6bfb5fb1, 0x8a5292ea, 0x3d0739f7, 0xebe5f17b, 0x7527bac7,
+    0x9e5fea2d, 0x4f463f66, 0x27cb09b7, 0x6d367ecf, 0x5a0a6d1f,
+    0xef2f118b, 0xde05980f, 0x1ff897ff, 0xbdf9283b, 0x9c845f8b,
+    0x835339f4, 0x3991d639, 0xb45f7e41, 0xe99c7026, 0x2ebb4484,
+    0xe88235f5, 0xb129a73e, 0xfe1deb1c, 0x09d1921c, 0x06492eea,
+    0x424dd2e0, 0xb7246e3a, 0xdebbc561, 0xfe5163ab, 0x3c439041,
+    0xdb629599, 0xf534ddc0, 0xfc2757d1, 0x4e441529, 0xa2f9836e
+]
+
+// The 32 bits starting at bit k, counting up from the low end.
+fn word(p: [u32], k: i64) -> u32 {
+    let i = k >> 5
+    let pair = p[i] as u64 | (p[i + 1] as u64 << 32)
+    (pair >> (k & 31)) as u32
+}
+
+// Payne-Hanek reduction for a positive normal x. Multiply the significand
+// by 2/pi in fixed point, keeping the quotient modulo four and a signed
+// fraction of a quadrant. The extra zero limb allows an unaligned read.
+fn reduce_large(x: f64) -> (u32, f64, f64) {
+    let parts = float.parts_f64(x)
+    let digits = [parts.f & 0xffffffff, parts.f >> 32]
+    var p = [0 as u32; 43]
+    for j in 0..2 {
+        var carry: u64 = 0
+        for i in 0..40 {
+            let t = digits[j] * TWO_OVER_PI[i] as u64 + p[i + j] as u64 + carry
+            p[i + j] = t as u32
+            carry = t >> 32
+        }
+        p[40 + j] = carry as u32
+    }
+
+    var k = 1280 - parts.e
+    let up = word(p[..], k - 1) & 1
+    let quadrant = ((word(p[..], k) & 3) + up) & 3
+    // When rounding up, complement the fractional bits before conversion
+    // so an angle close to a multiple of pi/2 retains its small residual.
+    let mask = 0 -% up
+    let unit = 2.3283064365386963e-10 // 2^-32
+    var scale = if up == 0 { unit } else { -unit }
+    while k >= 144 && (word(p[..], k - 32) ^ mask) < 65536 {
+        k -= 16
+        scale /= 65536.0
+    }
+    let a = (word(p[..], k - 32) ^ mask) as f64
+    let b = (word(p[..], k - 64) ^ mask) as f64
+    let c = (word(p[..], k - 96) ^ mask) as f64
+    let d = (word(p[..], k - 128) ^ mask) as f64
+    // Split pi/2 after 21 significant bits so the first product is exact.
+    let leading = a * scale
+    let trailing = (b + (c + d * unit) * unit) * unit * scale
+    let hi = leading * 1.570796012878418
+    let lo = leading * 3.139164786504813e-7 + trailing * 1.5707963267948966
+    let r = hi + lo
+    (quadrant, r, (hi - r) + lo)
+}
+
+// Write x as n*pi/2 + r + tail, with |r| <= pi/4 up to rounding.
+fn reduce(x: f64) -> (u32, f64, f64) {
+    if x <= 0.7853981633974483 { return (0, x, 0.0) }
+    if x < 65536.0 {
+        let n = (x * 0.6366197723675814 + 0.5) as u32
+        // At most 16 bits in n and 37 in the leading part of pi/2.
+        let hi = x - n as f64 * 1.5707963267923333
+        let lo = n as f64 * 2.563344151594519e-12
+        let r = hi - lo
+        if abs(r) >= 1e-4 { return (n & 3, r, (hi - r) - lo) }
+    }
+    reduce_large(x)
+}
+
+pub fn sincos(x: f64) -> (f64, f64) {
+    let magnitude = abs(x)
+    if magnitude < 7.450580596923828e-9 { return (x, 1.0) }
+    if magnitude - magnitude != 0.0 { return (x - x, x - x) }
+    let (q, r, tail) = reduce(magnitude)
+    let z = r * r
+
+    // Taylor series through r^17 and r^18 on the reduced interval.
+    var s = 2.8114572543455206e-15
+    s = s * z - 7.647163731819816e-13
+    s = s * z + 1.6059043836821613e-10
+    s = s * z - 2.505210838544172e-8
+    s = s * z + 2.7557319223985893e-6
+    s = s * z - 0.0001984126984126984
+    s = s * z + 0.008333333333333333
+    s = s * z - 0.16666666666666666
+    var c = -1.5619206968586225e-16
+    c = c * z + 4.779477332387385e-14
+    c = c * z - 1.1470745597729725e-11
+    c = c * z + 2.08767569878681e-9
+    c = c * z - 2.755731922398589e-7
+    c = c * z + 2.48015873015873e-5
+    c = c * z - 0.001388888888888889
+    c = c * z + 0.041666666666666664
+
+    // Preserve the rounding error of 1 - z/2 and apply the residual
+    // angle before the final rounding of each function.
+    let base = 1.0 - 0.5 * z
+    let correction = (1.0 - base) - 0.5 * z + z * z * c
+    let sine = r + (r * z * s + tail * (base + correction))
+    let cosine = base + (correction - tail * sine)
+    let (a, b) = match q {
+        0 => (sine, cosine)
+        1 => (cosine, -sine)
+        2 => (-sine, -cosine)
+        _ => (-cosine, sine)
+    }
+    (if x < 0.0 { -a } else { a }, b)
+}
+
+#[test]
+fn near_quadrant_boundary() {
+    // These f64 values above 10^255 differ from multiples of pi/2 by
+    // less than 10^-18. Compare the small components against MPFR.
+    let (s, c) = sincos(f64.from_bits(0x7506ac5b262ca1ff))
+    assert(s == 1.0 && abs(c - f64.from_bits(0xbc214ae72e6ba22f)) <= 9.63e-35, "small cosine")
+    let (s2, c2) = sincos(f64.from_bits(0x7516ac5b262ca1ff))
+    assert(c2 == -1.0 && abs(s2 - f64.from_bits(0xbc314ae72e6ba22f)) <= 1.93e-34, "small sine")
+}

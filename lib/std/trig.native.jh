@@ -1,0 +1,7 @@
+// Hosted Linux keeps the platform math library's rounding.
+extern fn sin(x: f64) -> f64
+extern fn cos(x: f64) -> f64
+
+pub fn sincos(x: f64) -> (f64, f64) {
+    unsafe { (sin(x), cos(x)) }
+}

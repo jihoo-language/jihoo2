@@ -21,6 +21,10 @@ pub unsafe fn start_raw(entry: fnptr(*u8), arg: *u8) -> u64 {
 
 pub unsafe fn wait(t: u64) {}
 
+pub fn with_stack(size: i64, job: fn()) {
+    job()
+}
+
 // One processor.
 pub fn cpu_count() -> i64 {
     1

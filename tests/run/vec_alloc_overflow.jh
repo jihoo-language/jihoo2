@@ -1,0 +1,16 @@
+// run-release
+// exit: 5
+//> capacity overflow
+import std.sys
+
+#[panic_handler]
+fn on_panic(msg: str) -> never {
+    println(msg)
+    sys.exit(5)
+}
+
+fn main() {
+    // This many u64s would wrap the allocation request to eight bytes.
+    let v = Vec(u64).with_capacity((1 << 61) + 1)
+    println(v.capacity())
+}

@@ -33,8 +33,8 @@ fn thread_main(arg: *u8) {
 
 // The thread's id, at the top of its stack mapping: the kernel writes it
 // when the thread starts and clears it, waking `wait`, when it ends.
-unsafe fn tid_of(base: *u8) -> *i32 {
-    (base + STACK - 8) as *i32
+unsafe fn tid_of(base: *u8, size: i64) -> *i32 {
+    (base + size - 8) as *i32
 }
 
 // Starts `*f` on a new thread. `*f` must stay alive and unchanged until
@@ -45,23 +45,31 @@ pub unsafe fn start(f: *fn()) -> u64 {
 
 // `arg` and everything the entry uses must outlive `wait`.
 pub unsafe fn start_raw(entry: fnptr(*u8), arg: *u8) -> u64 {
+    let Some(t) = try_start(STACK, entry, arg) else { panic("cannot start a thread") }
+    t
+}
+
+unsafe fn try_start(size: i64, entry: fnptr(*u8), arg: *u8) -> Option(u64) {
     // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK
-    let base = syscall(sysno.MMAP, 0, STACK, 3, 0x20022, -1, 0)
-    if base < 0 && base > -4096 {
-        panic("cannot start a thread")
-    }
+    let base = syscall(sysno.MMAP, 0, size, 3, 0x20022, -1, 0)
+    if base < 0 && base > -4096 { return None }
     let b = base as *u8
-    syscall(sysno.MPROTECT, b, GUARD, 0)
-    let tid = tid_of(b)
-    if jihoo_clone(CLONE_THREAD_FLAGS, b + STACK - 16, tid, tid, entry, arg) < 0 {
-        panic("cannot start a thread")
+    let tid = tid_of(b, size)
+    if syscall(sysno.MPROTECT, b, GUARD, 0) < 0 ||
+        jihoo_clone(CLONE_THREAD_FLAGS, b + size - 16, tid, tid, entry, arg) < 0 {
+        syscall(sysno.MUNMAP, b, size)
+        return None
     }
-    base as u64
+    Some(base as u64)
 }
 
 pub unsafe fn wait(t: u64) {
+    wait_for(t, STACK)
+}
+
+unsafe fn wait_for(t: u64, size: i64) {
     let b = t as *u8
-    let tid = tid_of(b)
+    let tid = tid_of(b, size)
     loop {
         let v = atomic_load(tid)
         if v == 0 {
@@ -69,7 +77,20 @@ pub unsafe fn wait(t: u64) {
         }
         syscall(sysno.FUTEX, tid, FUTEX_WAIT, v, 0, 0, 0)
     }
-    syscall(sysno.MUNMAP, b, STACK)
+    syscall(sysno.MUNMAP, b, size)
+}
+
+// Wait for the job before its captures go out of scope. If a larger stack
+// is unavailable the caller's stack is still usable.
+pub fn with_stack(size: i64, job: fn()) {
+    // Keep the stack aligned, including the space reserved for the thread id.
+    let bytes = max(STACK, size) & -16
+    unsafe {
+        match try_start(bytes, thread_main, &job as *u8) {
+            Some(t) => wait_for(t, bytes)
+            None => job()
+        }
+    }
 }
 
 // The number of processors this process may run on, at least 1.

@@ -188,13 +188,19 @@ pub fn rmdir_raw(path: str) -> i64 {
     result(unsafe { libc.rmdir(p.ptr) } as i64)
 }
 
+// The child's pid in the parent, zero in the child, or -errno. The child
+// must not use locks that other threads could hold when the process forks.
+pub unsafe fn fork_raw() -> i64 {
+    result(libc.fork() as i64)
+}
+
 // Starts a program in a new process with `stdio[i]` as its file descriptor
 // `i` (-1 keeps this process's own); the child's pid, or `-errno` when it
 // cannot fork. When `execve` fails, the child writes its error number to
 // `report` (4 bytes, little-endian) and exits with 127; `report` should be
 // above 2 and close on exec, so that a started program closes it.
 pub unsafe fn spawn_raw(path: *u8, argv: **u8, envp: **u8, stdio: [i32; 3], report: i32) -> i64 {
-    let pid = libc.fork()
+    let pid = fork_raw()
     if pid == 0 {
         reset_sigpipe()
         for i in 0..3 {
@@ -213,7 +219,7 @@ pub unsafe fn spawn_raw(path: *u8, argv: **u8, envp: **u8, stdio: [i32; 3], repo
         libc.write(report, &b[0], 4)
         libc._exit(127)
     }
-    result(pid as i64)
+    pid
 }
 
 // Waits for a child once (a signal makes it return `-EINTR`); its pid, the

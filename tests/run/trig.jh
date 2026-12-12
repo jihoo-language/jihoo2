@@ -1,0 +1,52 @@
+import std.float
+import std.trig
+import std.quantum as q
+
+fn close(x: f64, expected: u64) -> bool {
+    let bits = x.to_bits()
+    if bits > expected { bits - expected <= 1 } else { expected - bits <= 1 }
+}
+
+fn check(bits: u64, sine: u64, cosine: u64) {
+    let x = f64.from_bits(bits)
+    let (s, c) = trig.sincos(x)
+    assert(close(s, sine) && close(c, cosine), "sine and cosine within one ULP")
+    let (negative_s, negative_c) = trig.sincos(-x)
+    assert(negative_s == -s && negative_c == c, "odd sine and even cosine")
+}
+
+fn main() {
+    for bits in [0 as u64, 1, 0x000fffffffffffff, 0x8000000000000000, 0x8000000000000001] {
+        let (s, c) = trig.sincos(f64.from_bits(bits))
+        assert(s.to_bits() == bits && c == 1.0, "signed zeros and subnormals")
+    }
+    for bits in [0x7ff0000000000000 as u64, 0xfff0000000000000, 0x7ff8000000000001] {
+        let (s, c) = trig.sincos(f64.from_bits(bits))
+        assert(s != s && c != c, "nonfinite angles")
+    }
+
+    // MPFR, rounded to nearest at 53 bits. Check both sides of pi/4 and
+    // pi/2, other quadrants, the reduction cutoff, and the full f64 range.
+    check(0x3fc0000000000000, 0x3fbfeaaeee86ee36, 0x3fefc015527d5bd3)
+    check(0x3fe921fb54442d18, 0x3fe6a09e667f3bcc, 0x3fe6a09e667f3bcd)
+    check(0x3fe921fb54442d19, 0x3fe6a09e667f3bcd, 0x3fe6a09e667f3bcc)
+    check(0x3ff921fb54442d18, 0x3ff0000000000000, 0x3c91a62633145c07)
+    check(0x3ff921fb54442d19, 0x3ff0000000000000, 0xbca72cece675d1fd)
+    check(0x400921fb54442d18, 0x3ca1a62633145c07, 0xbff0000000000000)
+    check(0x4012d97c7f3321d2, 0xbff0000000000000, 0xbcaa79394c9e8a0a)
+    check(0x4046c6cbc45dc8de, 0x3ff0000000000000, 0xbc26d61b58c99c43)
+    check(0x40efffffffffffff, 0x3fe62566735c3ddd, 0xbfe7194531087760)
+    check(0x40f0000000000000, 0x3fe62566735b8513, 0xbfe719453109288b)
+    check(0x4415af1d78b58c40, 0xbfe4a5e605fd6450, 0x3fe872720fc60d3d)
+    check(0x7fefffffffffffff, 0x3f7452fc98b34e97, 0xbfefffe62ecfab75)
+
+    var circuit = q.Circuit.new()
+    var target = q.alloc_zero(&circuit)
+    q.p(&circuit, f64.from_bits(0x7fefffffffffffff), &target)
+    q.finish(&circuit, move target)
+    let phase = circuit.gates()[0].matrix.u11
+    assert(close(phase.re, 0xbfefffe62ecfab75) && close(phase.im, 0x3f7452fc98b34e97),
+        "phase gate")
+    println("sine and cosine ok")
+    //> sine and cosine ok
+}

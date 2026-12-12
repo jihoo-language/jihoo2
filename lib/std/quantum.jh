@@ -1,11 +1,9 @@
 // A circuit of single-target unitary gates, with little-endian wire indices.
 import std.thread
+import std.trig
 
 const ZERO_LIMIT: f64 = 1e-12
 const INV_SQRT_2: f64 = 0.7071067811865475244
-
-extern fn sin(x: f64) -> f64
-extern fn cos(x: f64) -> f64
 
 // A circuit ID remains unique even after the circuit is moved or dropped.
 static NEXT_CIRCUIT_ID: u64 = 0
@@ -51,7 +49,8 @@ fn diagonal(a: Complex, b: Complex) -> Matrix {
 
 fn rotation(angle: f64) -> Complex {
     assert((angle - angle) == 0.0, "a quantum gate angle must be finite")
-    unsafe { Complex.new(cos(angle), sin(angle)) }
+    let (sine, cosine) = trig.sincos(angle)
+    Complex.new(cosine, sine)
 }
 
 fn x_matrix() -> Matrix {

@@ -1,0 +1,57 @@
+#![freestanding]
+// Grow across small-block classes and Linux page boundaries.
+import std.os_thread
+import std.sys
+import std.thread
+
+fn growth() {
+    unsafe {
+        var p = sys.alloc_bytes(0)
+        var used = 0
+        for n in [
+            1, 16, 17, 32, 33, 48, 49, 64, 65, 96, 97, 128, 129, 256, 512, 1024, 1536, 2048,
+            2049, 3072, 4096, 4097, 8192, 8193, 16384, 65536, 131073
+        ] {
+            p = sys.realloc_bytes(p, n)
+            assert((p as i64 & 15) == 0, "alignment")
+            for i in 0..used {
+                assert(p[i] == i as u8, "reallocation preserves every byte")
+            }
+            for i in used..n { p[i] = i as u8 }
+            used = n
+        }
+        sys.free_bytes(p)
+    }
+}
+
+// Hold enough blocks at once to exercise both local and shared free lists.
+// Return some of them to a different thread for destruction.
+fn rows(seed: i64) -> Vec(Vec(u8)) {
+    var out = Vec(Vec(u8)).new()
+    for n in [1, 17, 63, 120, 700, 1521, 2400, 5120, 8256] {
+        for i in 0..96 {
+            var row = Vec(u8).with_capacity(n)
+            row.push((i + seed) as u8)
+            out.push(row)
+        }
+    }
+    out
+}
+
+fn main() {
+    var calls = 0
+    os_thread.with_stack(16777217, fn() {
+        growth()
+        calls += 1
+    })
+    assert(calls == 1, "the caller waits for its job")
+    for k in 0..4 {
+        let (a, b) = thread.join(fn() { rows(k) }, fn() { rows(k + 7) })
+        for i in 0..a.len() {
+            assert(a[i][0] == (i % 96 + k) as u8, "worker data")
+            assert(b[i][0] == (i % 96 + k + 7) as u8, "caller data")
+        }
+    }
+    println("ok")
+    //> ok
+}

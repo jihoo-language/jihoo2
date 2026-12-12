@@ -1,6 +1,7 @@
 // The operating system, through Linux system calls (no libc).
 
 import std.sysno
+import std.futex
 // 128-bit division and float conversions, which LLVM calls
 import std.rt
 
@@ -86,27 +87,26 @@ pub fn abort() -> never {
 
 // ---- memory ----
 //
-// Blocks up to 2 KiB come from size classes (16, 32, ... 2048 bytes), each
-// with a list of free blocks, carved out of 1 MiB chunks; bigger ones are
-// mapped on their own. Each block's size class (or mapped size) is in the
-// 16 bytes before it.
+// Small allocations have 16, 32, ... 2048 usable bytes, carved out of
+// 1 MiB chunks. A 16-byte header keeps each payload aligned and records
+// -1 - class for a small block or the mapped length for a large one.
 
 const CHUNK: i64 = 1048576
+const HEADER: i64 = 16
+const CLASSES: i64 = 8
+const SMALL: i64 = 16 << (CLASSES - 1)
 
-static FREE: [*u8; 8] = zeroed([*u8; 8])
+static FREE: [*u8; CLASSES] = zeroed([*u8; CLASSES])
 static CUR: *u8 = null
 static END: *u8 = null
 // Threads take turns: 0 free, 1 held, 2 held and others may be waiting.
 static LOCK: u32 = 0
 
-const FUTEX_WAIT_PRIVATE: i64 = 128
-const FUTEX_WAKE_PRIVATE: i64 = 129
-
 unsafe fn lock() {
     let s = &LOCK as *u32
     if !atomic_cas(s, 0, 1) {
         while atomic_swap(s, 2) != 0 {
-            syscall(sysno.FUTEX, s, FUTEX_WAIT_PRIVATE, 2, 0, 0, 0)
+            futex.wait(s, 2)
         }
     }
 }
@@ -114,17 +114,25 @@ unsafe fn lock() {
 unsafe fn unlock() {
     let s = &LOCK as *u32
     if atomic_swap(s, 0) == 2 {
-        syscall(sysno.FUTEX, s, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0)
+        futex.wake(s, 1)
     }
+}
+
+fn out_of_memory() -> never {
+    write_err("out of memory\n")
+    abort()
+}
+
+fn mapped_size(n: i64) -> i64 {
+    // The header and rounding must fit even in a release build.
+    if n < 0 || n > 9223372036854775807 - HEADER - 4095 { out_of_memory() }
+    (n + HEADER + 4095) & -4096
 }
 
 unsafe fn map(n: i64) -> *u8 {
     // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
     let p = syscall(sysno.MMAP, 0, n, 3, 0x22, -1, 0)
-    if p < 0 && p > -4096 {
-        write_err("out of memory\n")
-        abort()
-    }
+    if p < 0 && p > -4096 { out_of_memory() }
     p as *u8
 }
 
@@ -138,21 +146,58 @@ fn class_of(n: i64) -> i64 {
     c
 }
 
-unsafe fn alloc_locked(n: i64) -> *u8 {
-    let need = n + 16
-    if need > 2048 {
-        let total = (need + 4095) / 4096 * 4096
-        let p = map(total)
-        *(p as *i64) = total
-        return p + 16
+// A bounded set of free lists spreads repeated allocations over several
+// locks. Any thread can use any list. A busy or full cache falls back to
+// the shared pool, so no thread waits while holding a cache lock.
+struct BlockCache {
+    lock: u32
+    count: [u8; CLASSES]
+    free: [*u8; CLASSES]
+}
+
+const CACHE_COUNT: i64 = 32
+static CACHES: [BlockCache; CACHE_COUNT] = zeroed([BlockCache; CACHE_COUNT])
+
+unsafe fn block_cache() -> *BlockCache {
+    // The usual thread stack is 8 MiB. Its address is only a hint and
+    // collisions are safe, including with a custom stack or deep recursion.
+    var marker = 0
+    let i = ((&marker as i64) >> 23) & (CACHE_COUNT - 1)
+    &CACHES[i]
+}
+
+unsafe fn cached_block(c: i64) -> *u8 {
+    let b = block_cache()
+    if !atomic_cas(&b[0].lock, 0, 1) { return null }
+    let p = b[0].free[c]
+    if p != null {
+        b[0].free[c] = *(p as **u8)
+        b[0].count[c] -= 1
     }
-    let c = class_of(need)
+    atomic_store(&b[0].lock, 0)
+    p
+}
+
+unsafe fn cache_block(c: i64, p: *u8) -> bool {
+    let b = block_cache()
+    if !atomic_cas(&b[0].lock, 0, 1) { return false }
+    let keep = b[0].count[c] < 32
+    if keep {
+        *(p as **u8) = b[0].free[c]
+        b[0].free[c] = p
+        b[0].count[c] += 1
+    }
+    atomic_store(&b[0].lock, 0)
+    keep
+}
+
+unsafe fn alloc_locked(c: i64) -> *u8 {
     let f = FREE[c]
     if f != null {
         FREE[c] = *(f as **u8)
         return f
     }
-    let size = 16 << c
+    let size = (16 << c) + HEADER
     if CUR == null || CUR + size > END {
         CUR = map(CHUNK)
         END = CUR + CHUNK
@@ -160,48 +205,59 @@ unsafe fn alloc_locked(n: i64) -> *u8 {
     let b = CUR
     CUR = b + size
     *(b as *i64) = -1 - c
-    b + 16
-}
-
-unsafe fn free_locked(p: *u8) {
-    if p == null {
-        return
-    }
-    let tag = *((p - 16) as *i64)
-    if tag >= 0 {
-        syscall(sysno.MUNMAP, p - 16, tag)
-        return
-    }
-    let c = -1 - tag
-    *(p as **u8) = FREE[c]
-    FREE[c] = p
+    b + HEADER
 }
 
 pub unsafe fn alloc_bytes(n: i64) -> *u8 {
+    if n > SMALL || n < 0 {
+        let total = mapped_size(n)
+        let p = map(total)
+        *(p as *i64) = total
+        return p + HEADER
+    }
+    let c = class_of(n)
+    let cached = cached_block(c)
+    if cached != null { return cached }
     lock()
-    let p = alloc_locked(n)
+    let p = alloc_locked(c)
     unlock()
     p
 }
 
 pub unsafe fn free_bytes(p: *u8) {
+    if p == null { return }
+    let tag = *((p - HEADER) as *i64)
+    if tag >= 0 {
+        syscall(sysno.MUNMAP, p - HEADER, tag)
+        return
+    }
+    let c = -1 - tag
+    if cache_block(c, p) { return }
     lock()
-    free_locked(p)
+    *(p as **u8) = FREE[c]
+    FREE[c] = p
     unlock()
 }
 
 pub unsafe fn realloc_bytes(p: *u8, n: i64) -> *u8 {
-    lock()
-    let tag = *((p - 16) as *i64)
-    let old = if tag >= 0 { tag - 16 } else { (16 << (-1 - tag)) - 16 }
-    if n <= old {
-        unlock()
-        return p
+    if p == null { return alloc_bytes(n) }
+    let tag = *((p - HEADER) as *i64)
+    let old = if tag >= 0 { tag - HEADER } else { 16 << (-1 - tag) }
+    if n >= 0 && n <= old { return p }
+    if tag >= 0 {
+        // MREMAP_MAYMOVE lets Linux relocate the mapping without copying
+        // its contents. A failed remap leaves the original block intact.
+        let size = mapped_size(n)
+        let moved = syscall(sysno.MREMAP, p - HEADER, tag, size, 1)
+        if moved >= 0 || moved <= -4096 {
+            let base = moved as *u8
+            *(base as *i64) = size
+            return base + HEADER
+        }
     }
-    let q = alloc_locked(n)
+    let q = alloc_bytes(n)
     mem_copy(q, p, old)
-    free_locked(p)
-    unlock()
+    free_bytes(p)
     q
 }
 
@@ -300,14 +356,20 @@ pub fn rmdir_raw(path: str) -> i64 {
     unsafe { syscall(sysno.UNLINKAT, CWD, p.ptr, 0x200) }
 }
 
+// The child's pid in the parent, zero in the child, or -errno. The child
+// must not use locks that other threads could hold when the process forks.
+pub unsafe fn fork_raw() -> i64 {
+    // clone(SIGCHLD) copies the address space, including the caller's stack.
+    syscall(sysno.CLONE, 17, 0, 0, 0, 0)
+}
+
 // Starts a program in a new process with `stdio[i]` as its file descriptor
 // `i` (-1 keeps this process's own); the child's pid, or `-errno` when it
 // cannot fork. When `execve` fails, the child writes its error number to
 // `report` (4 bytes, little-endian) and exits with 127; `report` should be
 // above 2 and close on exec, so that a started program closes it.
 pub unsafe fn spawn_raw(path: *u8, argv: **u8, envp: **u8, stdio: [i32; 3], report: i32) -> i64 {
-    // clone(SIGCHLD): a fork.
-    let pid = syscall(sysno.CLONE, 17, 0, 0, 0, 0)
+    let pid = fork_raw()
     if pid == 0 {
         reset_sigpipe()
         for i in 0..3 {

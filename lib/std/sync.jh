@@ -4,10 +4,7 @@
 // them with `let` (see docs/language/threads.md).
 
 import std.mem
-import std.sysno
-
-const FUTEX_WAIT_PRIVATE: i64 = 128
-const FUTEX_WAKE_PRIVATE: i64 = 129
+import std.futex
 
 // An integer that threads read and change at once. Every operation is
 // sequentially consistent.
@@ -92,14 +89,14 @@ impl(T: type) Mutex(T) {
 unsafe fn lock_word(s: *u32) {
     if !atomic_cas(s, 0, 1) {
         while atomic_swap(s, 2) != 0 {
-            syscall(sysno.FUTEX, s, FUTEX_WAIT_PRIVATE, 2, 0, 0, 0)
+            futex.wait(s, 2)
         }
     }
 }
 
 unsafe fn unlock_word(s: *u32) {
     if atomic_swap(s, 0) == 2 {
-        syscall(sysno.FUTEX, s, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0)
+        futex.wake(s, 1)
     }
 }
 
@@ -273,7 +270,7 @@ impl(T: type) Channel(T) {
     unsafe fn changed(c: *Channel(T)) {
         atomic_add(&(*c).seq, 1)
         if atomic_load(&(*c).waiting) > 0 {
-            syscall(sysno.FUTEX, &(*c).seq, FUTEX_WAKE_PRIVATE, 2147483647, 0, 0, 0)
+            futex.wake(&(*c).seq, 2147483647)
         }
     }
 
@@ -282,7 +279,7 @@ impl(T: type) Channel(T) {
         let seq = atomic_load(&(*c).seq)
         atomic_add(&(*c).waiting, 1)
         unlock_word(&(*c).lock)
-        syscall(sysno.FUTEX, &(*c).seq, FUTEX_WAIT_PRIVATE, seq, 0, 0, 0)
+        futex.wait(&(*c).seq, seq)
         atomic_sub(&(*c).waiting, 1)
         lock_word(&(*c).lock)
     }
@@ -351,14 +348,14 @@ impl(T: type) Once(T) {
                     write(p, f())
                     (*o).slot = p
                     atomic_store(s, 2)
-                    let _ = syscall(sysno.FUTEX, s, FUTEX_WAKE_PRIVATE, 2147483647, 0, 0, 0)
+                    futex.wake(s, 2147483647)
                 } else {
                     loop {
                         let now = atomic_load(s)
                         if now == 2 {
                             break
                         }
-                        syscall(sysno.FUTEX, s, FUTEX_WAIT_PRIVATE, now, 0, 0, 0)
+                        futex.wait(s, now)
                     }
                 }
             }

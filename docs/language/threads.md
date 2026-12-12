@@ -243,8 +243,10 @@ Native programs use POSIX threads from libc.
 [Freestanding programs](profiles.md) start threads with the `clone` system call, each on
 a stack of its own (8 MiB of address space, used as touched, with a guard
 page), and wait for them with a futex that the kernel clears when the
-thread ends. The freestanding allocator takes a lock, so every thread can
-allocate. `cpu_count()` counts the processors the process may run on.
+thread ends. Any thread can free a block allocated by another. The
+freestanding allocator keeps bounded caches of small blocks behind
+separate locks. Larger allocations use independent memory mappings.
+`cpu_count()` counts the processors the process may run on.
 
 ## Checks that libraries write
 

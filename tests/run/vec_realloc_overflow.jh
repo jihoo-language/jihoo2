@@ -1,0 +1,18 @@
+// run-release
+// exit: 5
+//> capacity overflow
+import std.sys
+
+#[panic_handler]
+fn on_panic(msg: str) -> never {
+    println(msg)
+    sys.exit(5)
+}
+
+fn main() {
+    var v = Vec(u64).with_capacity(4)
+    v.push(7)
+    // Growing an existing buffer must check the byte count too.
+    v.reserve(1 << 61)
+    println(v.capacity())
+}

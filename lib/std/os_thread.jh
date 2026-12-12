@@ -6,6 +6,9 @@ import std.mem
 
 extern fn pthread_create(t: *u64, attr: *u8, start: fnptr(*u8) -> *u8, arg: *u8) -> i32
 extern fn pthread_join(t: u64, result: **u8) -> i32
+extern fn pthread_attr_init(attr: *u64) -> i32
+extern fn pthread_attr_setstacksize(attr: *u64, n: i64) -> i32
+extern fn pthread_attr_destroy(attr: *u64) -> i32
 extern fn sysconf(name: i32) -> i64
 
 // `_SC_NPROCESSORS_ONLN` on Linux.
@@ -60,6 +63,26 @@ pub unsafe fn wait(t: u64) {
     if pthread_join(t, null) != 0 {
         panic("cannot join a thread")
     }
+}
+
+// Run a job with a requested stack size, falling back to the caller's
+// stack if no thread can be made. The job can borrow its caller's locals.
+pub fn with_stack(size: i64, job: fn()) {
+    // pthread_attr_t: 56 bytes on x86_64, 64 on aarch64.
+    var attr = [0 as u64; 8]
+    var t: u64 = 0
+    unsafe {
+        if pthread_attr_init(&attr[0]) == 0 {
+            let started = pthread_attr_setstacksize(&attr[0], size) == 0 &&
+                pthread_create(&t, &attr[0] as *u8, thread_main, &job as *u8) == 0
+            pthread_attr_destroy(&attr[0])
+            if started {
+                wait(t)
+                return
+            }
+        }
+    }
+    job()
 }
 
 // The number of processors online, at least 1.
