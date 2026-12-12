@@ -34,6 +34,7 @@ import timing
 import tinyasm_backend
 import tinyasm.elf
 import linux_link
+import tinyasm.elf_link
 
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.5.0"
@@ -415,7 +416,7 @@ fn drive() {
             None => with_extension(file_stem(file), "o")
         }
         let emitted: Result((), String) = if tinyasm {
-            match tinyasm_object(&prog, sources, file, debug, opt != "-O0", &timer) {
+            match tinyasm_object(&prog, sources, file, debug, opt != "-O0", false, &timer) {
                 Ok(bytes) => match fs.write_bytes(output.as_str(), bytes.as_slice()) {
                     Ok(_) => Ok(())
                     Err(e) => Err("cannot write " + output.as_str() + ": " + e.to_string().as_str())
@@ -628,9 +629,10 @@ fn tinyasm_object(
     root: str,
     debug: bool,
     optimize: bool,
+    firmware: bool,
     inout timer: timing.Timer
 ) -> Result(Vec(u8), String) {
-    let obj = tinyasm_backend.object(&prog, sources, root, debug, optimize)
+    let obj = tinyasm_backend.object(&prog, sources, root, debug, optimize, firmware)
     timer.lap("tinyasm object")
     obj
 }
@@ -643,11 +645,31 @@ fn link_tinyasm(
     let target = prog.target
     let profile = prog.profile
     let sanitize = prog.codegen.sanitize
-    let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", &timer)?
+    let firmware = profile.name() == "uefi" && link.is_empty() &&
+        env.get("JIHOO_LD").is_none() && env.get("JIHOO_LINKER").is_none()
+    let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", firmware, &timer)?
     if keep {
         let ll = emit_ir(prog, sources, debug, opt)
         timer.lap("IR generation")
         keep_ir(exe, ll.as_str())?
+    }
+    if firmware {
+        return match fs.write_bytes(exe, obj.as_slice()) {
+            Ok(_) => Ok(())
+            Err(e) => Err("cannot write " + exe + ": " + e.to_string().as_str())
+        }
+    }
+    if !profile.bare() && sanitize.name().len == 0 {
+        let machine = match target { X86_64 => elf.Machine.X86_64, Aarch64 => elf.Machine.Aarch64 }
+        match linux_link.host_libraries(target, machine, link) {
+            None => {},
+            Some(libraries) => {
+                let pie = env.get("JIHOO_LINKER").is_none() || link.len() > 0
+                let linked = save_elf(exe, elf_link.host(machine, obj, libraries, pie))
+                timer.lap("link")
+                return linked
+            }
+        }
     }
     let dir = os.make_temp_dir(os.temp_dir().as_str(), "jihoo-tinyasm-")?
     let path = os.join(dir.as_str(), "program.o")
@@ -825,6 +847,14 @@ fn keep_ir(exe: str, ll: str) -> Result((), String) {
     }
 }
 
+fn save_elf(exe: str, sink result: Result(Vec(u8), String)) -> Result((), String) {
+    let image = result?
+    if !cache.materialize_executable(exe, image.as_slice()) {
+        return Err("cannot write ELF executable " + exe)
+    }
+    Ok(())
+}
+
 fn link_objects(
     objs: Vec(String),
     exe: str,
@@ -848,13 +878,9 @@ fn link_objects(
             return Err("sanitizer runtimes require the system linker".to_string())
         }
         let machine = match tgt { X86_64 => elf.Machine.X86_64, Aarch64 => elf.Machine.Aarch64 }
-        let image = if freestanding {
-            linux_link.freestanding(machine, objs, link)?
-        } else { linux_link.executable(machine, objs, link, opt, tgt)? }
-        if !cache.materialize_executable(exe, image.as_slice()) {
-            return Err("cannot write ELF executable " + exe)
-        }
-        return Ok(())
+        return save_elf(exe, if freestanding {
+            linux_link.freestanding(machine, objs, link)
+        } else { linux_link.executable(machine, objs, link, opt, tgt) })
     }
     let driver = if freestanding {
         match env.get("JIHOO_LD") {

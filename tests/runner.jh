@@ -1431,13 +1431,14 @@ impl Tests {
         ).is_ok() {
             return Err("building without LLVM says\n" + o.stderr.as_str())
         }
-        let native = exec("env", ["-u", "JIHOO_BACKEND", var_.as_str(),
-            self.compiler.as_str(), "run", "examples/hello.jh"])
-        if !native.status.success() || native.stdout != "Hello, jihoo!\n" {
-            return Err("default build without LLVM fails:\n" + native.stderr.as_str())
-        }
         let Some(compiler) = process.find(self.compiler.as_str()) else {
             return Err("cannot locate the compiler".to_string())
+        }
+        let native = exec("env", ["-u", "JIHOO_BACKEND", "-u", "JIHOO_LINKER", "-u", "JIHOO_LD",
+            "-u", "JIHOO_CC", var_.as_str(), "PATH=/no-tools", compiler.as_str(),
+            "run", "examples/hello.jh"])
+        if !native.status.success() || native.stdout != "Hello, jihoo!\n" {
+            return Err("native build without external tools fails:\n" + native.stderr.as_str())
         }
         let bare = exec("env", ["-u", "JIHOO_BACKEND", "-u", "JIHOO_LINKER", "-u", "JIHOO_LD",
             var_.as_str(), "JIHOO_CC=/no-cc", "PATH=/no-tools", compiler.as_str(),
@@ -1524,6 +1525,13 @@ impl Tests {
         var file = String.from(path)
         var objs = Vec(String).new()
         var a = Vec(str).new()
+        // Pure tinyasm firmware must boot without the configured COFF linker.
+        if tinyasm && !src.as_str().contains("// link:") {
+            a.push("-u")
+            a.push("JIHOO_LD")
+            a.push("-u")
+            a.push("JIHOO_LINKER")
+        }
         if tinyasm {
             a.push("JIHOO_BACKEND=tinyasm")
             a.push("JIHOO_LLVM=/no-libllvm.so")

@@ -1,0 +1,176 @@
+// Single-unit PE32+ images for UEFI. File offsets match RVAs, so fixups
+// can use the final section layout directly.
+import elf
+import std.mem
+import elf_link_input as io
+import elf_reloc
+
+const BASE: u64 = 0x140000000
+const PAGE: i64 = 4096
+const PE: i64 = 128
+const OPT: i64 = PE + 24
+const TABLE: i64 = OPT + 240
+
+struct Image {
+    bytes: Vec(u8)
+    strings: Vec(u8)
+    count: i64
+}
+
+impl Image {
+    fn section(inout self, name: str, data: [u8], flags: u64) -> i64 {
+        let start = self.bytes.len()
+        if data.len == 0 { return start }
+        let header = TABLE + self.count * 40
+        self.count += 1
+        var label = name.to_string()
+        if name.len > 8 {
+            label = "/" + self.strings.len().to_string().as_str()
+            self.strings.extend_from_slice(name.as_bytes())
+            self.strings.push(0)
+        }
+        for i, b in label.as_str().as_bytes() { self.bytes[header + i] = b }
+        self.bytes.extend_from_slice(data)
+        let end = (self.bytes.len() + PAGE - 1) / PAGE * PAGE
+        self.bytes.resize(end, 0)
+        io.patch(&self.bytes, header + 8, data.len as u64, 4)
+        io.patch(&self.bytes, header + 12, start as u64, 4)
+        io.patch(&self.bytes, header + 16, (end - start) as u64, 4)
+        io.patch(&self.bytes, header + 20, start as u64, 4)
+        io.patch(&self.bytes, header + 36, flags, 4)
+        start
+    }
+}
+
+fn index(sec: elf.Section) -> i64 {
+    match sec { Text => 0, ReadOnly => 1, Data => 2 }
+}
+
+// Group DIR64 fixups by 4 KiB page. An ABSOLUTE padding entry aligns
+// the next block to a four-byte boundary.
+fn relocations(sites: Vec(i64)) -> Vec(u8) {
+    var out = Vec(u8).new()
+    var i = 0
+    while i < sites.len() {
+        let page = sites[i] & -PAGE
+        let block = out.len()
+        out.resize(block + 8, 0)
+        io.patch(&out, block, page as u64, 4)
+        while i < sites.len() && sites[i] & -PAGE == page {
+            let entry = 0xA000 | (sites[i] - page)
+            out.push(entry as u8)
+            out.push((entry >> 8) as u8)
+            i += 1
+        }
+        let end = (out.len() + 3) / 4 * 4
+        out.resize(end, 0)
+        io.patch(&out, block + 4, (end - block) as u64, 4)
+    }
+    out
+}
+
+pub fn executable(
+    machine: elf.Machine, text: [u8], rodata: [u8], data: [u8],
+    symbols: [elf.ObjectSymbol], relocs: [elf.Relocation], extra: [elf.ExtraSection]
+) -> Result(Vec(u8), String) {
+    if TABLE + (4 + extra.len) * 40 > PAGE { return Err(String.from("too many PE sections")) }
+    let arm = machine == elf.Machine.Aarch64
+    var image = Image { bytes: Vec(u8).new(), strings: Vec(u8).new(), count: 0 }
+    image.bytes.resize(PAGE, 0)
+    image.strings.resize(4, 0)
+    let code = image.section(".text", text, 0x60000020)
+    let literals = image.section(".rdata", rodata, 0x40000040)
+    let writable = image.section(".data", data, 0xC0000040)
+    let starts = [code, literals, writable]
+    var entry = 0
+    for item in symbols {
+        if item.symbol.name == "efi_main" {
+            match item.symbol.binding { Global => { entry = code + item.symbol.start }, _ => {} }
+        }
+    }
+    if entry == 0 { return Err(String.from("missing UEFI entry point")) }
+    var sites = Vec(i64).new()
+    for rel in relocs {
+        let at = starts[index(rel.section)] + rel.offset
+        let item = symbols[rel.symbol]
+        match item.symbol.binding {
+            External | Common => return Err("undefined UEFI symbol " + item.symbol.name.as_str())
+            _ => {}
+        }
+        let target = (starts[index(item.section)] + item.symbol.start) as u64
+        let pc = at as u64
+        match rel.kind {
+            Absolute => {
+                let addend = io.read(image.bytes.as_slice(), at, 8)
+                io.patch(&image.bytes, at, BASE + target + addend, 8)
+                sites.push(at)
+            }
+            GotAddress => return Err(String.from("UEFI does not support GOT references"))
+            Call | Address => {
+                if arm {
+                    match rel.kind {
+                        Call => elf_reloc.apply(machine, &image.bytes, at, 283, target, 0, pc, 0)?
+                        _ => {
+                            elf_reloc.apply(machine, &image.bytes, at, 275, target, 0, pc, 0)?
+                            elf_reloc.apply(
+                                machine,
+                                &image.bytes,
+                                at + 4,
+                                277,
+                                target,
+                                0,
+                                pc + 4,
+                                0
+                            )?
+                        }
+                    }
+                } else {
+                    elf_reloc.apply(machine, &image.bytes, at, 2, target, -4, pc, 0)?
+                }
+            }
+        }
+    }
+    let blocks = relocations(sites)
+    let reloc = image.section(".reloc", blocks.as_slice(), 0x42000040)
+    if blocks.len() > 0 {
+        io.patch(&image.bytes, OPT + 152, reloc as u64, 4)
+        io.patch(&image.bytes, OPT + 156, blocks.len() as u64, 4)
+    }
+    for debug in extra {
+        let start = image.section(debug.name.as_str(), debug.bytes.as_slice(), 0x42000040)
+        for rel in debug.relocations {
+            let base = match rel.target { Code => BASE + code as u64, Extra(_) => 0 }
+            io.patch(&image.bytes, start + rel.offset, base + rel.addend as u64, rel.width as i64)
+        }
+    }
+    let size = image.bytes.len()
+    if size > 0xFFFFFFFF { return Err(String.from("UEFI image exceeds 4 GiB")) }
+    if image.strings.len() > 4 {
+        // Long DWARF section names use the COFF string table.
+        let length = image.strings.len()
+        io.patch(&image.strings, 0, length as u64, 4)
+        io.patch(&image.bytes, PE + 12, size as u64, 4)
+        image.bytes.extend_from_slice(image.strings.as_slice())
+    }
+    io.patch(&image.bytes, 0, 0x5A4D, 2)
+    io.patch(&image.bytes, 60, PE as u64, 4)
+    io.patch(&image.bytes, PE, 0x4550, 4)
+    io.patch(&image.bytes, PE + 4, if arm { 0xAA64 } else { 0x8664 }, 2)
+    io.patch(&image.bytes, PE + 6, image.count as u64, 2)
+    io.patch(&image.bytes, PE + 20, 240, 2)
+    io.patch(&image.bytes, PE + 22, 0x22, 2)
+    io.patch(&image.bytes, OPT, 0x20B, 2)
+    io.patch(&image.bytes, OPT + 4, (literals - code) as u64, 4)
+    io.patch(&image.bytes, OPT + 8, (size - literals) as u64, 4)
+    io.patch(&image.bytes, OPT + 16, entry as u64, 4)
+    io.patch(&image.bytes, OPT + 20, code as u64, 4)
+    io.patch(&image.bytes, OPT + 24, BASE, 8)
+    io.patch(&image.bytes, OPT + 32, PAGE as u64, 4)
+    io.patch(&image.bytes, OPT + 36, PAGE as u64, 4)
+    io.patch(&image.bytes, OPT + 56, size as u64, 4)
+    io.patch(&image.bytes, OPT + 60, PAGE as u64, 4)
+    io.patch(&image.bytes, OPT + 68, 10, 2) // EFI_APPLICATION
+    io.patch(&image.bytes, OPT + 70, 0x160, 2)
+    io.patch(&image.bytes, OPT + 108, 16, 4)
+    Ok(mem.replace(&image.bytes, Vec(u8).new()))
+}

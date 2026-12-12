@@ -1,12 +1,40 @@
-// Discover the target C library with a compiler driver. It is used for file
-// lookup and compiling C inputs, while ELF link editing stays in this process.
+// Plain host programs use the installed runtime directly. A compiler driver
+// handles C inputs, custom library searches and target sysroots.
 import std.env
 import std.fs
 import os
 import std.process
 import tinyasm.elf
 import tinyasm.elf_link
+import tinyasm.elf_dynamic
 import target
+
+pub fn host_libraries(
+    tgt: target.Target, machine: elf.Machine, args: Vec(str)
+) -> Option(Vec(String)) {
+    let linker = env.get("JIHOO_LINKER")
+    if tgt.name() != target.Target.host().name() || env.get("JIHOO_CC").is_some() ||
+        (linker.is_some() && linker != Some("tinyasm")) { return None }
+    for arg in args {
+        if arg != "-pie" { return None }
+    }
+    if !os.exists(elf_dynamic.interpreter(machine)) { return None }
+    let multiarch = match machine {
+        X86_64 => "x86_64-linux-gnu"
+        Aarch64 => "aarch64-linux-gnu"
+    }
+    var dirs = Vec(String).new()
+    for dir in ["/lib", "/usr/lib"] { dirs.push(os.join(dir, multiarch)) }
+    for dir in ["/lib64", "/usr/lib64", "/lib", "/usr/lib"] { dirs.push(dir.to_string()) }
+    var paths = Vec(String).new()
+    let Some(libc) = in_directories(dirs, "libc.so.6") else { return None }
+    paths.push(libc)
+    for name in ["libm.so.6", "libgcc_s.so.1"] {
+        let Some(path) = in_directories(dirs, name) else { continue }
+        paths.push(path)
+    }
+    Some(paths)
+}
 
 pub fn freestanding(
     machine: elf.Machine, objects: Vec(String), args: Vec(str)

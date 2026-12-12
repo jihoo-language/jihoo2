@@ -13,14 +13,15 @@ graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
 python3 scripts/dev.py tests/run/basics.jh
 ```
 
-Outside Graft, use a trusted tinyasm-capable seed such as the Linux
-v0.5.0 release's `bin/jihoo-tinyasm`. This path uses Python 3.11+, the
-system C toolchain (`cc`, `ld` and libc development files) and the checkout
-library. It needs no Clang, lld or libLLVM. The seed must be an absolute
-path separate from both dev outputs.
+Outside Graft, use Python 3.11+ and a trusted compiler built from this
+checkout. With the built-in Linux linker, plain cases need only the host
+runtime libraries and checkout library. Leave `JIHOO_CC` and `JIHOO_LD`
+unset to use the defaults. Older seeds such as v0.5.0's
+`bin/jihoo-tinyasm` still need a C toolchain and libc development files.
+The seed must be an absolute path separate from both dev outputs.
 
 ```sh
-export JIHOO_DEV_SEED="$HOME/jihoo-v0.5.0-$(uname -m)-linux/bin/jihoo-tinyasm"
+export JIHOO_DEV_SEED="$PWD/out/jihoo"
 python3 scripts/dev.py tests/run/basics.jh
 out/dev-jihoo run examples/hello.jh
 ```

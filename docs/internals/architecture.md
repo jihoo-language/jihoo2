@@ -9,14 +9,17 @@ shared library, verifies and optimizes the module with the new pass manager,
 then emits an object through the target machine C API. A large executable's
 module, once optimized whole, is emitted in up to eight units on separate
 threads, each reading the optimized bitcode into its own LLVM context and
-keeping its run of functions ([Command line](../reference/command-line.md#environment)). Native linking uses
+keeping its run of functions ([Command line](../reference/command-line.md#environment)). Native LLVM linking uses
 a C driver for libc startup files. The LLVM path uses `ld.lld` for freestanding
 code and its COFF linker for UEFI. The compiler needs no LLVM headers or C++ shim to build.
 `JIHOO_BACKEND=clang` retains the previous pipeline for comparisons.
 
 The default backend, tinyasm, takes checked MIR from the same frontend and emits
-an x86-64 or AArch64 ELF or COFF object directly. Freestanding Linux builds
-default to the in-process ELF linker when no linker is configured. The backend uses the language's type
+an x86-64 or AArch64 ELF or COFF object directly. Plain host and freestanding
+Linux builds default to the in-process ELF linker when no driver is
+configured. For native programs, `linux_link.jh` finds host runtime libraries
+and `tinyasm/elf_start.jh` supplies the entry point that hands the program's
+`main` and arguments to glibc. The backend uses the language's type
 layouts for stack slots, aggregate fields, and enum tags. It resolves
 local branches within the assembler and emits relocations for calls,
 function pointers, static storage, and constants. At C call boundaries
@@ -49,7 +52,9 @@ remain separate. The loop passes are disabled for debug and sanitizer
 builds, and general-registers-only builds skip SIMD.
 
 `compiler/tinyasm/` contains the jihoo port of tinyasm, including its
-encoder, assembler, ELF and COFF writers, x86-64 Linux JIT, demo, and tests. It is
+encoder, assembler, ELF and COFF writers, x86-64 Linux JIT, demo, and tests.
+For standalone UEFI builds, `tinyasm/pe.jh` resolves references directly
+from the assembler output and emits a PE32+ image with base relocations. It is
 part of the compiler source tree and builds with the bootstrap seed.
 
 The compiler is written in jihoo, in `compiler/`, and a released build of

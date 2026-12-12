@@ -156,7 +156,7 @@ class DevTest(unittest.TestCase):
         self.assertNotIn("JIHOO_CACHE_DIR", calls[0][2])
 
     def test_explicit_tinyasm_seed_without_graft_or_llvm(self):
-        for key in ("GRAFT_ENV", "INPUT_JIHOO_SEED", "JIHOO_LLVM"):
+        for key in ("GRAFT_ENV", "INPUT_JIHOO_SEED", "JIHOO_LLVM", "JIHOO_CC", "JIHOO_LD"):
             del self.env[key]
         for file in ("graft.graft", "graft.lock", "bootstrap/VERSION", "tool/llvm"):
             (self.root / file).unlink()
@@ -167,11 +167,30 @@ class DevTest(unittest.TestCase):
         self.assertEqual([call[0] for call in calls], ["seed", "seed", "runner", "runner"])
         for kind, _, env, _ in calls:
             self.assertNotIn("JIHOO_LLVM", env)
+            self.assertNotIn("JIHOO_CC", env)
+            self.assertNotIn("JIHOO_LD", env)
             self.assertEqual(env.get("JIHOO_BACKEND"), "tinyasm" if kind == "seed" else None)
         for bad in (SEED, str(self.root / "missing"), str(self.root / "out/dev-jihoo")):
             self.env["JIHOO_DEV_SEED"] = bad
             self.dev(status=2)
         self.assertEqual(calls, self.calls())
+
+    def test_tinyasm_seed_tracks_only_explicit_tool_overrides(self):
+        self.env["JIHOO_DEV_SEED"] = str(self.root / SEED)
+        ld = self.env.pop("JIHOO_LD")
+        self.dev(CASE)
+        for _, _, env, _ in self.calls():
+            self.assertEqual(env["JIHOO_CC"], self.env["JIHOO_CC"])
+            self.assertNotIn("JIHOO_LD", env)
+        self.write("tool/ld", "unused")
+        self.assertIn("reuse out/dev-jihoo", self.dev())
+        self.write("tool/cc", "updated")
+        self.assertIn("build out/dev-jihoo", self.dev())
+        self.env["JIHOO_LD"] = ld
+        self.assertIn("build out/dev-jihoo", self.dev())
+        self.assertEqual(self.calls()[-1][2]["JIHOO_LD"], ld)
+        self.write("tool/ld", "updated")
+        self.assertIn("build out/dev-jihoo", self.dev())
 
     def test_graft_build_uses_clang_without_libllvm(self):
         del self.env["JIHOO_LLVM"]

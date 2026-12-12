@@ -31,7 +31,7 @@ def arguments():
         epilog="With no cases, only build or reuse out/dev-jihoo. "
         f"Private builds use {' '.join(BUILD)} with the graft seed's {BUILD_BACKEND} backend. "
         "To work without LLVM or graft, set JIHOO_DEV_SEED to the absolute path "
-        "of a tinyasm-capable jihoo executable. Host tools default to cc and ld. "
+        "of a tinyasm-capable jihoo executable. JIHOO_CC and JIHOO_LD are optional. "
         "The new compiler checks selected cases with its ordinary backend. "
         "Name files in tests/{run,test,fail}, examples/, or lib/ (with #[test]) "
         "relative to the checkout. JIHOO_THREADS overrides the one-CPU default.",
@@ -103,8 +103,10 @@ def environment(threads):
             raise ValueError("expected an absolute INPUT_JIHOO_SEED from graft develop")
         seed = root / "bin/jihoo"
         backend = BUILD_BACKEND
-    for key, default in (("JIHOO_CC", "cc"), ("JIHOO_LD", "ld")):
-        env[key] = str(resolve_tool(key, os.environ.get(key, default)))
+    for key in ("JIHOO_CC", "JIHOO_LD"):
+        # Leave tool discovery to the standalone compiler unless overridden.
+        if "JIHOO_DEV_SEED" not in os.environ or key in os.environ:
+            env[key] = str(resolve_tool(key, os.environ.get(key, "")))
     if not executable(seed):
         raise ValueError(f"seed is not executable: {seed}")
     return seed, backend, env
@@ -161,15 +163,17 @@ def fingerprint(parts):
 
 def signatures(seed, env, cases):
     config = [seed]
+    tools = [Path(env[k]) for k in ("JIHOO_CC", "JIHOO_LD") if k in env]
     if "JIHOO_DEV_SEED" not in os.environ:
+        # The graft seed's clang driver invokes the system linker.
+        tools.append(Path("/usr/bin/ld"))
         config.extend([Path("graft.graft"), Path("graft.lock"), Path("bootstrap/VERSION"),
                        Path("bootstrap/SHA256SUMS"),
                        Path(f"bootstrap/jihoo-{os.uname().machine}-linux.tar.gz")])
     # CPU count affects scheduling, not build semantics.
     settings = {k: v for k, v in env.items() if k != "JIHOO_THREADS"}
-    tools = [Path(env[k]) for k in ("JIHOO_CC", "JIHOO_LD")]
     common = fingerprint([BUILD_RECIPE, BUILD, settings, [(str(p), digest(p)) for p in config],
-                          [tool_identity(p) for p in [*tools, Path("/usr/bin/ld")]],
+                          [tool_identity(p) for p in tools],
                           list(sources(Path("lib"))), fallback(seed)])
     jobs = [("dev-jihoo", "compiler/main.jh", ())]
     if cases:

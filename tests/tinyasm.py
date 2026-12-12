@@ -370,6 +370,19 @@ def test(compiler, directory):
     assert data[:7] == b"\x7fELF\x02\x01\x01"
     assert data[16:20] == b"\x01\x00\x3e\x00"  # ET_REL, EM_X86_64
 
+    # The default firmware path must work even when no COFF linker exists.
+    standalone = {**tool_env, "PATH": "/no-tools"}
+    for key in ("JIHOO_LD", "JIHOO_LINKER", "JIHOO_CC"):
+        standalone.pop(key, None)
+    for arch, machine_id in (("x86_64", b"\x64\x86"), ("aarch64", b"\x64\xaa")):
+        image = directory / f"direct-{arch}.efi"
+        run([shutil.which(compiler), "build", "-g", "--target", arch,
+             "tests/uefi/services.jh", "-o", image], env=standalone)
+        check_pe(image, machine_id)
+        if arch == "x86_64":
+            dump = run(["objdump", "--dwarf=decodedline", image])
+            assert b"services.jh" in dump.stdout and not dump.stderr
+
     aarch64(compile, source, directory, tool_env)
 
     machine = platform.machine()

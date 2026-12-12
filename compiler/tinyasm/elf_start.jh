@@ -1,0 +1,62 @@
+// Linux process entry for dynamically linked glibc programs. Supply null
+// init and fini callbacks so glibc uses the executable's dynamic tags.
+import elf
+
+fn function(name: str, binding: elf.Binding, size: i64) -> elf.ObjectSymbol {
+    elf.ObjectSymbol {
+        section: elf.Section.Text,
+        symbol: elf.Symbol { name: name.to_string(), binding: binding, start: 0, size: size },
+    }
+}
+
+pub fn object(machine: elf.Machine) -> Result(Vec(u8), String) {
+    var text = Vec(u8).new()
+    let (address, call): (i64, i64) = match machine {
+        X86_64 => {
+            text.extend_from_slice([
+                0x31, 0xED, // xor ebp, ebp
+                0x49, 0x89, 0xD1, // mov r9, rdx (rtld_fini)
+                0x5E, // pop rsi (argc)
+                0x48, 0x89, 0xE2, // mov rdx, rsp (argv)
+                0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+                0x50, 0x54, // padding, then push rsp (stack_end)
+                0x45, 0x31, 0xC0, 0x31, 0xC9, // xor r8d, r8d / xor ecx, ecx
+                0x48, 0x8D, 0x3D, 0, 0, 0, 0, // lea rdi, [rip + main]
+                0xE8, 0, 0, 0, 0, // call __libc_start_main
+                0x0F, 0x0B, // ud2
+            ])
+            (23, 28)
+        }
+        Aarch64 => {
+            let words: [u32; 12] = [
+                0xAA1F03FD, 0xAA1F03FE, // clear frame pointer and link register
+                0xAA0003E5, // mov x5, x0 (rtld_fini)
+                0xF94003E1, // ldr x1, [sp] (argc)
+                0x910023E2, // add x2, sp, #8 (argv)
+                0x910003E6, // mov x6, sp (stack_end)
+                0xAA1F03E3, 0xAA1F03E4, // mov x3, xzr / mov x4, xzr
+                0x90000000, 0x91000000, // adrp x0, main / add x0, x0, :lo12:main
+                0x94000000, // bl __libc_start_main
+                0xD4200000, // brk #0
+            ]
+            for word in words {
+                for i in 0..4 { text.push((word >> (8 * i)) as u8) }
+            }
+            (32, 40)
+        }
+    }
+    let symbols = [
+        function("_start", elf.Binding.Global, text.len()),
+        function("main", elf.Binding.External, 0),
+        function("__libc_start_main", elf.Binding.External, 0),
+    ]
+    let relocs = [
+        elf.Relocation {
+            section: elf.Section.Text, offset: address, symbol: 1, kind: elf.RelocKind.Address,
+        },
+        elf.Relocation {
+            section: elf.Section.Text, offset: call, symbol: 2, kind: elf.RelocKind.Call,
+        },
+    ]
+    elf.object_for(machine, text.as_slice(), [], [], symbols, relocs, [])
+}

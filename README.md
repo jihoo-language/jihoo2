@@ -68,29 +68,43 @@ Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
 compiler for x86_64 and aarch64 Linux with its standard library. Both
 `bin/jihoo` and `bin/jihoo-tinyasm` need glibc 2.38 or later.
 Compilers built from this checkout default to tinyasm. In the v0.5.0
-release, use `bin/jihoo-tinyasm` for LLVM-free development. Native programs
-need a C linker driver such as GCC and libc development files. UEFI needs
-lld's COFF linker.
+release, use `bin/jihoo-tinyasm` for LLVM-free development. That older
+compiler still needs a C driver and libc development files for native builds.
+Tinyasm builds standalone UEFI applications directly on both targets.
+UEFI builds with extra objects or the LLVM backend still need lld.
 
 ## Build from source
 
 ### Without LLVM
 
-On Linux with Python 3.11+, GCC, binutils and libc development files,
-point the helper at a trusted tinyasm-capable compiler. For example,
-after unpacking the v0.5.0 release for your architecture, run the following
-from the checkout, adjusting the installation path.
+With a compiler built from this checkout, ordinary Linux builds and
+self-hosting need no LLVM, C compiler, external linker or development
+headers. The compiler uses the system glibc loader, libc, libm and
+`libgcc_s.so.1`. Freestanding Linux executables are static.
+
+Run these commands from the checkout outside Graft. Use a trusted compiler
+with the built-in native linker and leave `JIHOO_CC`, `JIHOO_LD` and
+`JIHOO_LINKER` unset.
 
 ```sh
-export JIHOO_DEV_SEED="$HOME/jihoo-v0.5.0-$(uname -m)-linux/bin/jihoo-tinyasm"
-python3 scripts/dev.py tests/run/basics.jh
-out/dev-jihoo run examples/hello.jh
-out/dev-jihoo build compiler/main.jh -o out/jihoo
+mkdir -p out
+jihoo build compiler/main.jh -o out/jihoo
+out/jihoo run examples/hello.jh
+out/jihoo run examples/freestanding.jh
+out/jihoo build examples/uefi.jh -o out/hello.efi
+out/jihoo test tests/test/filter.jh -- map
 ```
 
-The helper builds the checkout compiler and test runner using tinyasm.
-The final command builds an optimized compiler with the new default.
-The bundled 0.4.1 seed predates tinyasm.
+The optional development helper needs Python 3.11+.
+
+```sh
+export JIHOO_DEV_SEED="$PWD/out/jihoo"
+python3 scripts/dev.py tests/run/basics.jh
+```
+
+To start from v0.5.0, use its `bin/jihoo-tinyasm` for the first build
+with GCC, binutils and libc development files installed. The bundled 0.4.1
+seed predates tinyasm and uses the pinned toolchain below.
 
 ### With the pinned toolchain
 
@@ -339,7 +353,7 @@ stored.
 are inferred, and compile-time closures can be named, captured and forwarded.
 Supported pipelines also run in the compile-time interpreter.
 
-Tinyasm emits native objects without loading LLVM. Freestanding Linux
+Tinyasm emits native objects without loading LLVM. Plain native and freestanding Linux
 builds use the in-process ELF linker unless a linker is configured.
 `JIHOO_BACKEND=llvm` selects LLVM 23's C API, with loop and SLP
 vectorization at `-O2`/`-O3`. `JIHOO_BACKEND=clang` selects the IR-file

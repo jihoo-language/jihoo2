@@ -12,6 +12,7 @@ import target
 import types
 import tinyasm.assembler
 import tinyasm.coff
+import tinyasm.pe
 import tinyasm.elf
 import tinyasm.encoder
 import tinyasm.registers
@@ -266,7 +267,8 @@ pub fn object(
     sources: diag.Sources,
     root: str,
     debug: bool,
-    optimize: bool
+    optimize: bool,
+    firmware: bool
 ) -> Result(Vec(u8), String) {
     let arm = p.target.name() == "aarch64"
     let uefi = p.profile.name() == "uefi"
@@ -300,7 +302,7 @@ pub fn object(
         traces: Vec(TraceFunction).new(),
         panic_handler: p.panic_handler,
     }
-    let result = encode(p, &code, sources, root, optimize)
+    let result = encode(p, &code, sources, root, optimize, firmware)
     p.types = mem.replace(&code.types, types.Types.new())
     result
 }
@@ -310,7 +312,7 @@ fn encode(
     inout code: Code,
     sources: diag.Sources,
     root: str,
-    optimize: bool
+    optimize: bool, firmware: bool
 ) -> Result(Vec(u8), String) {
     for init in p.statics { code.static_def(init)? }
     code.data.push(empty_data(String.from(".Ltinyasm.argc"), 8))
@@ -382,7 +384,7 @@ fn encode(
         )
     } else { Vec(elf.ExtraSection).new() }
     for sec in sanitizer_sections(result).into_iter() { extra.push(sec) }
-    object_file(p, code, result, extra.as_slice())
+    object_file(p, code, result, extra.as_slice(), firmware)
 }
 
 struct Functions {
@@ -516,7 +518,11 @@ fn reference(inout referenced: Set(u32), target: SymbolRef) {
 }
 
 fn object_file(
-    p: mir.Program, code: Code, result: assembler.Assembly, extra: [elf.ExtraSection]
+    p: mir.Program,
+    code: Code,
+    result: assembler.Assembly,
+    extra: [elf.ExtraSection],
+    firmware: bool
 ) -> Result(Vec(u8), String) {
     var referenced = Set(u32).new()
     for reloc in code.relocations { reference(&referenced, reloc.target) }
@@ -633,6 +639,10 @@ fn object_file(
         }
     }
     let machine = if code.arm { elf.Machine.Aarch64 } else { elf.Machine.X86_64 }
+    if firmware {
+        return pe.executable(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
+            file.symbols.as_slice(), relocations.as_slice(), extra)
+    }
     if code.uefi {
         return coff.object(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
             file.symbols.as_slice(), relocations.as_slice(), extra)

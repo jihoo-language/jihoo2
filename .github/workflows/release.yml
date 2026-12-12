@@ -140,7 +140,7 @@ jobs:
           env -i HOME="$PWD" PATH=/usr/bin:/bin /bin/bash -euo pipefail -c '
             test "$("$1" --version)" = "jihoo $2"
             "$1" check hello.jh
-            export JIHOO_LLVM=/no-libllvm.so
+            export PATH=/no-tools JIHOO_LLVM=/no-libllvm.so
             test "$("$1" run hello.jh)" = "Hello, jihoo!"
             test "$("$1" run freestanding.jh)" = "Hello, jihoo!"
           ' smoke "../$name/bin/jihoo" "$EXPECTED_VERSION"
