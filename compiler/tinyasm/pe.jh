@@ -80,20 +80,40 @@ pub fn executable(
     let writable = image.section(".data", data, 0xC0000040)
     let starts = [code, literals, writable]
     var entry = 0
-    for item in symbols {
-        if item.symbol.name == "efi_main" {
-            match item.symbol.binding { Global => { entry = code + item.symbol.start }, _ => {} }
+    // An extern declaration and its definition can have different symbol
+    // indices in the same compilation unit. A named export takes precedence
+    // over the weak definitions supplied by the runtime.
+    var definitions = Map(String, i64).new()
+    for i, item in symbols {
+        let name = item.symbol.name
+        match item.symbol.binding {
+            Global => {
+                if name == "efi_main" { entry = code + item.symbol.start }
+                match definitions.insert(name.clone(), i) {
+                    Some(old) => match symbols[old].symbol.binding {
+                        Global => return Err("duplicate UEFI symbol " + name.as_str())
+                        _ => {}
+                    }
+                    None => {}
+                }
+            }
+            Weak => if !definitions.contains(name) { definitions.insert(name.clone(), i); }
+            _ => {}
         }
     }
     if entry == 0 { return Err(String.from("missing UEFI entry point")) }
     var sites = Vec(i64).new()
     for rel in relocs {
         let at = starts[coff.index(rel.section)?] + rel.offset
-        let item = symbols[rel.symbol]
-        match item.symbol.binding {
-            External | Common => return Err("undefined UEFI symbol " + item.symbol.name.as_str())
-            _ => {}
+        let symbol = symbols[rel.symbol].symbol
+        let index = match symbol.binding {
+            External | Common => match definitions.get(symbol.name) {
+                Some(i) => i
+                None => return Err("undefined UEFI symbol " + symbol.name.as_str())
+            }
+            _ => rel.symbol
         }
+        let item = symbols[index]
         let target = (starts[coff.index(item.section)?] + item.symbol.start) as u64
         let pc = at as u64
         match rel.kind {
@@ -170,4 +190,38 @@ pub fn executable(
     io.patch(&image.bytes, OPT + 70, 0x160, 2)
     io.patch(&image.bytes, OPT + 108, 16, 4)
     Ok(mem.replace(&image.bytes, Vec(u8).new()))
+}
+
+#[test]
+fn resolve_external_in_same_image() {
+    let text: [u8; 16] = [0; 16]
+    let data: [u8; 8] = [0; 8]
+    let sites = [elf.Relocation {
+        section: elf.Section.Data,
+        offset: 0,
+        symbol: 1,
+        kind: elf.RelocKind.Absolute
+    }]
+    let symbol = fn(name: str, binding: elf.Binding, start: i64) -> elf.ObjectSymbol {
+        elf.ObjectSymbol {
+            section: elf.Section.Text,
+            symbol: elf.Symbol { name: name.to_string(), binding, start, size: 4 }
+        }
+    }
+    var symbols = Vec(elf.ObjectSymbol).new()
+    symbols.push(symbol("efi_main", elf.Binding.Global, 0))
+    symbols.push(symbol("func", elf.Binding.External, 0))
+    symbols.push(symbol("func", elf.Binding.Local, 4))
+    let build = fn(items: [elf.ObjectSymbol]) {
+        executable(elf.Machine.X86_64, text, [], data, items, sites, [])
+    }
+    assert(build(symbols.as_slice()).is_err(), "local symbol cannot satisfy an extern")
+    symbols.push(symbol("func", elf.Binding.Weak, 8))
+    let weak = build(symbols.as_slice()).unwrap()
+    assert(io.read(weak.as_slice(), PAGE * 2, 8) == BASE + PAGE as u64 + 8, "weak runtime")
+    symbols.push(symbol("func", elf.Binding.Global, 12))
+    let strong = build(symbols.as_slice()).unwrap()
+    assert(io.read(strong.as_slice(), PAGE * 2, 8) == BASE + PAGE as u64 + 12, "strong export")
+    symbols.push(symbol("func", elf.Binding.Global, 4))
+    assert(build(symbols.as_slice()).is_err(), "duplicate exports")
 }
