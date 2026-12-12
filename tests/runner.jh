@@ -725,11 +725,11 @@ impl Tests {
         Ok(())
     }
 
-    // The compiler and the libraries are formatted.
+    // The compiler, libraries and Jihoo development tools are formatted.
     fn formatted_sources(self) -> Result((), String) {
-        let o = exec(self.compiler.as_str(), ["fmt", "compiler", "lib", "--check"])
+        let o = exec(self.compiler.as_str(), ["fmt", "compiler", "lib", "scripts", "--check"])
         if !o.status.success() {
-            return Err("run `jihoo fmt compiler lib --write`:\n" + o.stderr.as_str())
+            return Err("run `jihoo fmt compiler lib scripts --write`:\n" + o.stderr.as_str())
         }
         Ok(())
     }
@@ -824,6 +824,8 @@ impl Tests {
         self.jobs = batch.Batch.new()
         self.checks = batch.Batch.new()
         if env.get("JIHOO_BATCH") != Some("1") || cases.len() < 2 { return Ok(()) }
+        // Explicit alternate backends must still exercise their own code generator.
+        if env.get("JIHOO_BACKEND").unwrap_or("tinyasm") != "tinyasm" { return Ok(()) }
         let opt = env.get("JIHOO_TEST_OPT").unwrap_or("-O1")
         for case in cases {
             let path = case.path.as_str()
@@ -1981,7 +1983,7 @@ impl Tests {
                     } else { Err("object bytes differ".to_string()) }
                     _ => Err("missing object".to_string())
                 }
-            } else if path == "compiler/main.jh" || want.stderr.is_empty() {
+            } else if path == "compiler/main.jh" || path == "scripts/dev.jh" || want.stderr.is_empty() {
                 Err("unexpected compilation failure: " + want.stderr.as_str())
             } else { Ok(()) }
             fs.remove_file(left.as_str())
@@ -2003,7 +2005,7 @@ impl Tests {
             incremental.compiler_digest(next.as_str()).unwrap_or(String.new())
         } else { String.new() }
         var files = Vec(String).new()
-        for d in ["compiler", "examples", "lib", "tests"] {
+        for d in ["compiler", "examples", "lib", "scripts", "tests"] {
             jh_files(d, true, &files)
         }
         files.push(String.from("tests/selfhost/load/nonexistent.jh"))
@@ -2227,7 +2229,7 @@ fn main() -> i32 {
             let r = t.formatting()
             t.check("format: comments, syntax, idempotence and native objects", r)
             let r = t.formatted_sources()
-            t.check("format: compiler and standard library are formatted", r)
+            t.check("format: compiler, libraries and development tools are formatted", r)
         } else if s == "check" {
             let r = t.check_command()
             t.check("check: command, targets and no code generation", r)

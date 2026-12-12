@@ -121,6 +121,8 @@ jobs:
         run: python3 tests/tinyasm.py --compiler out/jihoo --sanitizers-only
       - name: Rebuild the compiler inside WASI
         run: python3 tests/wasm_host.py --compiler out/jihoo --selfhost
+      - name: Checked and branded indexing on both targets
+        run: python3 scripts/verify_worlds.py out/jihoo
       - name: Fusion benchmark checks
         run: python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
       - name: Compilation baseline checks
@@ -173,19 +175,19 @@ jobs:
             echo 'JIHOO_UEFI_SHELL=/usr/share/efi-shell-x64/shellx64.efi' >> "$GITHUB_ENV"
           fi
           apt-get "${apt[@]}" install -y --no-install-recommends "${packages[@]}"
+          echo 'JIHOO_CC=/usr/bin/clang-23' >> "$GITHUB_ENV"
+          echo 'JIHOO_LD=/usr/bin/ld.lld-23' >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24.23.0
       - name: Build the optional driver with tinyasm
         run: |
-          ./dev --fast bootstrap
           ./dev --fast compat
           python3 tests/compat.py --compiler out/jihoo
+          python3 scripts/verify_worlds.py --llvm out/jihoo
           echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
           echo "JIHOO_LLVM=/usr/lib/$(gcc -dumpmachine)/libLLVM-23.so" >> "$GITHUB_ENV"
-          echo 'JIHOO_CC=/usr/bin/clang-23' >> "$GITHUB_ENV"
-          echo 'JIHOO_LD=/usr/bin/ld.lld-23' >> "$GITHUB_ENV"
       - name: Compatibility suite and LLVM fusion checks
         env:
           JIHOO_COMPAT: '1'

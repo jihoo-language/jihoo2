@@ -90,7 +90,7 @@ def main():
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     files = []
-    for directory in ["compiler", "extras/llvm", "lib", "examples", "tests", "benchmarks"]:
+    for directory in ["compiler", "extras/llvm", "lib", "scripts", "examples", "tests", "benchmarks"]:
         # A directory named like a source, as the loader tests have, is traversed.
         files.extend((path, path.relative_to(ROOT)) for path in sorted((ROOT / directory).rglob("*.jh"))
                      if not path.is_dir())
