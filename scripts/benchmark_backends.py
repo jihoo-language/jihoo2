@@ -37,7 +37,7 @@ def main():
                         help="fail when a tinyasm workload exceeds LLVM by this fraction")
     parser.add_argument("--case", action="append", choices=[case[0] for case in CASES],
                         help="time only this workload (repeat to select multiple)")
-    parser.add_argument("--selfhost", action="store_true", help="also build and time the compiler itself")
+    parser.add_argument("--selfhost", action="store_true", help="also build and time the compatibility compiler")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
     if min(args.repeats, args.compile_repeats) < 1:
@@ -94,7 +94,10 @@ def main():
             build_times = {}
             compilers = {b: str(Path(temp) / (b + "-compiler")) for b in envs}
             for b in envs:
-                t, _ = run([compiler, "build", "-O2", "compiler/main.jh", "-o", compilers[b]], envs[b])
+                # Each timed executable must generate the IR itself. Native
+                # drivers would all delegate to the same sibling helper.
+                t, _ = run([compiler, "build", "-O2", "-I", "compiler",
+                            "extras/llvm/compat.jh", "-o", compilers[b]], envs[b])
                 build_times[b] = t
             expected = None
             for i in range(args.repeats):
