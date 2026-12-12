@@ -5,12 +5,10 @@ a documentation search index and pages generated from this checkout.
 
 ## Local preview
 
-From the repository root, prepare the development compiler and start the
-Node.js 24 shell.
+Install Node.js 24 and npm, then start in the repository root.
 
 ```sh
-graft task dev --locked
-graft develop .#site
+./dev
 cd site
 npm ci
 npm run playground
@@ -26,7 +24,7 @@ npm run build
 npm run preview
 ```
 
-For a quick documentation preview on a fresh checkout, skip `graft task dev`
+For a quick documentation preview on a fresh checkout, skip `./dev`
 and `npm run playground`. The home page still shows the starter programs and
 their expected results. The editor and Run button require the browser compiler.
 
@@ -39,7 +37,7 @@ output or diagnostic. It also runs the selected programs in `examples/` and
 records their output for the preview. A matching **Open in playground** link
 appears on each of those example pages.
 
-After compiler or library changes, rerun `graft task dev --locked` in the
+After compiler or library changes, rerun `./dev` in the
 repository root. Run `npm run playground` in `site/` after changing the
 compiler, library, starters or selected examples. The generated files in
 `src/generated/playground/` are ignored by Git.

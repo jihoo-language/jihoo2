@@ -2,88 +2,171 @@
 
 ## Focused local feedback
 
-For ordinary development, including AI agent work, run the smallest set of
-cases that covers the change. Do not routinely bootstrap or run full suites;
-documentation-only edits need no compiler build or tests.
+For normal iteration, run the smallest set that covers the edit. A
+documentation-only edit needs no compiler build or tests.
 
 ```sh
-graft task dev   # prepare out/dev-jihoo; no tests and no runner build
-graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
-# In an open graft develop shell, skip starting another shell:
-python3 scripts/dev.py tests/run/basics.jh
+./dev check examples/hello.jh
+./dev
+./dev test tests/run/basics.jh tests/fail/borrow_mut_twice.jh
+./dev test basics
+./dev test --list
+./dev test
 ```
 
-Outside Graft, use Python 3.11+ and a trusted compiler built from this
-checkout. With the built-in Linux linker, plain cases need only the host
-runtime libraries and checkout library. Leave `JIHOO_CC` and `JIHOO_LD`
-unset to use the defaults. Older seeds such as v0.5.0's
-`bin/jihoo-tinyasm` still need a C toolchain and libc development files.
-The seed must be an absolute path separate from both dev outputs.
+The [launcher](../../dev) runs on x86_64 and aarch64 Linux. It checks
+the [bundled seed](../../bootstrap/README.md) and builds a small
+[Jihoo manager](../../scripts/dev.jh) using the archive's standard
+library. The checkout includes everything specific to jihoo. Host tools
+are Bash, GNU coreutils, util-linux (`flock` and `taskset`), awk, tar,
+gzip and, for the v0.5.0 seed, GNU ld, glibc development files and
+`libgcc_s.so.1`. Install `cc` for C inputs. Ordinary dev commands work
+offline without LLVM or Python. The old `python3 scripts/dev.py` entry
+point forwards arguments to the same launcher.
+
+| Command | Work performed |
+| --- | --- |
+| `./dev check [FILE...]` | Check with the seed. The default file is `compiler/main.jh`. |
+| `./dev` | Prepare `out/dev-jihoo` only. |
+| `./dev test PATH...` | Run those exact cases. The `test` word is optional before explicit `.jh` paths. |
+| `./dev test basics` | Match the exact file stem, including both `tests/run/basics.jh` and `tests/test/basics.jh`. |
+| `./dev test` | Run affected local cases since the last successful selection. A missing baseline selects all local cases. |
+| `./dev test --list` | Print one selected path per line without advancing the baseline. |
+| `./dev test --all` | Run the entire local set without using the pass cache. |
+| `./dev test --suite fail` | Use the verified self-hosted compiler for the named suite. Repeat `--suite` to combine suites. |
+| `./dev test --full` | Run all native suites uncached, including the backend and self-hosting checks. |
+
+Local cases are direct `.jh` files in `tests/run/`, `tests/test/`,
+`tests/fail/` and `examples/`, plus library files with `#[test]` functions.
+Use canonical checkout-relative paths. The selector rejects symlinks and
+special files. Case names deduplicate in request order. Explicit cases use
+the [runner cache](#incremental-local-runs) and leave the affected baseline
+alone. Use suites for compiler unit tests, LSP, formatting, cross-target
+comparisons, UEFI and other integration checks.
+
+### CPU budget
+
+Commands hold a per-checkout lock. By default the launcher uses one CPU
+from the inherited affinity mask and lowers scheduling priority. Once
+the manager starts, `--quiet` runs its worker process group for about
+50 ms and pauses it for a comparable interval. This gives a sustained
+CPU-bound job about half a core. Short jobs and initial seed extraction
+and manager compilation can burst above that rate. The supervisor sleeps
+between signals. It resumes and terminates the group on interruption.
+Limiting CPU share can double elapsed time. Avoiding unnecessary jobs
+and sharing frontend work reduce CPU seconds.
 
 ```sh
-export JIHOO_DEV_SEED="$PWD/out/jihoo"
-python3 scripts/dev.py tests/run/basics.jh
-out/dev-jihoo run examples/hello.jh
+./dev --quiet test basics
+./dev --fast test basics
+JIHOO_THREADS=2 ./dev test basics
 ```
 
-The task builds `out/dev-jihoo` from the seed when needed, and builds
-`out/dev-runner` only if tests are requested. Both builds use `-O0`
-with tinyasm. Graft supplies GNU ld and glibc startup files for the seed.
-Selected cases use the new compiler's default tinyasm backend and its
-ordinary runtime checks, ownership checks and effect attributes.
+`--fast` removes pauses and still defaults to one allowed CPU.
+Setting `JIHOO_THREADS` requests fast mode and caps the number of allowed
+CPUs. An explicit `--quiet` wins. The local runner uses `-O0` for run cases.
+Set `JIHOO_TEST_OPT` to `-O0`, `-O1`, `-O2` or `-O3` to change that.
 
-Name exact paths relative to the checkout: direct
-`tests/{run,test,fail}/*.jh` and `examples/*.jh` files, or `lib/` files
-with `#[test]` functions. Helper modules, UEFI cases, and suite-wide checks
-aren't supported. The task runs with `--cache` in a deliberately clean,
-pinned runtime environment; use the direct runner if you need specialized
-environment settings. Runs are serialized per checkout, reuse private local
-artifacts, and default to one allowed CPU (`JIHOO_THREADS` overrides the limit).
-CI uses `out/jihoo` and doesn't share the local task's cache or CPU settings.
+### Tool and case invalidation
 
-For a syntax, type, and borrow check without building a compiler:
+The seed builds `out/dev-jihoo` and, only for local tests,
+`out/dev-runner` at `-O0` with tinyasm. The new compiler checks the
+cases. Each tool has a separate record of its compiler, build arguments,
+toolchain files, executable digest and actual `deps` inputs. The manager
+checks import search paths for new names, target variants and changed
+symlink destinations. It can refresh a graph without rebuilding the tool.
+Source contents are hashed even when size and timestamps match. A failed
+build or a change during compilation leaves the last working tool intact.
+
+Local commands use a clean environment with `JIHOO_PATH` set to the
+checkout's `lib/` and `PATH=/usr/bin:/bin`. To choose a trusted alternate
+compiler, set `JIHOO_DEV_SEED` to its absolute executable path. It must
+support tinyasm and be separate from the dev outputs. Explicit `JIHOO_CC`
+and `JIHOO_LD` overrides accept absolute paths or names on that system path.
+
+For a series of compiler edits, you can keep a verified compiler as a
+faster local seed. After a successful `./dev --fast bootstrap`, save a copy
+once and use it for focused commands.
 
 ```sh
-graft develop -c jihoo check compiler/main.jh
+cp out/jihoo out/verified-compiler
+JIHOO_DEV_SEED="$PWD/out/verified-compiler" ./dev test tests/run/basics.jh
 ```
+
+Changing the seed invalidates the tool cache. This shortcut depends on
+the saved compiler and the checkout's library. Keep the override local
+to the command so explicit validation still uses the bundled release.
+
+The [case selector](../../scripts/affected.jh) records the files the loader
+actually opens, including partial loads for negative tests, harness inputs
+and linked fixtures. Changes under `tests/ffi/` also select linked cases.
+Untracked external link inputs stay selected. New or deleted files trigger
+fresh name resolution to account for shadowing. A passing selection only
+publishes its snapshot under `out/.dev/` if the inputs still match. A
+failure, interruption or listing cannot mark cases as passing. Selection
+tracks source dependencies and build settings. Use explicit paths to rerun
+cases after changing external services or other runtime state.
 
 ## Explicit suite and release validation
 
-Run the direct runner from the checkout in the full shell, where `jihoo` is
-the seed and `JIHOO_PATH` is the checkout's `lib`. The environment comes from
-[graft](https://github.com/graft-os/graft): Debian forky packages, LLVM 23
-among them ([`graft.graft`](../../graft.graft), pinned for x86_64 and
-aarch64 by `graft.lock`).
-
 ```sh
-graft develop -t full          # the dev shell: `jihoo` is the seed, UEFI tools on x86_64
-graft task bootstrap           # seed -> stage 1 -> stage 2 (out/jihoo), same IR
-graft task -t full test                # tests/runner.jh against out/jihoo, every suite
-graft task -t full test -- check fail  # only checking and diagnostics suites
-graft task -t full test -- format      # formatting and syntax preservation
-graft lock --arch x86_64 --arch aarch64   # after changing graft.graft
+./dev --fast bootstrap
+./dev --fast test --suite check --suite fail
+./dev --fast test --full
 ```
 
-For targeted use of the direct runner, `JIHOO_TEST=maps` filters by a
-substring of the case path (unlike the local task's exact paths), and
-`JIHOO_TEST_OPT=-O0` sets the optimization level for run cases. For example:
+The explicit [bootstrap](self-hosting.md#stages) builds from the seed each
+time. Suite commands automatically prepare or reuse a verified `out/jihoo`.
+They use the host `PATH` for external tools. For full validation install
+Python 3.11+, the C toolchain and binutils, GDB, Node.js 24 and the
+[UEFI tools](#the-runner) for firmware execution on x86_64. GNU `time`
+is used by the compilation benchmarks. The separate sanitizer execution
+check needs the host address and thread runtimes.
 
 ```sh
-JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo jihoo run tests/runner.jh -- run
+python3 tests/tinyasm.py --compiler out/jihoo --sanitizers-only
+python3 tests/wasm_host.py --compiler out/jihoo --selfhost
+```
+
+To check the optional driver, including the static and WASI IR writers,
+use Node.js 24. These checks run without LLVM installed.
+
+```sh
+./dev --fast compat
+python3 tests/compat.py --compiler out/jihoo --hosts
+```
+
+For the optional compatibility suites, install matching LLVM 23, clang,
+lld, compiler-rt and LLVM tools. Put their unversioned commands on `PATH`.
+Set `JIHOO_LLVM` to the shared library path when necessary. Use absolute
+`JIHOO_CC` and `JIHOO_LD` paths for versioned executables.
+
+```sh
+./dev --fast compat
+JIHOO_COMPAT=1 ./dev --fast test --suite check --suite backend --suite uefi
+```
+
+Use the runner directly for a substring filter or a custom environment.
+
+```sh
+JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo out/dev-jihoo run tests/runner.jh -- run
 ```
 
 ## CI
 
-`.github/workflows/test.yml` runs in the same environment, in two tiers:
+[The test workflow](../../.github/workflows/test.yml) runs the seed and
+release script tests, plus two tiers of native validation.
 
-- **core**, on every pull request: on x86_64, the bootstrap and the suites
-  format, check, run, test, fail and lsp; with the seed, release, and
-  dev script tests, a few minutes. This is what a pull request waits for.
-- **full**, on every push to main and on pull requests with the `full-ci`
-  label: on x86_64 and aarch64, every suite (examples, backend, selfhost and,
-  on x86_64, uefi), and the benchmarks' deterministic checks. A failure
-  there after merging is fixed by a following pull request. Label pull
-  requests that change the backend, the targets, threads, UEFI or the seed.
+- **Core** runs on pull requests on x86_64. It bootstraps, checks the
+  compiler service and case selection and runs format, check, run, test,
+  fail and lsp.
+- **Full** runs on main and on pull requests labeled `full-ci`, on x86_64
+  and aarch64. It runs all suites, WASI self-hosting, GCC sanitizer checks
+  and benchmark checks. The x86_64 job boots the UEFI images under QEMU.
+
+Add the `full-ci` label to pull requests affecting the backend, targets,
+threads, UEFI or seed. The label also requests the separate LLVM 23 job.
+A manual workflow run can opt into this job with the `compat` input.
 
 ## The runner
 
@@ -92,22 +175,22 @@ JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo jihoo run tests/runner.jh -- run
 the runner. Its suites:
 
 - **format**: `tests/format.py` formats the compiler, standard library,
-  examples, tests and benchmarks into a temporary tree. It checks exact
+  development scripts, examples, tests and benchmarks into a temporary tree. It checks exact
   comment bytes, syntax trees with positions removed, idempotence, golden
-  output, `fmt --check` and rejection of invalid syntax. Emitted LLVM IR must
+  output, `fmt --check` and rejection of invalid syntax. Emitted native objects must
   agree before and after formatting on both targets for the compiler, runtime
   corpus and examples. Profile cases also check that spaces, line breaks and
   leading block comments do not change the freestanding attribute's meaning.
   `--external ../banana` additionally checks that
-  project's source files and compares its entry point's IR. Source files in
+  project's source files and compares its entry point's objects. Source files in
   the checkout and external project are read without modification.
-  The files of `compiler/` and `lib/` must already be formatted
+  The files of `compiler/`, `lib/` and `scripts/` must already be formatted
   (`fmt --check`); replace a file the suite names with the output of
   `out/jihoo fmt`.
   Wrapping cases cover narrow widths, nested lists, comments, tuple and enum
   forms, and deterministic generated lists. A separate syntax-comparison
   fixture checks that return, call and index newlines and parameter modes
-  remain distinct when positions are omitted. A 40-column golden and IR
+  remain distinct when positions are omitted. A 40-column golden and object
   comparisons check the parameter, array and field layout together.
 - **run**: every file in `tests/run/` is built and run, and its output
   compared. `//> text` lines are the expected standard output in order,
@@ -123,8 +206,8 @@ the runner. Its suites:
   and absence of generated files. `tests/diagnostics.py` uses Python's JSON
   parser to validate structured errors against the negative corpus and text
   diagnostics, checking both ends of source ranges, related notes, Unicode,
-  invalid UTF-8, escaping and truncation. Python is supplied by the dev shell,
-  not required by the installed compiler.
+  invalid UTF-8, escaping and truncation. The test script uses Python.
+  The installed compiler has no Python dependency.
 - **test**: `jihoo test` runs every file in `tests/test/`, with the
   directives of `tests/run`: the expected output is the list of tests,
   failures and the summary, and `// args:` holds `--` and names. Modules
@@ -136,40 +219,29 @@ the runner. Its suites:
   may. Checked `emit-mir` and `check` must report the same diagnostics,
   including when `check` runs with `JIHOO_NO_ELAB` set.
 - **examples**: the programs in `examples/` build and run.
-- **backend**: the C ABI (`tests/run/ffi.jh` and `ffi_aggregates.jh`) at
-  `-O0` to `-O3` with
-  both backends; an object without `main` (`emit-obj --lib`) that C links,
-  statically and as a shared library, with aggregate and 128-bit signatures;
-  objects cross-compiled with no C
-  compiler; link errors; and a missing LLVM.
-  `tests/wasm.py` checks direct wasm32 emission, LLVM IR, relocatable
-  objects and C input linking. With Node.js 24 on `PATH`, it also runs
-  the generated commands, library exports and WASI filesystem tests.
-  [WASI self-hosting](self-hosting.md#webassembly) has a separate focused
-  test in `tests/wasm_host.py`.
-- **selfhost**: the compiler builds `compiler/main.jh`, and the compiler it
-  builds writes the same `emit-llvm` output, errors included, for every
-  `.jh` file in the checkout on both targets
-  ([Self-hosting](self-hosting.md)).
-- **uefi**: the programs of `tests/uefi`, and those of `tests/run` that need
-  nothing UEFI lacks (files, processes, threads, arguments, dynamic
-  libraries), are built as `#![uefi]` programs for x86_64, with their C link
-  inputs compiled by clang for `x86_64-unknown-windows`, and checked to be
-  PE images for the machine; some are also built for aarch64. Given
-  `JIHOO_QEMU`, `JIHOO_OVMF` and `JIHOO_UEFI_SHELL`, one QEMU boot runs
-  them all: the UEFI shell runs a `startup.nsh` that writes each program's
-  standard output, standard error and `%lasterror%` to files, and the
-  runner compares them with the `//>` lines and `// exit:`. Without those
-  variables the programs are only built. It also builds and runs the x86-64
-  firmware services, C aggregate ABI, C memory functions and bounds trap
-  cases with tinyasm. The AArch64 firmware services, C aggregate ABI and
-  C memory tests are cross-linked with both backends.
+- **backend** exercises native C calls from `-O0` through `-O3`, library
+  objects, cross-compilation, linker diagnostics, DWARF, kernel options,
+  sanitizer hooks and direct WebAssembly emission. With Node.js 24,
+  `tests/wasm.py` runs generated commands, exports and WASI file operations.
+  The compatibility job adds LLVM and clang, linked C and relocatable
+  WebAssembly, IR, cache and sanitizer checks.
+- **selfhost** compares native objects, exit status and both output streams
+  from a compiler and its rebuild on the same input for both Linux targets.
+  See [Self-hosting](self-hosting.md#bootstrap-and-packaging).
+- **uefi** checks standalone PE images for suitable programs in
+  `tests/uefi/` and `tests/run/` on x86_64, plus aarch64 cross-builds.
+  Compatibility mode exercises mixed C and COFF links and LLVM output.
+  With the three environment variables below, one x86_64 QEMU boot runs
+  the images using a generated `startup.nsh`. The runner compares output
+  and exit codes. Without firmware tools, it reports build-only coverage.
 
-On x86_64 the dev shell sets them (QEMU, OVMF and the UEFI shell from
-Debian):
+For example, with the Debian firmware and EFI shell package layout, run
 
 ```sh
-graft task -t full test -- uefi
+JIHOO_QEMU="$(command -v qemu-system-x86_64)" \
+JIHOO_OVMF=/usr/share/ovmf/OVMF.fd \
+JIHOO_UEFI_SHELL=/usr/share/efi-shell-x64/shellx64.efi \
+  ./dev --fast test --suite uefi
 ```
 
 Unit tests of the standard library are `#[test]` functions at the end of
@@ -184,11 +256,16 @@ and executes the same fixture with `--release`.
 
 ## Incremental local runs
 
-When explicitly using the direct runner outside CI, it also accepts
-`--cache`, for example:
+`./dev` sets `JIHOO_BATCH=1`. The runner queues uncached compatible builds
+and checks through a [foreground service](../reference/command-line.md#compiler-service).
+It runs each generated program separately. Test harnesses, linked inputs,
+release reruns and explicitly selected alternate backends keep their CLI
+invocations. Set `JIHOO_BATCH=1` to opt in when using the runner directly.
+
+The direct runner also accepts `--cache`. For example, run
 
 ```sh
-JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo jihoo run tests/runner.jh -- --cache run
+JIHOO_TEST=maps JIHOO_COMPILER=out/dev-jihoo out/dev-jihoo run tests/runner.jh -- --cache run
 ```
 
 `--cache` or `JIHOO_TEST_CACHE=1` stores passing actions under
@@ -293,7 +370,7 @@ touch memory it does not own, nor lose memory it allocated (valgrind's
 since what they leave is still reachable.
 
 ```sh
-scripts/fuzz_compiler.py --valgrind --count 500        # valgrind is in the dev shell
+scripts/fuzz_compiler.py --valgrind --count 500        # requires Valgrind on PATH
 ```
 
 `--threads` does the same for data races: the programs of `tests/run` that
@@ -336,7 +413,7 @@ scripts/banana_regression.py --banana ../banana --compiler out/jihoo
 ## Other machines
 
 `jihoo build --target aarch64` cross-compiles with LLVM or tinyasm. Freestanding programs run
-under `qemu-aarch64` (`graft run debian#qemu-user -p qemu-aarch64 -- ./program`). The aggregate C ABI test can
+under `qemu-aarch64` (`qemu-aarch64 ./program` with qemu-user installed). The aggregate C ABI test can
 also run without libc on either target; the C oracle only needs Clang's
 freestanding headers:
 
@@ -373,8 +450,10 @@ copies, callbacks, dynamic symbols, and variadic promotions and aggregates.
 
 ## Backend performance
 
+This optional comparison needs libLLVM 23 and clang on the host.
+
 ```sh
-jihoo build -O2 compiler/main.jh -o out/jihoo
+./dev --fast compat
 python3 scripts/benchmark_backends.py --compiler out/jihoo --selfhost --json /tmp/backends.json
 python3 scripts/benchmark_backends.py --compiler out/dev-jihoo --tinyasm --case matrix
 python3 scripts/benchmark_backends.py --compiler out/dev-jihoo --tinyasm --max-tinyasm-regression 0.10
@@ -385,7 +464,8 @@ clang at `-O2 --release`, keeps bounds checks, checks their output, warms
 up both executables, and alternates run order. It reports median runtime
 for recursion, a sieve, matrix multiplication and floating point loops,
 and median compilation time. `--selfhost` also builds the compiler with
-each backend and compares its IR and frontend runtime. Runtime regressions
+each backend using the compatibility entry point and compares its IR and
+frontend runtime. Runtime regressions
 above `--max-regression` (10% by default) for LLVM versus clang cause failure.
 `--tinyasm` includes tinyasm in the output checks and reports its time
 relative to LLVM. With `--max-tinyasm-regression 0.10`, each selected workload
@@ -404,20 +484,37 @@ python3 benchmarks/functional-fusion/run.py --compiler out/jihoo --iterations 12
 This compares ordinary higher-order functions, comptime producers, the
 public iterator API, eager vectors, a handwritten jihoo loop, and C. It
 checks randomized results at O0/O2 with checked/wrapping arithmetic, records
-allocations and optimized IR, and measures interleaved runtimes. See the
+allocations and native relocation dependencies, and measures interleaved runtimes. See the
 [benchmark](../../benchmarks/functional-fusion/README.md) for the method,
 recorded results, and the filter/fold fusion optimization. The program
 suite additionally checks callback order, trap order, ownership,
 streaming parsers using `take` and `zip`, and compile-time use.
 
-`--check-only` runs the correctness, allocation and optimized-IR checks
-without timing samples or thresholds. CI runs it with the packaged compiler
+`--check-only` runs the correctness, allocation and object checks
+without timing samples or thresholds. The optional `--llvm` mode checks
+optimized IR. CI runs the native checks with the self-hosted compiler
 on x86_64 and aarch64 Linux and keeps `out/functional-fusion/results`.
 
 ## Compilation time and memory
 
+Measure CPU consumed by the CLI and the service on identical inputs with
+
 ```sh
-jihoo build -O2 compiler/main.jh -o out/jihoo
+python3 scripts/benchmark_dev.py --compiler out/jihoo --edits --json out/compile/dev.json
+```
+
+The script pins one allowed CPU and compares the status and both output
+streams for 16 negative cases in two diagnostic formats. `--count` changes
+the sample size. The optional edit experiment uses a private copy of
+`compiler/main.jh`, changes one byte while preserving size and timestamps,
+then checks it again unchanged. It reports CPU seconds, elapsed time,
+parsed-module reuse and checked MIR hits. Live CPU times use Linux process
+clock ticks. The measurements have no machine-specific pass thresholds.
+
+For per-workload wall time and memory, use
+
+```sh
+./dev --fast bootstrap
 python3 scripts/benchmark_compile.py --compiler out/jihoo --json /tmp/compile.json \
   --baseline benchmarks/compile/baseline-x86_64.json
 ```
@@ -433,9 +530,8 @@ patterns are each checked while compiling, and the fusion benchmark's
 iterator kernels. `--external NAME=ENTRY[:INCLUDE...]` adds any other
 program, such as Banana's entry point; its revision is recorded too.
 
-Every sample is a new compiler process run through GNU `time` (in the dev
-shell), so peak resident memory belongs to the compiler rather than to the
-Python process that started it. Samples of all cases are interleaved. The
+Every sample is a new compiler process run through GNU `time`, which
+measures its peak resident memory independently of the Python driver. Samples of all cases are interleaved. The
 report records the compiler's revision (marked `-dirty` when `compiler/`,
 `lib/` or `benchmarks/` differ from it) and version, each case's command,
 target and options, the host, every sample and the medians.
@@ -448,7 +544,7 @@ recorded report and fails when either grows by more than 10%
 for that host rather than a threshold for others. `--check-only` runs every
 case once and checks that it succeeds, that `check` prints nothing and
 creates no files, and that full compilation writes its output, without
-thresholds. CI runs it for both targets with the packaged compiler.
+thresholds. CI runs it for both targets with the self-hosted compiler.
 
 `--time-passes` adds the compiler's own
 [phase timings](../reference/command-line.md#phase-timings) to every sample
@@ -471,4 +567,5 @@ python3 tests/comptime_report.py --compiler out/jihoo
 ```
 
 The check suite validates the report schema and source spans, accounting
-totals, unchanged LLVM IR, and step/memory/depth and invalid-memory failures.
+totals, unchanged MIR and step, memory, depth and invalid-memory failures.
+The compatibility job also compares LLVM IR.

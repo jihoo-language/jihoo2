@@ -64,96 +64,73 @@ fn main() {
 
 ## Install
 
-Each [release](https://github.com/jihoo-language/jihoo2/releases) has the
-compiler for x86_64 and aarch64 Linux with its standard library. Native
-builds require glibc 2.38 or later. This checkout installs two commands
-for the same executable. An explicit `JIHOO_BACKEND` overrides either default.
-
-- `jihoo` uses tinyasm and the built-in Linux linker.
-- `jihoo-llvm` uses LLVM 23. Run it in `graft develop -t full` or supply
-  libLLVM and a linker driver.
-
-In the published v0.5.0 release, use `bin/jihoo-tinyasm` for LLVM-free development. That older
-compiler still needs a C driver and libc development files for native builds.
-Tinyasm builds standalone UEFI applications directly on both targets.
-UEFI builds with extra objects or the LLVM backend still need lld.
+The [Linux releases](https://github.com/jihoo-language/jihoo2/releases)
+include the compiler and its standard library for x86_64 and aarch64.
+The native binaries require glibc 2.38 or later. In the published v0.5.0
+archive, use `bin/jihoo-tinyasm` for development without LLVM. That release
+uses a C driver and libc development files to link native programs.
 
 ## Build from source
 
-### Without LLVM
-
-With a compiler built from this checkout, ordinary Linux builds and
-self-hosting need no LLVM, C compiler, external linker or development
-headers. The compiler provides its own 128-bit arithmetic. Other native
-programs may also use libm and `libgcc_s.so.1` from the host. Use `--freestanding` to build a static executable from the
-same source. This works for the compiler itself, too.
+A Linux checkout includes both seed archives and their SHA-256 pins.
+`./dev` verifies and extracts the host seed offline. It needs Bash, GNU
+coreutils, tar, gzip, awk, util-linux (`flock`, `taskset`), binutils, glibc
+development files and `libgcc_s.so.1`. On Debian or Ubuntu, `binutils`
+and `libc6-dev` provide the linker and startup files. On Fedora, install
+`binutils` and `glibc-devel`. No Python, LLVM or package manager is needed
+for the commands below.
 
 ```sh
-mkdir -p out
-jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
+./dev check examples/hello.jh        # use the bundled seed
+./dev                                # build or reuse out/dev-jihoo
+out/dev-jihoo run examples/hello.jh
+./dev test tests/run/basics.jh       # one exact case
+./dev test basics                    # all cases with this file stem
+```
+
+Runs share about half of one CPU by default. Use `./dev --fast` to remove
+pauses. `./dev test` selects cases affected since the last passing local
+run. It selects the whole local set on the first run. Use `./dev test --list`
+to preview the selection. Linked C fixtures require `cc`. See
+[Testing](docs/internals/testing.md#focused-local-feedback) for the cache,
+CPU controls, suite dependencies and validation commands.
+
+### Self-hosting
+
+```sh
+./dev --fast bootstrap
+out/jihoo run examples/hello.jh
+out/jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
 out/jihoo-static run --freestanding examples/hello.jh
 ```
 
-The static compiler uses Linux system calls and tinyasm. It can produce
-native binaries on glibc hosts, emit LLVM IR, invoke external clang and
-build standalone WebAssembly modules. Loading LLVM in-process requires
-the native compiler. The release workflow packages the static compiler
-as `bin/jihoo-static` alongside both native binaries. It also includes
-the [WASI compiler](docs/language/webassembly.md#run-the-compiler-inside-wasi)
-and its Node.js runner in `share/jihoo/`.
+The seed links the first compiler with GNU ld. The next two compilers
+must be byte-identical before `./dev` publishes `out/jihoo`. To install
+it, copy `out/jihoo` to `bin/jihoo` and the checkout's `lib/` to
+`share/jihoo/lib/` under the same prefix.
 
-Run these commands from the checkout outside Graft. Use a trusted compiler
-with the built-in native linker and leave `JIHOO_CC`, `JIHOO_LD` and
-`JIHOO_LINKER` unset.
+The new compiler uses tinyasm and the built-in Linux linker. Ordinary
+Linux programs and standalone UEFI images need no external compiler or
+linker. The static compiler uses Linux system calls. Both compilers can
+produce [WebAssembly](docs/language/webassembly.md) directly.
 
-```sh
-mkdir -p out
-jihoo build compiler/main.jh -o out/jihoo
-out/jihoo run examples/hello.jh
-out/jihoo run examples/freestanding.jh
-out/jihoo build examples/uefi.jh -o out/hello.efi
-out/jihoo test tests/test/filter.jh -- map
-```
+### Optional LLVM compatibility
 
-The optional development helper needs Python 3.11+.
-
-```sh
-export JIHOO_DEV_SEED="$PWD/out/jihoo"
-python3 scripts/dev.py tests/run/basics.jh
-```
-
-### With the pinned toolchain
-
-`graft develop`, `graft task dev`, `graft task bootstrap` and `graft build`
-use the bundled v0.5.0 `bin/jihoo-tinyasm` without LLVM or GCC. Only the
-seed needs binutils and glibc development files for linking. Graft provides
-them from Debian forky, pinned by `graft.lock`. Both release archives live
-in `bootstrap/` with their hashes.
-
-Use `graft develop -t full` for LLVM 23, clang, lld and suite tools.
-After `graft task bootstrap`, run `graft task -t full test` for all suites.
-
-For local development, no release build is needed:
-
-```sh
-graft task dev                          # prepare out/dev-jihoo without running tests
-graft task dev -- tests/run/basics.jh   # run only this case
-```
-
-Inside `graft develop`, run `python3 scripts/dev.py` with the same arguments,
-then use `out/dev-jihoo` to check, run, or format your code. See
-[Testing](docs/internals/testing.md#focused-local-feedback) for the local
-build shortcuts and supported cases.
-
-To build the self-hosted compiler for installation, run `graft build -o result`
-(`./result/bin/jihoo`). The seed builds `compiler/`, which builds itself again;
-both stages must write the same IR.
+Run `./dev compat` for `out/jihoo-compat` and its `out/jihoo-llvm` alias.
+Install them next to `jihoo` to use `emit-llvm`, `--keep-ll`, explicit LLVM
+or clang backends, and external WebAssembly linking. The alias selects
+LLVM 23 by default. Generating textual IR only needs the driver. Compiling
+through the LLVM C API also needs libLLVM 23 and a linker driver. Mixed
+C and UEFI builds use a COFF toolchain. See the
+[command line](docs/reference/command-line.md#environment).
 
 ## Layout
 
 | path | what |
 |------|------|
-| `compiler` | the compiler, in jihoo: parser, type checker, MIR, borrow checker, tinyasm and LLVM backends |
+| `compiler` | parser, type checker, MIR, borrow checker, compiler service, tinyasm and direct WebAssembly backends |
+| `extras/llvm` | optional LLVM IR writer, C API and clang drivers |
+| `dev`, `scripts/*.jh` | offline seed launcher, local build and test selection |
 | `lib/std` | the standard library, in jihoo |
 | `lib/gpu` | opt-in Vulkan compute and SPIR-V for quantum circuits on Linux |
 | `bootstrap` | checksum-pinned release archives used as the self-hosting seed |
@@ -197,8 +174,11 @@ out/dev-jihoo build --target wasm32 examples/hello.jh -o out/hello.wasm
 node scripts/wasi.cjs out/hello.wasm
 ```
 
-Builds using `JIHOO_BACKEND=llvm` can reuse objects with `JIHOO_CACHE_DIR`. Use `JIHOO_THREADS` to cap compiler workers and
-`tests/runner.jh --cache` to reuse eligible passing tests.
+The [compiler service](docs/reference/command-line.md#compiler-service)
+reuses parsed modules across jobs and the last checked MIR or semantic
+diagnostic for unchanged inputs. The local runner batches compilation and
+reuses eligible passing tests. Use `JIHOO_THREADS` to cap worker counts.
+The optional LLVM driver can also reuse objects with `JIHOO_CACHE_DIR`.
 [Compiler options](docs/reference/command-line.md#compiler-caches) ·
 [Incremental tests](docs/internals/testing.md#incremental-local-runs)
 
@@ -383,7 +363,7 @@ Supported pipelines also run in the compile-time interpreter.
 
 Tinyasm emits native objects without loading LLVM. Plain native and freestanding Linux
 builds use the in-process ELF linker unless a linker is configured.
-`JIHOO_BACKEND=llvm` selects LLVM 23's C API, with loop and SLP
+With the optional driver, `JIHOO_BACKEND=llvm` selects LLVM 23's C API, with loop and SLP
 vectorization at `-O2`/`-O3`. `JIHOO_BACKEND=clang` selects the IR-file
 pipeline. [Backend benchmarks](docs/internals/testing.md#backend-performance)
 compare compilation time and generated program speed.
@@ -392,11 +372,10 @@ measure checking and full compilation of the compiler and compile-time
 generation workloads, with elapsed time and peak memory, and compare them
 with a recorded report.
 
-The compiler is written in jihoo, in `compiler/`, and
-[self-hosted](docs/internals/self-hosting.md): the compiler of the latest
-release builds it, and it builds itself to the same LLVM IR. There is no
-Rust left; the Rust compiler that first bootstrapped it is in the history
-up to v0.1.1.
+The compiler is written in jihoo and
+[self-hosted](docs/internals/self-hosting.md). It reproduces its own native
+executable byte for byte. The Rust compiler that first bootstrapped it
+is in the history up to v0.1.1.
 
 Errors come several per run, in source order, with notes on where a
 moved value went and where a conflicting borrow started.
@@ -420,8 +399,8 @@ tables, so gdb, lldb, perf and valgrind name the source line of each
 frame and instruction, and every variable with its type and scope; gdb
 shows `str`, `String`, `Vec`, slices and `Map` by their contents.
 [`--sanitize=address|thread`](docs/reference/command-line.md#sanitizers)
-builds a native program with LLVM's AddressSanitizer or ThreadSanitizer, for
-the memory errors and data races only `unsafe` code and C can make.
+instruments a native program for memory errors or data races. Tinyasm
+links the sanitizer runtime with the host C driver, including GCC.
 
 [`jihoo lsp`](docs/reference/command-line.md#language-server) is a language
 server built on the same checking and diagnostics: errors in unsaved

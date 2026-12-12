@@ -50,9 +50,9 @@ def main():
     if not (banana / "tools" / "test.sh").is_file():
         sys.exit(f"{banana} is not a Banana checkout: it has no tools/test.sh")
     if not compiler.is_file():
-        sys.exit(f"no compiler at {compiler}; build it with `jihoo build -O2 compiler/main.jh -o out/jihoo`")
+        sys.exit(f"no compiler at {compiler}; build it with `./dev --fast bootstrap`")
     env = dict(os.environ)
-    # The standard library of this checkout, as `jihoo` in the dev shell has.
+    # Resolve standard modules in this checkout even while running inside Banana.
     env["JIHOO_PATH"] = str(ROOT / "lib")
     revision = subprocess.run(["git", "-C", str(banana), "rev-parse", "--short", "HEAD"],
                               capture_output=True, text=True).stdout.strip() or "unknown"

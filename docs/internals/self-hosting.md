@@ -1,96 +1,94 @@
 # Self-hosting
 
-The compiler is written in jihoo, in `compiler/`, and jihoo compiles
-itself: the compiler built by itself writes the same LLVM IR as the one
-that built it, for every program in the repository. It was first written
-in Rust and ported pass by pass; once the port was self-hosted, the Rust
-compiler bootstrapped it for one release (0.1.1) and was then removed. This
-page is how it got there and how it stays there.
+The compiler in `compiler/` is written in jihoo. A successful bootstrap
+produces a compiler that can reproduce its own executable byte for byte.
+The original Rust compiler bootstrapped the port for one release, 0.1.1.
+The [history](#history) below describes that earlier comparison.
 
 ## Stages
 
-- **Stage 0**, the seed, is the compiler from a selected jihoo2 release.
-  `jihoo_seed` in `graft.graft` unpacks the x86_64 or aarch64 archive bundled
-  in `bootstrap/`. See the [bootstrap seed](../../bootstrap/README.md) for
-  the pinned version, hashes and release asset names.
-- **Stage 1** is `compiler/main.jh` compiled by the seed.
-- **Stage 2** is `compiler/main.jh` compiled by stage 1.
-
-Stage 1 is the current compiler built by an older one; stage 2 is the
-current compiler built by itself. jihoo is self-hosted when the two agree:
-for `compiler/main.jh`, stages 1 and 2 write the same IR, a fixed point.
-
-The pinned bootstrap uses `bin/jihoo-tinyasm` from v0.5.0 for stage 0.
-GNU ld links stage 1. Stage 1 builds stage 2 with tinyasm and the built-in
-Linux linker. Comparing textual IR does not load the LLVM shared library.
-See [focused local feedback](testing.md#focused-local-feedback).
+- **Stage 0** is the [bundled seed](../../bootstrap/README.md) for x86_64 or
+  aarch64 Linux. `./dev` checks the host archive against `bootstrap/SHA256SUMS`
+  and looks up the executable under the version in `bootstrap/VERSION`.
+- **Stage 1** is `compiler/main.jh` built by the seed. For v0.5.0,
+  `bin/jihoo-tinyasm` uses the [seed linker adapter](../../bootstrap/seed-cc)
+  with GNU ld and the host glibc startup objects.
+- **Stage 2** is the current source built by stage 1 with tinyasm and,
+  in the default environment, the built-in Linux linker.
+- **Stage 3** is the same source built by stage 2. Stages 2 and 3 have
+  the same source compiler, target, options and link method. Their bytes
+  must match, including the ELF headers and linked data.
 
 ## Bootstrap and packaging
 
-`graft build` (and, into `out/`, `graft task bootstrap`) makes the compiler
-in three steps: the seed builds `compiler/main.jh` at `-O2` (stage 1),
-stage 1 builds it again (stage 2), and stage 2 is installed as `jihoo` once
-stages 1 and 2 write the same IR for `compiler/main.jh`. `graft task -t full test`
-runs [the tests](testing.md) with that compiler; their `selfhost` suite has
-it build itself once more and compares the IR the two write for every `.jh`
-file. By hand, in the full shell (`graft develop -t full`), where `jihoo` is the seed:
-
 ```sh
-jihoo build -O2 compiler/main.jh -o out/jihoo1          # stage 1
-out/jihoo1 build -O2 compiler/main.jh -o out/jihoo2     # stage 2
-JIHOO_COMPILER=out/jihoo2 jihoo run tests/runner.jh
+./dev --fast bootstrap
+out/jihoo --version
+./dev --fast test --suite selfhost
 ```
+
+An explicit bootstrap always runs all three builds at `-O2 --no-cache`.
+It writes into a private temporary directory and checks for source changes
+during the build. Only a passing comparison publishes `out/stage1` and
+`out/jihoo` (stage 2). The command prints the SHA-256 of the latter.
+Ordinary [local iteration](testing.md#focused-local-feedback) uses
+separate tools and can skip this work entirely.
+
+The selfhost suite builds another compiler at `-O1`. Both compilers
+process the same groups of up to 64 sources from `compiler/`, `lib/`,
+`scripts/`, `examples/` and `tests/` for x86_64 and aarch64. The suite
+compares nonempty object bytes on success and compares exit status,
+stdout and stderr for every input, including invalid and missing files.
+Compilation of the compiler and development manager must succeed. This
+exercises the native code generators on both architectures without a
+cross linker or LLVM. The [test suites](testing.md#the-runner) separately
+check program behavior and diagnostic expectations.
 
 ## The seed and releases
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
-the compiler of that tag with `graft build` on x86_64 and aarch64, smoke-tests
-the archive, and attaches `jihoo-vX.Y.Z-<arch>-linux.tar.gz` to the release.
-The native compiler uses the system loader. Its default backend is tinyasm
-when invoked as `bin/jihoo` and LLVM 23 via the `bin/jihoo-llvm` symlink.
-The workflow also builds `bin/jihoo-static` twice with tinyasm and
-`--freestanding`, compares the executables byte for byte and checks that
-the ELF has no interpreter or dynamic segment. Both native and static compilers search
-`share/jihoo/lib` for the bundled modules. The archive also contains
-`share/jihoo/jihoo.wasm` and `share/jihoo/wasi.cjs`. The release workflow
-uses this runner to build and run a program with the packaged WASI compiler.
+Pushing a tag `vX.Y.Z` runs
+[the release workflow](../../.github/workflows/release.yml) on x86_64 and
+aarch64. It bootstraps both hosts and reproduces the native and static
+release compilers with `--release`. The static executable must have neither
+an ELF interpreter nor a dynamic segment. The workflow extracts and tests
+both archives outside the checkout before publishing either.
 
-For a local static compiler, start with a compiler built from this checkout.
-The bundled seed still needs an external linker for static builds.
+Each `jihoo-vX.Y.Z-<arch>-linux.tar.gz` includes the following files.
+
+- `bin/jihoo` uses tinyasm and direct WebAssembly emission.
+- `bin/jihoo-static` uses Linux system calls and has no libc dependency.
+- `bin/jihoo-compat` supplies optional LLVM IR, LLVM C API and clang code
+  generation. The `bin/jihoo-llvm` symlink selects LLVM 23. Standalone
+  native builds also work when the compatibility driver is absent.
+- `share/jihoo/lib/` contains the modules for these compilers.
+- `share/jihoo/jihoo.wasm` and `share/jihoo/wasi.cjs` are the WASI compiler
+  and its Node.js runner.
+
+For a local static compiler, use the built-in linker from this checkout.
 
 ```sh
-env -u JIHOO_LD out/dev-jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
+./dev
+out/dev-jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
 out/jihoo-static run --freestanding examples/hello.jh
 ```
 
-Static builds select `compiler/backend.jh`. The compiler can write LLVM IR
-and invoke clang. The in-process LLVM backend needs dynamic loading and
-is available only in native builds via `compiler/backend.native.jh`.
+The compiler, Jihoo development scripts and library code they import must
+remain compatible with the seed. Introduce new language features in stages.
 
-`compiler/`, and the parts of `lib/std` it imports, may use only what the
-seed knows. To use a new language feature or library function in the
-compiler:
-
-1. Add it to the compiler, with tests and documentation, without using it
-   in `compiler/` yet.
+1. Add the feature, tests and documentation. Keep its use out of seed-built
+   code until the seed understands it.
 2. Tag a release and let the workflow attach the binaries.
-3. Run `scripts/bump-version.sh seed X.Y.Z` from a clean checkout. It downloads
-   both release archives and their published `.sha256` files, verifies both
-   before replacing the bundled copies, and commits the archives with the
-   new `bootstrap/VERSION` and `bootstrap/SHA256SUMS`. It does not push.
-   Review the diff, run `graft build`, and open a pull request with the
-   `full-ci` label so that both machines run every suite.
-4. Use the feature in `compiler/`.
+3. Run `scripts/bump-version.sh seed X.Y.Z` from a clean checkout. It verifies
+   both archives against their published checksums, updates the versions
+   and hashes and commits the result locally. Review the diff and run
+   `./dev --fast bootstrap`. Label the pull request `full-ci` for both hosts.
+4. Use the feature in seed-built sources.
 
-A released archive is never replaced, since `bootstrap/SHA256SUMS` pins its hash.
-
-Only a seed update needs the release download service. Each checked-out
-revision carries its own seed, so a cold CI runner is not blocked by a Release
-download outage. Graft fetches missing Debian packages for the selected
-target. Only the full test environment pulls in LLVM. CI caches the store
-by `graft.lock`. `python3 tests/bootstrap_seed.py` checks both archive hashes,
-versioned layouts and compiler architectures without graft or network access;
-CI runs it on every pull request.
+Never replace a released archive. Git carries the pinned compiler pair so
+a checkout can bootstrap offline with the host tools installed. CI uses
+`python3 tests/bootstrap_seed.py` to verify both archive hashes, layouts and
+ELF architectures without executing the binaries. Additional suite tools
+such as QEMU and Node.js are separate dependencies.
 
 Each seed update adds binary data to Git history, so keep only the current
 pair in the working tree and update the seed only when needed. Git LFS is
@@ -115,6 +113,19 @@ WebAssembly module and two freestanding ELF images produced from the
 same input on both hosts. With `--selfhost`, the WASI compiler compiles
 its own sources and the test compares both modules byte for byte. WASI
 uses one worker and reports peak linear memory in `--time-passes`.
+
+To include the optional textual IR writer in a static or WASI compiler,
+build the compatibility entry point directly. These hosts cannot use a
+Linux sibling driver to emit IR.
+
+```sh
+out/jihoo build --freestanding --release -I compiler extras/llvm/compat.jh -o out/static-compat
+out/jihoo build --target wasm32 --release --wasm-stack-size 33554432 \
+  -I compiler extras/llvm/compat.jh -o out/compat.wasm
+```
+
+The [compatibility test](testing.md#explicit-suite-and-release-validation)
+compares the IR from Linux, static and WASI hosts on all three targets.
 
 ## History
 

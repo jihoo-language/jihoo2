@@ -4,13 +4,15 @@
 jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout
 jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files
 jihoo deps --manifest-batch <files...>     write one manifest result per file
+jihoo deps --inputs-batch <files...>       list inputs even for failed loads
 jihoo check <file.jh> [--lib]                check without generating code
+jihoo daemon [requests.jsonl]                process foreground compiler jobs
 jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio
 jihoo run <file.jh> [link inputs] [-- args]   compile and run a program
 jihoo build <file.jh> [-o out] [link inputs]  compile a program
 jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions
 jihoo emit-mir <file.jh>                      print the compiler's MIR
-jihoo emit-llvm <file.jh> [-o out]            print LLVM IR
+jihoo emit-llvm <file.jh> [-o out]            print LLVM IR (optional driver)
 jihoo emit-obj <file.jh> [-o out.o]           emit an object file
 jihoo emit-tokens <file.jh>                   print the tokens of one file
 jihoo emit-ast <file.jh>                      print the syntax tree of one file
@@ -44,7 +46,7 @@ once the program has none.
 | `--target x86_64\|aarch64\|wasm32` | target Linux, UEFI with `#![uefi]`, or [WebAssembly](../language/webassembly.md) with WASI Preview 1 |
 | `-I <dir>` | also look for modules in `<dir>` |
 | `-o <file>` | the output |
-| `--keep-ll` | keep the LLVM IR next to the output |
+| `--keep-ll` | keep the LLVM IR next to the output (optional driver) |
 | `--lib` | omit the entry point with `check`, `emit-obj`, `emit-llvm` or `build --target wasm32` |
 | `-mno-red-zone` | never keep data below the stack pointer ([kernels](../language/profiles.md#kernel-code-generation)) |
 | `-mgeneral-regs-only` | use no floating-point or vector registers, and reject floats ([kernels](../language/profiles.md#kernel-code-generation)) |
@@ -202,6 +204,54 @@ The batch shares a snapshot of file contents, parsed imports, digests and
 resolution probes for its flags. Start a new batch after editing sources.
 
 
+The matching `--inputs-batch` mode prints a sorted JSON array of input
+paths per root. It includes sources reached before a load failure.
+The [local test selector](../internals/testing.md#tool-and-case-invalidation)
+uses this mode to track invalid programs and the modules they import.
+
+## Compiler service
+
+`jihoo daemon` serves one trusted local client on stdin and stdout. It runs
+in the foreground, waits for input without polling and exits at EOF. A file
+argument reads the same request stream from disk. It opens no socket.
+Each input line is a JSON array of command-line strings. Each output line
+is one JSON object in request order.
+
+```sh
+printf '%s\n' '["check","examples/hello.jh"]' \
+  '["build","-O0","examples/hello.jh","-o","out/hello"]' | out/dev-jihoo daemon
+```
+
+The service accepts `check`, `emit-mir`, `emit-obj` and `build`. Object and
+executable requests require `-o`. Use one `.jh` input and, as needed,
+`-I DIR`, `--target x86_64` or `--target aarch64`, `--release`, `--freestanding`,
+`--no-prelude`, `--lib` (except for `build`), `-O0` through `-O3`, or
+`--error-format=text|json`. Native code generation always uses tinyasm.
+Use the normal CLI for extra link inputs, alternate backends, WebAssembly,
+debug information, instrumentation, test harnesses and program execution.
+
+| Reply field | Meaning |
+| --- | --- |
+| `status` | 0 on success, 1 for a failed compilation, 2 for a malformed or unsupported request |
+| `stdout`, `stderr` | The command's output strings, including newlines. Structured diagnostics are JSON text in `stderr`. |
+| `reused` | Number of parsed modules recovered from the session |
+| `mir_hit` | The previous checked program supplied the MIR |
+| `diagnostic_hit` | A previous semantic diagnostic was rendered again for identical inputs |
+
+An individual failure leaves the stream open. Inspect each reply even
+if the service process exits successfully. A stream read failure fails
+the service itself.
+
+Each request resolves imports and reads source contents again, so an
+edit of equal size or a new shadowing module is visible immediately.
+The session retains up to 256 parsed modules with a source-byte budget
+of 4 MiB. It keeps at most one checked program or semantic diagnostic
+from a `check` or checked `emit-mir`. Reuse requires matching target,
+profile, arithmetic and library settings, module identities, import
+edges and source bytes. Code generation consumes the checked program.
+Load errors and unelaborated MIR are never stored as checked results.
+All of this state disappears at process exit.
+
 ## Tests
 
 ```sh
@@ -293,38 +343,32 @@ are replaced; a loaded source file cannot be used as the report destination.
 ## Phase timings
 
 ```sh
-JIHOO_BACKEND=llvm jihoo build compiler/main.jh --time-passes -o out/jihoo
+JIHOO_THREADS=1 out/jihoo build -O2 --time-passes examples/hello.jh -o out/hello
 ```
 
 ```text
 phase              elapsed       cpu       peak
-load                0.074s    0.073s   47.1 MiB
-sema                0.256s    0.254s  170.4 MiB
-elaboration         0.112s    0.112s  172.9 MiB
-effects             0.168s    0.168s  185.0 MiB
-borrows             0.618s    0.617s  258.0 MiB
-attributes          0.000s    0.000s  258.0 MiB
-IR generation       0.193s    0.192s  258.0 MiB
-LLVM parse          0.462s    0.460s  258.0 MiB
-LLVM optimize      11.765s   11.693s  274.6 MiB
-LLVM emit           1.962s    9.492s  373.5 MiB
-link                0.216s    0.214s  373.5 MiB
-total              15.831s   23.280s  373.5 MiB
+load                0.032s    0.032s   14.5 MiB
+sema                0.002s    0.002s   15.3 MiB
+elaboration         0.000s    0.000s   15.3 MiB
+effects             0.000s    0.000s   15.3 MiB
+borrows             0.000s    0.000s   15.3 MiB
+attributes          0.000s    0.000s   15.3 MiB
+tinyasm object      0.002s    0.002s   15.5 MiB
+link                0.005s    0.005s   17.8 MiB
+total               0.043s    0.043s   17.8 MiB
 ```
 
-The default backend reports `tinyasm object` after `attributes` and
-`link` for executables. The example above selects LLVM 23 explicitly.
+`--time-passes` prints a table on standard error when compilation ends.
+The frontend measures module loading and parsing, semantic checking and
+MIR generation, move and drop elaboration, effect inference, loan checking
+and effect attributes. `check` stops after `attributes`. An `emit-mir` job
+adds `MIR text`. Writing a `--comptime-report` is a separate phase.
 
-`--time-passes` measures each phase inside the compiler and writes a table
-on standard error when compilation ends: `load` (reading and parsing every
-module), `sema` (names, types, generic instances, compile-time evaluation
-and lowering to MIR), `elaboration` (moves and drops), `effects` (what each
-function's borrows may store or return), `borrows` (the borrow checks),
-`attributes` (checking `#[no_alloc]` and `#[no_panic]`), `IR generation` (`llvm.jh`), then LLVM's `parse`, `optimize` and `emit` (object
-emission, in several threads for a large module), and `link`. `check` stops
-after `attributes`, `emit-llvm` after `IR generation` and `emit-mir` after
-`MIR text`; with `JIHOO_BACKEND=clang`, `clang` replaces the LLVM phases
-and the link. Writing a `--comptime-report` is a phase of its own.
+Native builds report `tinyasm object` and executable linking. The optional
+driver measures `IR generation`, followed by LLVM parse, optimization,
+object emission and linking, or a single clang phase. `emit-llvm` stops
+after generating IR.
 
 `elapsed` is wall-clock time; `cpu` is the user and system time of every
 thread of the compiler and of the programs it waited for (the linker), so it
@@ -341,7 +385,11 @@ output comes after the table. The option works with `check`, `build`, `run`,
 
 ## Compiler caches
 
-Set `JIHOO_CACHE_DIR` to a private local directory to reuse LLVM object files. The compiler creates the directory if its parent
+The [compiler service](#compiler-service) reuses frontend results in
+memory. The [development tool](../internals/testing.md#focused-local-feedback)
+keeps its own local tools, test graph and passing actions on disk.
+
+With the optional LLVM driver, set `JIHOO_CACHE_DIR` to a private local directory to reuse LLVM object files. The compiler creates the directory if its parent
 exists. Leaving the variable unset or empty disables caching. `--no-cache`
 disables both reads and writes even when the directory is set.
 
@@ -618,9 +666,11 @@ working directory are recorded with it (`$PWD`).
 
 `--sanitize=address` and `--sanitize=thread` build native x86-64 and
 AArch64 Linux programs with AddressSanitizer or ThreadSanitizer. The
-LLVM backend runs the instrumenting pass after optimization. Tinyasm
-inserts calls to the runtime as it emits machine code. Clang links
-compiler-rt with `-fsanitize=...` in both cases.
+default tinyasm backend inserts runtime calls as it emits machine code.
+The host `cc` driver links with `-fsanitize=...`. GCC needs its matching
+`libasan` or `libtsan` runtime. Set `JIHOO_CC` to choose another driver.
+The optional LLVM backend instruments after optimization and uses clang's
+compiler-rt.
 The program then stops with a report at the first memory error (a use
 after free, an access out of bounds, a double free; leaks when it exits)
 or data race.
@@ -635,13 +685,12 @@ out/jihoo run --sanitize=address tests/ffi/sanitize_use_after_free.jh
 # ERROR: AddressSanitizer: heap-use-after-free ...
 ```
 
-Every native program of `tests/run` runs under each without a report.
 Freestanding and UEFI programs are refused, since the runtimes are built on
 libc. At `-O2` LLVM may remove an access it can prove out of bounds before
 the instrumentation sees it, as it may for C; `-O0` keeps every access.
 
 Tinyasm's AddressSanitizer checks heap accesses, registers static data
-with compiler-rt, and poisons stack redzones and named locals at the end
+with the runtime, and poisons stack redzones and named locals at the end
 of their storage lifetime. Stack violations can report
 `use-after-poison`. Detecting stack use after a function returns remains
 an LLVM backend feature. Tinyasm's ThreadSanitizer instruments loads,
@@ -661,6 +710,17 @@ stores, bulk memory operations, atomic operations and fences.
 | `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
 | `JIHOO_CACHE_DIR` | optional local [compiler cache](#compiler-caches) directory |
 | `JIHOO_PATH` | more directories to find modules in, separated by `:` |
+
+### Optional compatibility driver
+
+The standalone compiler contains the native and direct WebAssembly
+backends. It forwards `emit-llvm`, `--keep-ll`, explicit LLVM or clang code
+generation and external wasm32 compilation to a sibling `jihoo-compat`.
+Run `./dev --fast compat` in the checkout to build this helper and the
+`out/jihoo-llvm` alias. The alias defaults to LLVM. Explicit
+`JIHOO_BACKEND` settings take precedence. If the helper is absent, a
+request for one of these features reports a backend diagnostic.
+Plain `check`, `fmt` and `deps` commands work independently of it.
 
 With `JIHOO_BACKEND=llvm`, the compiler builds LLVM IR in memory, parses and verifies it through LLVM
 23's C API, runs `default<O0>` through `default<O3>`, and emits an object
@@ -707,7 +767,7 @@ in that mode); the compiler does not silently fall back when LLVM is missing.
 Preview 1. With the default backend, standalone commands and libraries
 are emitted directly. The output suffix is `.wasm`. `-g`, `--keep-ll`,
 additional link inputs, `emit-obj` and the `clang` and `llvm` backend
-settings use the external clang driver for this target. See
+settings use the optional driver and external clang for this target. See
 [WebAssembly](../language/webassembly.md) for the Node runner, file
 access and host-callable exports.
 
@@ -801,7 +861,7 @@ Microsoft x64 ABI on x86-64 UEFI, and AAPCS64 on AArch64, with Windows
 ARM64 variadic argument rules for UEFI. `-g` includes DWARF line and column
 tables and typed stack variables.
 Linux executables also embed the standard library's gdb pretty printers.
-`--keep-ll` saves the textual LLVM IR alongside the executable. At `-O1`
+With `jihoo-compat` installed, `--keep-ll` saves the textual LLVM IR alongside the executable. At `-O1`
 through `-O3`, tinyasm omits private functions that the executable cannot
 reach. The optimization level is also passed to the native C driver for
 linked C inputs.

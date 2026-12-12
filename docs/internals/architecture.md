@@ -4,15 +4,14 @@
 source.jh ─► lex ─► parse ─► load ─► sema ─► MIR ─► elab ─► borrow checks ─► effect attributes ─► tinyasm ─► .o ─► linker ─► program
 ```
 
-With `JIHOO_BACKEND=llvm`, the compiler writes LLVM IR as text in memory. `backend` loads LLVM 23's
-shared library, verifies and optimizes the module with the new pass manager,
-then emits an object through the target machine C API. A large executable's
-module, once optimized whole, is emitted in up to eight units on separate
-threads, each reading the optimized bitcode into its own LLVM context and
-keeping its run of functions ([Command line](../reference/command-line.md#environment)). Native LLVM linking uses
-a C driver for libc startup files. The LLVM path uses `ld.lld` for freestanding
-code and its COFF linker for UEFI. The compiler needs no LLVM headers or C++ shim to build.
-`JIHOO_BACKEND=clang` retains the previous pipeline for comparisons.
+The default entry point, `compiler/main.jh`, has no imports from
+`extras/llvm/`. The [compiler service](../reference/command-line.md#compiler-service)
+uses the same loader, semantic analysis, ownership checks and native
+backend as individual commands. `load.Session` reuses parsed trees when
+canonical file names, source bytes and file indices match. Re-resolving
+imports on every job keeps edits and changes of search order visible.
+A single retained checked result can supply a later object build or a
+different diagnostic rendering.
 
 [WebAssembly](../language/webassembly.md) uses 32-bit pointers with 64-bit
 lengths for strings and slices. The built-in emitter walks reachable
@@ -24,7 +23,7 @@ branches and loops for back edges. A dispatch table handles graphs with
 entries into the middle of loops. Large zero-filled statics take space in
 linear memory without adding data segments. The WASI runtime supplies
 explicit imports, an allocator and arithmetic helpers written in jihoo.
-For relocatable objects, C inputs and debug information, `wasm.jh` invokes
+For relocatable objects, C inputs and debug information, `extras/llvm/wasm.jh` invokes
 clang and wasm-ld on LLVM IR.
 
 The default backend, tinyasm, takes checked MIR from the same frontend and emits
@@ -87,15 +86,16 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `check.jh` | the borrow kernel: exclusivity and the lifetimes of views |
 | `effects.jh` | structural checks for `#[no_alloc]` and `#[no_panic]` |
 | `extent.jh` | exact shape and coordinate checks for certified slice access |
-| `llvm.jh` | MIR to LLVM IR text |
-| `backend.native.jh`, `backend.jh` | LLVM 23 C API on native Linux and availability diagnostics on other hosts |
+| `service.jh` | foreground compilation with shared parsing and checked results |
+| `extras/llvm/compat.jh`, `extras/llvm/llvm.jh` | optional driver and MIR to LLVM IR text |
+| `extras/llvm/backend.native.jh`, `extras/llvm/backend.jh` | optional LLVM 23 C API on native Linux and availability diagnostics on other hosts |
 | `wasm_direct.jh`, `wasm_flow.jh`, `wasm_binary.jh` | checked MIR to structured WebAssembly and binary sections |
 | `wasm_numeric.jh`, `wasm_wide.jh`, `wasm_exports.jh` | scalar and 128-bit operations, C ABI export wrappers |
-| `wasm.jh` | LLVM IR support and the optional clang driver for wasm32 |
+| `extras/llvm/wasm.jh` | LLVM IR support and the optional clang driver for wasm32 |
 | `tinyasm_backend.jh`, `tinyasm/` | x86-64 and AArch64 MIR lowering, instruction encoding and ELF or COFF emission |
 | `debug_source.jh`, `tinyasm_dwarf.jh` | shared source positions and tinyasm's DWARF line tables and stack variables |
 | `format.jh` | `jihoo fmt`: layout from tokens and parser list boundaries |
-| `lsp.jh`, `json.jh` | `jihoo lsp`: the language server and the JSON it reads and writes |
+| `lsp.jh`, `lib/jihoo/json.jh` | `jihoo lsp`: the language server and the JSON it reads and writes |
 | `main.jh` | the `jihoo` command |
 
 ## Sema
@@ -224,7 +224,22 @@ accesses before MIR is emitted, so they introduce no bounds assertion for
 
 ## Code generation
 
-`llvm.jh` is simple on purpose:
+Native instruction selection and standalone linking are described above.
+The optional `extras/llvm/compat.jh` entry point imports the shared
+driver and implements its `Compatibility` interface. The standalone
+compiler starts this sibling executable only for commands requesting it.
+
+With `JIHOO_BACKEND=llvm`, the compiler writes LLVM IR as text in memory. `backend` loads LLVM 23's
+shared library, verifies and optimizes the module with the new pass manager,
+then emits an object through the target machine C API. A large executable's
+module, once optimized whole, is emitted in up to eight units on separate
+threads, each reading the optimized bitcode into its own LLVM context and
+keeping its run of functions ([Command line](../reference/command-line.md#environment)). Native LLVM linking uses
+a C driver for libc startup files. The LLVM path uses `ld.lld` for freestanding
+code and its COFF linker for UEFI. The compiler needs no LLVM headers or C++ shim to build.
+`JIHOO_BACKEND=clang` retains the previous pipeline for comparisons.
+
+The IR writer in `extras/llvm/llvm.jh` uses the following conventions.
 
 - every local is an `alloca`; `mem2reg` and SROA make registers of them;
 - fields are byte offsets, computed once in `types.jh`, which also lays out

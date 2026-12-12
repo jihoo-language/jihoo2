@@ -25,16 +25,13 @@ test (`tests/run/from_rust.jh`).
 
 ## Environment and build
 
-Everything comes from `graft.graft`, pinned by `graft.lock`
-([graft](https://github.com/graft-os/graft): Debian forky packages, LLVM 23
-among them, and the seed: the compiler of the release in `bootstrap/`).
-There is no Rust and no Nix. Work inside `graft develop` (or `direnv allow`),
-where `jihoo` is the seed and `JIHOO_PATH` is the checkout's `lib/`; for tools
-not in the dev shell use `graft run debian#<pkg> -- <cmd>`, or add them to
-`graft.graft` and run `graft lock --arch x86_64 --arch aarch64`.
+The checkout contains a checksum-pinned seed for both Linux hosts.
+`./dev` verifies it offline, prepares the Jihoo manager with the pinned
+library and builds the development compiler against this checkout's `lib/`.
+See [Testing](docs/internals/testing.md) for host tools and suite dependencies.
 
 ```sh
-python3 scripts/dev.py                          # in the dev shell: prepare out/dev-jihoo; no tests
+./dev                                           # prepare out/dev-jihoo
 out/dev-jihoo run examples/hello.jh              # compile + run
 out/dev-jihoo check examples/hello.jh            # check without code generation
 out/dev-jihoo check examples/hello.jh --error-format=json  # source diagnostics for editors
@@ -47,14 +44,14 @@ out/dev-jihoo run examples/calc.jh -- a b        # args after --
 out/dev-jihoo test f.jh -- name                  # f.jh's #[test] functions (with `name`)
 out/dev-jihoo build examples/freestanding.jh -o out/hello
 out/dev-jihoo emit-mir examples/hello.jh          # the compiler's MIR
-out/dev-jihoo emit-llvm examples/hello.jh         # the LLVM IR it writes
-graft task bootstrap                             # seed → stage 1 → stage 2 (out/jihoo), same IR
-graft build -o result                            # the same, as ./result/bin/jihoo with its lib/
+out/dev-jihoo daemon                             # one JSON argument array per line
+./dev --fast bootstrap                           # compare stage 2 and stage 3
+./dev --fast compat                              # optional LLVM and clang driver
 ```
 
-The default backend is tinyasm with a built-in Linux linker. The bundled
-tinyasm seed uses GNU ld. In `graft develop -t full`, run `jihoo-llvm`
-for LLVM 23. An explicit `JIHOO_BACKEND` overrides either command.
+The default backend is tinyasm with a built-in Linux linker. The v0.5.0
+seed uses GNU ld. After `./dev compat`, `out/jihoo-llvm` selects LLVM 23.
+An explicit `JIHOO_BACKEND` overrides the default.
 `import` searches the importing file's directory, `-I` dirs,
 `JIHOO_PATH`, then the `lib/` or `share/jihoo/lib` above the compiler's binary.
 
@@ -65,31 +62,26 @@ cases. Skip compiler builds and tests for docs-only changes. Do not bootstrap
 or run whole suites as a routine check.
 
 ```sh
-graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
-# In an open graft develop shell:
-python3 scripts/dev.py tests/run/basics.jh
+./dev test tests/run/basics.jh tests/fail/borrow_mut_twice.jh
+./dev check compiler/main.jh
 ```
 
-`graft task dev` prepares `out/dev-jihoo` and builds `out/dev-runner` only
-when needed. The seed builds these tools with `-O0` and tinyasm. Selected cases use the new compiler's runtime, ownership and effect checks.
-The task runs only named cases with `--cache` in a clean, pinned environment.
-Runs are serialized per checkout and default to one allowed CPU
-(`JIHOO_THREADS` overrides the limit).
+The seed builds `out/dev-jihoo` and, when needed, `out/dev-runner` at `-O0`
+with tinyasm. Cases use the new compiler's ownership and effect checks.
+Exact cases use the local pass cache in a clean environment. `./dev test`
+without paths selects affected cases, including the whole local set on
+the first run. Commands serialize per checkout and default to half a CPU.
+Use `--fast` to remove pauses or set `JIHOO_THREADS` to request a CPU budget.
 
-For a syntax, type and borrow check without building a compiler, run
-`graft develop -c jihoo check compiler/main.jh`.
-
-CI uses `out/jihoo` from `graft task bootstrap`, then runs core
-(`graft task -t full test -- format check run test fail lsp`) on every pull
-request and full (`graft task -t full test`, every suite on both architectures) on
-main and on pull requests labeled `full-ci`. Label changes to the backend,
-targets, threads, UEFI or the seed. See [Testing](docs/internals/testing.md)
-for the direct runner and scenario-specific checks, and [AGENTS.md](AGENTS.md)
-for explicit pre-push code validation.
+CI uses `out/jihoo` from `./dev --fast bootstrap` and runs format, check,
+run, test, fail and lsp on pull requests. Main and `full-ci` pull requests
+run every native suite on both architectures. Label changes to the backend,
+targets, threads, UEFI or seed. See [Testing](docs/internals/testing.md)
+for focused checks and [AGENTS.md](AGENTS.md) for pre-push validation.
 
 - `tests/run/*.jh`: `//> text` lines are expected stdout in order, `// exit: N`
   the exit status (a trap is 132), `// args: a b` the arguments.
-- `compiler/` and `lib/` are formatted: the `format` suite runs
+- `compiler/`, `lib/` and `scripts/` are formatted. The `format` suite runs
   `fmt --check` on them, so format the files you edit with
   `out/dev-jihoo fmt`; it breaks long expressions
   after their operators (`+`, `&&`) as well as long lists.
@@ -99,8 +91,8 @@ for explicit pre-push code validation.
 - `tests/fail/*.jh`: each `// error: text` must appear in the compile error
   from checked `emit-mir` and `check`, and no `// no-error: text` may.
   Add one for every error the compiler should give, especially borrow rules.
-- `selfhost`: the tested compiler builds `compiler/main.jh`, and the result must
-  write the same `emit-llvm` (both targets, errors included) for every `.jh` file.
+- `selfhost` checks native objects and diagnostics from the tested and rebuilt
+  compilers for x86_64 and aarch64.
 - After changing ownership, drops or the std library, run relevant programs
   under valgrind (`-O0`, see `docs/internals/testing.md`).
 - `JIHOO_NO_ELAB=1 jihoo emit-mir f.jh` prints MIR before elaboration and
@@ -109,7 +101,7 @@ for explicit pre-push code validation.
 ## Architecture
 
 ```
-source.jh → lex/parse → load → sema (check + lower) → MIR → elab → borrow checks → effect attributes → tinyasm or LLVM → object → linker
+source.jh → lex/parse → load → sema (check + lower) → MIR → elab → borrow checks → effect attributes → tinyasm or direct WASM → executable
 ```
 
 The compiler, in jihoo, `compiler/`:
@@ -125,8 +117,10 @@ The compiler, in jihoo, `compiler/`:
   every access. It must not trust sema.
 - `effects.jh`: structural checks for `#[no_alloc]` and `#[no_panic]` after
   successful ownership checking.
-- `llvm.jh`: allocas + byte offsets + memcpy; aggregates by pointer, `sret`;
-  `noalias` on borrowed params; drop glue per type. `backend.native.jh`: the LLVM C API.
+- `tinyasm_backend.jh` and `tinyasm/` generate native objects and link ELF
+  and PE images. `wasm_direct.jh` writes standalone WebAssembly.
+- `service.jh` reuses parsed modules and the latest checked result for
+  foreground daemon clients. `extras/llvm/` contains the optional driver.
 - Layout lives once in `types.jh` (C-like structs; enums = tag then fields).
 - Views (`str`, slices, closures, borrows, types containing them, `#[view]`
   structs) carry loans; `types.is_view`.
@@ -134,7 +128,7 @@ The compiler, in jihoo, `compiler/`:
 Data is index-based (`TyId`-like `u32`s, `Local`, `FnId`), with references
 only as parameters and enums/match/Vec/Map. Each pass has a dump command
 (`emit-tokens`, `emit-ast`, `emit-program`, `emit-mir` with and without
-`JIHOO_NO_ELAB`, `emit-llvm`).
+`JIHOO_NO_ELAB`, and optional `emit-llvm`).
 
 ## Self-hosting and releases
 
@@ -143,9 +137,9 @@ release in `bootstrap/`, pinned by `bootstrap/VERSION` and `bootstrap/SHA256SUMS
 knows. To use a new feature there: add it without using it in `compiler/`, tag a
 release (`.github/workflows/release.yml` attaches x86_64 and aarch64 binaries),
 move the seed with `scripts/bump-version.sh seed X.Y.Z`, then use it. Never
-replace a released archive. `graft task bootstrap` (and `graft build`) checks
-that stage 1 (built by the seed) and stage 2 (built by stage 1) write the same
-IR for `compiler/main.jh`. See `docs/internals/self-hosting.md`.
+replace a released archive. `./dev bootstrap` checks that stages 2 and 3
+produce identical executables. Keep `scripts/*.jh` compatible with the
+seed as well. See `docs/internals/self-hosting.md`.
 
 ## Standard library
 
@@ -158,7 +152,7 @@ see each other's private items.
 
 `docs/` is the website's source (one Markdown file per page) along with `examples/*.jh`
 (header comment becomes the page text). Every page must be listed in `docs/README.md`;
-the site build (`site/`, Astro: `graft develop .#site`, then `cd site; npm ci; npm run build`)
+the Astro build (Node.js 24, `npm ci` and `npm run build` in `site/`)
 fails on missing TOC entries or broken links/anchors. When a feature changes, update the
 relevant `docs/` page, README's Status section and `docs/internals/roadmap.md` as appropriate.
 Docs and comments are written in English.

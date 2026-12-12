@@ -23,6 +23,13 @@ moved the build from LLVM 21 to LLVM 23. The seed for this checkout is
 pinned in [`bootstrap/VERSION`](../../bootstrap/VERSION). The versions in
 the headings below record jihoo releases whose work jihoo2 inherits.
 
+The current checkout [bootstraps](self-hosting.md#stages) from that seed
+offline. The native compiler uses tinyasm and a built-in Linux linker,
+and emits WebAssembly directly. A separate compatibility driver keeps
+the LLVM and clang paths available. Local [test selection](testing.md#focused-local-feedback)
+and the [compiler service](../reference/command-line.md#compiler-service)
+share work during development.
+
 Keep ownership and parameter conventions stable. Borrowing views remain
 tracked by the compiler; long-lived owned data refers to other data by
 typed indices and handles. Improve scoped concurrency, libraries and tools
@@ -245,8 +252,8 @@ configurable with `--width`, as do one-line blocks and `match`es (the
 blocks of an `if ... else` chain together), and lines still too long
 break after their loosest operators. It re-lexes and reparses its output and requires
 the same syntax tree apart from positions. Corpus tests compare comment
-bytes, syntax trees, idempotence and generated LLVM IR, including the compiler
-and standard library on both supported targets. Narrow-width cases exercise
+bytes, syntax trees, idempotence and generated native objects, including
+the compiler and standard library on both supported targets. Narrow-width cases exercise
 nested lists and significant newlines. Given directories or several files,
 `fmt --check` reports every file that needs formatting and `fmt --write`
 rewrites them; the suite checks the compiler and library that way.
@@ -283,16 +290,13 @@ file scopes; and every named variable and parameter with its type from
 from its declaration to the end of its block, so that a debugger shows
 values as well as places, and a shadowed name as the one in scope; and
 gdb pretty printers for `str`, `String`, `Vec`, slices and `Map`
-embedded in the executable. The `backend` suite checks the IR, both
-optimization levels, the tables and variables in the executable
-(llvm-dwarfdump), and the printers in gdb.
+embedded in the executable. The `backend` suite inspects the native DWARF
+tables and the compatibility job also checks the IR and runs llvm-dwarfdump.
 
 Implemented: [`--sanitize=address|thread`](../reference/command-line.md#sanitizers)
-builds a native program with LLVM's AddressSanitizer or ThreadSanitizer,
-for the memory errors and races that only `unsafe` code and C can make.
-The `backend` suite checks that each reports its error and that programs
-without one run unchanged; every native program of `tests/run` runs under
-both without a report.
+instruments native programs for AddressSanitizer or ThreadSanitizer.
+Tinyasm emits the instrumentation and the host C driver links the runtime.
+CI checks both with GCC and separately exercises the optional LLVM path.
 
 Next:
 
@@ -779,9 +783,10 @@ The repository no longer has experimental directories:
 Done ([profiles](../language/profiles.md#uefi)): a third profile,
 `#![uefi]`, for programs that firmware starts.
 
-- PE32+ images for x86_64 and aarch64: COFF objects with the Windows
-  calling convention, linked by lld's COFF linker, with `efi_main`,
-  `__chkstk` and the memory functions written by the compiler.
+- Tinyasm links standalone PE32+ images for x86_64 and aarch64 directly.
+  Mixed builds use COFF objects with the Windows calling convention and
+  lld's COFF linker. The compiler supplies `efi_main`, `__chkstk` and the
+  memory functions.
 - The Microsoft x64 C ABI in `cabi.jh`, checked against clang with the
   aggregate C oracle.
 - `std.sys` on the boot services (consoles and memory pools), and
@@ -800,8 +805,8 @@ pointer without `(*p)`.
   user-written derives, when concrete library users need them.
 - **Dynamic dispatch extensions**: traits with parameters, methods returning
   borrows, and borrowed trait objects without allocation.
-- **Project tooling**: use the existing graft setup while collecting concrete
-  requirements for project manifests, dependency management and caching.
+- Collect concrete requirements for **project manifests and dependency
+  management** as more projects adopt the local development tools.
   A package registry is not an immediate milestone.
 - **The standard library on another operating system**: a library object
   with a [`#[panic_handler]`](../language/profiles.md#embedding-in-another-system)

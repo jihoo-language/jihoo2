@@ -1,19 +1,18 @@
 # Repository instructions
 
 Write README.md, documentation, and source comments in English. Register new
-documentation pages in `docs/README.md`. Keep `compiler/` and the standard
-library it imports compatible with the seed (`bootstrap/VERSION`).
-See [CLAUDE.md](CLAUDE.md) for the language, architecture and test conventions.
+documentation pages in `docs/README.md`. Keep `compiler/`, the Jihoo development
+scripts and the library modules they import compatible with the seed
+(`bootstrap/VERSION`). See [CLAUDE.md](CLAUDE.md) for the language, architecture
+and test conventions.
 
 ## Environment
 
-Graft pins Debian forky packages in `graft.lock`. In `graft develop` (or
-`direnv allow`), `jihoo` is the bundled tinyasm seed, `JIHOO_PATH` points to
-the checkout's `lib/` and only the seed uses GNU ld. Use
-`graft develop -t full` for LLVM 23, clang, lld and suite tools including
-UEFI on x86_64. Without entering the shell, run one
-command in it with `graft develop -c <cmd>`. After changing `graft.graft`,
-run `graft lock --arch x86_64 --arch aarch64` and commit `graft.lock`.
+Run `./dev` from a Linux checkout on x86_64 or aarch64. It verifies the
+bundled archive and prepares the tools offline. The v0.5.0 seed needs GNU ld,
+glibc startup objects and libgcc_s. Ordinary checks and Jihoo test cases need
+no LLVM installation. C fixtures use the system C compiler. See
+[Testing](docs/internals/testing.md) for suite dependencies.
 
 ## Fast, quiet iteration
 
@@ -22,41 +21,33 @@ set of cases that covers the change. Do not routinely bootstrap or run entire
 suites. Documentation-only changes need no compiler build or tests.
 
 ```sh
-graft task dev   # prepare out/dev-jihoo; no tests and no runner build
-graft task dev -- tests/run/basics.jh tests/fail/borrow_mut_twice.jh
-# Inside an open graft develop shell, skip starting another shell:
-python3 scripts/dev.py tests/run/basics.jh
-out/dev-jihoo fmt compiler/main.jh --write  # format an edited file
+./dev                 # prepare out/dev-jihoo without building the runner
+./dev test tests/run/basics.jh tests/fail/borrow_mut_twice.jh
+./dev check compiler/main.jh     # check with the pinned seed
+out/dev-jihoo fmt compiler/main.jh --write
 ```
 
-The task reuses private local tools (`out/dev-jihoo` and, only when needed,
-`out/dev-runner`). It runs only the exact cases named, with `--cache` and a
-clean, pinned environment. Runs are serialized per checkout and default to
-one allowed CPU; set `JIHOO_THREADS` to override that limit.
-
-The seed builds only the dev tools with `-O0` and tinyasm. Requested cases and
-CI use the new compiler's ownership checks, effect checks and backend. For a
-quick syntax, type and borrow check without building a compiler, use
-`graft develop -c jihoo check compiler/main.jh`. See
-[Testing](docs/internals/testing.md#focused-local-feedback) for supported cases
-and the direct runner for specialized environments.
+The seed builds private tools with tinyasm at `-O0`. The tests exercise the
+new compiler's ownership checks, effect checks and backend. Runs serialize per
+checkout and default to approximately half of one allowed CPU. Use `--fast`
+to remove the pauses or set `JIHOO_THREADS` to request a CPU budget.
+`./dev test` without paths runs affected cases and selects the entire local
+set the first time. Prefer exact paths for focused work.
 
 ## Before pushing code, and CI
 
 For explicit pre-push validation of code changes, rebuild with the seed and
-run the uncached suites once after iteration. The selfhost suite compares
-stage 1 and stage 2 LLVM output and diagnostics on x86_64 and aarch64; uefi
-runs only on x86_64 (QEMU).
+run the uncached suites once after iteration. The bootstrap checks executable
+bytes. The selfhost suite compares native objects and diagnostics for x86_64
+and aarch64. UEFI guests run on x86_64 with QEMU.
 
 ```sh
-env -u JIHOO_CACHE_DIR graft task bootstrap  # seed -> stage 1 -> stage 2 (out/jihoo), same IR
-out/jihoo fmt compiler lib --write
-env -u JIHOO_CACHE_DIR -u JIHOO_TEST_CACHE -u JIHOO_TEST graft task -t full test
+./dev --fast bootstrap
+out/jihoo fmt compiler lib scripts --write
+./dev --fast test --full
 ```
 
-CI (`.github/workflows/test.yml`) has two tiers. **core**, on every pull
-request (x86_64: bootstrap, then format, check, run, test, fail and lsp), is what a pull request waits for. **full**, on main and on pull
-requests labeled `full-ci`, runs every suite on x86_64 and aarch64 plus the
-benchmark checks; a failure there after merging is fixed by a following pull
-request. Add the `full-ci` label to pull requests that change the backend,
-the targets, threads, UEFI or the seed.
+CI runs **core** on every pull request on x86_64. **Full** runs on main
+and on pull requests labeled `full-ci` on x86_64 and aarch64, including
+benchmark checks. Add `full-ci` for changes to the backend, targets, threads,
+UEFI or seed. It also requests the optional LLVM 23 compatibility job.

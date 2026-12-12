@@ -86,8 +86,9 @@ Standalone `build`, `run` and `test` use the direct emitter by default.
 `JIHOO_BACKEND=wasm` requires this path. With the default setting,
 `-g`, `--keep-ll`, extra link inputs and `emit-obj` select the clang
 driver. Setting `JIHOO_BACKEND=clang` or `JIHOO_BACKEND=llvm` also selects
-this driver for wasm32. The Graft development environment provides clang
-23 and wasm-ld. Set `JIHOO_CC` to override the default `clang` executable.
+this driver for wasm32. Run `./dev compat` to build the optional driver
+and put clang 23 and wasm-ld on `PATH`. Set `JIHOO_CC` to override the
+default `clang` executable.
 
 ```sh
 out/dev-jihoo build --target wasm32 tests/wasm/abi.jh tests/wasm/abi.c -o out/abi.wasm
@@ -147,12 +148,13 @@ node share/jihoo/wasi.cjs --dir .=. --dir lib=share/jihoo/lib \
 node share/jihoo/wasi.cjs hello.wasm
 ```
 
-The hosted compiler defaults to `wasm32`. It can also write LLVM IR,
-native objects, standalone UEFI images and static Linux executables
+The hosted compiler defaults to `wasm32`. It can also write native
+objects, standalone UEFI images and static Linux executables
 with `--target x86_64 --freestanding` or `--target aarch64 --freestanding`.
 Set the executable bit on Linux before running an ELF file written by WASI.
 Start compiled programs from the host. WASI Preview 1 cannot start
-child processes for `run`, `test` or external toolchains.
+child processes for `run`, `test` or external toolchains. For `emit-llvm`
+inside WASI, build the [optional IR writer](../internals/self-hosting.md#webassembly).
 
 To reproduce the compiler's byte-for-byte self-build check, see
 [Self-hosting](../internals/self-hosting.md#webassembly).

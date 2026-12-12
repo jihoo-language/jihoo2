@@ -6,9 +6,9 @@ agree, and prints the best wall-clock time of several runs.
 
 JIHOO is the compiler (default: out/jihoo, else `jihoo`), CLANG and GCC the
 C compilers (default: `clang` and `gcc`; one that is missing is left out)
-and RUNS the number of runs (default: 3). clang shares jihoo's backend,
-LLVM; GCC optimizes some programs differently (it unrolls `fib`'s
-recursion). jihoo builds with
+and RUNS the number of runs (default: 3). Jihoo uses tinyasm by default.
+Clang shares the optional LLVM backend. GCC unrolls `fib`'s recursion.
+Jihoo builds with
 `-O2` (checked integer arithmetic) and `-O2 --release` (wrapping
 `+ - *`). Both retain runtime checks for ordinary bounds and division by zero.
 The programs come from the sibling languages

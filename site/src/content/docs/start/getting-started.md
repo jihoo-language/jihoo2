@@ -14,7 +14,7 @@ The [Linux archives](https://github.com/jihoo-language/jihoo2/releases) include
 the standard library. The native compiler needs glibc 2.38 or later.
 
 In builds from the current source, `jihoo` generates machine code and links
-ordinary Linux programs without GCC or LLVM. Use `jihoo-llvm` for LLVM 23.
+ordinary Linux programs without GCC or LLVM. The optional `jihoo-llvm` driver uses LLVM 23.
 
 The older 0.5.0 archive uses different names. Its `jihoo-tinyasm` needs a
 C linker driver, binutils and libc development files. Its `jihoo` uses LLVM.
@@ -65,16 +65,23 @@ jihoo-tinyasm build hello.jh -o hello
 
 The development compiler defaults to tinyasm and links ordinary Linux
 programs directly. It also supports [WebAssembly](../../language/webassembly/)
-and [static Linux builds](../../language/profiles/). Use
-[graft](https://github.com/graft-os/graft) to build it from the pinned
-toolchain and the seed compiler in `bootstrap/`.
+and [static Linux builds](../../language/profiles/). A Linux checkout
+includes a checksum-pinned seed for each host. Install Bash, GNU binutils,
+glibc development files, libgcc_s, GNU coreutils, tar, gzip, awk and
+util-linux. The build runs offline after cloning.
 
 ```sh
 git clone https://github.com/jihoo-language/jihoo2
 cd jihoo2
-graft build -o result
-./result/bin/jihoo run examples/hello.jh
+./dev
+out/dev-jihoo run examples/hello.jh
+./dev test tests/run/basics.jh
 ```
+
+By default the development tool shares half a CPU. Use
+`./dev --fast bootstrap` for a self-hosted `out/jihoo` with matching stage 2
+and stage 3 executable bytes. See [Testing](../../internals/testing/) for
+other commands and the optional compatibility driver.
 
 ## Where next
 

@@ -214,7 +214,7 @@ class DevTest(unittest.TestCase):
         self.assertEqual(calls[2][2]["JIHOO_CACHE_DIR"], "out/.dev/compiler-cache")
         self.assertNotIn("JIHOO_CACHE_DIR", calls[0][2])
 
-    def test_explicit_tinyasm_seed_without_graft_or_llvm(self):
+    def test_explicit_tinyasm_seed_without_linker_overrides(self):
         for key in ("JIHOO_LLVM", "JIHOO_CC", "JIHOO_LD"):
             del self.env[key]
         for file in ("bootstrap/seed-cc",

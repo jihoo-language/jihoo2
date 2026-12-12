@@ -172,10 +172,9 @@ Current limitations:
   not implemented in the interpreter. `mem_copy` and `mem_fill` work on
   interpreter memory.
 
-Save the factorial example as `factorial.jh` in the repository root. From
-that directory, run `graft develop -c jihoo run factorial.jh` with the
-pinned release compiler.
-To try the compiler from this checkout, run `graft task dev` and then
-`graft develop -c out/dev-jihoo run factorial.jh`. The evaluator lives in
+Save the factorial example as `factorial.jh` in the repository root.
+Run `./dev check factorial.jh` to check it with the pinned release compiler.
+To run it with the compiler from this checkout, run `./dev` followed by
+`out/dev-jihoo run factorial.jh`. The evaluator lives in
 `compiler/interp.jh`. For how the release compiler builds the checkout,
 see [Self-hosting](../internals/self-hosting.md).
