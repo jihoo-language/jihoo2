@@ -3,13 +3,6 @@
 A systems programming language that is as fast as C and memory-safe without
 lifetime annotations or a garbage collector.
 
-In jihoo2, we're exploring
-[formal verification-driven development (FVDD)](docs/internals/fvdd.md)
-for slice bounds. We state a property first and recheck its proof as the
-code changes. One [regression test](compiler/extent.jh) used to sample
-coordinates from 0 through 4. A small kernel written in jihoo now checks
-proofs that cover all matrix sizes and coordinates satisfying the guards.
-
 - **Ownership without lifetimes.** Every value has one owner. Functions
   borrow their arguments (`x: T`), borrow them to change them (`inout x: T`)
   or take them (`sink x: T`). Borrows are scoped to a function body, so the
