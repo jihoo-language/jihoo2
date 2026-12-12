@@ -15,14 +15,14 @@ import tempfile
 from time_passes import phases
 
 ROOT = Path(__file__).resolve().parents[1]
+COMPAT = os.environ.get("JIHOO_COMPAT") == "1"
 
 
 def call(compiler, *args, cwd=ROOT, **settings):
     env = dict(os.environ)
     for var in ["JIHOO_CACHE_DIR", "JIHOO_BACKEND", "JIHOO_TEST_CACHE", "JIHOO_TEST"]:
         env.pop(var, None)
-    # Object caching and the IR cutoff belong to the LLVM backend.
-    env["JIHOO_BACKEND"] = "llvm"
+    env["JIHOO_BACKEND"] = "llvm" if COMPAT else "tinyasm"
     env.update({k: str(v) for k, v in settings.items()})
     env.setdefault("JIHOO_PATH", str(ROOT / "lib"))
     return subprocess.run([str(compiler), *map(str, args)], env=env, cwd=cwd,
@@ -34,21 +34,24 @@ def okay(result):
     return result
 
 
-def object_cache(compiler, tmp):
+def object_outputs(compiler, tmp):
     main = tmp / "main.jh"
     main.write_text("fn f(x: i64) -> i64 { x +% 2 }\nfn main() { println(f(7)) }\n")
     for target in ["x86_64", "aarch64"]:
-        expected_ir = okay(call(compiler, "emit-llvm", main, "--target", target)).stdout
+        command = "emit-llvm" if COMPAT else "emit-mir"
+        expected_ir = okay(call(compiler, command, main, "--target", target)).stdout
         objects = []
         for threads in ["1", "2", "default"]:
             env = {} if threads == "default" else {"JIHOO_THREADS": threads}
-            ir = okay(call(compiler, "emit-llvm", main, "--target", target, **env))
+            ir = okay(call(compiler, command, main, "--target", target, **env))
             assert ir.stdout == expected_ir
             out = tmp / f"{target}-{threads}.o"
             okay(call(compiler, "emit-obj", main, "--target", target, "-o", out, **env))
             objects.append(out.read_bytes())
         assert objects[0] == objects[1] == objects[2]
 
+        if not COMPAT:
+            continue
         cache = tmp / f"objects-{target}"
         out = tmp / "output.o"
         flags = ("emit-obj", main, "--target", target, "-o", out, "--time-passes")
@@ -82,6 +85,8 @@ def object_cache(compiler, tmp):
         emit()
         assert entry.read_bytes() == original
 
+    if not COMPAT:
+        return
     # Compare the entire stored split set as well as the linked executable.
     payloads, executables = [], []
     for threads in ["1", "2", "default"]:
@@ -212,8 +217,9 @@ def runner(compiler, tmp):
     (fixture / "tests/run").mkdir(parents=True)
     (fixture / "compiler").mkdir()
     (fixture / "compiler/main.jh").write_text("fn main() {}\n")
-    for name in ["runner.jh", "incremental.jh"]:
-        shutil.copyfile(ROOT / "tests" / name, fixture / "tests" / name)
+    (fixture / "lib/jihoo").mkdir(parents=True)
+    for name in ["tests/runner.jh", "tests/incremental.jh", "tests/batch.jh", "lib/jihoo/json.jh"]:
+        shutil.copyfile(ROOT / name, fixture / name)
     case = fixture / "tests/run/cached_case.jh"
     dep = fixture / "tests/run/value/dep.jh"
     dep.parent.mkdir()
@@ -239,29 +245,36 @@ def runner(compiler, tmp):
     def objects(directory):
         return {p.name: p.stat().st_mtime_ns for p in (directory / "objects").iterdir()}
 
-    saved_objects = objects(default)
-    assert saved_objects
+    if COMPAT:
+        saved_objects = objects(default)
+        assert saved_objects
     assert not (default / "proofs").exists()
     assert b"1 input hits, 0 IR hits" in okay(trial(JIHOO_TEST_CACHE="1")).stdout
     # A changed selection forces a runner miss for the same build. The
     # compiler should reuse the cached objects without rewriting them.
     assert b"0 input hits, 0 IR hits" in okay(trial("--cache", JIHOO_TEST="cached")).stdout
-    assert objects(default) == saved_objects
+    if COMPAT:
+        assert objects(default) == saved_objects
     explicit = tmp / "explicit-compiler-cache"
     assert b"0 input hits, 0 IR hits" in okay(
         trial("--cache", JIHOO_CACHE_DIR=explicit, JIHOO_TEST="case")
     ).stdout
-    assert objects(explicit)
+    if COMPAT:
+        assert objects(explicit)
     with copy.open("ab") as output:
         output.write(b"changed compiler identity")
-    assert b"0 input hits, 2 IR hits" in okay(trial("--cache")).stdout
+    # A compiler identity change invalidates native results. Only the
+    # compatibility backend can recognize identical generated LLVM IR.
+    expected = b"0 input hits, 2 IR hits" if COMPAT else b"0 input hits, 0 IR hits"
+    assert expected in okay(trial("--cache")).stdout
     dep.write_text("pub fn number() -> i64 { 8 }\n")
     changed = trial("--cache")
     assert changed.returncode == 1 and b"got (exit 0):\n8" in changed.stderr, changed
     assert b"0 input hits, 0 IR hits" in changed.stdout
-    updated_objects = objects(default)
-    assert updated_objects.keys() > saved_objects.keys()
-    assert all(updated_objects.get(k) == v for k, v in saved_objects.items())
+    if COMPAT:
+        updated_objects = objects(default)
+        assert updated_objects.keys() > saved_objects.keys()
+        assert all(updated_objects.get(k) == v for k, v in saved_objects.items())
     dep.write_text("pub fn number() -> i64 { 7 }\n")
     case.write_text("//> 7\nimport value.dep\nimport std.env\nfn main() {\n"
                     "    let _ = env.get(\"UNTRACKED\")\n    println(dep.number())\n}\n")
@@ -277,11 +290,10 @@ def main():
         tmp = Path(temp)
         executable_output(compiler, tmp)
         dependencies(compiler, tmp)
-        # LLVM caching deliberately requires an explicit shared-library path.
-        # The development environment supplies it.
-        if "/" in os.environ.get("JIHOO_LLVM", ""):
-            object_cache(compiler, tmp)
-            runner(compiler, tmp)
+        if COMPAT and "/" not in os.environ.get("JIHOO_LLVM", ""):
+            raise SystemExit("LLVM object cache checks need JIHOO_LLVM set to a library path")
+        object_outputs(compiler, tmp)
+        runner(compiler, tmp)
 
 
 if __name__ == "__main__":

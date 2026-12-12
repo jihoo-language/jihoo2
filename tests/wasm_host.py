@@ -69,7 +69,6 @@ if __name__ == "__main__":
     parser.add_argument("--compiler", required=True)
     parser.add_argument("--selfhost", action="store_true", help="recompile the compiler inside WASI")
     args = parser.parse_args()
-    # Keep the guest preopens visible to Node on both sides of a Graft shell.
     work = Path("out").resolve()
     work.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work, prefix="jihoo-wasm-host-") as tmp:

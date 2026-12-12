@@ -21,6 +21,8 @@ def main(runner):
         write("compiler/main.jh", "")
         write("tests/runner.jh", "")
         write("tests/incremental.jh", "")
+        write("tests/batch.jh", "")
+        write("lib/jihoo/json.jh", "")
         write("tests/run/a.jh", "//> ran\n// args: arg\n// exit: 7\n// run-release\n")
         write("tests/fail/b.jh", "// error: oops\n// no-error: unexpected\n")
         write("tests/test/d.jh", "//> tested\n")
@@ -61,7 +63,7 @@ else:
         compiler.chmod(0o700)
         env = os.environ | {"JIHOO_COMPILER": str(compiler), "JIHOO_TEST_CACHE": "0",
                             "JIHOO_TEST": "unrelated", "JIHOO_TEST_OPT": "-O0",
-                            "JIHOO_BACKEND": "stub"}
+                            "JIHOO_BACKEND": "stub", "JIHOO_BATCH": "0"}
 
         def run(*args, status=0, message=None):
             result = subprocess.run([runner, *args], cwd=root, env=env, capture_output=True,

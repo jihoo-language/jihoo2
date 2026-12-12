@@ -1,0 +1,78 @@
+// Queue independent frontend jobs. A malformed reply or crashed service
+// fails the test run, even when the same cases succeed as standalone jobs.
+import jihoo.json
+import std.fs
+import std.process
+import incremental
+
+pub struct Batch {
+    requests: String
+    keys: Vec(String)
+    results: Map(String, process.Output)
+}
+
+impl Batch {
+    pub fn new() -> Batch {
+        Batch {
+            requests: String.new(),
+            keys: Vec(String).new(),
+            results: Map(String, process.Output).new()
+        }
+    }
+
+    pub fn add(inout self, key: str, args: [str]) {
+        var words = Vec(json.Json).new()
+        for arg in args { words.push(json.text(arg)) }
+        json.Json.Arr(words).write(&self.requests)
+        self.requests.push('\n')
+        self.keys.push(key.to_string())
+    }
+
+    pub fn run(inout self, compiler: str, path: str, settings: [str]) -> Result((), String) {
+        if self.keys.is_empty() { return Ok(()) }
+        if fs.write_file(path, self.requests.as_str()).is_err() {
+            return Err("cannot write batch " + path)
+        }
+        var args = Vec(str).new()
+        args.extend_from_slice(settings)
+        for arg in [compiler, "daemon", path] { args.push(arg) }
+        let run = incremental.exec("env", args.as_slice(), "")
+        fs.remove_file(path)
+        if !run.status.success() || !run.stderr.is_empty() {
+            return Err("compiler service failed:\n" + run.stderr.as_str())
+        }
+        let lines = run.stdout.as_str().lines()
+        if lines.len() != self.keys.len() {
+            return Err("wrong number of replies from " + compiler)
+        }
+        for i, line in lines {
+            let Some(reply) = json.parse(line) else { return Err("invalid reply from " + compiler) }
+            let code = reply.at(["status"]).int_or(-1)
+            if code != 0 && code != 1 {
+                return Err("rejected compiler job " + self.keys[i].as_str() + ": " + line)
+            }
+            let json.Json.Str(stdout) = reply.at(["stdout"]) else {
+                return Err("missing stdout".to_string())
+            }
+            let json.Json.Str(stderr) = reply.at(["stderr"]) else {
+                return Err("missing stderr".to_string())
+            }
+            self.results.insert(self.keys[i].clone(), process.Output {
+                status: process.Exit.Code(code as i32), stdout, stderr
+            })
+        }
+        self.requests.clear()
+        self.keys.clear()
+        Ok(())
+    }
+
+    pub fn get(self, key: str) -> Option(process.Output) {
+        let id = key.to_string()
+        let o = self.results.get(id)?
+        Some(process.Output {
+            status: o.status,
+            stdout: o.stdout.clone(),
+            stderr: o.stderr.clone()
+        })
+    }
+}

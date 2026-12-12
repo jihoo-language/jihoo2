@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check formatting, syntax preservation, comments, idempotence and emitted IR."""
+"""Check formatting, syntax preservation, comments, idempotence and object code."""
 
 import argparse
 import json
@@ -16,6 +16,30 @@ ROOT = Path(__file__).resolve().parents[1]
 def run(compiler, *args, env=None):
     return subprocess.run([str(compiler), *map(str, args)], cwd=ROOT,
                           capture_output=True, env=env, timeout=120)
+
+
+def objects(compiler, paths, target, directory, env=None):
+    jobs = []
+    outputs = []
+    for i, path in enumerate(paths):
+        output = directory / f"program-{i}.o"
+        outputs.append(output)
+        jobs.append(json.dumps(["emit-obj", str(path), "--target", target, "-o", str(output)]))
+    run = subprocess.run([compiler, "daemon"], input=("\n".join(jobs) + "\n").encode(),
+                         cwd=ROOT, env=env, capture_output=True, timeout=360)
+    assert run.returncode == 0 and not run.stderr, run.stderr
+    for path, output, line in zip(paths, outputs, run.stdout.splitlines(), strict=True):
+        reply = json.loads(line)
+        assert (reply["status"], reply["stdout"], reply["stderr"]) == (0, "", ""), (path, target, reply)
+        data = output.read_bytes()
+        assert data, (path, target)
+        output.unlink()
+        yield data
+
+
+def compare_objects(compiler, paths, target, directory):
+    first, *rest = objects(compiler, paths, target, directory)
+    assert all(data == first for data in rest), (paths, target)
 
 
 def comments(source):
@@ -66,7 +90,7 @@ def main():
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     files = []
-    for directory in ["compiler", "lib", "examples", "tests", "benchmarks"]:
+    for directory in ["compiler", "extras/llvm", "lib", "examples", "tests", "benchmarks"]:
         # A directory named like a source, as the loader tests have, is traversed.
         files.extend((path, path.relative_to(ROOT)) for path in sorted((ROOT / directory).rglob("*.jh"))
                      if not path.is_dir())
@@ -114,14 +138,20 @@ def main():
         programs += sorted((ROOT / "examples").glob("*.jh"))
         if args.external:
             programs += [project / "src/main.jh"]
-        for original in programs:
-            relative = (Path("external") / original.relative_to(project)
-                        if args.external and original.is_relative_to(project) else original.relative_to(ROOT))
-            for target in ["x86_64", "aarch64"]:
-                before = run(compiler, "emit-llvm", original, "--target", target)
-                after = run(compiler, "emit-llvm", mirror / relative, "--target", target, env=environment)
-                assert before.returncode == after.returncode == 0, (original, target, before.stderr, after.stderr)
-                assert before.stdout == after.stdout and not before.stderr and not after.stderr, (original, target)
+        formatted_paths = [
+            mirror / (Path("external") / p.relative_to(project)
+                      if args.external and p.is_relative_to(project) else p.relative_to(ROOT))
+            for p in programs
+        ]
+        before = mirror / "before"
+        after = mirror / "after"
+        before.mkdir()
+        after.mkdir()
+        for target in ["x86_64", "aarch64"]:
+            original_code = objects(compiler, programs, target, before)
+            formatted_code = objects(compiler, formatted_paths, target, after, environment)
+            for path, a, b in zip(programs, original_code, formatted_code, strict=True):
+                assert a == b, (path, target)
                 compared += 1
 
         # Formatting needs neither imports nor backend tools, even for modules.
@@ -176,9 +206,7 @@ def main():
         assert comparison.returncode == 0 and not comparison.stderr, comparison.stderr
         assert comparison.stdout == b"syntax comparison checks passed\n"
         for target in ["x86_64", "aarch64"]:
-            original = run(compiler, "emit-llvm", wrapping, "--target", target)
-            actual = run(compiler, "emit-llvm", source, "--target", target)
-            assert original.returncode == actual.returncode == 0 and original.stdout == actual.stdout
+            compare_objects(compiler, [wrapping, source], target, mirror)
 
         cases = [
             b"fn f(){let result=outer(inner(first_long_argument,second_long_argument),third_long_argument)}\n",
@@ -278,14 +306,10 @@ def main():
             target_file = mirror / "profile.jh"
             target_file.write_bytes(formatted.stdout)
             for target in ["x86_64", "aarch64"]:
-                expected = run(compiler, "emit-llvm", "examples/freestanding.jh", "--target", target)
-                original = run(compiler, "emit-llvm", source, "--target", target)
-                actual = run(compiler, "emit-llvm", target_file, "--target", target)
-                assert expected.returncode == original.returncode == actual.returncode == 0
-                assert expected.stdout == original.stdout == actual.stdout, (attribute, target)
+                compare_objects(compiler, ["examples/freestanding.jh", source, target_file], target, mirror)
 
     print(f"Formatter: {valid} files preserve syntax/comments and are idempotent; "
-          f"{invalid} invalid files rejected; {compared} LLVM comparisons; {wrapped} wrapping cases passed")
+          f"{invalid} invalid files rejected; {compared} object comparisons; {wrapped} wrapping cases passed")
 
 
 if __name__ == "__main__":

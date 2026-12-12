@@ -12,6 +12,9 @@ import subprocess
 import tempfile
 
 
+COMPAT = os.environ.get("JIHOO_COMPAT") == "1"
+
+
 PROGRAM = """\
 extern fn putchar(c: i32) -> i32
 
@@ -84,8 +87,9 @@ def run(command, *, env=None, status=0):
 def debug_info(compile, directory):
     executable = directory / "debug"
     source = "tests/ffi/debug_info.jh"
-    compile("build", "-g", "--keep-ll", source, "-o", executable)
-    assert executable.with_suffix(".ll").read_bytes() == compile("emit-llvm", "-g", source).stdout
+    compile("build", "-g", *(["--keep-ll"] if COMPAT else []), source, "-o", executable)
+    if COMPAT:
+        assert executable.with_suffix(".ll").read_bytes() == compile("emit-llvm", "-g", source).stdout
     assert run([executable]).stdout == b"42\n"
     flags = ["--wide", "--debug-dump=info", "--debug-dump=decodedline"]
     dump = run(["readelf", *flags, executable])
@@ -109,15 +113,6 @@ def debug_info(compile, directory):
         assert re.search(path + rb"\s+\d+\s+0x[0-9a-f]+", dump.stdout), path
 
 
-def has_coff_linker(tool_env):
-    ld = tool_env.get("JIHOO_LD", "ld.lld")
-    try:
-        probe = subprocess.run([ld, "-flavor", "link", "/?"], capture_output=True, check=False)
-    except FileNotFoundError:
-        return False
-    return probe.returncode == 0
-
-
 def check_pe(image, machine):
     image_bytes = image.read_bytes()
     pe = int.from_bytes(image_bytes[60:64], "little")
@@ -128,7 +123,7 @@ def check_pe(image, machine):
     assert int.from_bytes(image_bytes[pe + 180:pe + 184], "little") > 0  # base relocations
 
 
-def aarch64(compile, source, directory, tool_env):
+def aarch64(compile, source, directory):
     obj = directory / "arm-linux.o"
     compile("emit-obj", "--target", "aarch64", "-g", source, "-o", obj)
     data = obj.read_bytes()
@@ -145,20 +140,20 @@ def aarch64(compile, source, directory, tool_env):
     compile("emit-obj", "--target", "aarch64", "-g", firmware, "-o", obj)
     assert obj.read_bytes()[:4] == b"\x64\xaa\x06\x00"  # ARM64, three code/data and three DWARF sections
 
-    if has_coff_linker(tool_env):
+    if COMPAT:
         app = directory / "arm-firmware.efi"
         compile("build", "--target", "aarch64", "-g", firmware, "-o", app)
         check_pe(app, b"\x64\xaa")
-        exe = directory / "arm-freestanding"
-        compile("build", "--target", "aarch64", "examples/freestanding.jh", "-o", exe)
-        assert exe.read_bytes()[16:20] == b"\x02\x00\xb7\x00"
-        if platform.machine() == "aarch64":
-            assert run([exe]).stdout == b"5050\n"
-        elif qemu := shutil.which("qemu-aarch64"):
-            assert run([qemu, exe]).stdout == b"5050\n"
+    exe = directory / "arm-freestanding"
+    compile("build", "--target", "aarch64", "examples/freestanding.jh", "-o", exe)
+    assert exe.read_bytes()[16:20] == b"\x02\x00\xb7\x00"
+    if platform.machine() == "aarch64":
+        assert run([exe]).stdout == b"5050\n"
+    elif qemu := shutil.which("qemu-aarch64"):
+        assert run([qemu, exe]).stdout == b"5050\n"
 
 
-def uefi(compile, directory, tool_env):
+def uefi(compile, directory):
     source = "tests/uefi/services.jh"
     obj = directory / "services.obj"
     compile("emit-obj", "--target", "x86_64", source, "-o", obj)
@@ -170,7 +165,9 @@ def uefi(compile, directory, tool_env):
     relocs = run(["objdump", "-r", obj]).stdout
     assert b"IMAGE_REL_AMD64_SECREL  .debug_abbrev" in relocs
 
-    if not has_coff_linker(tool_env):
+    # The multi-object and retained IR checks below need the optional COFF
+    # linker and compatibility driver. Direct PE images are checked in test().
+    if not COMPAT:
         return
     image = directory / "services.efi"
     compile("build", "-g", "--keep-ll", "--target", "x86_64", source, "-o", image)
@@ -197,6 +194,20 @@ def uefi(compile, directory, tool_env):
     assert dump.stderr == b"", dump.stderr
     for path in [b"firmware_library.jh", b"firmware_client.jh"]:
         assert re.search(path + rb"\s+\d+\s+0x14[0-9a-f]+", dump.stdout), path
+
+
+def firmware_objects(compile, directory):
+    # The Jihoo side of each mixed-language firmware fixture can be compiled
+    # on either host without a cross C compiler or an external COFF linker.
+    aggregates = directory / "aggregates.jh"
+    aggregates.write_text("#![uefi]\n" + Path("tests/run/ffi_aggregates.jh").read_text())
+    obj = directory / "firmware.obj"
+    for target, machine in [("x86_64", b"\x64\x86"), ("aarch64", b"\x64\xaa")]:
+        for source, reference in [(aggregates, b"abi_mixed"),
+                                  ("tests/uefi/memory_runtime.jh", b"test_memory_runtime")]:
+            compile("emit-obj", "--target", target, source, "-o", obj)
+            data = obj.read_bytes()
+            assert data.startswith(machine) and b".text" in data and reference in data, (target, source)
 
 
 def unused_functions(compile, directory):
@@ -390,6 +401,28 @@ def sanitizers(compiler, directory):
     assert b"--sanitize needs a native program" in result.stderr
 
 
+def sanitizer_objects(compile, directory):
+    # Tinyasm emits its own runtime calls. Their object-file ABI can be
+    # checked on both targets even on hosts with no sanitizer runtimes.
+    obj = directory / "instrumented.o"
+    for mode, source, hooks in [
+        ("address", "tests/ffi/sanitize_use_after_free.jh",
+         [b"__asan_init", b"__asan_loadN", b"__asan_storeN", b"__asan_poison_memory_region"]),
+        ("thread", "tests/ffi/sanitize_race.jh",
+         [b"__tsan_init", b"__tsan_func_entry", b"__tsan_read_range_pc", b"__tsan_write_range_pc"]),
+    ]:
+        for target in ("x86_64", "aarch64"):
+            args = ["emit-obj", source, "--target", target, "-o", obj]
+            compile(*args)
+            plain = run(["readelf", "-Wr", obj]).stdout
+            compile(*args, "--sanitize=" + mode)
+            instrumented = run(["readelf", "-Wr", obj]).stdout
+            for hook in hooks:
+                assert hook in instrumented and hook not in plain, (mode, target, hook)
+    refused = compile("build", "--sanitize=address", "examples/freestanding.jh", "-o", obj, status=1)
+    assert b"--sanitize needs a native program" in refused.stderr
+
+
 def freestanding_flag(compiler, directory, env):
     def compile(*args, status=0):
         return run([compiler, *args, "--freestanding"], env=env, status=status)
@@ -453,18 +486,23 @@ def test(compiler, directory):
         run([shutil.which(compiler), "build", "-g", "--target", arch,
              "tests/uefi/services.jh", "-o", image], env=standalone)
         check_pe(image, machine_id)
-        if arch == "x86_64":
+        data = image.read_bytes()
+        assert b".debug_line" in data and b".debug_info" in data and b"services.jh" in data
+        # A host binutils build may understand only its native PE target.
+        if arch == platform.machine() == "x86_64":
             dump = run(["objdump", "--dwarf=decodedline", image])
             assert b"services.jh" in dump.stdout and not dump.stderr
 
-    aarch64(compile, source, directory, tool_env)
+    aarch64(compile, source, directory)
+    sanitizer_objects(compile, directory)
+    firmware_objects(compile, directory)
 
     machine = platform.machine()
     if machine not in ("aarch64", "x86_64"):
         return
 
     if machine == "x86_64":
-        uefi(compile, directory, tool_env)
+        uefi(compile, directory)
     bare_source = directory / "memory_runtime.jh"
     memory_obj = directory / "memory_runtime.o"
     firmware_source = Path("tests/uefi/memory_runtime.jh").read_text()
@@ -472,9 +510,10 @@ def test(compiler, directory):
     run([cc, "-ffreestanding", "-fno-builtin", "-c", "tests/ffi/memory_runtime.c", "-o", memory_obj])
     compile("run", bare_source, memory_obj)
     exe = directory / "program"
-    compile("build", "--keep-ll", source, "-o", exe)
-    llvm_ir = exe.with_suffix(".ll")
-    assert llvm_ir.read_bytes() == compile("emit-llvm", source).stdout
+    compile("build", *(["--keep-ll"] if COMPAT else []), source, "-o", exe)
+    if COMPAT:
+        llvm_ir = exe.with_suffix(".ll")
+        assert llvm_ir.read_bytes() == compile("emit-llvm", source).stdout
     assert run([exe], status=7).stdout == b"A"
     assert compile("run", source, status=7).stdout == b"A"
 

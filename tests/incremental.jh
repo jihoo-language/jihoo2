@@ -203,7 +203,8 @@ impl Cache {
             script_context(&h, path.as_str()).is_some()
         let a = file(&h, "tests/runner.jh")
         let b = file(&h, "tests/incremental.jh")
-        if a.is_none() || b.is_none() { return }
+        if a.is_none() || b.is_none() || file(&h, "tests/batch.jh").is_none() ||
+            file(&h, "lib/jihoo/json.jh").is_none() { return }
         match fs.read_file("tests/cache-pure.txt") {
             Ok(list) => {
                 field(&h, list.as_str())

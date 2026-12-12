@@ -15,10 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 KINDS = {"source", "usage", "io", "backend", "format"}
 
 
-def run(compiler, *args, env=None):
+def run(compiler, *args, env=None, timeout=90):
     return subprocess.run(
         [str(compiler), *map(str, args)], cwd=ROOT, capture_output=True,
-        env=env, timeout=90,
+        env=env, timeout=timeout,
     )
 
 
@@ -255,24 +255,44 @@ def literal_scalar_spans(compiler, path):
     ], result.stdout
 
 
+def negative_cases(compiler):
+    # Share parsed modules across all failing programs. Keep direct CLI
+    # comparisons across entry points below, and check the protocol itself
+    # against both renderers on the first and last file of this batch.
+    paths = sorted(path.relative_to(ROOT) for path in (ROOT / "tests/fail").glob("*.jh"))
+    assert paths
+    requests = [["check", str(path), *flags] for path in paths
+                for flags in ([], ["--error-format=json"])]
+    with tempfile.TemporaryDirectory(prefix="jihoo-diagnostic-batch-") as directory:
+        jobs = Path(directory) / "checks.jsonl"
+        jobs.write_text("".join(json.dumps(args) + "\n" for args in requests))
+        batch = run(compiler, "daemon", jobs, timeout=600)
+    assert batch.returncode == 0 and not batch.stderr, batch.stderr
+    rows = [json.loads(line) for line in batch.stdout.splitlines()]
+    assert len(rows) == len(requests), (len(rows), len(requests))
+    for i, path in enumerate(paths):
+        text, structured = rows[2 * i:2 * i + 2]
+        for j, row in enumerate((text, structured)):
+            assert row["status"] == 1 and not row["stdout"], (path, row)
+            if i in (0, len(paths) - 1):
+                direct = run(compiler, *requests[2 * i + j])
+                assert direct.returncode == 1 and not direct.stdout, direct
+                assert row["stderr"].encode() == direct.stderr, (path, row, direct.stderr)
+        compare(text["stderr"], document(structured["stderr"]))
+    return len(paths)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
 
-    negative_cases = 0
-    for source in sorted((ROOT / "tests/fail").glob("*.jh")):
-        path = source.relative_to(ROOT)
-        text = run(compiler, "check", path)
-        structured = run(compiler, "check", path, "--error-format=json")
-        assert text.returncode == structured.returncode == 1, path
-        assert not text.stdout and not structured.stdout, path
-        compare(text.stderr.decode("utf-8", errors="replace"), document(structured.stderr))
-        negative_cases += 1
+    count = negative_cases(compiler)
+    compat = os.environ.get("JIHOO_COMPAT") == "1"
 
     # Exercise lexical, parse and import errors, and all frontend entry points.
-    for command, path in [
+    commands = [
         ("emit-tokens", "tests/selfhost/lex/at.jh"),
         ("emit-ast", "tests/selfhost/parse/expect_name.jh"),
         ("emit-program", "tests/selfhost/load/bad_import.jh"),
@@ -281,9 +301,11 @@ def main():
         ("build", "tests/fail/use_after_move.jh"),
         ("run", "tests/fail/use_after_move.jh"),
         ("emit-mir", "tests/fail/use_after_move.jh"),
-        ("emit-llvm", "tests/fail/use_after_move.jh"),
         ("emit-obj", "tests/fail/use_after_move.jh"),
-    ]:
+    ]
+    if compat:
+        commands.append(("emit-llvm", "tests/fail/use_after_move.jh"))
+    for command, path in commands:
         text = run(compiler, command, path)
         structured = run(compiler, command, path, "--error-format=json")
         assert text.returncode == structured.returncode == 1, (command, path)
@@ -324,9 +346,12 @@ def main():
             (["build", "examples/hello.jh", "--target", "sparc"], 2, "usage", "unknown target"),
             (["build", "examples/hello.jh", "no-such-input.o", "-o", Path(directory) / "x"],
              1, "backend", "no-such-input.o"),
-            (["emit-llvm", "examples/hello.jh", "-o", Path(directory) / "none" / "x.ll"],
+            (["check", "examples/hello.jh", "--comptime-report", Path(directory) / "none" / "x.json"],
              1, "io", "cannot write"),
         ]
+        if compat:
+            failures.append((["emit-llvm", "examples/hello.jh", "-o", Path(directory) / "none" / "x.ll"],
+                             1, "io", "cannot write"))
         for command in ["verify", "emit-obligations"]:
             failures.append(([command, missing], 2, "usage", f"unknown command `{command}`"))
         for flag in ["--verify", "--no-verify", "--audit-proved"]:
@@ -403,7 +428,7 @@ def main():
     assert values[2]["diagnostics"][0]["span"] is None
     reversed_span = values[3]["diagnostics"][0]["span"]
     assert reversed_span["start"] == reversed_span["end"] == position(source, 10)
-    print(f"JSON diagnostics: {negative_cases} negative programs, frontend commands and renderer edge cases passed")
+    print(f"JSON diagnostics: {count} negative programs, frontend commands and renderer edge cases passed")
 
 
 if __name__ == "__main__":

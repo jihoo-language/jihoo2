@@ -59,7 +59,8 @@ def main():
         names, rest = phases(result.stderr.decode())
         assert names == FRONT and rest == "", result.stderr
 
-        for command in ["emit-llvm", "emit-mir"]:
+        compat = os.environ.get("JIHOO_COMPAT") == "1"
+        for command in (["emit-mir", "emit-llvm"] if compat else ["emit-mir"]):
             plain = run(compiler, command, source)
             timed = run(compiler, command, source, "--time-passes")
             assert plain.returncode == timed.returncode == 0 and plain.stdout == timed.stdout
@@ -80,7 +81,7 @@ def main():
         assert result.returncode == 0 and not result.stdout, result.stderr
         assert phases(result.stderr.decode()) == (FRONT + BACK + ["link"], "")
 
-        if Path(os.environ.get("JIHOO_LLVM", "")).is_file():
+        if compat:
             result = run(compiler, "build", source, "-o", exe, "--time-passes", llvm=True)
             assert result.returncode == 0, result.stderr
             llvm_phases = ["IR generation", "LLVM parse", "LLVM optimize", "LLVM emit", "link"]

@@ -2,6 +2,7 @@
 """Validate evaluator measurements independently of diagnostic rendering."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -63,9 +64,13 @@ fn main() { println(TOTAL) }
         result = run(compiler, "check", source, "--release", "--comptime-report", output)
         assert result.returncode == 0
         assert validate(output)["checked_arithmetic"] is False
-        plain = run(compiler, "emit-llvm", source)
-        profiled = run(compiler, "emit-llvm", source, "--comptime-report", output)
-        assert plain.returncode == profiled.returncode == 0 and plain.stdout == profiled.stdout
+        commands = ["emit-mir"]
+        if os.environ.get("JIHOO_COMPAT") == "1":
+            commands.append("emit-llvm")
+        for command in commands:
+            plain = run(compiler, command, source)
+            profiled = run(compiler, command, source, "--comptime-report", output)
+            assert plain.returncode == profiled.returncode == 0 and plain.stdout == profiled.stdout
         empty = tmp / "empty.jh"
         empty.write_text("fn main() {}\n")
         result = run(compiler, "check", empty, "--comptime-report", output)

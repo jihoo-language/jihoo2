@@ -23,6 +23,7 @@ def test(compiler, directory):
                JIHOO_WASM_RUNNER=str(Path("scripts/wasi.cjs").resolve()))
 
     env.pop("JIHOO_BACKEND", None)
+    compat = env.get("JIHOO_COMPAT") == "1"
 
     def compile(command, *args, status=0, data=b""):
         return run([compiler, command, "--target", "wasm32", *args], env, status, data)
@@ -33,15 +34,18 @@ def test(compiler, directory):
     assert any(m["path"].endswith("/sys.wasm32.jh") for m in manifest["modules"])
     assert not any(m["path"].endswith("/libc.jh") for m in manifest["modules"])
     cmd = directory / "command.wasm"
-    compile("build", "-g", "--keep-ll", "--wasm-stack-size", "2097152", src, "-o", cmd)
+    debug = ["-g", "--keep-ll"] if compat else []
+    compile("build", *debug, "--wasm-stack-size", "2097152", src, "-o", cmd)
     assert cmd.read_bytes().startswith(b"\0asm\x01\0\0\0")
-    ir = cmd.with_suffix(".ll").read_bytes()
-    assert b'target triple = "wasm32-unknown-wasip1"' in ir and b"module asm" not in ir
-    assert b"@_start" in ir and b"wasi_snapshot_preview1" in ir
+    assert b"_start" in cmd.read_bytes() and b"wasi_snapshot_preview1" in cmd.read_bytes()
+    if compat:
+        ir = cmd.with_suffix(".ll").read_bytes()
+        assert b'target triple = "wasm32-unknown-wasip1"' in ir and b"module asm" not in ir
+        assert b"@_start" in ir and b"wasi_snapshot_preview1" in ir
+        obj = directory / "exports.o"
+        compile("emit-obj", "--lib", "tests/wasm/library.jh", "-o", obj)
+        assert obj.read_bytes().startswith(b"\0asm") and b"linking" in obj.read_bytes()
     library = directory / "exports.wasm"
-    obj = directory / "exports.o"
-    compile("emit-obj", "--lib", "tests/wasm/library.jh", "-o", obj)
-    assert obj.read_bytes().startswith(b"\0asm") and b"linking" in obj.read_bytes()
     compile("build", "--lib", "tests/wasm/library.jh", "-o", library)
     assert library.read_bytes().startswith(b"\0asm")
     for source in ["examples/uefi.jh", "examples/freestanding.jh"]:
@@ -51,8 +55,9 @@ def test(compiler, directory):
     assert b"not available on wasm32" in compile("check", syscall, status=1).stderr
     for flag in ("-pie", "--sanitize=address", "-mno-red-zone", "-mgeneral-regs-only"):
         compile("build", flag, src, "-o", cmd, status=2 if flag.startswith("-m") else 1)
-    abi = directory / "abi.wasm"
-    compile("build", "tests/wasm/abi.jh", "tests/wasm/abi.c", "-o", abi)
+    if compat:
+        abi = directory / "abi.wasm"
+        compile("build", "tests/wasm/abi.jh", "tests/wasm/abi.c", "-o", abi)
     huge = directory / "oversize.jh"
     huge.write_text("fn main() { println(size_of([i64; 268435456])) }\n")
     assert b"2147483647 bytes" in compile("check", huge, status=1).stderr
@@ -79,11 +84,9 @@ def test(compiler, directory):
     assert direct.read_bytes().startswith(b"\0asm")
     assert not list(scratch.iterdir())
 
-    # Node is optional for local development. Compilation and linking above
-    # always run, including on machines with no JavaScript runtime.
     node = shutil.which("node")
     if not node:
-        return
+        raise SystemExit("WASI execution checks require Node.js 24 on PATH")
     run([node, "-e", """
         const assert = require('node:assert/strict');
         const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
@@ -122,7 +125,8 @@ def test(compiler, directory):
     explicit = run([node, "scripts/wasi.cjs", "--env", "JIHOO_WASI_TEST=a=b", direct,
                     "--dir", "ignored"], env, 17, b"data\n")
     assert explicit.stdout == b"--dir\na=b\ndata\n", explicit
-    assert run([node, "scripts/wasi.cjs", abi], env).stdout == b"wasm32 C ABI passed\n"
+    if compat:
+        assert run([node, "scripts/wasi.cjs", abi], env).stdout == b"wasm32 C ABI passed\n"
     result = compile("run", src, "--", "arg", status=17, data=b"ok\n")
     assert result.stdout == b"arg\nempty\nok\n", result
     assert b"2 passed" in compile("test", "tests/test/filter.jh", "--", "map").stdout
@@ -136,7 +140,7 @@ def test(compiler, directory):
         result = compile("run", source)
         assert result.stdout == expected and not result.stderr, (case, result)
     assert compile("run", "tests/wasm/allocator.jh").stdout == b"allocator ok\n"
-    for backend in ("wasm", "clang"):
+    for backend in (("wasm", "clang") if compat else ("wasm",)):
         env["JIHOO_BACKEND"] = backend
         assert compile("run", "-O0", "tests/wasm/wide.jh").stdout == b"wide integers passed\n"
         artifact = directory / f"{backend}.wasm"
@@ -158,7 +162,6 @@ def test(compiler, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True)
-    # The Graft shell and a host Node wrapper can have separate /tmp mounts.
     work = Path("out").resolve()
     work.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work, prefix="jihoo-wasm-") as tmp:
