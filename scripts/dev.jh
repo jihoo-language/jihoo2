@@ -118,15 +118,12 @@ fn identity(compiler: str, runner: str, opt: str) -> Result(String, String) {
 
 fn drive(args: [str]) -> Result((), String) {
     let seed = args[1]
-    let opt = args[3]
-    let Some(o) = parse(args[5..]) else {
+    let opt = args[2]
+    let Some(o) = parse(args[4..]) else {
         return Err("invalid arguments. See ./dev --help".to_string())
     }
-    if args[4] == "quiet" { quiet.limit()? }
-    var settings = Vec(str).new()
-    settings.push("JIHOO_BACKEND=tinyasm")
-    if args[2].len > 0 { settings.push(args[2]) }
-    let config = settings.as_slice()
+    if args[3] == "quiet" { quiet.limit()? }
+    let config = ["JIHOO_BACKEND=tinyasm"][..]
     if o.command == "check" {
         if o.cases.is_empty() { return seed_run(seed, config, ["check", "compiler/main.jh"]) }
         for file in o.cases { seed_run(seed, config, ["check", file])? }
@@ -183,7 +180,7 @@ fn drive(args: [str]) -> Result((), String) {
 
 fn main() -> i32 {
     let args = env.args()
-    if args.len() < 5 { eprintln("use ./dev"); return 2 }
+    if args.len() < 4 { eprintln("use ./dev"); return 2 }
     match drive(args.as_slice()) {
         Ok(_) => 0
         Err(e) => { eprintln("dev: " + e.as_str()); 2 }

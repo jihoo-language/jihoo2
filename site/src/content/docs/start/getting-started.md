@@ -16,9 +16,6 @@ ordinary programs on glibc Linux without a C compiler, external linker or
 LLVM. Use `jihoo-static` for a Linux host without glibc. The optional
 `jihoo-llvm` driver uses LLVM 23.
 
-The older 0.5.0 archive uses different names. Its `jihoo-tinyasm` needs a
-C linker driver, binutils and libc development files. Its `jihoo` uses LLVM.
-
 On x86_64 Linux, run these commands in your shell. On ARM64 Linux, choose
 [Linux aarch64](../../#install) and copy the commands for that architecture.
 
@@ -66,9 +63,9 @@ jihoo build hello.jh -o hello
 The development compiler defaults to tinyasm and links ordinary Linux
 programs directly. It also supports [WebAssembly](../../language/webassembly/)
 and [static Linux builds](../../language/profiles/). A Linux checkout
-includes a checksum-pinned seed for each host. Install Bash, GNU binutils,
-glibc development files, libgcc_s, GNU coreutils, tar, gzip, awk and
-util-linux. The build runs offline after cloning.
+includes a checksum-pinned seed for each host. On glibc Linux, the build
+needs Bash, GNU coreutils, tar, gzip, awk and util-linux. It runs offline
+after cloning and uses the built-in linker from the first stage.
 
 ```sh
 git clone https://github.com/jihoo-language/jihoo2

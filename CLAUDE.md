@@ -49,8 +49,8 @@ out/dev-jihoo daemon                             # one JSON argument array per l
 ./dev --fast compat                              # optional LLVM and clang driver
 ```
 
-The default backend is tinyasm with a built-in Linux linker. The v0.5.0
-seed uses GNU ld. After `./dev compat`, `out/jihoo-llvm` selects LLVM 23.
+The seed and all bootstrap stages default to tinyasm with a built-in
+Linux linker. After `./dev compat`, `out/jihoo-llvm` selects LLVM 23.
 An explicit `JIHOO_BACKEND` overrides the default.
 `import` searches the importing file's directory, `-I` dirs,
 `JIHOO_PATH`, then the `lib/` or `share/jihoo/lib` above the compiler's binary.

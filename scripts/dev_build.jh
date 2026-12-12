@@ -119,18 +119,6 @@ fn recipe(name: str, build: [str], seed: str, args: [str]) -> Result(String, Str
         field(&h, key)
         if !path.is_empty() { tool(&h, path)? }
     }
-    if setting(args, "JIHOO_CC").ends_with("/bootstrap/seed-cc") {
-        let Some(ld) = process.find("ld") else { return Err("ld not found".to_string()) }
-        tool(&h, ld.as_str())?
-        let arch = output("uname", ["-m"])?
-        let multiarch = "/usr/lib/" + arch.trim_end() + "-linux-gnu"
-        for dir in [multiarch.as_str(), "/usr/lib64", "/usr/lib"] {
-            for file in ["crt1.o", "crti.o", "crtn.o"] {
-                let path = dir + "/" + file
-                if stat(path.as_str(), true).is_some() { tool(&h, path.as_str())? }
-            }
-        }
-    }
     Ok(sha256.hex(h.finish()[..]))
 }
 
@@ -285,7 +273,6 @@ fn failed(status: process.Exit) -> never {
 pub enum Tool { Dev, Runner, Bootstrap, Compat }
 
 // A verified bootstrap uses the same atomic publication as a dev build.
-// Only the first stage uses the seed's linker adapter.
 fn compile(
     seed: str, settings: [str], command: [str], stage: Stage, bootstrap: bool
 ) -> Result(process.Exit, String) {

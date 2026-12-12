@@ -19,9 +19,12 @@ from the jihoo 0.5.0 seed, and it was jihoo2's first seed. jihoo2 0.2.0,
 released as [v0.2.0](https://github.com/jihoo-language/jihoo2/releases/tag/v0.2.0),
 added library and diagnostic improvements and the drop fix for `sink`
 parameters. 0.2.1 fixed two holes in borrow checking of slices, and 0.3.0
-moved the build from LLVM 21 to LLVM 23. The seed for this checkout is
-pinned in [`bootstrap/VERSION`](../../bootstrap/VERSION). The versions in
-the headings below record jihoo releases whose work jihoo2 inherits.
+moved the build from LLVM 21 to LLVM 23.
+[Version 0.6.0](https://github.com/jihoo-language/jihoo2/releases/tag/v0.6.0)
+made tinyasm and the built-in ELF linker the default for Linux builds,
+including the bundled seed. See [`bootstrap/VERSION`](../../bootstrap/VERSION)
+for the current pin. The headings below record jihoo releases whose work
+jihoo2 inherits.
 
 The current checkout [bootstraps](self-hosting.md#stages) from that seed
 offline. The native compiler uses tinyasm and a built-in Linux linker,

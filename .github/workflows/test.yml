@@ -104,11 +104,14 @@ jobs:
           echo "JIHOO_UEFI_SHELL=$root/usr/share/efi-shell-x64/shellx64.efi" >> "$GITHUB_ENV"
       - name: Bootstrap and compare native stage 2 and stage 3
         run: ./dev --fast bootstrap
-      - name: Check native driver defaults without external tools
+      - name: Check the bundled seed and rebuilt compiler without external tools
         run: |
           export PATH=/no-tools JIHOO_LLVM=/no-libllvm.so
-          greeting=$(out/jihoo run examples/hello.jh)
-          test "$greeting" = "Hello, jihoo!"
+          test "$(out/.dev/jihoo --version)" = "jihoo $(<bootstrap/VERSION)"
+          for compiler in out/.dev/jihoo out/jihoo; do
+            greeting=$("$compiler" run --no-cache examples/hello.jh)
+            test "$greeting" = "Hello, jihoo!"
+          done
       - name: Compiler service and local case selection
         run: |
           python3 tests/service.py --compiler out/jihoo

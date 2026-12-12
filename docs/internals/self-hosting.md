@@ -10,11 +10,11 @@ The [history](#history) below describes that earlier comparison.
 - **Stage 0** is the [bundled seed](../../bootstrap/README.md) for x86_64 or
   aarch64 Linux. `./dev` checks the host archive against `bootstrap/SHA256SUMS`
   and looks up the executable under the version in `bootstrap/VERSION`.
-- **Stage 1** is `compiler/main.jh` built by the seed. For v0.5.0,
-  `bin/jihoo-tinyasm` uses the [seed linker adapter](../../bootstrap/seed-cc)
-  with GNU ld and the host glibc startup objects.
-- **Stage 2** is the current source built by stage 1 with tinyasm and,
-  in the default environment, the built-in Linux linker.
+- **Stage 1** is `compiler/main.jh` built by the seed. From v0.6.0 the seed
+  uses tinyasm and its built-in ELF linker to build both the development
+  manager and the first compiler against the host glibc runtime.
+- **Stage 2** is the current source built by stage 1 using the same backend
+  and linker by default.
 - **Stage 3** is the same source built by stage 2. Stages 2 and 3 have
   the same source compiler, target, options and link method. Their bytes
   must match, including the ELF headers and linked data.

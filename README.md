@@ -77,11 +77,9 @@ Linux and links ordinary programs itself. The archive also includes
 
 A Linux checkout includes both seed archives and their SHA-256 pins.
 `./dev` verifies and extracts the host seed offline. It needs Bash, GNU
-coreutils, tar, gzip, awk, util-linux (`flock`, `taskset`), binutils, glibc
-development files and `libgcc_s.so.1`. On Debian or Ubuntu, `binutils`
-and `libc6-dev` provide the linker and startup files. On Fedora, install
-`binutils` and `glibc-devel`. No Python, LLVM or package manager is needed
-for the commands below.
+coreutils, tar, gzip, awk, util-linux (`flock`, `taskset`) and the glibc
+runtime. The commands below need no development headers, startup objects,
+C compiler, external linker, LLVM or Python.
 
 ```sh
 ./dev check examples/hello.jh        # use the bundled seed
@@ -107,10 +105,10 @@ out/jihoo build --freestanding --release compiler/main.jh -o out/jihoo-static
 out/jihoo-static run --freestanding examples/hello.jh
 ```
 
-The seed links the first compiler with GNU ld. The next two compilers
-must be byte-identical before `./dev` publishes `out/jihoo`. To install
-it, copy `out/jihoo` to `bin/jihoo` and the checkout's `lib/` to
-`share/jihoo/lib/` under the same prefix.
+The seed and every bootstrap stage use the built-in Linux linker by
+default. Stages 2 and 3 must be byte-identical before `./dev` publishes
+`out/jihoo`. To install it, copy `out/jihoo` to `bin/jihoo` and the checkout's
+`lib/` to `share/jihoo/lib/` under the same prefix.
 
 The new compiler uses tinyasm and the built-in Linux linker. Ordinary
 Linux programs and standalone UEFI images need no external compiler or

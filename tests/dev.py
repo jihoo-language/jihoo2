@@ -28,7 +28,7 @@ args = sys.argv[1:]
 if args[0] == "build" and "scripts/dev.jh" in args:
     shutil.copy("driver", args[-1])
     sys.exit(0)
-building = Path(sys.argv[0]).name in ("jihoo", "jihoo-tinyasm", "stage1", "stage2")
+building = Path(sys.argv[0]).name in ("jihoo", "stage1", "stage2")
 if args[0] == 'deps':
     if '--inputs-batch' in args:
         for case in args[args.index('--') + 1:]:
@@ -133,7 +133,7 @@ class DevTest(unittest.TestCase):
             "TRANSIENT": "/unused/one",
         }
         for path in (
-            "bootstrap/seed-cc", "tests/cache-pure.txt", "tests/batch.jh", "lib/std/local.jh",
+            "tests/cache-pure.txt", "tests/batch.jh", "lib/std/local.jh",
             "bootstrap/VERSION", "bootstrap/SHA256SUMS",
             f"bootstrap/jihoo-{platform.machine()}-linux.tar.gz", "compiler/main.jh",
             "lib/std/prelude.jh", "tests/runner.jh", "tests/incremental.jh", CASE, OTHER,
@@ -217,8 +217,7 @@ class DevTest(unittest.TestCase):
     def test_explicit_tinyasm_seed_without_linker_overrides(self):
         for key in ("JIHOO_LLVM", "JIHOO_CC", "JIHOO_LD"):
             del self.env[key]
-        for file in ("bootstrap/seed-cc",
-                     "bootstrap/VERSION", "tool/llvm"):
+        for file in ("bootstrap/VERSION", "tool/llvm"):
             (self.root / file).unlink()
         self.env["JIHOO_DEV_SEED"] = str(self.root / SEED)
         self.assertIn("seed, tinyasm, -O0", self.dev(CASE))
@@ -253,21 +252,24 @@ class DevTest(unittest.TestCase):
         self.assertIn("build out/dev-jihoo", self.dev())
 
     def test_bundled_seed_is_verified_and_repaired(self):
-        del self.env["JIHOO_DEV_SEED"]
+        for key in ("JIHOO_DEV_SEED", "JIHOO_LLVM", "JIHOO_CC", "JIHOO_LD"):
+            del self.env[key]
         host = platform.machine()
         archive = self.root / f"bootstrap/jihoo-{host}-linux.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
-            entry = tarfile.TarInfo(f"jihoo-v0.5.0-{host}-linux/bin/jihoo-tinyasm")
+            entry = tarfile.TarInfo(f"jihoo-v0.6.0-{host}-linux/bin/jihoo")
             entry.size, entry.mode = len(FAKE.encode()), 0o755
             tar.addfile(entry, io.BytesIO(FAKE.encode()))
-            library = tarfile.TarInfo(f"jihoo-v0.5.0-{host}-linux/share/jihoo/lib")
+            library = tarfile.TarInfo(f"jihoo-v0.6.0-{host}-linux/share/jihoo/lib")
             library.type = tarfile.DIRTYPE
             tar.addfile(library)
-        self.write("bootstrap/VERSION", "0.5.0")
+        self.write("bootstrap/VERSION", "0.6.0")
         self.write("bootstrap/SHA256SUMS", hashlib.sha256(archive.read_bytes()).hexdigest() +
                    "  " + archive.name + "\n")
         self.dev(CASE)
-        seed = self.root / "out/.dev/jihoo-tinyasm"
+        seed = self.root / "out/.dev/jihoo"
+        for _, _, env, _ in self.calls():
+            self.assertTrue({"JIHOO_CC", "JIHOO_LD", "JIHOO_LLVM"}.isdisjoint(env))
         seed.write_text("damaged")
         self.assertIn("reuse out/dev-jihoo", self.dev())
         self.assertEqual(seed.read_text(), FAKE)
@@ -355,7 +357,7 @@ class DevTest(unittest.TestCase):
         self.write("compiler/unrelated.jh")
         builds()
         for name in ("lib/std/local.jh", "seed/share/jihoo/lib/std/prelude.jh",
-                     "bootstrap/seed-cc", "bootstrap/VERSION"):
+                     "bootstrap/VERSION"):
             self.write(name, "unused")
             builds()
         for name in ("lib/std/prelude.jh", "tool/cc"):

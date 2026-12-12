@@ -19,9 +19,9 @@ the [bundled seed](../../bootstrap/README.md) and builds a small
 [Jihoo manager](../../scripts/dev.jh) using the archive's standard
 library. The checkout includes everything specific to jihoo. Host tools
 are Bash, GNU coreutils, util-linux (`flock` and `taskset`), awk, tar,
-gzip and, for the v0.5.0 seed, GNU ld, glibc development files and
-`libgcc_s.so.1`. Install `cc` for C inputs. Ordinary dev commands work
-offline without LLVM or Python. The old `python3 scripts/dev.py` entry
+gzip and the glibc runtime. The bundled seed has its own Linux linker.
+Install `cc` for C inputs. Ordinary dev commands work offline without
+external build tools, LLVM or Python. The old `python3 scripts/dev.py` entry
 point forwards arguments to the same launcher.
 
 | Command | Work performed |
@@ -84,16 +84,15 @@ compiler, set `JIHOO_DEV_SEED` to its absolute executable path. It must
 support tinyasm and be separate from the dev outputs. Explicit `JIHOO_CC`
 and `JIHOO_LD` overrides accept absolute paths or names on that system path.
 
-For a series of compiler edits, you can keep a verified compiler as a
-faster local seed. After a successful `./dev --fast bootstrap`, save a copy
-once and use it for focused commands.
+To try another compiler as a local seed, save a copy after a successful
+`./dev --fast bootstrap` and use it for focused commands.
 
 ```sh
 cp out/jihoo out/verified-compiler
 JIHOO_DEV_SEED="$PWD/out/verified-compiler" ./dev test tests/run/basics.jh
 ```
 
-Changing the seed invalidates the tool cache. This shortcut depends on
+Changing the seed invalidates the tool cache. This override depends on
 the saved compiler and the checkout's library. Keep the override local
 to the command so explicit validation still uses the bundled release.
 

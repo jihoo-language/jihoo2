@@ -83,7 +83,6 @@ hash_file() {
     printf '%s' "${record:0:64}"
 }
 
-adapter=
 if [[ -v JIHOO_DEV_SEED ]]; then
     seed=$JIHOO_DEV_SEED
     [[ $seed == /* && -f $seed && -x $seed ]] || die "JIHOO_DEV_SEED must be an absolute executable"
@@ -99,24 +98,19 @@ else
     [[ $pin =~ ^[0-9a-f]{64}$ && $pin == "$(hash_file "bootstrap/$archive")" ]] ||
         die "$archive differs from bootstrap/SHA256SUMS"
     prefix=jihoo-v$version-$arch-linux
-    name=jihoo
-    if [[ $version == 0.5.0 ]]; then
-        name=jihoo-tinyasm
-        if [[ ! -v JIHOO_CC ]]; then adapter="JIHOO_CC=$PWD/bootstrap/seed-cc"; fi
-    fi
-    seed=$PWD/$state/$name
-    # Extract only the checked executable, keeping its original driver name.
+    seed=$PWD/$state/jihoo
+    # Extract only the native compiler from the verified release.
     if [[ -L $seed || ! -f $seed || ! -x $seed || ! -f $state/seed.key ||
           $(<"$state/seed.key") != "$pin $(hash_file "$seed")" ]]; then
         tmp=$(mktemp "$state/seed.XXXXXXXX")
         trap 'rm -f -- "$tmp"' EXIT
-        tar -xOzf "bootstrap/$archive" "$prefix/bin/$name" >"$tmp"
+        tar -xOzf "bootstrap/$archive" "$prefix/bin/jihoo" >"$tmp"
         chmod 700 "$tmp"
         mv -fT "$tmp" "$seed"
         trap - EXIT
         printf '%s %s\n' "$pin" "$(hash_file "$seed")" >"$state/seed.key"
     fi
-    tool_inputs=(bootstrap/VERSION bootstrap/SHA256SUMS bootstrap/seed-cc)
+    tool_inputs=(bootstrap/VERSION bootstrap/SHA256SUMS)
 fi
 
 # Compile the development tool against the pinned library so an edit to the
@@ -128,7 +122,6 @@ if [[ -L $driver || ! -f $driver || ! -x $driver || ! -f $state/driver.key ||
     stage=$(mktemp -d "$state/driver.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
     build=("${clean[@]}" JIHOO_BACKEND=tinyasm)
-    if [[ -n $adapter ]]; then build+=("$adapter"); fi
     if [[ ! -v JIHOO_DEV_SEED ]]; then
         tar -xzf "bootstrap/$archive" -C "$stage" "$prefix/share/jihoo/lib"
         build+=("JIHOO_PATH=$PWD/$stage/$prefix/share/jihoo/lib:$PWD/lib")
@@ -147,4 +140,4 @@ if "$suites"; then
         if [[ -v "$key" ]]; then clean+=("$key=${!key}"); fi
     done
 fi
-exec nice -n 5 "${clean[@]}" "$driver" "$seed" "$adapter" "${JIHOO_TEST_OPT--O0}" "$mode" "${args[@]}"
+exec nice -n 5 "${clean[@]}" "$driver" "$seed" "${JIHOO_TEST_OPT--O0}" "$mode" "${args[@]}"

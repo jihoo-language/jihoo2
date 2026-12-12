@@ -9,9 +9,10 @@ and test conventions.
 ## Environment
 
 Run `./dev` from a Linux checkout on x86_64 or aarch64. It verifies the
-bundled archive and prepares the tools offline. The v0.5.0 seed needs GNU ld,
-glibc startup objects and libgcc_s. Ordinary checks and Jihoo test cases need
-no LLVM installation. C fixtures use the system C compiler. See
+bundled archive and prepares the tools offline. On glibc Linux, the seed
+and the compilers it builds use tinyasm and the built-in ELF linker.
+Ordinary Jihoo checks and tests need no external compiler, linker or LLVM
+installation. C fixtures use the system C compiler. See
 [Testing](docs/internals/testing.md) for suite dependencies.
 
 ## Fast, quiet iteration
