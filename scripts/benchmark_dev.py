@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """Measure compiler CPU time for identical standalone and batched jobs on Linux.
 
-The default sample checks negative cases in text and JSON. --edits also
-checks a private copy of the compiler, changes one byte and checks it twice.
-Both measurements pin one CPU and leave the local pass cache alone.
+The default sample checks negative cases in text and JSON. --edits checks
+a private copy of the compiler, changes one byte and checks it twice.
+--objects compares uncached and cached ELF builds in separate processes.
+--runner measures a mix of run and fail cases with and without batching.
+All measurements pin one CPU and leave the local pass cache alone.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import resource
 import select
+import statistics
 import subprocess
 import tempfile
 import time
@@ -106,14 +110,73 @@ def edits(compiler, env):
     return report
 
 
+def native_objects(compiler, env):
+    report = {}
+    with tempfile.TemporaryDirectory(prefix="jihoo-object-") as tmp:
+        cache = Path(tmp) / "cache"
+        output = Path(tmp) / "compiler"
+        settings = dict(env, JIHOO_CACHE_DIR=str(cache))
+        expected = None
+        for mode in ("disabled", "populate", "reuse"):
+            command = [compiler, "build", "-O2", "--time-passes", "compiler/main.jh", "-o", output]
+            if mode == "disabled":
+                command.append("--no-cache")
+            result, sample = timed(lambda: subprocess.run(
+                command, env=settings, capture_output=True, timeout=600, check=True))
+            phases = result.stderr.decode()
+            if (result.stdout or "link " not in phases or
+                    ("tinyasm cache" in phases) != (mode == "reuse") or
+                    ("object store" in phases) != (mode == "populate") or
+                    ("sema " in phases) != (mode != "reuse")):
+                raise RuntimeError(f"unexpected {mode} build: {result}")
+            current = output.read_bytes()
+            output.unlink()
+            if mode == "disabled":
+                if cache.exists() or not current.startswith(b"\x7fELF"):
+                    raise RuntimeError("expected an uncached ELF build")
+                expected = current
+            elif current != expected:
+                raise RuntimeError(f"compiler executable changed during {mode}")
+            report[mode] = sample
+        report["sha256"] = hashlib.sha256(expected).hexdigest()
+        report["cpu_reduction_percent"] = round(
+            100 * (1 - report["reuse"]["cpu_seconds"] / report["disabled"]["cpu_seconds"]), 2)
+    return report
+
+
+def runner_cases(compiler, runner, env, negatives):
+    tests = sorted(Path("tests/run").glob("*.jh"))
+    count = min(len(tests), len(negatives))
+    positives = [tests[i * len(tests) // count] for i in range(count)]
+    paths = [str(path) for path in positives + negatives]
+    settings = dict(env, PATH="/usr/bin:/bin", JIHOO_TEST_OPT="-O0", JIHOO_COMPILER=str(compiler))
+    expected = f"{len(paths)} tests passed\n".encode()
+    # Balance runs in both orders. Leave the runner and compiler caches off.
+    samples = {"cli": [], "batch": []}
+    for batch in (False, True, True, False):
+        settings["JIHOO_BATCH"] = "1" if batch else "0"
+        result, sample = timed(lambda: subprocess.run(
+            [runner, "--case", *paths], capture_output=True, env=settings, timeout=900))
+        if result.returncode or result.stderr or result.stdout != expected:
+            raise RuntimeError(f"unexpected runner result: {result}")
+        samples["batch" if batch else "cli"].append(sample)
+    means = {key: round(statistics.mean(s["cpu_seconds"] for s in values), 6)
+             for key, values in samples.items()}
+    return {"runner": str(runner), "cases": paths, "samples": samples, "mean_cpu_seconds": means,
+            "cpu_reduction_percent": round(100 * (1 - means["batch"] / means["cli"]), 2)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
     parser.add_argument("--count", type=int, default=16, help="negative cases to sample")
     parser.add_argument("--edits", action="store_true", help="also measure compiler source edits")
+    parser.add_argument("--objects", action="store_true", help="also measure native object reuse")
+    parser.add_argument("--runner", type=Path, help="also measure this runner on uncached run and fail cases")
     parser.add_argument("--json", type=Path, help="save the measurements")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
+    runner = args.runner.resolve() if args.runner else None
     destination = args.json.resolve() if args.json else None
     os.chdir(ROOT)
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
@@ -127,6 +190,10 @@ def main():
               "diagnostics": diagnostics(compiler, env, sample)}
     if args.edits:
         report["edits"] = edits(compiler, env)
+    if args.objects:
+        report["objects"] = native_objects(compiler, env)
+    if runner:
+        report["runner"] = runner_cases(compiler, runner, env, sample)
     text = json.dumps(report, indent=2) + "\n"
     if destination:
         destination.parent.mkdir(parents=True, exist_ok=True)

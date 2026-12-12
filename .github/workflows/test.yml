@@ -127,8 +127,10 @@ jobs:
         run: python3 benchmarks/functional-fusion/run.py --check-only --compiler out/jihoo
       - name: Compilation baseline checks
         run: python3 scripts/benchmark_compile.py --check-only --target x86_64 --target aarch64 --compiler out/jihoo --json out/compile/check.json
-      - name: Record compiler service CPU and module reuse
-        run: python3 scripts/benchmark_dev.py --compiler out/jihoo --edits --json out/compile/dev.json
+      - name: Measure the compiler service, native object cache and test runner
+        run: |
+          python3 scripts/benchmark_dev.py --compiler out/jihoo --runner out/runner \
+            --edits --objects --json out/compile/dev.json
       - name: Preserve benchmark reports
         if: always()
         uses: actions/upload-artifact@v7

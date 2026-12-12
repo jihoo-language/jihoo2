@@ -284,10 +284,11 @@ reuse a previous pass even when the compiler executable has changed.
 That key depends on the fresh LLVM IR and build recipe. The runner also
 keys the prior result by the expected outputs, arguments and environment.
 
-With `--cache`, compiler calls in `check`, `fail`, `run`, `test`,
-and `examples` use the configured `JIHOO_CACHE_DIR`, or
-`out/.jihoo-cache` if it is unset. Set it to an empty string to disable
-compiler-cache reuse while retaining the runner cache. Fixed diagnostic
+With `--cache`, standalone compiler calls use the configured
+`JIHOO_CACHE_DIR`, or `out/.jihoo-cache` if it is unset. The local launcher
+chooses `out/.dev/compiler-cache`. Batch jobs share frontend work in memory.
+For the direct runner, set the variable to an empty string to disable the
+object cache while retaining the runner cache. Fixed diagnostic
 and differential checks can reuse passing results when their compiler,
 toolchain and local checkout inputs match. This shortcut requires a direct
 checkout compiler and `JIHOO_PATH` pointing to its single checkout library.
@@ -500,7 +501,7 @@ on x86_64 and aarch64 Linux and keeps `out/functional-fusion/results`.
 Measure CPU consumed by the CLI and the service on identical inputs with
 
 ```sh
-python3 scripts/benchmark_dev.py --compiler out/jihoo --edits --json out/compile/dev.json
+python3 scripts/benchmark_dev.py --compiler out/jihoo --edits --objects --json out/compile/dev.json
 ```
 
 The script pins one allowed CPU and compares the status and both output
@@ -509,7 +510,26 @@ the sample size. The optional edit experiment uses a private copy of
 `compiler/main.jh`, changes one byte while preserving size and timestamps,
 then checks it again unchanged. It reports CPU seconds, elapsed time,
 parsed-module reuse and checked MIR hits. Live CPU times use Linux process
-clock ticks. The measurements have no machine-specific pass thresholds.
+clock ticks.
+
+With `--objects`, three fresh processes build the same compiler. The first
+disables the [object cache](../reference/command-line.md#compiler-caches),
+the second populates a private directory and the third reuses the checked
+object and links it again. The script checks the recorded phases and
+compares all three executables byte for byte. The measurements have no
+machine-specific pass thresholds.
+
+To measure the effect of batching in the local runner, first build both
+dev tools with a focused test. The benchmark runs an equal sample of
+ordinary and negative cases twice in each mode, reversing the order
+for the second pair. Each invocation uses one CPU and disables pass and
+object caches. The JSON report includes the paths and all four samples.
+
+```sh
+./dev test tests/run/basics.jh
+python3 scripts/benchmark_dev.py --compiler out/dev-jihoo --runner out/dev-runner \
+  --json out/compile/dev-runner.json
+```
 
 For per-workload wall time and memory, use
 
