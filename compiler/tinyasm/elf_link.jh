@@ -131,10 +131,11 @@ pub fn executable(machine: elf.Machine, paths: Vec(String)) -> Result(Vec(u8), S
 }
 
 pub fn native(
-    machine: elf.Machine, paths: Vec(String), runpath: str, pie: bool
+    machine: elf.Machine, paths: Vec(String), runtime: Vec(String), runpath: str, pie: bool
 ) -> Result(Vec(u8), String) {
     var link = dynamic_linker(machine, pie)
     for path in paths { link.read(path.as_str(), true)? }
+    link.runtime(runtime)?
     link.finish(runpath)
 }
 
@@ -144,22 +145,7 @@ pub fn host(
     var link = dynamic_linker(machine, pie)
     link.add(input.parse("<startup>", elf_start.object(machine)?, machine, false)?)?
     link.add(input.parse("<program>", obj, machine, false)?)?
-    // Load libc first. Stop once all strong references are satisfied so
-    // simple programs need neither the math nor compiler runtime library.
-    var defined = Map(String, bool).new()
-    var unresolved = Map(String, bool).new()
-    for object in link.files { archive_symbols(object.file, &defined, &unresolved) }
-    for path in libraries {
-        var needed = false
-        for name in unresolved.keys() {
-            if !defined.contains(name) && !link.exports.contains(name) {
-                needed = true
-                break
-            }
-        }
-        if !needed { break }
-        link.read(path.as_str(), true)?
-    }
+    link.runtime(libraries)?
     link.finish("")
 }
 
@@ -223,6 +209,26 @@ impl Linker {
             Err(e) => return Err(path + ": " + e.as_str())
         }
         if shared { self.library(file) } else { self.add(file) }
+    }
+
+    // Stop once all strong references are satisfied. Ordinary programs
+    // need only libc, even if additional runtime libraries are installed.
+    fn runtime(inout self, libraries: Vec(String)) -> Result((), String) {
+        var defined = Map(String, bool).new()
+        var unresolved = Map(String, bool).new()
+        for object in self.files { archive_symbols(object.file, &defined, &unresolved) }
+        for path in libraries {
+            var needed = false
+            for name in unresolved.keys() {
+                if !defined.contains(name) && !self.exports.contains(name) {
+                    needed = true
+                    break
+                }
+            }
+            if !needed { break }
+            self.read(path.as_str(), true)?
+        }
+        Ok(())
     }
 
     fn archive(inout self, sink members: Vec(input.File)) -> Result((), String) {

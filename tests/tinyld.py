@@ -194,7 +194,8 @@ def native(compile, directory, env):
     assert int.from_bytes(hello.read_bytes()[16:18], "little") == 2
     assert run([hello]).stdout == b"Hello, jihoo!\n"
     assert b"INTERP" in run(["readelf", "-Wl", hello]).stdout
-    assert b"libc.so.6" in run(["readelf", "-Wd", hello]).stdout
+    tags = run(["readelf", "-Wd", hello]).stdout
+    assert b"libc.so.6" in tags and b"ld-linux-" not in tags
 
     cc = env.get("JIHOO_CC", "cc")
     library = directory / "library.c"
@@ -283,6 +284,34 @@ def versions(compile, directory, env):
         run([exe])
         info = run(["readelf", "-WV", exe]).stdout
         assert b"GLIBC_" in info and b"VALUE_1" in info and b"VALUE_2" in info
+
+
+def loader_symbols(compile, directory, env):
+    # glibc exports __tls_get_addr from the loader on both hosts. On
+    # AArch64 the stack protector also needs __stack_chk_guard from there.
+    helper = directory / "protected.c"
+    helper.write_text(
+        "extern void *__tls_get_addr(void *);\n"
+        "static void *(*volatile resolve)(void *) = __tls_get_addr;\n"
+        "int protected_call(void) { return resolve == 0; }\n"
+    )
+    obj = helper.with_suffix(".o")
+    cc = env.get("JIHOO_CC", "cc")
+    run([cc, "-fPIC", "-fstack-protector-all", "-c", helper, "-o", obj])
+    source = directory / "protected.jh"
+    source.write_text(
+        "extern fn protected_call() -> i32\n"
+        "fn main() -> i32 { unsafe { protected_call() } }\n"
+    )
+    exe = directory / "protected"
+    for options in [[], ["-pie"]]:
+        compile("build", *options, source, obj, "-o", exe)
+        assert b"ld-linux-" in run(["readelf", "-Wd", exe]).stdout
+        relocs = run(["readelf", "-Wr", exe]).stdout
+        assert b"__tls_get_addr@GLIBC_" in relocs and b"__stack_chk_fail" in relocs
+        if platform.machine() == "aarch64":
+            assert b"__stack_chk_guard@GLIBC_" in relocs
+        run([exe])
 
 
 def thread_local(compile, directory, env):
@@ -395,6 +424,7 @@ def test(compiler, directory):
     decimal_output(compile, directory)
     native(compile, directory, env)
     versions(compile, directory, env)
+    loader_symbols(compile, directory, env)
     thread_local(compile, directory, env)
     pie(compile, directory, env)
 

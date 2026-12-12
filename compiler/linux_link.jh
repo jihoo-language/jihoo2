@@ -33,6 +33,7 @@ pub fn host_libraries(
         let Some(path) = in_directories(dirs, name) else { continue }
         paths.push(path)
     }
+    paths.push(elf_dynamic.interpreter(machine).to_string())
     Some(paths)
 }
 
@@ -122,8 +123,17 @@ fn link(
     }
     inputs.push(find(cc, flags, if pie { "crtendS.o" } else { "crtend.o" })?)
     inputs.push(find(cc, flags, "crtn.o")?)
+    // glibc's libc.so script includes the loader AS_NEEDED. Look it up
+    // through the target driver so cross builds stay inside its sysroot.
+    let loader = elf_dynamic.interpreter(machine)
+    let name = loader[loader.rfind("/").unwrap() + 1..loader.len]
+    var runtime = Vec(String).new()
+    match find(cc, flags, name) {
+        Ok(path) => runtime.push(path)
+        Err(_) => {}
+    }
     let runpath = join_paths(search)
-    elf_link.native(machine, inputs, runpath.as_str(), pie)
+    elf_link.native(machine, inputs, runtime, runpath.as_str(), pie)
 }
 
 fn library_paths(args: Vec(str)) -> Result(Vec(String), String) {
