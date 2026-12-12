@@ -89,11 +89,12 @@ fn request(line: str) -> Option(Request) {
 }
 
 // Module IDs, signatures and layouts are local to a whole program. Reuse
-// checked MIR only when *all* inputs to sema agree. Keep one program, and
-// consume it on code generation, which can mutate the MIR.
+// a checked program or a semantic diagnostic only when all inputs agree.
+// Render diagnostics afresh in the requested format. Consume the single
+// retained program on code generation, which can mutate its MIR.
 struct Checked {
     key: Vec(String)
-    program: mir.Program
+    result: Result(mir.Program, diag.Diag)
 }
 
 fn identity(r: Request, a: load.Ast, sources: diag.Sources) -> Vec(String) {
@@ -102,6 +103,8 @@ fn identity(r: Request, a: load.Ast, sources: diag.Sources) -> Vec(String) {
     key.push(a.profile.name().to_string())
     key.push(r.checked.to_string())
     key.push(r.library.to_string())
+    key.push(a.root.to_string())
+    key.push(a.entry.clone())
     for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure,
         a.pebble, a.world_storage] {
             key.push(slot.unwrap_or(0xffffffff).to_string())
@@ -115,7 +118,10 @@ fn identity(r: Request, a: load.Ast, sources: diag.Sources) -> Vec(String) {
     for i, m in a.modules {
         key.push(m.name.clone())
         key.push(m.path.clone())
-        key.push(sources.files[m.ast.file as i64].text.clone())
+        key.push(m.ast.file.to_string())
+        let file = sources.files[m.ast.file as i64]
+        key.push(file.path.clone())
+        key.push(file.text.clone())
         key.push(a.standard_modules.contains(i as u32).to_string())
         key.push(m.imports.len().to_string())
         for edge in m.imports { key.push(edge.module.to_string()) }
@@ -127,7 +133,8 @@ struct Service {
     session: load.Session
     previous: Option(Checked)
     workers: i64
-    hit: bool
+    mir_hit: bool
+    diagnostic_hit: bool
 }
 
 fn failure(r: Request, kind: diag.Kind, msg: str) -> String {
@@ -145,28 +152,22 @@ fn diagnostic(r: Request, sources: diag.Sources, d: diag.Diag) -> String {
 
 impl Service {
     fn check_program(
-        inout self, r: Request, a: load.Ast, sources: diag.Sources, raw: bool
-    ) -> Result(mir.Program, String) {
+        inout self, r: Request, a: load.Ast, key: Vec(String), raw: bool
+    ) -> Result(mir.Program, diag.Diag) {
         match mem.replace(&self.previous, None) {
-            Some(old) => if !raw && old.key == identity(r, a, sources) {
-                self.hit = true
-                match old { Checked { program, .. } => return Ok(program) }
+            Some(old) => if !raw && old.key == key {
+                self.mir_hit = old.result.is_ok()
+                self.diagnostic_hit = !self.mir_hit
+                match old { Checked { result, .. } => return result }
             }
             None => {}
         }
         var evaluations = Vec(interp.Report).new()
-        let result = sema.compile(a, r.tgt, r.checked, r.library, target.Codegen.default(),
-            false, self.workers, &evaluations)
-        var p = match result {
-            Ok(p) => p
-            Err(d) => return Err(diagnostic(r, sources, d))
-        }
+        var p = sema.compile(a, r.tgt, r.checked, r.library, target.Codegen.default(),
+            false, self.workers, &evaluations)?
         if !raw {
             var timer = timing.Timer.start()
-            match check.program(&p, self.workers, &timer) {
-                Ok(_) => {}
-                Err(d) => return Err(diagnostic(r, sources, d))
-            }
+            check.program(&p, self.workers, &timer)?
         }
         Ok(p)
     }
@@ -181,18 +182,25 @@ impl Service {
             Err(d) => return Err(diagnostic(r, sources, d))
         }
         let raw = r.command == "emit-mir" && env.get("JIHOO_NO_ELAB").is_some()
-        let checked = self.check_program(r, a, sources, raw)
         let text = r.command == "check" || r.command == "emit-mir"
-        let key = if text && !raw && checked.is_ok() { identity(r, a, sources) }
+        let key = if !raw && (text || self.previous.is_some()) { identity(r, a, sources) }
         else { Vec(String).new() }
+        let checked = self.check_program(r, a, key, raw)
         self.session.release(a, sources)
-        var prog = checked?
+        var prog = match checked {
+            Ok(p) => p
+            Err(d) => {
+                let error = diagnostic(r, sources, d)
+                if text && !raw { self.previous = Some(Checked { key, result: Err(d) }) }
+                return Err(error)
+            }
+        }
         var out = String.new()
         if text {
             if r.command == "emit-mir" {
                 for f in prog.fns { out.push_str(mir.show_function(prog, f).as_str()) }
             }
-            if !raw { self.previous = Some(Checked { key, program: prog }) }
+            if !raw { self.previous = Some(Checked { key, result: Ok(prog) }) }
             return Ok(out)
         }
         let output = r.output.as_str()
@@ -224,7 +232,8 @@ impl Service {
     }
 
     fn respond(inout self, line: str, link: Link) {
-        self.hit = false
+        self.mir_hit = false
+        self.diagnostic_hit = false
         self.session.reused = 0
         let (status, out, err) = match request(line) {
             Some(r) => match self.compile(r, link) {
@@ -235,12 +244,19 @@ impl Service {
         }
         println(json.obj().with("status", json.int(status)).with("stdout", json.Json.Str(out))
             .with("stderr", json.Json.Str(err)).with("reused", json.int(self.session.reused))
-            .with("mir_hit", json.Json.Bool(self.hit)).to_text())
+            .with("mir_hit", json.Json.Bool(self.mir_hit))
+            .with("diagnostic_hit", json.Json.Bool(self.diagnostic_hit)).to_text())
     }
 }
 
 pub fn serve(paths: [str], workers: i64, link: Link) -> Result((), String) {
-    var s = Service { session: load.Session.new(), previous: None, workers, hit: false }
+    var s = Service {
+        session: load.Session.new(),
+        previous: None,
+        workers,
+        mir_hit: false,
+        diagnostic_hit: false
+    }
     let lines = if paths.len == 0 { io.stdin_lines() } else {
         match io.BufReader.open(paths[0]) {
             Ok(reader) => reader.lines()

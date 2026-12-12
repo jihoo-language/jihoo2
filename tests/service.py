@@ -88,6 +88,19 @@ def main():
                              str(root / "missing.jh")):
                     assert compare("check", case)["status"] == 1
                     assert compare("check", case, "--error-format=json")["status"] == 1
+                broken = ["check", "tests/fail/borrow_mut_twice.jh"]
+                assert not compare(*broken)["diagnostic_hit"]
+                repeated_error = compare(*broken, "--error-format=json")
+                assert repeated_error["diagnostic_hit"] and not repeated_error["mir_hit"]
+                assert not compare(*broken, "--target", "aarch64", "--lib")["diagnostic_hit"]
+                helper.write_text("pub fn answer() -> i64 { true }\n")
+                assert compare("check", *args)["status"] == 1
+                assert compare("check", *args, "--error-format=json")["diagnostic_hit"]
+                before = helper.stat()
+                helper.write_text("pub fn answer() -> i64 { 4444 }\n")
+                os.utime(helper, ns=(before.st_atime_ns, before.st_mtime_ns))
+                recovered = compare("check", *args)
+                assert recovered["status"] == 0 and not recovered["diagnostic_hit"]
                 for mode in ("text", "json"):
                     failed = compare("emit-obj", *args, "-o", str(root / "missing" / "object.o"),
                                      "--error-format=" + mode)
