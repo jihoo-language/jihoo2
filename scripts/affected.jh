@@ -1,0 +1,326 @@
+// Local test selection. The caller holds the checkout lock from select()
+// through the test run and calls record() only after the whole selection passes.
+import jihoo.json
+import std.fs
+import std.libc
+import std.mem
+import std.os
+import std.process
+import std.sha256
+
+extern fn statx(dir: i32, path: *u8, flags: i32, mask: u32, result: *u64) -> i32
+extern fn rename(from: *u8, to: *u8) -> i32
+
+const BASE = "out/.dev/affected-v1"
+const PENDING = "out/.dev/affected-pending"
+
+fn output(program: str, args: [str]) -> Result(String, String) {
+    var result = process.output(program, args).map_err(fn(e) { e.to_string() })?
+    if !result.status.success() || !result.stderr.is_empty() {
+        return Err(program + " failed: " + result.stderr.trim_end())
+    }
+    Ok(mem.take(&result.stdout))
+}
+
+// Linux statx has the same layout on both hosts. Never open a FIFO or
+// traverse a symlink while enumerating inputs to the private test cache.
+fn kind(path: str) -> Result(u64, String) {
+    let name = path + "\0"
+    var data = [0 as u64; 32]
+    let r = unsafe { statx(-100, name.as_str().ptr, 0x100, 1, &data[0]) }
+    if r != 0 && unsafe { *libc.__errno_location() } == 2 { return Ok(0) }
+    if r != 0 { return Err("cannot stat " + path) }
+    let mode = data[3] >> 32 & 0xf000
+    if mode != 0x4000 && mode != 0x8000 {
+        return Err("expected a regular file or directory, not a link or special file: " + path)
+    }
+    Ok(mode)
+}
+
+fn walk(root: str, inout files: Vec(String)) -> Result((), String) {
+    let names = fs.read_dir(root).map_err(fn(e) { root + ": " + e.to_string().as_str() })?
+    for name in names {
+        let p = root + "/" + name.as_str()
+        match kind(p.as_str())? {
+            0x4000 => {
+                if p.ends_with(".jh") { return Err("source path is a directory: " + p.as_str()) }
+                walk(p.as_str(), &files)?
+            }
+            0x8000 => files.push(p)
+            _ => return Err("input disappeared: " + p.as_str())
+        }
+    }
+    Ok(())
+}
+
+fn inventory() -> Result(Vec(String), String) {
+    var files = Vec(String).new()
+    // Check intermediate directories too. STATX with NOFOLLOW only
+    // protects the last path component.
+    for parent in ["tests", "out", "out/share", "out/share/jihoo"] { kind(parent)? }
+    for root in ["tests/run", "tests/test", "tests/fail", "examples", "lib", "tests/ffi",
+        "out/lib", "out/share/jihoo/lib"] {
+            if kind(root)? != 0 { walk(root, &files)? }
+        }
+    Ok(files)
+}
+
+fn eligible(path: str, direct: bool) -> Result(bool, String) {
+    let parts = path.split("/")
+    for part in parts {
+        if part == "" || part == "." || part == ".." || part.contains("\0") { return Ok(false) }
+    }
+    let name = parts[parts.len() - 1]
+    if name.len <= 3 || !name.ends_with(".jh") || name == "..jh" || name == "...jh" {
+        return Ok(false)
+    }
+    let library = path.starts_with("lib/")
+    if !library && !(parts[0] == "examples" && parts.len() == 2) &&
+        !(parts[0] == "tests" && parts.len() == 3 &&
+        (parts[1] == "run" || parts[1] == "test" || parts[1] == "fail")) {
+            return Ok(false)
+        }
+    // Exact paths bypass inventory(), so check every component before
+    // opening the file. A symlinked directory also creates a case alias.
+    if direct {
+        for i in 0..path.len {
+            if path[i] == '/' && kind(path[..i])? != 0x4000 { return Ok(false) }
+        }
+        if kind(path)? != 0x8000 { return Ok(false) }
+    }
+    if !library { return Ok(true) }
+    let text = fs.read_file(path).map_err(fn(e) { e.to_string() })?
+    for line in text.lines() {
+        if line.trim_start().starts_with("#[test]") { return Ok(true) }
+    }
+    Ok(false)
+}
+
+fn explicit(names: [str]) -> Result(Vec(String), String) {
+    var files = Vec(String).new()
+    var selected = Vec(String).new()
+    var seen = Set(String).new()
+    for name in names {
+        if name.contains("/") {
+            if !eligible(name, true)? {
+                return Err("unsupported or noncanonical case: " + name)
+            }
+            if seen.insert(name.to_string()) { selected.push(name.to_string()) }
+            continue
+        }
+        if files.is_empty() { files = inventory()? }
+        var found = false
+        for file in files {
+            let path = file.as_str()
+            let (_, base) = path.rsplit_once("/").unwrap()
+            if (base == name || base.strip_suffix(".jh") == Some(name)) && eligible(path, false)? {
+                found = true
+                if seen.insert(file.clone()) { selected.push(file.clone()) }
+            }
+        }
+        if !found { return Err("no matching case: " + name) }
+    }
+    Ok(selected)
+}
+
+// The inventory is the sorted, NUL-terminated output of one sha256sum.
+// File names can include whitespace, and equal sizes or mtimes do not hide edits.
+fn snapshot(files: Vec(String)) -> Result(String, String) {
+    if files.is_empty() { return Err(String.from("no local inputs")) }
+    var args = Vec(str).new()
+    args.push("--zero")
+    args.push("--")
+    for path in files { args.push(path.as_str()) }
+    output("sha256sum", args.as_slice())
+}
+
+fn hashes(data: str) -> Result(Map(String, String), String) {
+    var result = Map(String, String).new()
+    for row in data.split("\0") {
+        if row.is_empty() { continue }
+        if row.len < 67 || row[64..66] != "  " {
+            return Err(String.from("invalid sha256sum output"))
+        }
+        result.insert(row[66..].to_string(), row[..64].to_string())
+    }
+    Ok(result)
+}
+
+fn dependencies(
+    pending: Vec(String), tests: bool, files: Vec(String), inout graph: Map(String, String)
+) -> Result((), String) {
+    if pending.is_empty() { return Ok(()) }
+    var args = Vec(str).new()
+    args.push("deps")
+    args.push("--inputs-batch")
+    if tests { args.push("--tests") }
+    args.push("--")
+    for p in pending { args.push(p.as_str()) }
+    let prefix = output("pwd", ["-P"])?.as_str().strip_suffix("\n").unwrap() + "/"
+    let reply = output("out/dev-jihoo", args.as_slice())?
+    let rows = reply.lines()
+    if rows.len() != pending.len() { return Err(String.from("incomplete dependency batch")) }
+    for i, row in rows {
+        let path = pending[i].as_str()
+        let Some(json.Json.Arr(inputs)) = json.parse(row) else {
+            return Err("invalid dependencies for " + path)
+        }
+        var deps = String.new()
+        var seen = false
+        for entry in inputs {
+            let json.Json.Str(file) = entry else { return Err("invalid dependency for " + path) }
+            let p = file.strip_prefix(prefix.as_str()).unwrap_or(file.as_str())
+            if p.is_empty() || p.contains("\0") { return Err("invalid dependency for " + path) }
+            if p == path { seen = true }
+            deps.push('\0')
+            deps.push_str(p)
+        }
+        if !seen { return Err("missing root dependency for " + path) }
+        // The compiler sees source imports, but the C driver also sees
+        // linked files and headers in tests/ffi.
+        let source = fs.read_file(path).map_err(fn(e) { e.to_string() })?
+        for line in source.lines() {
+            let Some(link) = line.trim_start().strip_prefix("// link:") else { continue }
+            if link.contains("\0") { return Err("invalid link input for " + path) }
+            for word in link.split(" ") {
+                if word.is_empty() { continue }
+                deps.push('\0')
+                deps.push_str(word)
+            }
+            for f in files {
+                if f.starts_with("tests/ffi/") {
+                    deps.push('\0')
+                    deps.push_str(f.as_str())
+                }
+            }
+            break
+        }
+        graph.insert(pending[i].clone(), deps)
+    }
+    Ok(())
+}
+
+fn digest(s: str) -> String { sha256.hex(sha256.digest(s.as_bytes())[..]) }
+
+fn read_state(path: str) -> Option(String) {
+    let state = fs.read_file(path).ok()?
+    if state.len() <= 64 { return None }
+    let body = state.as_str()[64..]
+    if digest(body) != state.as_str()[..64] { return None }
+    Some(body.to_string())
+}
+
+// The body contains a context hash, the sha256sum records and the graph.
+// Single NULs separate paths. Double NULs end the inventory and each case.
+fn fields(body: str) -> Option((str, str, str, str)) {
+    let (key, payload) = body.split_once("\0")?
+    let (before, data) = payload.split_once("\0\0")?
+    let (mode, rows) = data.split_once("\0")?
+    if before.is_empty() || (mode != "complete" && mode != "partial") { return None }
+    Some((key, before, mode, rows))
+}
+
+fn dirty(inputs: str, old: Map(String, String), now: Map(String, String)) -> bool {
+    for p in inputs.split("\0") {
+        if p.is_empty() { continue }
+        // Untracked link flags and inputs outside the checkout stay live.
+        if !now.contains(p) || old.get(p) != now.get(p) { return true }
+    }
+    false
+}
+
+pub fn select(names: [str], all: bool, context: str) -> Result(Vec(String), String) {
+    if names.len > 0 { return explicit(names) }
+    match fs.remove_file(PENDING) {
+        Err(e) => if e != os.Error.NotFound { return Err(e.to_string()) }
+        Ok(_) => {}
+    }
+    let files = inventory()?
+    let current = snapshot(files)?
+    let previous = if !all && kind(BASE)? == 0x8000 { read_state(BASE).unwrap_or(String.new()) }
+    else { String.new() }
+    let (key, before, mode, rows) = fields(previous.as_str()).unwrap_or(("", "", "", ""))
+    let identity = digest(context)
+    let reset = all || key != identity.as_str() || before.is_empty()
+    // For a complete graph an exact inventory match needs no dependency
+    // decoding, compiler invocation or rewrite of the passing baseline.
+    if !reset && mode == "complete" && current == (before + "\0").as_str() {
+        return Ok(Vec(String).new())
+    }
+    let old = hashes(before)?
+    let now = hashes(current.as_str())?
+    if now.len() != files.len() { return Err(String.from("incomplete input snapshot")) }
+    // A nearer module or a new target variant can change an import even
+    // when every file in its old graph is unchanged. Re-resolve all roots
+    // on layout changes but only schedule roots whose inputs differ.
+    var layout = old.len() != now.len()
+    for f in files {
+        if !old.contains(f) { layout = true }
+    }
+    var graph = Map(String, String).new()
+    for row in rows.split("\0\0") {
+        let Some(i) = row.find("\0") else { continue }
+        graph.insert(row[..i].to_string(), row[i..].to_string())
+    }
+    var paths = Vec(String).new()
+    var regular = Vec(String).new()
+    var tests = Vec(String).new()
+    for f in files {
+        let path = f.as_str()
+        if !eligible(path, false)? { continue }
+        paths.push(f.clone())
+        if reset || layout || !graph.contains(f) || dirty(graph[f].as_str(), old, now) {
+            if path.starts_with("lib/") || path.starts_with("tests/test/") { tests.push(f.clone()) }
+            else { regular.push(f.clone()) }
+        }
+    }
+    var chosen = Vec(String).new()
+    var next = Map(String, String).new()
+    dependencies(regular, false, files, &next)?
+    dependencies(tests, true, files, &next)?
+    var complete = true
+    var encoded = String.new()
+    for path in paths {
+        if next.contains(path) {
+            if reset || !graph.contains(path) || graph[path] != next[path] ||
+                dirty(next[path].as_str(), old, now) {
+                chosen.push(path.clone())
+            }
+            graph.insert(path.clone(), next[path].clone())
+        }
+        for dep in graph[path].split("\0") {
+            if dep.len > 0 && !now.contains(dep) { complete = false }
+        }
+        encoded.push_str(path.as_str())
+        encoded.push_str(graph[path].as_str())
+        encoded.push_str("\0\0")
+    }
+    let mode_name = if complete { "complete" } else { "partial" }
+    let body = identity.as_str() + "\0" + current.as_str() + "\0" + mode_name + "\0" +
+        encoded.as_str()
+    let checksum = digest(body.as_str())
+    var pending = os.File.open_with(PENDING, os.WRITE | os.CREATE | os.EXCLUSIVE, 0o600)
+        .map_err(fn(e) { e.to_string() })?
+    pending.write_all(checksum.as_str().as_bytes()).map_err(fn(e) { e.to_string() })?
+    pending.write_all(body.as_str().as_bytes()).map_err(fn(e) { e.to_string() })?
+    Ok(chosen)
+}
+
+pub fn record() -> Result((), String) {
+    if kind(PENDING)? == 0 { return Ok(()) }
+    let Some(body) = read_state(PENDING) else {
+        return Err(String.from("invalid pending snapshot"))
+    }
+    let Some((_, before, _, _)) = fields(body.as_str()) else {
+        return Err(String.from("invalid pending snapshot"))
+    }
+    if snapshot(inventory()?)? != (before + "\0").as_str() {
+        return Err(String.from("test inputs changed during the run; please retry"))
+    }
+    let from = PENDING + "\0"
+    let to = BASE + "\0"
+    if unsafe { rename(from.as_str().ptr, to.as_str().ptr) } != 0 {
+        return Err(String.from("cannot publish the test snapshot"))
+    }
+    Ok(())
+}

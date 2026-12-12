@@ -1,14 +1,20 @@
 #!/bin/sh
-# v0.5.0 passes its native object and libraries to a C driver. Supply only
-# the glibc startup files and interpreter for that link on Debian.
+# v0.5.0 passes its native object and libraries to a C driver. Supply the
+# glibc startup files and interpreter directly on common Linux layouts.
 set -eu
-case $(uname -m) in
+arch=$(uname -m)
+case "$arch" in
     x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;;
     aarch64) loader=/lib/ld-linux-aarch64.so.1 ;;
     *) exit 1 ;;
 esac
-crt=/usr/lib/$(uname -m)-linux-gnu
-# Drop the driver optimization and warning flags. ld -w hides unresolved symbols.
-case "$1" in -O*) shift ;; esac
-if [ "$1" = -w ]; then shift; fi
-exec ld -dynamic-linker "$loader" "$crt/crt1.o" "$crt/crti.o" "$@" --as-needed -l:libgcc_s.so.1 -lc "$crt/crtn.o"
+for crt in "/usr/lib/$arch-linux-gnu" /usr/lib64 /usr/lib; do
+    if [ -f "$crt/crt1.o" ] && [ -f "$crt/crti.o" ] && [ -f "$crt/crtn.o" ]; then
+        # Drop the driver optimization and warning flags. ld -w hides unresolved symbols.
+        case "$1" in -O*) shift ;; esac
+        if [ "$1" = -w ]; then shift; fi
+        exec ld -dynamic-linker "$loader" "$crt/crt1.o" "$crt/crti.o" "$@" --as-needed -l:libgcc_s.so.1 -lc "$crt/crtn.o"
+    fi
+done
+echo "The v0.5.0 seed needs glibc startup objects. Install glibc-devel or libc6-dev, or set JIHOO_CC." >&2
+exit 1

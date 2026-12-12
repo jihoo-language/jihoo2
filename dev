@@ -1,0 +1,150 @@
+#!/bin/bash
+# The small, offline entry point needed before we can run scripts/dev.jh.
+set -euo pipefail
+host_path=$PATH
+export PATH=/usr/bin:/bin LC_ALL=C
+cd -P -- "$(dirname -- "$0")"
+
+die() { echo "dev: $*" >&2; exit 2; }
+
+mode=quiet
+if [[ -v JIHOO_THREADS ]]; then mode=fast; fi
+selected=
+suites=false
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --help|-h)
+            cat <<'USAGE'
+Usage: ./dev [--quiet | --fast] [command]
+  (no command)             Build or reuse out/dev-jihoo (tinyasm, -O0)
+  test                     Run affected local cases since the last passing run
+  test CASE.jh [CASE...]   Run exact paths or matching file stems
+  test --list              List affected cases without recording a pass
+  test --all               Run all local cases without the pass cache
+  test --full              Run all native suites with out/jihoo
+  test --suite NAME        Run a named suite with out/jihoo (repeatable)
+  check [FILE...]          Check sources with the seed (default compiler/main.jh)
+  bootstrap                Build out/jihoo and compare stages 2 and 3 byte for byte
+  compat                   Build the optional LLVM driver with out/jihoo
+
+Tests use the new compiler's ordinary backend. Bare case paths also work.
+The default quiet mode shares half a CPU. --fast removes pauses. Setting
+JIHOO_THREADS enables fast mode and caps the number of CPUs. An explicit
+--quiet takes precedence. Use JIHOO_DEV_SEED for an alternate absolute seed.
+USAGE
+            exit 0 ;;
+        --quiet|--fast)
+            [[ -z "$selected" || "$selected" == "$arg" ]] || die "choose --quiet or --fast"
+            selected=$arg; mode=${arg#--} ;;
+        --suite|--full) suites=true; args+=("$arg") ;;
+        *) args+=("$arg") ;;
+    esac
+done
+
+# Restrict children to an actual subset of the inherited affinity, including
+# when a container gives us a non-contiguous set or excludes CPU zero.
+threads=${JIHOO_THREADS-1}
+[[ $threads =~ ^[0-9]+$ ]] && ((10#$threads > 0)) || die "JIHOO_THREADS must be a positive integer"
+if [[ $mode == quiet ]]; then threads=1; fi
+allowed=$(awk '$1 == "Cpus_allowed_list:" { print $2 }' /proc/self/status)
+cpus=()
+for range in ${allowed//,/ }; do
+    for ((n=${range%-*}; n<=${range#*-}; n++)); do
+        cpus+=("$n")
+        if ((${#cpus[@]} >= 10#$threads)); then break 2; fi
+    done
+done
+(IFS=,; taskset -pc "${cpus[*]}" "$$" >/dev/null)
+clean=(env -i PATH=/usr/bin:/bin LC_ALL=C "JIHOO_PATH=$PWD/lib" "JIHOO_THREADS=${#cpus[@]}")
+for key in JIHOO_CC JIHOO_LD; do
+    if [[ -v "$key" ]]; then
+        tool=${!key}
+        case "$tool" in
+            /*) ;;
+            */*|'') die "expected an absolute path or tool name for $key" ;;
+            *) tool=$(type -P -- "$tool") || die "cannot find ${!key} on $PATH" ;;
+        esac
+        clean+=("$key=$tool")
+    fi
+done
+
+umask 077
+state=out/.dev
+[[ ! -L $state ]] || die "$state must be a private directory"
+mkdir -p "$state"
+chmod 700 "$state"
+exec 9>"$state/lock"
+flock 9
+
+hash_file() {
+    local record
+    record=$(sha256sum -- "$1")
+    printf '%s' "${record:0:64}"
+}
+
+adapter=
+if [[ -v JIHOO_DEV_SEED ]]; then
+    seed=$JIHOO_DEV_SEED
+    [[ $seed == /* && -f $seed && -x $seed ]] || die "JIHOO_DEV_SEED must be an absolute executable"
+    [[ ! $seed -ef out/dev-jihoo && ! $seed -ef out/dev-runner ]] || die "use a seed separate from dev outputs"
+    tool_inputs=(lib/std/*.jh)
+else
+    arch=$(uname -m)
+    case "$arch" in x86_64|aarch64) ;; *) die "unsupported seed architecture: $arch" ;; esac
+    version=$(<bootstrap/VERSION)
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid bootstrap/VERSION"
+    archive=jihoo-$arch-linux.tar.gz
+    pin=$(awk -v name="$archive" '$2 == name && NF == 2 {print $1}' bootstrap/SHA256SUMS)
+    [[ $pin =~ ^[0-9a-f]{64}$ && $pin == "$(hash_file "bootstrap/$archive")" ]] ||
+        die "$archive differs from bootstrap/SHA256SUMS"
+    prefix=jihoo-v$version-$arch-linux
+    name=jihoo
+    if [[ $version == 0.5.0 ]]; then
+        name=jihoo-tinyasm
+        if [[ ! -v JIHOO_CC ]]; then adapter="JIHOO_CC=$PWD/bootstrap/seed-cc"; fi
+    fi
+    seed=$PWD/$state/$name
+    # Extract only the checked executable, keeping its original driver name.
+    if [[ -L $seed || ! -f $seed || ! -x $seed || ! -f $state/seed.key ||
+          $(<"$state/seed.key") != "$pin $(hash_file "$seed")" ]]; then
+        tmp=$(mktemp "$state/seed.XXXXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        tar -xOzf "bootstrap/$archive" "$prefix/bin/$name" >"$tmp"
+        chmod 700 "$tmp"
+        mv -fT "$tmp" "$seed"
+        trap - EXIT
+        printf '%s %s\n' "$pin" "$(hash_file "$seed")" >"$state/seed.key"
+    fi
+    tool_inputs=(bootstrap/VERSION bootstrap/SHA256SUMS bootstrap/seed-cc)
+fi
+
+# Compile the development tool against the pinned library so an edit to the
+# checkout's std modules cannot break the command needed to test that edit.
+driver=$state/driver
+key=$(sha256sum -- "$seed" "${tool_inputs[@]}" scripts/{dev,dev_build,affected,quiet}.jh lib/jihoo/json.jh | sha256sum)
+if [[ -L $driver || ! -f $driver || ! -x $driver || ! -f $state/driver.key ||
+      $(<"$state/driver.key") != "$key $(hash_file "$driver")" ]]; then
+    stage=$(mktemp -d "$state/driver.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    build=("${clean[@]}" JIHOO_BACKEND=tinyasm)
+    if [[ -n $adapter ]]; then build+=("$adapter"); fi
+    if [[ ! -v JIHOO_DEV_SEED ]]; then
+        tar -xzf "bootstrap/$archive" -C "$stage" "$prefix/share/jihoo/lib"
+        build+=("JIHOO_PATH=$PWD/$stage/$prefix/share/jihoo/lib:$PWD/lib")
+    fi
+    nice -n 5 "${build[@]}" "$seed" build -O2 scripts/dev.jh -o "$stage/driver"
+    [[ -x $stage/driver && -s $stage/driver ]] || die "cannot build the development tool"
+    mv -fT "$stage/driver" "$driver"
+    printf '%s %s\n' "$key" "$(hash_file "$driver")" >"$state/driver.key"
+    rm -rf -- "$stage"
+    trap - EXIT
+fi
+
+if "$suites"; then
+    clean+=("PATH=$host_path")
+    for key in JIHOO_COMPAT JIHOO_LLVM JIHOO_QEMU JIHOO_OVMF JIHOO_UEFI_SHELL JIHOO_WASM_RUNNER; do
+        if [[ -v "$key" ]]; then clean+=("$key=${!key}"); fi
+    done
+fi
+exec nice -n 5 "${clean[@]}" "$driver" "$seed" "$adapter" "${JIHOO_TEST_OPT--O0}" "$mode" "${args[@]}"

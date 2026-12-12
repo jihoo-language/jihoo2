@@ -1,32 +1,58 @@
 #!/usr/bin/env python3
-"""Offline smoke tests for scripts/dev.py; all compiler and test calls are fakes."""
+"""Run the Jihoo dev tool offline with controlled build, test and seed fixtures."""
 
+import hashlib
+import io
 import json
+import tarfile
 import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
 
 
-HELPER = Path(__file__).resolve().parents[1] / "scripts/dev.py"
+ROOT = Path(__file__).resolve().parents[1]
 CASE = "tests/run/a.jh"
 OTHER = "tests/fail/space name.jh"
 SEED = "seed/bin/jihoo"
 FAKE = """\
 #!/usr/bin/python3
-import json, os, sys, time
+import json, os, shutil, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
-building = Path(sys.argv[0]).name == 'jihoo'
+if args[0] == "build" and "scripts/dev.jh" in args:
+    shutil.copy("driver", args[-1])
+    sys.exit(0)
+building = Path(sys.argv[0]).name in ("jihoo", "jihoo-tinyasm", "stage1", "stage2")
+if args[0] == 'deps':
+    if '--inputs-batch' in args:
+        for case in args[args.index('--') + 1:]:
+            files = [case, "lib/std/prelude.jh"]
+            if case.startswith("tests/run/"):
+                files.append("lib/std/local.jh")
+            print(json.dumps(files))
+    else:
+        shadow = Path(args[1]).parent / "std/prelude.jh"
+        files = [args[1], shadow if shadow.exists() else "lib/std/prelude.jh"]
+        if args[1] == 'tests/runner.jh':
+            files.append("tests/incremental.jh")
+        for path in files:
+            print(Path(path).resolve())
+    sys.exit(0)
+
 with open('calls', 'a') as f:
     print(json.dumps(['seed' if building else 'runner', args, dict(os.environ),
                       sorted(os.sched_getaffinity(0))]), file=f)
+if building and args[0] == "run":
+    assert args[1:3] == ["tests/runner.jh", "--"]
+    assert os.environ["JIHOO_BATCH"] == "1"
+    assert os.environ["JIHOO_COMPILER"] == "out/jihoo"
+    sys.exit(0)
 if building:
     assert args[0] == 'build' and args[-2] == '-o', args
     if Path('fail-build').exists():
@@ -37,9 +63,18 @@ if building:
         Path('compiler/main.jh').write_text('edit during build')
     dest = Path(args[-1])
     dest.write_bytes(Path(sys.argv[0]).read_bytes())
+    if dest.name == "stage3" and Path("mismatch").exists():
+        dest.write_text("wrong image")
     dest.chmod(0o755)
 else:
-    assert args[:2] == ['--cache', '--case'] and len(args) > 2, args
+    assert args[:2] == ["--cache", "--case"] or args[0] == "--case", args
+    assert os.environ["JIHOO_BATCH"] == "1"
+    if Path("busy").exists():
+        start_wall, start_cpu = time.monotonic(), time.process_time()
+        Path("working").write_text(str(os.getpid()))
+        while time.process_time() - start_cpu < 0.45:
+            pass
+        Path("usage").write_text(str((time.process_time() - start_cpu) / (time.monotonic() - start_wall)))
     assert os.environ['JIHOO_COMPILER'] == 'out/dev-jihoo'
     if Path('hold').exists():
         time.sleep(0.4)
@@ -51,14 +86,38 @@ else:
 
 
 class DevTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The real, bundled compiler builds the Jihoo manager once. Each
+        # test substitutes only the programs that manager invokes.
+        cls.checkout = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        shutil.copy(ROOT / "dev", cls.checkout)
+        for name in ("bootstrap", "lib"):
+            shutil.copytree(ROOT / name, cls.checkout / name)
+        (cls.checkout / "scripts").mkdir()
+        for path in (ROOT / "scripts").glob("*.jh"):
+            shutil.copy(path, cls.checkout / "scripts")
+        cls.environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+        (cls.checkout / "hello.jh").write_text("fn main() {}\n")
+        cls.build_driver()
+        shutil.copy(cls.checkout / "out/.dev/driver", cls.checkout / "driver")
+
+    @classmethod
+    def build_driver(cls):
+        subprocess.run(["./dev", "--fast", "check", "hello.jh"], cwd=cls.checkout,
+                       env=cls.environment, check=True, timeout=90)
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shutil.copy(ROOT / "dev", self.root)
+        shutil.copy(self.checkout / "driver", self.root)
         (self.root / "scripts").mkdir()
-        shutil.copyfile(HELPER, self.root / "scripts/dev.py")
+        for source in (ROOT / "scripts").glob("*.jh"):
+            shutil.copy(source, self.root / "scripts")
+        self.write("lib/jihoo/json.jh")
         self.env = {
-            **os.environ,
-            "GRAFT_ENV": "1",
-            "INPUT_JIHOO_SEED": str(self.root / "seed"),
+            **self.environment,
+            "JIHOO_DEV_SEED": str(self.root / SEED),
             "JIHOO_CC": str(self.root / "tool/cc"),
             "JIHOO_LD": str(self.root / "tool/ld"),
             "JIHOO_LLVM": str(self.root / "tool/llvm"),
@@ -71,11 +130,10 @@ class DevTest(unittest.TestCase):
             "JIHOO_BACKEND": "ambient-backend",
             "JIHOO_TEST_OPT": "-O3",
             "JIHOO_NO_ELAB": "1",
-            "GRAFT_HOST_SOCK": "/unused/one",
+            "TRANSIENT": "/unused/one",
         }
-        self.env.pop("JIHOO_DEV_SEED", None)
         for path in (
-            "bootstrap/seed-cc", "bootstrap/seed-driver", "graft.graft", "graft.lock",
+            "bootstrap/seed-cc", "tests/cache-pure.txt", "tests/batch.jh", "lib/std/local.jh",
             "bootstrap/VERSION", "bootstrap/SHA256SUMS",
             f"bootstrap/jihoo-{platform.machine()}-linux.tar.gz", "compiler/main.jh",
             "lib/std/prelude.jh", "tests/runner.jh", "tests/incremental.jh", CASE, OTHER,
@@ -95,10 +153,10 @@ class DevTest(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def dev(self, *args, status=0):
-        result = subprocess.run([sys.executable, "scripts/dev.py", *args], cwd=self.root,
+        result = subprocess.run(["./dev", *args], cwd=self.root,
                                 env=self.env, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-        return result.stdout
+        return result.stdout if "--list" in args else result.stdout + result.stderr
 
     def test_help_and_invalid_args_do_not_build(self):
         alias = self.root / "tests/run/alias.jh"
@@ -108,13 +166,13 @@ class DevTest(unittest.TestCase):
                      [CASE, "tests/run/missing.jh"], ["tests/verify/removed.jh"], ["compiler/main.jh"], ["./" + CASE],
                      [str(self.root / CASE)], [str(alias.relative_to(self.root))]):
             self.dev(*args, status=2)
-        self.env.pop("GRAFT_ENV")
+        self.env.pop("JIHOO_DEV_SEED")
         help_text = self.dev("--help")
         for text in ("CASE.jh", "-O0", "tinyasm", "ordinary backend"):
             self.assertIn(text, help_text)
+        self.assertFalse((self.root / "out/dev-jihoo").exists())
         self.dev(status=2)
         self.assertEqual(self.calls(), [])
-        self.assertFalse((self.root / "out/.dev").exists())
 
     def test_no_cases_builds_only_compiler_then_reuses_it(self):
         del self.env["JIHOO_THREADS"]
@@ -132,7 +190,7 @@ class DevTest(unittest.TestCase):
 
     def test_exact_cases_runner_reuse_and_failure(self):
         self.dev(CASE, OTHER)
-        del self.env["GRAFT_HOST_SOCK"]
+        del self.env["TRANSIENT"]
         self.env["JIHOO_TEST"] = "another filter"
         self.write("fail-run")
         self.dev(OTHER, CASE, status=17)
@@ -145,7 +203,7 @@ class DevTest(unittest.TestCase):
         for kind, _, env, cpus in calls:
             self.assertEqual(env["JIHOO_PATH"], str(self.root / "lib"))
             self.assertEqual(len(cpus), 1)
-            for key in ("JIHOO_TEST", "GRAFT_HOST_SOCK", "JIHOO_NO_ELAB", "JIHOO_TEST_CACHE"):
+            for key in ("JIHOO_TEST", "TRANSIENT", "JIHOO_NO_ELAB", "JIHOO_TEST_CACHE"):
                 self.assertNotIn(key, env)
             if kind == "seed":
                 self.assertEqual(env["JIHOO_BACKEND"], "tinyasm")
@@ -157,9 +215,9 @@ class DevTest(unittest.TestCase):
         self.assertNotIn("JIHOO_CACHE_DIR", calls[0][2])
 
     def test_explicit_tinyasm_seed_without_graft_or_llvm(self):
-        for key in ("GRAFT_ENV", "INPUT_JIHOO_SEED", "JIHOO_LLVM", "JIHOO_CC", "JIHOO_LD"):
+        for key in ("JIHOO_LLVM", "JIHOO_CC", "JIHOO_LD"):
             del self.env[key]
-        for file in ("bootstrap/seed-cc", "bootstrap/seed-driver", "graft.graft", "graft.lock",
+        for file in ("bootstrap/seed-cc",
                      "bootstrap/VERSION", "tool/llvm"):
             (self.root / file).unlink()
         self.env["JIHOO_DEV_SEED"] = str(self.root / SEED)
@@ -194,7 +252,56 @@ class DevTest(unittest.TestCase):
         self.write("tool/ld", "updated")
         self.assertIn("build out/dev-jihoo", self.dev())
 
-    def test_graft_build_uses_tinyasm_without_cc_or_llvm(self):
+    def test_bundled_seed_is_verified_and_repaired(self):
+        del self.env["JIHOO_DEV_SEED"]
+        host = platform.machine()
+        archive = self.root / f"bootstrap/jihoo-{host}-linux.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            entry = tarfile.TarInfo(f"jihoo-v0.5.0-{host}-linux/bin/jihoo-tinyasm")
+            entry.size, entry.mode = len(FAKE.encode()), 0o755
+            tar.addfile(entry, io.BytesIO(FAKE.encode()))
+            library = tarfile.TarInfo(f"jihoo-v0.5.0-{host}-linux/share/jihoo/lib")
+            library.type = tarfile.DIRTYPE
+            tar.addfile(library)
+        self.write("bootstrap/VERSION", "0.5.0")
+        self.write("bootstrap/SHA256SUMS", hashlib.sha256(archive.read_bytes()).hexdigest() +
+                   "  " + archive.name + "\n")
+        self.dev(CASE)
+        seed = self.root / "out/.dev/jihoo-tinyasm"
+        seed.write_text("damaged")
+        self.assertIn("reuse out/dev-jihoo", self.dev())
+        self.assertEqual(seed.read_text(), FAKE)
+        archive.write_bytes(b"corrupt")
+        self.dev(status=2)
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_affected_only_advances_after_success(self):
+        self.assertEqual(self.dev("test", "--list", "a").splitlines(), [CASE])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(set(self.dev("test", "--list").splitlines()), {CASE, OTHER})
+        self.assertFalse(self.calls()[-1][0] == "runner")
+        self.dev("test")
+        self.assertIn("no affected", self.dev("test"))
+        self.write("lib/std/local.jh", "case changed")
+        self.assertIn(CASE, self.dev("test", "--list"))
+        self.assertNotIn(OTHER, self.dev("test", "--list"))
+        marker = self.write("fail-run")
+        self.dev("test", status=17)
+        marker.unlink()
+        self.dev("test")
+        self.assertEqual(self.calls()[-1][1], ["--cache", "--case", CASE])
+        self.assertIn("no affected", self.dev("test"))
+        self.write("tests/run/new.jh")
+        self.dev("test")
+        self.assertEqual(self.calls()[-1][1], ["--cache", "--case", "tests/run/new.jh"])
+        self.dev("test", "a")
+        self.assertEqual(self.calls()[-1][1], ["--cache", "--case", CASE])
+        self.dev("test", "--all")
+        self.assertEqual(self.calls()[-1][1][0], "--case")
+        self.write("tool/cc", "different driver")
+        self.assertIn(CASE, self.dev("test", "--list"))
+
+    def test_explicit_seed_without_tool_overrides(self):
         del self.env["JIHOO_CC"]
         del self.env["JIHOO_LD"]
         del self.env["JIHOO_LLVM"]
@@ -241,11 +348,17 @@ class DevTest(unittest.TestCase):
         builds("compiler/main.jh")
         shadow.unlink()
         builds("compiler/main.jh")
-        self.write("tests/std/prelude.jh")
+        runner_shadow = self.write("tests/std/prelude.jh")
         builds("tests/runner.jh")
-        for name in ("lib/std/prelude.jh", "seed/share/jihoo/lib/std/prelude.jh",
-                     "bootstrap/seed-cc", "bootstrap/seed-driver", "graft.graft", "graft.lock",
-                     "bootstrap/VERSION", "tool/cc"):
+        runner_shadow.unlink()
+        builds("tests/runner.jh")
+        self.write("compiler/unrelated.jh")
+        builds()
+        for name in ("lib/std/local.jh", "seed/share/jihoo/lib/std/prelude.jh",
+                     "bootstrap/seed-cc", "bootstrap/VERSION"):
+            self.write(name, "unused")
+            builds()
+        for name in ("lib/std/prelude.jh", "tool/cc"):
             with self.subTest(name=name):
                 self.write(name, "new version")
                 builds(*both)
@@ -253,17 +366,68 @@ class DevTest(unittest.TestCase):
         builds(*both)
 
     def test_reuse_depends_on_recipe_not_helper_text(self):
-        source = HELPER.read_text()
         self.dev()
-        self.write("scripts/dev.py", source + "\n# Help or implementation-only edit.\n")
+        self.write("scripts/dev.jh", "// Help or implementation-only edit.")
         self.assertIn("reuse out/dev-jihoo", self.dev())
-        source = source.replace('"-O0"', '"-O1"')
-        self.write("scripts/dev.py", source)
-        self.assertIn("build out/dev-jihoo", self.dev())
-        self.write("scripts/dev.py", source.replace('BUILD_BACKEND = "tinyasm"', 'BUILD_BACKEND = "llvm"'))
-        self.assertIn("build out/dev-jihoo", self.dev())
-        self.assertEqual([call[1][1] for call in self.calls()], ["-O0", "-O1", "-O1"])
-        self.assertEqual([call[2]["JIHOO_BACKEND"] for call in self.calls()], ["tinyasm", "tinyasm", "llvm"])
+        # Recompile an alternate recipe using the pinned compiler and
+        # verify that it invalidates a build made by the original recipe.
+        path = self.checkout / "scripts/dev_build.jh"
+        original = path.read_text()
+        try:
+            path.write_text(original.replace('BUILD_OPT = "-O0"', 'BUILD_OPT = "-O1"'))
+            self.build_driver()
+            shutil.copy(self.checkout / "out/.dev/driver", self.root)
+            self.write("scripts/dev.jh", "// Recipe was changed.")
+            self.assertIn("build out/dev-jihoo", self.dev())
+        finally:
+            path.write_text(original)
+        self.assertEqual([call[1][1] for call in self.calls()], ["-O0", "-O1"])
+
+    def test_quiet_budget_and_interrupt(self):
+        self.dev(CASE)
+        self.write("busy")
+        self.dev("--quiet", CASE)
+        fraction = float((self.root / "usage").read_text())
+        self.assertGreater(fraction, 0)
+        self.assertLess(fraction, 0.65)
+        (self.root / "working").unlink()
+        del self.env["JIHOO_THREADS"]
+        with subprocess.Popen(["./dev", CASE], cwd=self.root, env=self.env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as job:
+            deadline = time.monotonic() + 5
+            while not (self.root / "working").is_file():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            time.sleep(0.06)
+            job.terminate()
+            self.assertEqual(job.wait(timeout=3), 143)
+        # A stopped runner must not keep the checkout locked.
+        (self.root / "busy").unlink()
+        self.dev(CASE)
+
+    def test_bootstrap_only_publishes_after_comparison(self):
+        marker = self.write("mismatch")
+        self.dev("bootstrap", status=1)
+        self.assertEqual((self.root / "out/jihoo").read_text(), "original")
+        marker.unlink()
+        self.assertIn("identical stage 2 and stage 3", self.dev("bootstrap"))
+        self.assertEqual((self.root / "out/jihoo").read_text(), FAKE)
+        for _, args, env, _ in self.calls():
+            self.assertEqual(args[:4], ["build", "--no-cache", "-O2", "compiler/main.jh"])
+            self.assertNotIn("JIHOO_CACHE_DIR", env)
+
+    def test_suites_use_verified_compiler(self):
+        self.dev("test", "--suite", "check", "--suite", "fail")
+        self.assertEqual(len(self.calls()), 4)
+        self.assertEqual(self.calls()[-1][1], ["run", "tests/runner.jh", "--", "check", "fail"])
+        self.dev("test", "--full")
+        self.assertEqual(len(self.calls()), 5)
+        self.assertEqual(self.calls()[-1][1], ["run", "tests/runner.jh", "--"])
+        self.write("compiler/main.jh", "edited")
+        self.dev("test", "--suite", "run")
+        self.assertEqual(len(self.calls()), 9)
+        self.dev("bootstrap")
+        self.assertEqual(len(self.calls()), 12)
 
     def test_build_failure_or_missing_artifact_does_not_run_stale_executable(self):
         self.dev(CASE)
@@ -285,8 +449,8 @@ class DevTest(unittest.TestCase):
 
     def test_invocations_are_serialized_through_runner(self):
         self.write("hold")
-        cmd = [sys.executable, "scripts/dev.py", CASE]
-        with subprocess.Popen(cmd, cwd=self.root, env=self.env, stdout=subprocess.DEVNULL) as first:
+        cmd = ["./dev", CASE]
+        with subprocess.Popen(cmd, cwd=self.root, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as first:
             # Wait for the first fake runner to start, then contend for the lock.
             deadline = time.monotonic() + 3
             while not any(row[0] == "runner" for row in self.calls()):

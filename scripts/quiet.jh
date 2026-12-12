@@ -1,0 +1,70 @@
+// Limit the whole build tree, including compiler subprocesses, on Linux.
+// The launcher has pinned us to one CPU. Run a single-threaded worker in
+// its own process group for 50 ms out of each 100 ms. There is no busy wait.
+import std.libc
+import std.sys
+
+extern fn setpgid(pid: i32, group: i32) -> i32
+extern fn kill(pid: i32, signal: i32) -> i32
+extern fn sigemptyset(set: *u64) -> i32
+extern fn sigaddset(set: *u64, signal: i32) -> i32
+extern fn sigprocmask(how: i32, set: *u64, old: *u64) -> i32
+extern fn sigtimedwait(set: *u64, info: *u8, timeout: *i64) -> i32
+
+const STOP: i32 = 19
+const CONT: i32 = 18
+const CHILD: i32 = 17
+const KILL: i32 = 9
+
+// A blocked termination signal wakes the supervisor even when the worker
+// is stopped. Never leave stopped build processes holding the checkout lock.
+pub fn limit() -> Result((), String) {
+    var signals = [0 as u64; 16]
+    var original = [0 as u64; 16]
+    unsafe {
+        sigemptyset(&signals[0])
+        for sig in [1 as i32, 2, 3, 15, CHILD] { sigaddset(&signals[0], sig) }
+        if sigprocmask(0, &signals[0], &original[0]) != 0 {
+            return Err("cannot block job signals".to_string())
+        }
+        let worker = libc.fork()
+        if worker == 0 {
+            if setpgid(0, 0) != 0 || sigprocmask(2, &original[0], null) != 0 { libc._exit(2) }
+            return Ok(())
+        }
+        if worker < 0 { return Err("cannot start quiet worker".to_string()) }
+        setpgid(worker, worker)
+        var paused = false
+        var stopping: i32 = 0
+        loop {
+            var status: i32 = 0
+            let done = libc.waitpid(worker, &status, 1)
+            if done == worker {
+                if stopping != 0 { sys.exit(128 + stopping) }
+                let signal = status & 127
+                sys.exit(if signal == 0 { (status >> 8) & 255 } else { 128 + signal })
+            }
+            if done < 0 && *libc.__errno_location() != 4 {
+                kill(-worker, KILL);
+                return Err("cannot wait for quiet worker".to_string())
+            }
+            var timeout = [0 as i64, 50000000]
+            let sig = sigtimedwait(&signals[0], null, &timeout[0])
+            if sig == CHILD { continue }
+            if sig < 0 && *libc.__errno_location() == 4 { continue }
+            if stopping != 0 {
+                kill(-worker, KILL);
+            } else if sig > 0 {
+                stopping = sig
+                kill(-worker, CONT)
+                kill(-worker, sig)
+            } else if *libc.__errno_location() == 11 {
+                kill(-worker, if paused { CONT } else { STOP })
+                paused = !paused
+            } else {
+                kill(-worker, KILL);
+                return Err("cannot wait for quiet interval".to_string())
+            }
+        }
+    }
+}

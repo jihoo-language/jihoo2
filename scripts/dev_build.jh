@@ -1,0 +1,409 @@
+// Private development tools. The caller holds the checkout lock and
+// supplies the same clean environment to discovery and compilation.
+import std.env
+import std.ffi
+import std.fs
+import std.mem
+import std.process
+import std.sha256
+import std.sys
+
+extern fn statx(dir: i32, path: *u8, flags: i32, mask: u32, result: *u64) -> i32
+
+const BUILD_OPT = "-O0"
+const STATE = "out/.dev/"
+
+extern fn realpath(path: *u8, resolved: *u8) -> *u8
+extern fn rename(from: *u8, to: *u8) -> i32
+extern fn chmod(path: *u8, mode: u32) -> i32
+
+fn real(path: str) -> Option(String) {
+    let name = ffi.c_string(path).ok()?
+    var buf = [0 as u8; 4097]
+    let p = unsafe { realpath(name.as_str().ptr, &buf[0]) }
+    if p == null { return None }
+    Some(unsafe { ffi.copy_c_string(p) })
+}
+
+// Linux statx has the same 256-byte layout on both supported hosts.
+fn stat(path: str, follow: bool) -> Option([u64; 32]) {
+    let name = ffi.c_string(path).ok()?
+    var info = [0 as u64; 32]
+    let flags = if follow { 0 } else { 0x100 } // AT_SYMLINK_NOFOLLOW
+    if unsafe { statx(-100, name.as_str().ptr, flags as i32, 0x7ff, &info[0]) } != 0 {
+        return None
+    }
+    Some(info)
+}
+
+fn kind(info: [u64; 32]) -> u64 { (info[3] >> 32) & 0xf000 }
+
+fn executable(path: str) -> bool {
+    let Some(info) = stat(path, false) else { return false }
+    // Only a nonempty regular file with one link may be chmod'd or reused.
+    kind(info) == 0x8000 && info[2] as u32 == 1 && info[5] > 0 && sys.is_executable(path)
+}
+
+fn output(program: str, args: [str]) -> Result(String, String) {
+    var o = process.output(program, args).map_err(fn(e) { e.to_string() })?
+    if !o.status.success() { return Err(program + " failed: " + o.stderr.trim_end()) }
+    Ok(mem.take(&o.stdout))
+}
+
+fn digest(s: str) -> String { sha256.hex(sha256.digest(s.as_bytes())[..]) }
+
+// Hash large files in one call to coreutils. The records include the
+// complete paths, terminated by zeros, so names cannot alias each other.
+fn hashes(paths: [str]) -> Result(String, String) {
+    if paths.len == 0 { return Err("empty input list".to_string()) }
+    var args = Vec(str).new()
+    args.push("--zero")
+    args.push("--")
+    args.extend_from_slice(paths)
+    output("sha256sum", args.as_slice())
+}
+
+fn binary(path: str) -> Result(String, String) {
+    let records = hashes([path])?
+    Ok(records.as_str()[..64].to_string())
+}
+
+fn field(inout h: sha256.Sha256, value: str) { h.field(value.as_bytes()) }
+
+fn tool(inout h: sha256.Sha256, path: str) -> Result((), String) {
+    let Some(full) = real(path) else { return Err("missing toolchain file: " + path) }
+    let Some(info) = stat(path, true) else { return Err("missing toolchain file: " + path) }
+    if kind(info) != 0x8000 { return Err("not a toolchain file: " + path) }
+    field(&h, path)
+    field(&h, full.as_str())
+    // Inode, size, change and modification timestamps (including
+    // nanoseconds) and device number. Avoid hashing a large system linker.
+    for i in [4, 5, 12, 13, 14, 15, 17] { field(&h, info[i].to_string().as_str()) }
+    Ok(())
+}
+
+// A changed runtime or C toolchain can affect tests even when the seed
+// produces identical dev executables. Keep missing optional tools distinct.
+pub fn runtime(inout h: sha256.Sha256) -> Result((), String) {
+    for name in [env.get("JIHOO_CC").unwrap_or("cc"), env.get("JIHOO_LD").unwrap_or("ld"),
+        "ld", "/etc/ld.so.cache"] {
+            field(&h, name)
+            let p = if name.starts_with("/") { Some(name.to_string()) } else { process.find(name) }
+            match p {
+                Some(path) => if stat(path.as_str(), true).is_some() { tool(&h, path.as_str())? }
+                None => {}
+            }
+        }
+    Ok(())
+}
+
+fn setting(args: [str], name: str) -> str {
+    let prefix = name + "="
+    var value = env.get(name).unwrap_or("")
+    for arg in args {
+        if arg.starts_with(prefix.as_str()) { value = arg[prefix.len()..] }
+    }
+    value
+}
+
+fn recipe(name: str, build: [str], seed: str, args: [str]) -> Result(String, String) {
+    var h = sha256.Sha256.new()
+    for s in ["dev-build-2", name, seed, env.get("JIHOO_PATH").unwrap_or("")] {
+        field(&h, s)
+    }
+    for s in build { field(&h, s) }
+    field(&h, binary(seed)?.as_str())
+    for s in args { field(&h, s) }
+    for key in ["JIHOO_CC", "JIHOO_LD"] {
+        let path = setting(args, key)
+        field(&h, key)
+        if !path.is_empty() { tool(&h, path)? }
+    }
+    if setting(args, "JIHOO_CC").ends_with("/bootstrap/seed-cc") {
+        let Some(ld) = process.find("ld") else { return Err("ld not found".to_string()) }
+        tool(&h, ld.as_str())?
+        let arch = output("uname", ["-m"])?
+        let multiarch = "/usr/lib/" + arch.trim_end() + "-linux-gnu"
+        for dir in [multiarch.as_str(), "/usr/lib64", "/usr/lib"] {
+            for file in ["crt1.o", "crti.o", "crtn.o"] {
+                let path = dir + "/" + file
+                if stat(path.as_str(), true).is_some() { tool(&h, path.as_str())? }
+            }
+        }
+    }
+    Ok(sha256.hex(h.finish()[..]))
+}
+
+// Each source has a spelling in a search root and a canonical file name.
+type Files = Vec((String, String))
+
+struct Tree {
+    files: Files
+    layout: sha256.Sha256
+}
+
+// Names and symlink destinations matter even for modules absent from
+// yesterday's graph. A new local or target-specific module can shadow one.
+fn scan(dir: str, inout parents: Vec(String), inout tree: Tree) -> Result((), String) {
+    let Some(root) = real(dir) else { return Err("missing directory: " + dir) }
+    if parents.contains(root) { return Err("source directory loop: " + dir) }
+    parents.push(root)
+    let names = fs.read_dir(dir).map_err(fn(e) { e.to_string() })?
+    let fixtures = ["diagnostics", "fail", "ffi", "format", "run", "selfhost", "test", "uefi"]
+    for name in names {
+        if dir == "tests" && fixtures[..].contains(name.as_str()) { continue }
+        let path = dir + "/" + name.as_str()
+        let mode = match stat(path.as_str(), true) { Some(info) => kind(info), None => 0 }
+        if mode == 0x4000 { scan(path.as_str(), &parents, &tree)? }
+        if !name.ends_with(".jh") { continue }
+        field(&tree.layout, path.as_str())
+        field(&tree.layout, mode.to_string().as_str())
+        if mode == 0x8000 {
+            let Some(file) = real(path.as_str()) else {
+                return Err("missing file: " + path.as_str())
+            }
+            field(&tree.layout, file.as_str())
+            tree.files.push((path, file))
+        } else if mode != 0 {
+            return Err("expected a regular source file: " + path.as_str())
+        }
+    }
+    parents.pop()
+    Ok(())
+}
+
+// Mirror the seed's search for an installed library above its executable.
+fn sources(source: str, seed: str) -> Result((String, Files), String) {
+    var tree = Tree { files: Files.new(), layout: sha256.Sha256.new() }
+    var parents = Vec(String).new()
+    let Some((dir, _)) = source.rsplit_once("/") else {
+        return Err("missing source directory: " + source)
+    }
+    scan(dir, &parents, &tree)?
+    if dir == "extras/llvm" { scan("compiler", &parents, &tree)? }
+    scan("lib", &parents, &tree)?
+    let Some(path) = real(seed) else { return Err("missing seed: " + seed) }
+    var parent = path.as_str()
+    loop {
+        let Some((up, _)) = parent.rsplit_once("/") else { break }
+        parent = up
+        for relative in ["/lib", "/share/jihoo/lib"] {
+            let lib = parent + relative
+            if real((lib.as_str() + "/std/prelude.jh").as_str()).is_none() { continue }
+            if real(lib.as_str()) != real("lib") { scan(lib.as_str(), &parents, &tree)? }
+            return Ok((sha256.hex(tree.layout.finish()[..]), mem.take(&tree.files)))
+        }
+    }
+    Ok((sha256.hex(tree.layout.finish()[..]), mem.take(&tree.files)))
+}
+
+fn snapshot(files: Files) -> Result(String, String) {
+    var paths = Vec(str).new()
+    for (path, _) in files { paths.push(path.as_str()) }
+    hashes(paths.as_slice())
+}
+
+// A checksum protects the complete record, including the dependency list
+// which we feed back into sha256sum. Missing or damaged records are cold.
+struct Record {
+    layout: String
+    key: String
+    binary: String
+    paths: String
+}
+
+fn previous(path: str) -> Option(Record) {
+    if kind(stat(path, false)?) != 0x8000 { return None }
+    let text = fs.read_file(path).ok()?
+    let (checksum, data) = text.split_once("\0")?
+    if digest(data) != checksum { return None }
+    let parts = data.split("\0")
+    if parts.len() != 4 || parts[3].is_empty() { return None }
+    Some(Record {
+        layout: parts[0].to_string(), key: parts[1].to_string(),
+        binary: parts[2].to_string(), paths: parts[3].to_string()
+    })
+}
+
+fn signature(config: str, paths: str, files: Files) -> Result(String, String) {
+    let inputs = paths.lines()
+    var h = sha256.Sha256.new()
+    field(&h, config)
+    field(&h, hashes(inputs.as_slice())?.as_str())
+    // The seed sorts and deduplicates canonical paths. Swapping two
+    // symlinks can change import bindings without changing that list.
+    var used = Set(str).new()
+    for path in inputs { used.insert(path) }
+    for (path, resolved) in files {
+        if used.contains(resolved.as_str()) {
+            field(&h, path.as_str())
+            field(&h, resolved.as_str())
+        }
+    }
+    Ok(sha256.hex(h.finish()[..]))
+}
+
+struct Stage {
+    dir: String
+    exe: String
+    key: String
+}
+
+impl Drop for Stage {
+    fn drop(inout self) {
+        fs.remove_file((self.dir.as_str() + "/stage1").as_str())
+        fs.remove_file((self.dir.as_str() + "/stage3").as_str())
+        fs.remove_file(self.exe.as_str())
+        fs.remove_file(self.key.as_str())
+        fs.remove_dir(self.dir.as_str())
+    }
+}
+
+fn publish(file: str, dest: str) -> Result((), String) {
+    let from = ffi.c_string(file)?
+    let to = ffi.c_string(dest)?
+    if unsafe { rename(from.as_str().ptr, to.as_str().ptr) } != 0 {
+        return Err("cannot replace " + dest)
+    }
+    Ok(())
+}
+
+fn invoke(seed: str, settings: [str], args: [str]) -> Result(process.Output, String) {
+    var command = Vec(str).new()
+    command.extend_from_slice(settings)
+    command.push(seed)
+    command.extend_from_slice(args)
+    let o = process.output("env", command.as_slice()).map_err(fn(e) { e.to_string() })?
+    sys.write_err(o.stderr.as_str())
+    Ok(o)
+}
+
+fn failed(status: process.Exit) -> never {
+    sys.exit(match status { Code(n) => n, Signal(n) => 128 + n })
+}
+
+pub enum Tool { Dev, Runner, Bootstrap, Compat }
+
+// A verified bootstrap uses the same atomic publication as a dev build.
+// Only the first stage uses the seed's linker adapter.
+fn compile(
+    seed: str, settings: [str], command: [str], stage: Stage, bootstrap: bool
+) -> Result(process.Exit, String) {
+    let one = stage.dir.as_str() + "/stage1"
+    let three = stage.dir.as_str() + "/stage3"
+    let outputs = [one.as_str(), stage.exe.as_str(), three.as_str()]
+    for i, dest in outputs {
+        if !bootstrap && i != 1 { continue }
+        if bootstrap { eprintln("build stage " + (i + 1).to_string().as_str() + " (tinyasm, -O2)") }
+        var args = Vec(str).new()
+        args.extend_from_slice(command)
+        args.push("-o")
+        args.push(dest)
+        let build = if !bootstrap || i == 0 { invoke(seed, settings, args.as_slice())? }
+        else { invoke(outputs[i - 1], [], args.as_slice())? }
+        sys.write_err(build.stdout.as_str())
+        if !build.status.success() { return Ok(build.status) }
+        if !executable(dest) { return Err("the compiler did not produce an executable at " + dest) }
+    }
+    if bootstrap {
+        let a = fs.read_bytes(stage.exe.as_str()).map_err(fn(e) { e.to_string() })?
+        let b = fs.read_bytes(three.as_str()).map_err(fn(e) { e.to_string() })?
+        if a.as_slice() != b.as_slice() {
+            eprintln("bootstrap failed: stage 2 and stage 3 executables differ")
+            return Ok(process.Exit.Code(1))
+        }
+        eprintln("identical stage 2 and stage 3 executables")
+    }
+    Ok(process.Exit.Code(0))
+}
+
+pub fn ensure(tool: Tool, seed: str, seed_args: [str], force: bool) -> Result(String, String) {
+    let (name, source, opt) = match tool {
+        Dev => ("dev-jihoo", "compiler/main.jh", BUILD_OPT)
+        Runner => ("dev-runner", "tests/runner.jh", BUILD_OPT)
+        Bootstrap => ("jihoo", "compiler/main.jh", "-O2")
+        Compat => ("jihoo-compat", "extras/llvm/compat.jh", "-O2")
+    }
+    let bootstrap = name == "jihoo"
+    let compat = name == "jihoo-compat"
+    var command = Vec(str).new()
+    command.push("build")
+    if bootstrap || compat { command.push("--no-cache") }
+    command.push(opt)
+    if compat { command.push("-I"); command.push("compiler") }
+    command.push(source)
+    let target = "out/" + name
+    let stamp = STATE + name + ".key"
+    let config = recipe(name, command.as_slice(), seed, seed_args)?
+    let (layout, files) = sources(source, seed)?
+    let old = previous(stamp.as_str()).unwrap_or(Record {
+        layout: String.new(), key: String.new(), binary: String.new(), paths: String.new()
+    })
+    let intact = !force && !old.binary.is_empty() && executable(target.as_str()) &&
+        binary(target.as_str())? == old.binary
+    if intact && old.layout == layout &&
+        signature(config.as_str(), old.paths.as_str(), files).ok() == Some(old.key.clone()) {
+        eprintln("reuse " + target.as_str())
+        return Ok(old.binary.clone())
+    }
+    // Guard discovery as well as compilation. A new import can start
+    // depending on a file outside the previous graph during either step.
+    let before = snapshot(files)?
+    let deps = if compat { invoke(seed, seed_args, ["deps", "-I", "compiler", source])? }
+    else { invoke(seed, seed_args, ["deps", source])? }
+    if !deps.status.success() { failed(deps.status) }
+    let Some(main) = real(source) else { return Err("missing source: " + source) }
+    let paths = deps.stdout.as_str()
+    let lines = paths.lines()
+    if paths.contains("\0") || !lines.contains(main.as_str()) {
+        return Err("invalid seed dependencies for " + source)
+    }
+    for file in lines {
+        if !file.starts_with("/") { return Err("invalid seed dependencies for " + source) }
+    }
+    let key = signature(config.as_str(), paths, files)?
+    let rebuild = !intact || old.key != key
+    let tmp = output("mktemp", ["-d", "out/.dev/build-XXXXXXXX"])?
+    let stage = Stage {
+        dir: tmp.trim_end().to_string(),
+        exe: tmp.trim_end() + "/" + name,
+        key: tmp.trim_end() + "/key"
+    }
+    if rebuild {
+        if !bootstrap {
+            let driver = if compat { "out/jihoo" } else { "seed" }
+            let backend = setting(seed_args, "JIHOO_BACKEND")
+            eprintln("build " + target.as_str() + " from " + source + " (" + driver + ", " +
+                backend + ", " + opt + ")")
+        }
+        let status = compile(seed, seed_args, command.as_slice(), stage, bootstrap)?
+        if !status.success() {
+            drop(stage)
+            failed(status)
+        }
+        let path = ffi.c_string(stage.exe.as_str())?
+        if unsafe { chmod(path.as_str().ptr, 0o700) } != 0 {
+            return Err("cannot set tool permissions".to_string())
+        }
+    }
+    let hash = binary(if rebuild { stage.exe.as_str() } else { target.as_str() })?
+    let (after, _) = sources(source, seed)?
+    let current = recipe(name, command.as_slice(), seed, seed_args)?
+    if (!rebuild && old.binary != hash) || after != layout || config != current ||
+        before != snapshot(files)? || key != signature(config.as_str(), paths, files)? {
+        return Err("build inputs changed during the build; please retry".to_string())
+    }
+    let data = [layout.as_str(), key.as_str(), hash.as_str(), paths][..].join("\0")
+    let text = digest(data.as_str()) + "\0" + data.as_str()
+    fs.write_file(stage.key.as_str(), text.as_str()).map_err(fn(e) { e.to_string() })?
+    if rebuild {
+        if bootstrap {
+            publish((stage.dir.as_str() + "/stage1").as_str(), "out/stage1")?
+            eprintln(hash.as_str() + "  out/jihoo")
+        }
+        publish(stage.exe.as_str(), target.as_str())?
+    }
+    else { eprintln("reuse " + target.as_str()) }
+    publish(stage.key.as_str(), stamp.as_str())?
+    Ok(hash)
+}

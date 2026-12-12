@@ -1,0 +1,191 @@
+// Local commands after the launcher verifies the seed and locks the checkout.
+import std.env
+import std.fs
+import std.process
+import std.sha256
+import std.sys
+import affected
+import dev_build
+import quiet
+
+fn execute(program: str, args: [str]) -> Result((), String) {
+    let result = process.run(program, args).map_err(
+        fn(e) { program + ": " + e.to_string().as_str() }
+    )?
+    match result {
+        Code(n) => if n != 0 { sys.exit(n) }
+        Signal(n) => sys.exit(128 + n)
+    }
+    Ok(())
+}
+
+fn seed_run(seed: str, settings: [str], command: [str]) -> Result((), String) {
+    var args = Vec(str).new()
+    args.extend_from_slice(settings)
+    args.push(seed)
+    args.extend_from_slice(command)
+    execute("env", args.as_slice())
+}
+
+fn compatibility(force: bool) -> Result((), String) {
+    dev_build.ensure(dev_build.Tool.Compat, "out/jihoo", ["JIHOO_BACKEND=tinyasm"], force)?
+    execute("ln", ["-sfnT", "jihoo-compat", "out/jihoo-llvm"])
+}
+
+fn suites(names: [str]) -> Result((), String) {
+    let compiler = if env.get("JIHOO_COMPAT") == Some("1") {
+        "out/jihoo-compat"
+    } else {
+        "out/jihoo"
+    }
+    let setting = "JIHOO_COMPILER=" + compiler
+    var args = Vec(str).new()
+    for word in [setting.as_str(), "JIHOO_BATCH=1", compiler, "run", "tests/runner.jh", "--"] {
+        args.push(word)
+    }
+    args.extend_from_slice(names)
+    execute("env", args.as_slice())
+}
+
+struct Options {
+    command: str
+    cases: Vec(str)
+    suites: Vec(str)
+    full: bool
+    all: bool
+    list: bool
+}
+
+fn parse(args: [str]) -> Option(Options) {
+    var cmd = ""
+    var paths = Vec(str).new()
+    var suites = Vec(str).new()
+    var all = false
+    var full = false
+    var list = false
+    var i = 0
+    while i < args.len {
+        let name = args[i]
+        i += 1
+        match name {
+            "--full" => full = true
+            "--all" => all = true
+            "--list" => list = true
+            "--suite" => {
+                if i == args.len { return None }
+                match args[i] {
+                    "format" | "check" | "run" | "test" | "fail" | "examples" | "backend" |
+                        "lsp" | "selfhost" | "uefi" => suites.push(args[i])
+                    _ => return None
+                }
+                i += 1
+            }
+            _ => {
+                if name.starts_with("-") { return None }
+                if cmd == "" {
+                    match name {
+                        "test" | "bootstrap" | "compat" | "check" => {
+                            cmd = name
+                            continue
+                        }
+                        _ => if name.ends_with(".jh") { cmd = "test" } else { return None }
+                    }
+                }
+                paths.push(name)
+            }
+        }
+    }
+    if cmd != "test" && (all || full || list || !suites.is_empty()) { return None }
+    if (cmd != "test" && cmd != "check" || all || full || !suites.is_empty()) &&
+        !paths.is_empty() { return None }
+    if (full && !suites.is_empty()) || ((all || list) && (full || !suites.is_empty())) {
+        return None
+    }
+    Some(Options { command: cmd, cases: paths, suites, all, full, list })
+}
+
+fn identity(compiler: str, runner: str, opt: str) -> Result(String, String) {
+    var h = sha256.Sha256.new()
+    for value in ["affected v1", compiler, runner, opt] { h.field(value.as_bytes()) }
+    for key in ["JIHOO_THREADS", "JIHOO_PATH", "JIHOO_CC", "JIHOO_LD"] {
+        h.field(env.get(key).unwrap_or("").as_bytes())
+    }
+    dev_build.runtime(&h)?
+    let list = fs.read_file("tests/cache-pure.txt").map_err(fn(e) { e.to_string() })?
+    h.field(list.as_str().as_bytes())
+    Ok(sha256.hex(h.finish()[..]))
+}
+
+fn drive(args: [str]) -> Result((), String) {
+    let seed = args[1]
+    let opt = args[3]
+    let Some(o) = parse(args[5..]) else {
+        return Err("invalid arguments. See ./dev --help".to_string())
+    }
+    if args[4] == "quiet" { quiet.limit()? }
+    var settings = Vec(str).new()
+    settings.push("JIHOO_BACKEND=tinyasm")
+    if args[2].len > 0 { settings.push(args[2]) }
+    let config = settings.as_slice()
+    if o.command == "check" {
+        if o.cases.is_empty() { return seed_run(seed, config, ["check", "compiler/main.jh"]) }
+        for file in o.cases { seed_run(seed, config, ["check", file])? }
+        return Ok(())
+    }
+    if o.command == "bootstrap" || o.command == "compat" || o.full || !o.suites.is_empty() {
+        dev_build.ensure(dev_build.Tool.Bootstrap, seed, config, o.command == "bootstrap")?
+        if o.command == "bootstrap" { return Ok(()) }
+        if o.command == "compat" { return compatibility(true) }
+        if env.get("JIHOO_COMPAT") == Some("1") { compatibility(false)? }
+        return suites(o.suites.as_slice())
+    }
+    if o.command == "test" {
+        match opt {
+            "-O0" | "-O1" | "-O2" | "-O3" => {}
+            _ => return Err("invalid JIHOO_TEST_OPT".to_string())
+        }
+    }
+    var paths = Vec(String).new()
+    if !o.cases.is_empty() {
+        paths = affected.select(o.cases.as_slice(), false, "")?
+        if o.list {
+            for file in paths { println(file) }
+            return Ok(())
+        }
+    }
+    let compiler = dev_build.ensure(dev_build.Tool.Dev, seed, config, false)?
+    if o.command == "" { return Ok(()) }
+    let runner = dev_build.ensure(dev_build.Tool.Runner, seed, config, false)?
+    if o.cases.is_empty() {
+        let key = identity(compiler.as_str(), runner.as_str(), opt)?
+        paths = affected.select([], o.all, key.as_str())?
+    }
+    if o.list {
+        for file in paths { println(file) }
+        return Ok(())
+    }
+    if paths.is_empty() {
+        println("no affected local cases")
+    } else {
+        println("running " + paths.len().to_string().as_str() + " local cases")
+        let level = "JIHOO_TEST_OPT=" + opt
+        var run = Vec(str).new()
+        for word in ["JIHOO_COMPILER=out/dev-jihoo", "JIHOO_CACHE_DIR=out/.dev/compiler-cache",
+            "JIHOO_BATCH=1", level.as_str(), "out/dev-runner"] { run.push(word) }
+        if !o.all { run.push("--cache") }
+        run.push("--case")
+        for file in paths { run.push(file.as_str()) }
+        execute("env", run.as_slice())?
+    }
+    if o.cases.is_empty() { affected.record()? }
+    Ok(())
+}
+
+fn main() -> i32 {
+    let args = env.args()
+    if args.len() < 5 { eprintln("use ./dev"); return 2 }
+    match drive(args.as_slice()) {
+        Ok(_) => 0
+        Err(e) => { eprintln("dev: " + e.as_str()); 2 }
+    }
+}
