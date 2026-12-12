@@ -242,6 +242,8 @@ fn has_deref(p: Place) -> bool {
 // What a check sees of the function, besides a statement.
 struct Ctx {
     loans: Vec(Loan)
+    // Actual view types. LoanCtx additionally tracks derived pointers.
+    view_types: [bool]
     // Reference arguments that can keep loans in their pointees.
     external: Vec(i64)
     // The loans of each local at the point being checked.
@@ -340,10 +342,15 @@ pub fn program(
     let summaries = infer_effects(prog.types, prog.fns, workers)
     timer.lap("effects")
     let fns = prog.fns
+    // is_view walks all the nested fields of a value. The type table is
+    // fixed during this pass, so the workers can share one answer per type.
+    var views = Vec(bool).with_capacity(t.kinds.len())
+    for i in 0..t.kinds.len() { views.push(t.is_view(i as u32)) }
+    let view_types = views.as_slice()
     var checked = thread.map_uneven_with_workers(
         order.as_slice(),
         workers,
-        fn(i) { (i, run_with_effects(t, fns[i], summaries)) }
+        fn(i) { (i, run_function(t, fns[i], summaries, view_types)) }
     )
     sort.sort_by(&checked, fn(a, b) { a.0 < b.0 })
     for (_, r) in checked.into_iter() {
@@ -380,13 +387,27 @@ pub fn run(t: Types, f: mir.Function) -> Result((), Diag) {
 }
 
 pub fn run_with_effects(t: Types, f: mir.Function, effects: Vec(Effect)) -> Result((), Diag) {
+    // Standalone checks, including compile-time evaluation, may still be
+    // building the type table. Query just the types used in this function.
+    run_function(t, f, effects, [])
+}
+
+fn run_function(
+    t: Types, f: mir.Function, effects: Vec(Effect), view_types: [bool]
+) -> Result((), Diag) {
     match f.body {
-        Some(body) => run_body(t, f, body, effects)
+        Some(body) => run_body(t, f, body, effects, view_types)
         None => Ok(())
     }
 }
 
-fn run_body(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> Result((), Diag) {
+fn view_type(t: Types, ty: u32, view_types: [bool]) -> bool {
+    if view_types.len == 0 { t.is_view(ty) } else { view_types[ty as i64] }
+}
+
+fn run_body(
+    t: Types, f: mir.Function, body: Body, effects: Vec(Effect), view_types: [bool]
+) -> Result((), Diag) {
     let n = body.locals.len()
     var w = (n + 63) / 64
     if w == 0 {
@@ -429,7 +450,7 @@ fn run_body(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> Resu
     let lw = (loans.len() + 63) / 64
     var is_view = Vec(bool).new()
     for l in body.locals {
-        is_view.push(t.is_view(l.ty))
+        is_view.push(view_type(t, l.ty, view_types))
     }
     let derived = derived_pointers(t, body)
     for l, d in derived {
@@ -481,7 +502,7 @@ fn run_body(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> Resu
     for a in 1..body.arg_count + 1 {
         if external_holder(t, body, a as u32) { external.push(a) }
     }
-    var cx = Ctx { loans, held: Held.new(), lc, active: Bits.new(), external }
+    var cx = Ctx { loans, view_types, held: Held.new(), lc, active: Bits.new(), external }
     for b in 0..nb {
         if !work.seen[b] {
             continue
@@ -932,6 +953,13 @@ fn stores_views(t: Types, ty: u32) -> bool {
     }
 }
 
+fn has_origins(origins: Bits) -> bool {
+    for word in origins {
+        if word != 0 { return true }
+    }
+    false
+}
+
 fn term_loans(
     t: Term,
     inout held: Held,
@@ -951,6 +979,9 @@ fn term_loans(
             }
             // What a call is given can end up in mutable or interior views.
             for ai, a in args {
+                // With no stored origins the union is empty for every
+                // pointee. Unknown callees still propagate all arguments.
+                if effect >= 0 && !has_origins(effects[effect].stored[ai]) { continue }
                 match operand_place(a) {
                     Some(p) => {
                         if p.proj.len() == 0 {
@@ -1619,9 +1650,35 @@ fn infer_effect(t: Types, f: mir.Function, body: Body, effects: Vec(Effect)) -> 
     result
 }
 
+// The initial summary is empty. It can only grow if an argument's
+// origins can reach a returned view or a mutable or interior argument.
+fn may_escape(t: Types, f: mir.Function) -> bool {
+    let Some(body) = f.body else { return false }
+    if body.arg_count == 0 { return false }
+    if t.is_view(f.sig.ret) { return true }
+    for a in 1..body.arg_count + 1 {
+        if stores_views(t, body.locals[a].ty) { return true }
+    }
+    // A non-view return local normally has no row at all. Keep the full
+    // analysis if it is borrowed or written through, as in holders().
+    for blk in body.blocks {
+        for s in blk.stmts {
+            let Assign(p, r, _) = s else { continue }
+            if p.local == mir.RET && starts_deref(p) { return true }
+            match r {
+                Ref(q) | RefMut(q) => if q.local == mir.RET { return true }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 pub fn infer_effects(t: Types, functions: Vec(mir.Function), workers: i64) -> Vec(Effect) {
-    var effects = Vec(Effect).new()
-    for f in functions {
+    var effects = Vec(Effect).with_capacity(functions.len())
+    var round = Vec(i64).new()
+    for i, f in functions {
+        if may_escape(t, f) { round.push(i) }
         let count = f.sig.params.len()
         let w = max(1, (count + 63) / 64)
         var e = Effect {
@@ -1639,17 +1696,10 @@ pub fn infer_effects(t: Types, functions: Vec(mir.Function), workers: i64) -> Ve
     // so the functions of each round can be inferred at once, on several
     // threads, from the previous round's summaries: the fixed point is the
     // same as one function at a time would reach.
-    let callers = callers_of(functions)
-    var round = Vec(i64).new()
-    for i in 0..functions.len() {
-        if functions[i].body.is_some() {
-            round.push(i)
-        }
-    }
-    var costs = Vec(i64).new()
-    for f in functions {
-        costs.push(cost(f))
-    }
+    if round.is_empty() { return effects }
+    let callers = callers_of(functions, round)
+    var costs = Vec(i64).filled(functions.len(), 0)
+    for i in round { costs[i] = cost(functions[i]) }
     let size = costs
     let fns = functions
     var queued = Vec(bool).filled(functions.len(), false)
@@ -1690,16 +1740,16 @@ pub fn infer_effects(t: Types, functions: Vec(mir.Function), workers: i64) -> Ve
     effects
 }
 
-// callers[f] = the functions that call `f` directly, each once.
-fn callers_of(functions: Vec(mir.Function)) -> Vec(Vec(i64)) {
+// Only callers whose summaries can grow need to be revisited.
+fn callers_of(functions: Vec(mir.Function), relevant: Vec(i64)) -> Vec(Vec(i64)) {
     var callers = Vec(Vec(i64)).new()
     var last = Vec(i64).new()
     for _ in functions {
         callers.push(Vec(i64).new())
         last.push(-1)
     }
-    for i, f in functions {
-        match f.body {
+    for i in relevant {
+        match functions[i].body {
             Some(body) => for blk in body.blocks {
                 match blk.term {
                     Call(callee, _, _, _, _) => match callee {
@@ -1855,9 +1905,10 @@ fn check_stmt(t: Types, body: Body, s: Stmt, cx: Ctx) -> Result((), Diag) {
             }
             // Writing a place: not through the loans the written local holds.
             let l = body.locals[p.local as i64]
-            if !(p.proj.len() == 0 && t.is_view(l.ty) && l.kind == LocalKind.Temp) {
-                conflict(body, p, Access.Write, span, cx)?
-            }
+            if !(p.proj.len() == 0 && l.kind == LocalKind.Temp &&
+                view_type(t, l.ty, cx.view_types)) {
+                    conflict(body, p, Access.Write, span, cx)?
+                }
         }
         Drop(p, span) => conflict(body, p, Access.Dead, span, cx)?
         StorageDead(l) => {
