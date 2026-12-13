@@ -3,6 +3,7 @@
 // input: examples/cubical/boxes.jhp
 // input: examples/cubical/filling.jhp
 // input: examples/cubical/implicit.jhp
+// input: examples/cubical/intro.jhp
 // input: examples/cubical/negation.jhp
 // input: examples/cubical/square.jhp
 // input: examples/cubical/swap.jhp
@@ -28,6 +29,7 @@ fn main() {
     example("boxes", "")
     example("filling", "true\nfalse\n")
     example("implicit", "succ(zero)\n")
+    example("intro", "succ(zero)\nfalse\n")
     example("negation", "false\ntrue\nfalse\ntrue\ntrue\n")
     example("square", "true\n")
     example("swap", "pair(succ(zero), true)\npair(true, succ(zero))\ntrue\n")

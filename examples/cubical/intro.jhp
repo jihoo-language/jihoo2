@@ -1,0 +1,11 @@
+// Let a Boolean determine the result type. The true branch returns a
+// natural number and the false branch returns a Boolean.
+def Answer : Bool -> U = fun(b, if(b, Nat, Bool));
+def answer : Pi(b, Bool, Answer(b)) =
+  fun(b, boolInd(b, Answer, succ(zero), false));
+
+// The type and the value both compute once the input is known.
+check answer(true) : Nat;
+check refl : Path(Nat, answer(true), succ(zero));
+eval answer(true);
+eval answer(false);

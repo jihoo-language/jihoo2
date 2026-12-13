@@ -1,0 +1,28 @@
+// Use a proof to select the middle element of a three-element array.
+// The compiler checks the index and its bound. Only the array access
+// runs in the program. Try changing `one` to `zero` in the final check.
+// See `examples/cubical/intro.jhp` for a standalone proof.
+//
+//     jihoo run examples/cubical.jh
+
+const WIDTH = cubical_eval("eval succ(succ(succ(zero)));")
+
+#[no_alloc]
+#[no_panic]
+fn middle(comptime T: Plain, xs: [T; WIDTH]) -> T {
+    fin_at(
+        xs,
+        "def one : Nat = succ(zero);",
+        "def three : Nat = succ(succ(one));",
+        "def i : Fin(three) = fsucc(fzero(one));",
+        "check refl : Path(Nat, toNat(i), one);",
+        "eval i;"
+    )
+}
+
+fn main() {
+    println(middle([10, 20, 30]))
+    //> 20
+    println(middle(["red", "green", "blue"]))
+    //> green
+}
