@@ -725,7 +725,7 @@ stores, bulk memory operations, atomic operations and fences.
 | `JIHOO_WASM_RUNNER` | WASI Preview 1 runner for `run` and `test` (default `wasmtime`) |
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | external freestanding and UEFI linker. External UEFI links default to `ld.lld -flavor link` |
-| `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for Linux. Plain tinyasm host builds use the built-in linker when no driver is configured. |
+| `JIHOO_LINKER` | `tinyasm` selects the built-in ELF linker for Linux or the PE32+ linker for UEFI. Plain tinyasm host builds use the built-in linker when no driver is configured. |
 | `JIHOO_ELF_BASE` | First load address for a freestanding executable built by the [in-process ELF linker](#the-tinyasm-backend). Defaults to `0x400000`. |
 | `JIHOO_BACKEND` | `tinyasm` (default), `llvm` for the LLVM 23 C API on native hosts, `clang` for the IR-file pipeline, or `wasm` to require direct WebAssembly emission |
 | `JIHOO_CODEGEN_UNITS` | override the number of LLVM code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
@@ -938,7 +938,21 @@ diagnostic.
 Tinyasm emits an ELF object for Linux or a COFF object for UEFI without
 loading libLLVM. For UEFI, `build` writes a PE32+ image directly when
 `JIHOO_LD` and `JIHOO_LINKER` are unset and there are no extra link inputs.
-Additional COFF objects or an explicit `JIHOO_LD` select lld's COFF mode.
+Additional COFF objects or an explicit `JIHOO_LD` select lld's COFF mode
+by default. Set `JIHOO_LINKER=tinyasm` to link x86-64 assembly objects in
+the compiler, including when no external tools can run on the build host.
+
+```sh
+JIHOO_LINKER=tinyasm jihoo build boot.jh entry.obj -o boot.efi
+```
+
+The built-in UEFI linker accepts plain x86-64 COFF objects with `.text`,
+`.rdata`, `.data` and `.bss` sections, local and external symbols, and
+`REL32` and `ADDR64` relocations. It reserves virtual space for uninitialized
+globals without storing all those zeros in the image. Use the external
+linker for archives, COMDAT, linker directives, unwind or debug sections
+in additional objects, and ARM64 object inputs.
+
 C calls and callbacks use System V on x86-64 Linux, the
 Microsoft x64 ABI on x86-64 UEFI, and AAPCS64 on AArch64, with Windows
 ARM64 variadic argument rules for UEFI. `-g` includes DWARF line and column

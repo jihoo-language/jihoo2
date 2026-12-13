@@ -57,9 +57,11 @@ fn main() {
 
 `jihoo build hello.jh` writes `hello.efi`. Tinyasm generates the PE32+
 application directly when no linker or extra inputs are specified.
-Use `--target aarch64` for ARM64 firmware. The LLVM backend, additional
-COFF objects or an explicit `JIHOO_LD` use lld's COFF mode
-(`-flavor link`). Copy it to `EFI/BOOT/BOOTX64.EFI` (or
+Use `--target aarch64` for ARM64 firmware. For simple x86-64 COFF
+assembly objects, [`JIHOO_LINKER=tinyasm`](../reference/command-line.md#the-tinyasm-backend)
+links the extra inputs directly. By default, additional objects,
+an explicit `JIHOO_LD` or the LLVM backend select lld's COFF mode
+(`-flavor link`). Copy the image to `EFI/BOOT/BOOTX64.EFI` (or
 `BOOTAA64.EFI`) on a FAT disk, or start it from the UEFI shell. `jihoo run`
 does not run UEFI programs.
 

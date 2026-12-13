@@ -107,7 +107,9 @@ default. Stages 2 and 3 must be byte-identical before `./dev` publishes
 
 The new compiler uses tinyasm and the built-in Linux linker. Ordinary
 Linux programs and standalone UEFI images need no external compiler or
-linker. The static compiler uses Linux system calls. Both compilers can
+linker. With [`JIHOO_LINKER=tinyasm`](docs/reference/command-line.md#the-tinyasm-backend)
+the UEFI linker also accepts simple x86-64 COFF assembly objects.
+The static compiler uses Linux system calls. Both compilers can
 produce [WebAssembly](docs/language/webassembly.md) directly.
 
 ### Optional LLVM compatibility

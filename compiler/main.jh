@@ -528,7 +528,7 @@ fn drive(extra: Option(dyn Compatibility)) {
                 Some(data) => Ok(data)
                 None => {
                     var prog = program.unwrap()
-                    tinyasm_object(&prog, sources, file, debug, opt != "-O0", false, entry, &timer)
+                    tinyasm_object(&prog, sources, file, debug, opt != "-O0", None, entry, &timer)
                 }
             }
             match bytes {
@@ -854,11 +854,11 @@ fn tinyasm_object(
     root: str,
     debug: bool,
     optimize: bool,
-    firmware: bool,
+    firmware: Option([str]),
     entry: Option(native_cache.Entry),
     inout timer: timing.Timer
 ) -> Result(Vec(u8), String) {
-    let result = tinyasm_backend.object(&prog, sources, root, debug, optimize, firmware)
+    let result = tinyasm_backend.object_with_inputs(&prog, sources, root, debug, optimize, firmware)
     timer.lap("tinyasm object")
     let obj = result?
     native_cache.store(entry, obj.as_slice(), &timer)
@@ -914,15 +914,19 @@ fn link_tinyasm(
     let tgt = prog.target
     let profile = prog.profile
     let sanitize = prog.codegen.sanitize
-    let firmware = profile.name() == "uefi" && link.is_empty() &&
-        env.get("JIHOO_LD").is_none() && env.get("JIHOO_LINKER").is_none()
+    let linker = env.get("JIHOO_LINKER")
+    let firmware: Option([str]) = if profile.name() == "uefi" &&
+        (linker == Some("tinyasm") ||
+        link.is_empty() && linker.is_none() && env.get("JIHOO_LD").is_none()) {
+            Some(link.as_slice())
+        } else { None }
     let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", firmware, entry, &timer)?
     if keep {
         let ll = extension(extra).ir(prog, sources, debug, opt)
         timer.lap("IR generation")
         keep_ir(exe, ll.as_str())?
     }
-    if firmware {
+    if firmware.is_some() {
         return match fs.write_bytes(exe, obj.as_slice()) {
             Ok(_) => Ok(())
             Err(e) => Err("cannot write " + exe + ": " + e.to_string().as_str())
