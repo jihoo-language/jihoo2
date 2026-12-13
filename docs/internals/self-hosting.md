@@ -121,6 +121,15 @@ The comparison checks every byte and prints the SHA-256 digest on
 success. After shutdown, `python3 tools/gpu-smoke.py --selfhost --shutdown`
 in the kaguyaOS checkout repeats the test in a disposable snapshot.
 
+On a self-hosting image with `/user` and `/lib/runtime.o`, use the rebuilt
+compiler to [link a native KEF](../reference/command-line.md#native-kaguyaos-programs)
+and run it under a fresh name. The installed `/cat.kef` stays in place.
+
+```text
+./jihoo3 build --target kaguya /user/cat.jh -o mycat.kef
+./mycat.kef /user/cat.jh
+```
+
 ## WebAssembly
 
 The compiler also runs as a [WASI command](../language/webassembly.md#run-the-compiler-inside-wasi).

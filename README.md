@@ -364,6 +364,8 @@ Tinyasm emits native objects without loading LLVM. Plain native and freestanding
 builds use the in-process ELF linker unless a linker is configured.
 For freestanding executables, [`JIHOO_ELF_BASE`](docs/reference/command-line.md#the-tinyasm-backend)
 sets the load address when the target reserves low memory.
+[`jihoo build --target kaguya`](docs/reference/command-line.md#native-kaguyaos-programs)
+links a native x86-64 KEF executable with the kaguyaOS runtime object.
 With the optional driver, `JIHOO_BACKEND=llvm` selects LLVM 23's C API, with loop and SLP
 vectorization at `-O2`/`-O3`. `JIHOO_BACKEND=clang` selects the IR-file
 pipeline. [Backend benchmarks](docs/internals/testing.md#backend-performance)

@@ -43,7 +43,7 @@ once the program has none.
 | `--freestanding` | select the [static Linux profile](../language/profiles.md) without editing the root file |
 | `--wasm-stack-size <bytes>` | reserve a multiple of 16 bytes for the WebAssembly stack in `build`, `run` and `test` (default 1048576) |
 | `--no-cache` | disable reads and writes for the [compiler caches](#compiler-caches) |
-| `--target x86_64\|aarch64\|wasm32` | target Linux, UEFI with `#![uefi]`, or [WebAssembly](../language/webassembly.md) with WASI Preview 1 |
+| `--target x86_64\|aarch64\|wasm32\|kaguya` | target Linux, UEFI with `#![uefi]`, [WebAssembly](../language/webassembly.md) with WASI Preview 1, or [kaguyaOS](#native-kaguyaos-programs) |
 | `-I <dir>` | also look for modules in `<dir>` |
 | `-o <file>` | the output |
 | `--keep-ll` | keep the LLVM IR next to the output (optional driver) |
@@ -792,6 +792,52 @@ additional link inputs, `emit-obj` and the `clang` and `llvm` backend
 settings use the optional driver and external clang for this target. See
 [WebAssembly](../language/webassembly.md) for the Node runner, file
 access and host-callable exports.
+
+### Native kaguyaOS programs
+
+`jihoo build --target kaguya` writes a native x86-64 KEF v1 program.
+With a sibling [kaguyaOS](https://github.com/jihoo12/kaguyaos) checkout,
+assemble its startup object once, then pass it to the compiler.
+
+```sh
+clang -target x86_64-linux-gnu -c -ffreestanding ../kaguyaos/user/jihoo/runtime.S -o runtime.o
+jihoo build --target kaguya ../kaguyaos/user/jihoo/cat.jh runtime.o -o cat.kef
+```
+
+When the object path is omitted, the compiler looks for `runtime.o`
+beside the root source, then in the `-I` directories, `JIHOO_PATH` and
+the compiler's library directory. The guest can use `/lib/runtime.o`.
+The default output is the source file's stem with `.kef` in the current
+directory. Run it from the kaguyaOS shell.
+
+Export `kaguya_main` with the signature below. The OS supplies a single
+argument string and its byte count.
+
+```jihoo
+import kaguya as os
+
+export fn kaguya_main(args: *u8, count: i64) -> never {
+    os.println("Hello from kaguyaOS")
+    os.exit(0)
+}
+```
+
+Save this as `hello.jh`. With the startup object from above, run
+`jihoo build --target kaguya -I ../kaguyaos/user/jihoo hello.jh`.
+Inside a kaguyaOS guest with the module and runtime installed in
+`/lib`, use `jihoo build --target kaguya hello.jh` and `./hello.kef`.
+
+The target uses the freestanding modules in library mode, disables the
+red zone and limits code generation to general registers. Use
+`kaguya.jh` for system calls and panic reporting. Tinyasm rejects code
+that would issue a Linux system call. Panics trap if there is no
+`#[panic_handler]`.
+
+`check`, `deps`, `emit-mir` and `emit-obj` accept this target without
+the runtime object. To keep DWARF, use `emit-obj -g`. The built-in linker
+places the KEF payload at `0x400000000000`, excludes zero-filled BSS from
+the file and checks the 8 MiB file limit. KEF builds ignore
+`JIHOO_ELF_BASE` and need no external linker.
 
 ### The tinyasm backend
 

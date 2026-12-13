@@ -63,6 +63,9 @@ rule above: a reproducer the existing model cannot express.
 The compiler can build itself as a static Linux executable with
 `--freestanding`. The built-in linker accepts a [custom load address](../reference/command-line.md#the-tinyasm-backend)
 for hosts such as kaguyaOS that reserve low addresses.
+The same compiler can [build native kaguyaOS programs](../reference/command-line.md#native-kaguyaos-programs)
+with the OS's startup object. The linker shares ELF symbol resolution
+and relocation with Linux builds and writes KEF v1 images directly.
 The [WebAssembly target](../language/webassembly.md)
 supports commands and exported libraries, with C ABI and runtime tests
 in `tests/wasm.py`. These paths keep the same ownership and effect checks
