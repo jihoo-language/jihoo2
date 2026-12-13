@@ -1184,6 +1184,7 @@ impl Server {
         var reports = Vec(interp.Report).new()
         let prog = sema.compile(
             a,
+            sources,
             self.tgt,
             true,
             true,
@@ -3030,7 +3031,17 @@ pub fn analyze(
         overlay
     )?
     var reports = Vec(interp.Report).new()
-    var prog = sema.compile(a, tgt, true, true, target.Codegen.default(), false, workers, &reports)?
+    var prog = sema.compile(
+        a,
+        sources,
+        tgt,
+        true,
+        true,
+        target.Codegen.default(),
+        false,
+        workers,
+        &reports
+    )?
     var timer = timing.Timer.start()
     check.program(&prog, workers, &timer)
 }

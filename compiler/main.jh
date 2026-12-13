@@ -671,6 +671,7 @@ fn analyze(
     var evaluations = Vec(interp.Report).new()
     let compiled = sema.compile(
         a,
+        sources,
         tgt,
         checked,
         options.library,
@@ -1341,7 +1342,7 @@ fn prove_file(path: str) {
         Ok(output) => print(output)
         Err(e) => {
             var sources = diag.Sources.new()
-            let end = min(text.len(), e.offset + 1)
+            let end = builtins.cubical_end(text.as_str(), e.offset)
             let id = sources.add(path.to_string(), text)
             let d = diag.Diag.new(diag.Span.new(id, e.offset, end), e.message.as_str())
             source_error(sources, d, json_requested())

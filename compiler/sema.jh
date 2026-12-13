@@ -4837,6 +4837,7 @@ pub fn expr_as_ty(e: ast.Expr) -> Option(ast.Ty) {
 
 pub fn compile(
     a: load.Ast,
+    sources: diag.Sources,
     tgt: target.Target,
     checked: bool,
     library: bool,
@@ -4847,8 +4848,12 @@ pub fn compile(
 ) -> Result(mir.Program, Diag) {
     var s = Sema.new(a, tgt, checked, workers)
     s.profile_comptime = profile
-    let result = compile_inner(&s, a, tgt, checked, library, codegen)
+    var result = compile_inner(&s, a, tgt, checked, library, codegen)
     reports = mem.replace(&s.evaluations, Vec(interp.Report).new())
+    match &result {
+        Err(d) => lex.locate_literals(sources, &d)
+        Ok(_) => {}
+    }
     result
 }
 

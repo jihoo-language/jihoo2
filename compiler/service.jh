@@ -120,7 +120,7 @@ fn diagnostic(r: Request, sources: diag.Sources, d: diag.Diag) -> String {
 
 impl Service {
     fn check_program(
-        inout self, r: Request, a: load.Ast, key: Vec(String), raw: bool
+        inout self, r: Request, a: load.Ast, sources: diag.Sources, key: Vec(String), raw: bool
     ) -> Result(mir.Program, diag.Diag) {
         match mem.replace(&self.previous, None) {
             Some(old) => if !raw && old.key == key {
@@ -131,7 +131,7 @@ impl Service {
             None => {}
         }
         var evaluations = Vec(interp.Report).new()
-        var p = sema.compile(a, r.tgt, r.checked, r.library, target.Codegen.default(),
+        var p = sema.compile(a, sources, r.tgt, r.checked, r.library, target.Codegen.default(),
             false, self.workers, &evaluations)?
         if !raw {
             var timer = timing.Timer.start()
@@ -157,7 +157,7 @@ impl Service {
         else {
             Vec(String).new()
         }
-        let checked = self.check_program(r, a, key, raw)
+        let checked = self.check_program(r, a, sources, key, raw)
         self.session.release(a, sources)
         var prog = match checked {
             Ok(p) => p

@@ -55,11 +55,28 @@ impl Kind {
 
 pub struct Diag {
     pub span: Span
+    // Byte range in a decoded string literal. Lowering has only the AST,
+    // so resolve it against the original source before returning errors.
+    pub literal: Option((u32, u32))
     pub msg: String
     pub notes: Vec(Note)
     // Further errors of the same run, reported after this one.
     pub more: Vec(Diag)
     pub kind: Kind
+}
+
+pub struct LiteralSpan {
+    pub span: Span
+    pub lo: i64
+    pub hi: i64
+}
+
+impl LiteralSpan {
+    pub fn error(self, message: str) -> Diag {
+        var d = Diag.new(self.span, message)
+        d.literal = Some((self.lo as u32, self.hi as u32))
+        d
+    }
 }
 
 // At most this many errors are shown.
@@ -69,6 +86,7 @@ impl Diag {
     pub fn new(span: Span, msg: str) -> Diag {
         Diag {
             span: span,
+            literal: None,
             msg: msg.to_string(),
             notes: Vec(Note).new(),
             more: Vec(Diag).new(),

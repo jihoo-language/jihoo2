@@ -69,10 +69,37 @@ fn ops3(sink a: Operand, sink b: Operand, sink c: Operand) -> Vec(Operand) {
     v
 }
 
+// Cover the whole proof token at the reported byte offset in either a
+// standalone file or a decoded literal. At EOF use an insertion point.
+pub fn cubical_end(source: str, offset: i64) -> i64 {
+    if offset >= source.len { return source.len }
+    if is_alpha(source[offset]) {
+        var end = offset + 1
+        while end < source.len && (is_alpha(source[end]) || is_digit(source[end])) { end += 1 }
+        return end
+    }
+    if source[offset..].starts_with("->") { return offset + 2 }
+    offset + max(1, diag.utf8_at(source, offset))
+}
+
+// Each literal adds one synthetic newline. Map the end of the joined
+// proof to the position just before the last closing quote.
+fn cubical_site(lines: [ast.Expr], offset: i64) -> diag.LiteralSpan {
+    var pos = offset
+    for i, arg in lines {
+        let Str(line) = arg.kind else { break }
+        if pos <= line.len() || i + 1 == lines.len {
+            let lo = min(pos, line.len())
+            return diag.LiteralSpan { span: arg.span, lo, hi: cubical_end(line.as_str(), lo) }
+        }
+        pos -= line.len() + 1
+    }
+    panic("missing cubical proof literal")
+}
+
 impl sema.Sema {
     // Proof literals are checked during lowering. Only the extracted primitive
-    // constant enters MIR. Keep the diagnostic on the offending source line
-    // even when escape sequences change the lengths of the literals.
+    // constant enters MIR.
     fn cubical_literal(
         inout self, inout fb: Fb, n: str, args: Vec(ast.Expr), span: Span
     ) -> Result(Val, Diag) {
@@ -80,15 +107,14 @@ impl sema.Sema {
         if args.len() <= first {
             return Err(Diag.new(span, "expected a cubical proof literal"))
         }
+        let lines = args.as_slice()[first..]
         var source = String.new()
-        var ends = Vec(i64).new()
-        for arg in args.as_slice()[first..] {
+        for arg in lines {
             let Str(line) = arg.kind else {
                 return Err(Diag.new(arg.span, "cubical proofs require string literals"))
             }
             source.push_str(line.as_str())
             source.push('\n')
-            ends.push(source.len())
         }
         let e = if n == "cubical_check" {
             match cubical.prove(source.as_str()) {
@@ -96,30 +122,28 @@ impl sema.Sema {
                 Err(problem) => problem
             }
         } else {
-            match cubical.scalar(source.as_str()) {
-                Ok(cubical.Scalar.Index(value, size)) => {
+            match cubical.scalar_at(source.as_str()) {
+                Ok((cubical.Scalar.Index(value, size), offset)) => {
+                    let site = cubical_site(lines, offset)
                     if n != "fin_at" {
-                        return Err(Diag.new(
-                            span,
+                        return Err(site.error(
                             "use `fin_at` for a Fin result or convert it with `toNat`"
                         ))
                     }
-                    return self.fin_access(&fb, args[0], value, size, span)
+                    return self.fin_access(&fb, args[0], value, size, site, span)
                 }
-                Ok(_) if n == "fin_at" =>
-                    return Err(Diag.new(span, "`fin_at` requires a Fin result"))
-                Ok(cubical.Scalar.Boolean(b)) =>
+                Ok((_, offset)) if n == "fin_at" =>
+                    return Err(cubical_site(lines, offset).error("`fin_at` requires a Fin result"))
+                Ok((cubical.Scalar.Boolean(b), _)) =>
                     return Ok(body.val_op(Operand.Const(Const.Bool(b)), types.BOOL))
-                Ok(cubical.Scalar.Natural(k)) => return Ok(body.val_op(
+                Ok((cubical.Scalar.Natural(k), _)) => return Ok(body.val_op(
                     Operand.Const(Const.Int(k as i128, types.I64)),
                     types.I64
                 ))
                 Err(problem) => problem
             }
         }
-        var i = 0
-        while i + 1 < ends.len() && e.offset >= ends[i] { i += 1 }
-        Err(Diag.new(args[first + i].span, ("cubical proof: " + e.message.as_str()).as_str()))
+        Err(cubical_site(lines, e.offset).error(("cubical proof: " + e.message.as_str()).as_str()))
     }
 
     pub fn inverse_decl(inout self, fb: Fb, args: Vec(ast.Expr), span: Span) -> Result(u32, Diag) {
