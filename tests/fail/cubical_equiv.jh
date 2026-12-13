@@ -1,0 +1,4 @@
+// error: cubical proof: function requires a Pi type
+fn main() {
+    cubical_check("eval ua(Bool, Bool, fun(x, true));")
+}

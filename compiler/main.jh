@@ -3,6 +3,7 @@
 // prints what it makes, in the same format as the Rust compiler, so the two
 // can be compared (docs/internals/self-hosting.md).
 
+import jihoo.cubical
 import std.env
 import std.fs
 import std.mem
@@ -44,7 +45,7 @@ import tinyasm.elf_link
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.6.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo deps --inputs-batch <files...>       list opened files per root, including errors\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR (jihoo-compat)\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI), kaguya (x86_64 KEF)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output (jihoo-compat)\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo deps --inputs-batch <files...>       list opened files per root, including errors\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo prove <file.jhp>                      check cubical proofs and evaluate terms\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR (jihoo-compat)\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI), kaguya (x86_64 KEF)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output (jihoo-compat)\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
 // The optional compatibility driver shares the parser, frontend, native
 // linker, test harness and diagnostics. Only its entry point imports the IR
@@ -134,6 +135,17 @@ fn drive(extra: Option(dyn Compatibility)) {
     }
     if cmd == "--help" || cmd == "-h" {
         println(USAGE)
+        return
+    }
+    if cmd == "prove" {
+        var file: Option(str) = None
+        for arg in args.as_slice()[2..] {
+            if arg == "--error-format=json" || arg == "--error-format=text" { continue }
+            if arg.starts_with("-") || file.is_some() { usage("prove takes one proof file") }
+            file = Some(arg)
+        }
+        let Some(path) = file else { usage("prove takes one proof file") }
+        prove_file(path)
         return
     }
     if cmd == "daemon" {
@@ -1318,6 +1330,23 @@ fn source_error(sources: diag.Sources, d: diag.Diag, json_errors: bool) -> never
     if sources.files.len() == 0 { failure(diag.Kind.Io, d.msg.as_str()) }
     if json_errors { fail(sources.render_json(d).as_str(), 1) }
     fail(sources.render(d).as_str(), 1)
+}
+
+fn prove_file(path: str) {
+    let text = match fs.read_file(path) {
+        Ok(t) => t
+        Err(_) => failure(diag.Kind.Io, "cannot read " + path)
+    }
+    match cubical.prove(text.as_str()) {
+        Ok(output) => print(output)
+        Err(e) => {
+            var sources = diag.Sources.new()
+            let end = min(text.len(), e.offset + 1)
+            let id = sources.add(path.to_string(), text)
+            let d = diag.Diag.new(diag.Span.new(id, e.offset, end), e.message.as_str())
+            source_error(sources, d, json_requested())
+        }
+    }
 }
 
 // The tokens of one file, one per line: its byte range, whether a newline

@@ -4002,6 +4002,32 @@ impl sema.Sema {
         Ok(self.rvalue(&fb, Rvalue.Aggregate(mir.Agg.Struct(t), ops), t, span))
     }
 
+    // Keep the array projection visible to the borrow checker. Independently
+    // validate the extracted bound and value before omitting the MIR assert.
+    pub fn fin_access(
+        inout self, inout fb: Fb, base: ast.Expr, value: i64, size: i64, span: Span
+    ) -> Result(Val, Diag) {
+        var xs = self.expr(&fb, base, None)?
+        if self.types.is_ref(xs.ty) { xs = self.auto_deref(&fb, xs, base.span)? }
+        let Array(elem, n) = self.types.kind(xs.ty).clone() else {
+            return Err(err(base.span, "`fin_at` requires a fixed-size array [T; N]"))
+        }
+        if !self.types.is_plain(elem) {
+            return Err(err(base.span, "`fin_at` requires a Plain array element"))
+        }
+        if size < 0 || size as u64 != n {
+            return Err(err(span, ("`fin_at` expected Fin(" + n.to_string() + "), found Fin(" +
+                size.to_string() + ")").as_str()))
+        }
+        if value < 0 || value as u64 >= n {
+            return Err(err(span, "`fin_at` index is outside the array bounds"))
+        }
+        let index = self.operand_local(&fb, int_const(value as i128, types.I64), types.I64, span)
+        let (p, _) = self.as_place(&fb, xs, span)
+        let item = Operand.Copy(p.with(Proj.Index(index)))
+        Ok(self.rvalue(&fb, Rvalue.Use(item), elem, span))
+    }
+
     fn index_expr(
         inout self,
         inout fb: Fb,

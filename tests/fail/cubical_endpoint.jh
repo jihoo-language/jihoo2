@@ -1,0 +1,7 @@
+// error: cubical proof: path endpoint at 1, expected false, found true
+fn main() {
+    cubical_check(
+        "def id : Bool -> Bool = fun(x, x);",
+        "check path(i, id(true)) : Path(Bool, true, false);"
+    )
+}

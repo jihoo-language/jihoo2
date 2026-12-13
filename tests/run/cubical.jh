@@ -1,0 +1,24 @@
+// A proof may determine an array length. Only an i64 reaches the program.
+const N = cubical_eval(
+    "def A : U = Sigma(b, Bool, Nat);",
+    "def B : U = Sigma(n, Nat, Bool);",
+    "def swap : A -> B = fun(x, pair(snd(x), fst(x)));",
+    "def back : B -> A = fun(x, pair(snd(x), fst(x)));",
+    "def e : Equiv(A, B) = pair(swap, fun(y, pair(pair(back(y), path(i, y)),",
+    "  fun(z, path(i, pair(back(at(snd(z), rev(i))),",
+    "    path(j, at(snd(z), join(rev(i), j)))))))));",
+    "def x : A = pair(false, succ(succ(zero)));",
+    "eval fst(transport(i, at(ua(A, B, e), i), x));"
+)
+
+fn main() {
+    let xs = [true; N]
+    println(xs.len)
+    cubical_check(
+        "def id : Pi(A, U, A -> A) = fun(A, fun(x, x));",
+        "check path(i, true) : Path(Bool, id(Bool, true), true);"
+    )
+    println(cubical_eval("eval if(true, false, true);"))
+}
+//> 2
+//> false

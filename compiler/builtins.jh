@@ -1,6 +1,7 @@
 // Built-in functions: what the compiler itself must provide. Everything
 // else is library code. The Rust compiler's `sema/builtins.rs`.
 
+import jihoo.cubical
 import ast
 import body
 import diag
@@ -69,6 +70,58 @@ fn ops3(sink a: Operand, sink b: Operand, sink c: Operand) -> Vec(Operand) {
 }
 
 impl sema.Sema {
+    // Proof literals are checked during lowering. Only the extracted primitive
+    // constant enters MIR. Keep the diagnostic on the offending source line
+    // even when escape sequences change the lengths of the literals.
+    fn cubical_literal(
+        inout self, inout fb: Fb, n: str, args: Vec(ast.Expr), span: Span
+    ) -> Result(Val, Diag) {
+        let first = if n == "fin_at" { 1 } else { 0 }
+        if args.len() <= first {
+            return Err(Diag.new(span, "expected a cubical proof literal"))
+        }
+        var source = String.new()
+        var ends = Vec(i64).new()
+        for arg in args.as_slice()[first..] {
+            let Str(line) = arg.kind else {
+                return Err(Diag.new(arg.span, "cubical proofs require string literals"))
+            }
+            source.push_str(line.as_str())
+            source.push('\n')
+            ends.push(source.len())
+        }
+        let e = if n == "cubical_check" {
+            match cubical.prove(source.as_str()) {
+                Ok(_) => return Ok(body.val_op(Operand.Const(Const.Zst(types.UNIT)), types.UNIT))
+                Err(problem) => problem
+            }
+        } else {
+            match cubical.scalar(source.as_str()) {
+                Ok(cubical.Scalar.Index(value, size)) => {
+                    if n != "fin_at" {
+                        return Err(Diag.new(
+                            span,
+                            "use `fin_at` for a Fin result or convert it with `toNat`"
+                        ))
+                    }
+                    return self.fin_access(&fb, args[0], value, size, span)
+                }
+                Ok(_) if n == "fin_at" =>
+                    return Err(Diag.new(span, "`fin_at` requires a Fin result"))
+                Ok(cubical.Scalar.Boolean(b)) =>
+                    return Ok(body.val_op(Operand.Const(Const.Bool(b)), types.BOOL))
+                Ok(cubical.Scalar.Natural(k)) => return Ok(body.val_op(
+                    Operand.Const(Const.Int(k as i128, types.I64)),
+                    types.I64
+                ))
+                Err(problem) => problem
+            }
+        }
+        var i = 0
+        while i + 1 < ends.len() && e.offset >= ends[i] { i += 1 }
+        Err(Diag.new(args[first + i].span, ("cubical proof: " + e.message.as_str()).as_str()))
+    }
+
     pub fn inverse_decl(inout self, fb: Fb, args: Vec(ast.Expr), span: Span) -> Result(u32, Diag) {
         arity(args, 1, "inverse", span)?
         let a = args[0]
@@ -102,6 +155,9 @@ impl sema.Sema {
         exp: Option(u32),
         span: Span
     ) -> Result(Option(Val), Diag) {
+        if n == "cubical_eval" || n == "cubical_check" || n == "fin_at" {
+            return Ok(Some(self.cubical_literal(&fb, n, args, span)?))
+        }
         if n == "extent_at" || n == "extent_slice" {
             if fb.env.world.is_some() {
                 return Err(Diag.new(span, "extent operations are not admitted in a world"))
