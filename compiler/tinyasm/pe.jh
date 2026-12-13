@@ -139,7 +139,7 @@ pub fn executable(
         let at = starts[coff.index(rel.section)?] + rel.offset
         let symbol = symbols[rel.symbol].symbol
         let index = match symbol.binding {
-            External | Common => match definitions.get(symbol.name) {
+            External | Common | Weak => match definitions.get(symbol.name) {
                 Some(i) => i
                 None => return Err("undefined UEFI symbol " + symbol.name.as_str())
             }
@@ -155,7 +155,7 @@ pub fn executable(
         match rel.kind {
             Absolute => {
                 let addend = io.read(image.bytes.as_slice(), at, 8)
-                io.patch(&image.bytes, at, BASE + target + addend, 8)
+                io.patch(&image.bytes, at, BASE + target +% addend, 8)
             }
             GotAddress => return Err(String.from("UEFI does not support GOT references"))
             Call | Address => {
@@ -177,7 +177,9 @@ pub fn executable(
                         }
                     }
                 } else {
-                    elf_reloc.apply(machine, &image.bytes, at, 2, target, -4, pc, 0)?
+                    // AMD64 REL32 stores its signed addend in the displacement.
+                    let addend = io.read(image.bytes.as_slice(), at, 4) as i32 as i64
+                    elf_reloc.apply(machine, &image.bytes, at, 2, target, addend - 4, pc, 0)?
                 }
             }
         }

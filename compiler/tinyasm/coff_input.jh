@@ -1,0 +1,246 @@
+// Read plain x86_64 COFF assembly objects into the PE linker's section buffers.
+import coff
+import elf
+import pe
+import elf_link_input as io
+import std.fs
+
+pub struct Sections {
+    pub text: Vec(u8)
+    pub rodata: Vec(u8)
+    pub data: Vec(u8)
+    pub bss_size: i64
+}
+
+struct Part {
+    section: elf.Section
+    start: i64
+    size: i64
+    relocations: i64
+    count: i64
+}
+
+fn short_name(bytes: [u8]) -> String {
+    var name = String.new()
+    for b in bytes {
+        if b == 0 { break }
+        name.push(b)
+    }
+    name
+}
+
+fn place(inout dst: Vec(u8), src: [u8], align: i64) -> i64 {
+    let start = (dst.len() + align - 1) & -align
+    dst.resize(start, 0)
+    dst.extend_from_slice(src)
+    start
+}
+
+impl Sections {
+    pub fn add(
+        inout self, path: str,
+        inout symbols: Vec(elf.ObjectSymbol), inout relocs: Vec(elf.Relocation)
+    ) -> Result((), String) {
+        let bytes = match fs.read_bytes(path) {
+            Ok(bytes) => bytes
+            Err(e) => return Err("cannot read " + path + ": " + e.to_string().as_str())
+        }
+        match self.merge(bytes.as_slice(), &symbols, &relocs) {
+            Ok(()) => Ok(())
+            Err(e) => Err(path + ": " + e.as_str())
+        }
+    }
+
+    fn merge(
+        inout self, bytes: [u8],
+        inout symbols: Vec(elf.ObjectSymbol), inout relocs: Vec(elf.Relocation)
+    ) -> Result((), String) {
+        if bytes.len < 20 || io.read(bytes, 0, 2) != 0x8664 || io.read(bytes, 16, 4) != 0 {
+            return Err("expected an x86_64 COFF object".to_string())
+        }
+        let sections = io.read(bytes, 2, 2) as i64
+        let headers = 20 + sections * 40
+        let table = io.read(bytes, 8, 4) as i64
+        let count = io.read(bytes, 12, 4) as i64
+        let strings = table + count * 18
+        if sections == 0 || headers > table || !io.fits(bytes, strings, 4) {
+            return Err("invalid COFF section or symbol table".to_string())
+        }
+        let length = io.read(bytes, strings, 4) as i64
+        if length < 4 || !io.fits(bytes, strings, length) {
+            return Err("invalid COFF string table".to_string())
+        }
+        var parts = Vec(Part).new()
+        var available = table - headers
+        for i in 0..sections {
+            let h = 20 + i * 40
+            let name = short_name(bytes[h..h + 8])
+            let size = io.read(bytes, h + 16, 4) as i64
+            let offset = io.read(bytes, h + 20, 4) as i64
+            let relocations = io.read(bytes, h + 24, 4) as i64
+            let entries = io.read(bytes, h + 32, 2) as i64
+            let flags = io.read(bytes, h + 36, 4)
+            let power = ((flags >> 20) & 15) as i64
+            if power == 0 || power > 13 || io.read(bytes, h + 8, 8) != 0 {
+                return Err("unsupported COFF section layout".to_string())
+            }
+            let align = 1 << (power - 1)
+            let stored = if name == ".bss" { 0 } else { size }
+            available -= stored + entries * 10
+            if available < 0 || offset > table - stored || stored > 0 && offset < headers ||
+                entries > 0 && (relocations < headers || relocations > table - entries * 10) {
+                return Err("invalid COFF section bounds".to_string())
+            }
+            let input = bytes[offset..offset + stored]
+            // Require plain data or code. COMDAT, linker directives, unwind tables
+            // and extended relocation counts require a full COFF linker.
+            let (section, start) = match (name.as_str(), flags & 0xFF0FFFFF) {
+                (".text", 0x60000020) => (elf.Section.Text, place(&self.text, input, align))
+                (".rdata", 0x40000040) => (elf.Section.ReadOnly, place(&self.rodata, input, align))
+                (".data", 0xC0000040) => (elf.Section.Data, place(&self.data, input, align))
+                (".bss", 0xC0000080) => {
+                    let base = (self.bss_size + align - 1) & -align
+                    if offset != 0 || entries != 0 || base + size > 0x7FFF_FFFF {
+                        return Err("invalid COFF .bss".to_string())
+                    }
+                    self.bss_size = base + size
+                    (elf.Section.Bss, base)
+                }
+                _ => return Err("unsupported COFF section " + name.as_str())
+            }
+            parts.push(Part { section, start, size, relocations, count: entries })
+        }
+
+        let names = bytes[strings..strings + length]
+        // Relocations count auxiliary symbol records, which have no PE symbol.
+        var indices = Vec(i64).new()
+        indices.resize(count, -1)
+        var i = 0
+        while i < count {
+            let at = table + i * 18
+            let name = if io.read(bytes, at, 4) == 0 {
+                let index = io.read(bytes, at + 4, 4) as i64
+                if index < 4 { return Err("invalid COFF name offset".to_string()) }
+                let Ok(name) = io.name(names, index) else {
+                    return Err("invalid COFF symbol name".to_string())
+                }
+                name
+            } else { short_name(bytes[at..at + 8]) }
+            let value = io.read(bytes, at + 8, 4) as i64
+            let number = io.read(bytes, at + 12, 2) as i64
+            let storage = bytes[at + 16]
+            let aux = bytes[at + 17] as i64
+            if name.is_empty() || number > sections || i + aux >= count {
+                return Err("invalid COFF symbol record".to_string())
+            }
+            let (section, start, binding) = if number == 0 {
+                if storage != 2 || value != 0 || aux != 0 {
+                    return Err("unsupported COFF external " + name.as_str())
+                }
+                (elf.Section.Text, 0, elf.Binding.External)
+            } else {
+                let part = parts[number - 1]
+                if value > part.size || (storage != 2 && storage != 3) {
+                    return Err("invalid COFF definition " + name.as_str())
+                }
+                let binding = if storage == 2 { elf.Binding.Global } else { elf.Binding.Local }
+                (part.section, part.start + value, binding)
+            }
+            indices[i] = symbols.len()
+            symbols.push(elf.ObjectSymbol {
+                section,
+                symbol: elf.Symbol { name, binding, start, size: 0 }
+            })
+            i += 1 + aux
+        }
+
+        for part in parts {
+            var end = 0
+            for j in 0..part.count {
+                let at = part.relocations + j * 10
+                let offset = io.read(bytes, at, 4) as i64
+                let index = io.read(bytes, at + 4, 4) as i64
+                let (kind, width) = match io.read(bytes, at + 8, 2) {
+                    1 => (elf.RelocKind.Absolute, 8) // IMAGE_REL_AMD64_ADDR64
+                    4 => (elf.RelocKind.Address, 4) // IMAGE_REL_AMD64_REL32
+                    _ => return Err("unsupported AMD64 COFF relocation".to_string())
+                }
+                if offset < end || offset > part.size - width ||
+                    index >= count || indices[index] < 0 {
+                    return Err("invalid COFF relocation".to_string())
+                }
+                relocs.push(elf.Relocation {
+                    section: part.section, offset: part.start + offset,
+                    symbol: indices[index], kind
+                })
+                end = offset + width
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn link_aligned_coff_sections() {
+    let symbol = fn(name: str, section: elf.Section, binding: elf.Binding) {
+        elf.ObjectSymbol {
+            section, symbol: elf.Symbol { name: name.to_string(), start: 0, size: 0, binding }
+        }
+    }
+    let inputs = [
+        symbol(".bss", elf.Section.Data, elf.Binding.Local),
+        symbol("aux", elf.Section.Data, elf.Binding.Local),
+        symbol("efi_main", elf.Section.Text, elf.Binding.External)
+    ]
+    let sites = [
+        elf.Relocation {
+            section: elf.Section.Text,
+            offset: 0,
+            symbol: 0,
+            kind: elf.RelocKind.Address
+        },
+        elf.Relocation {
+            section: elf.Section.ReadOnly,
+            offset: 0,
+            symbol: 2,
+            kind: elf.RelocKind.Absolute
+        }
+    ]
+    let machine = elf.Machine.X86_64
+    // A signed displacement addend of -8 and a pointer addend of -3.
+    var file = coff.object(machine, [248, 255, 255, 255],
+        [253, 255, 255, 255, 255, 255, 255, 255], [], inputs, sites, []).unwrap()
+    // Convert the empty third section into an aligned 32-byte .bss.
+    let h = 20 + 2 * 40
+    io.patch(&file, h, 0x7373622E, 8)
+    io.patch(&file, h + 16, 32, 4)
+    io.patch(&file, h + 20, 0, 4)
+    io.patch(&file, h + 36, 0xC0500080, 4)
+    let table = io.read(file.as_slice(), 8, 4) as i64
+    file[table + 17] = 1
+    for i in 18..36 { file[table + i] = 0 }
+    file[table + 18] = 32
+
+    var image = Sections {
+        text: Vec(u8).new(),
+        rodata: Vec(u8).new(),
+        data: Vec(u8).new(),
+        bss_size: 1
+    }
+    image.text.push(0xC3)
+    var symbols = Vec(elf.ObjectSymbol).new()
+    symbols.push(symbol("efi_main", elf.Section.Text, elf.Binding.Global))
+    var relocs = Vec(elf.Relocation).new()
+    image.merge(file.as_slice(), &symbols, &relocs).unwrap()
+    assert(image.text.len() == 20 && image.bss_size == 48, "COFF section alignment")
+    assert(symbols.len() == 3 && relocs[1].symbol == 2, "skip auxiliary records")
+    let bytes = pe.executable(machine, image.text.as_slice(), image.rodata.as_slice(),
+        image.data.as_slice(), image.bss_size, symbols.as_slice(), relocs.as_slice(), []).unwrap()
+    let at = 4096 + 16
+    let target = bytes.len() + 16
+    assert(io.read(bytes.as_slice(), at, 4) == (target - at - 4 - 8) as u64, "signed REL32")
+    assert(io.read(bytes.as_slice(), 8192, 8) == 0x140001000 - 3, "external ADDR64")
+    let rel = io.read(file.as_slice(), 20 + 24, 4) as i64
+    io.patch(&file, rel + 4, 1, 4)
+    assert(image.merge(file.as_slice(), &symbols, &relocs).is_err(), "relocation on an aux symbol")
+}

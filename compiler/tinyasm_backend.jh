@@ -12,6 +12,7 @@ import target
 import types
 import tinyasm.assembler
 import tinyasm.coff
+import tinyasm.coff_input
 import tinyasm.pe
 import tinyasm.elf
 import tinyasm.encoder
@@ -303,6 +304,18 @@ pub fn object(
     optimize: bool,
     firmware: bool
 ) -> Result(Vec(u8), String) {
+    let inputs: Option([str]) = if firmware { Some([]) } else { None }
+    object_with_inputs(&p, sources, root, debug, optimize, inputs)
+}
+
+pub fn object_with_inputs(
+    inout p: mir.Program,
+    sources: diag.Sources,
+    root: str,
+    debug: bool,
+    optimize: bool,
+    firmware: Option([str])
+) -> Result(Vec(u8), String) {
     let arm = p.target.name() == "aarch64"
     let uefi = p.profile.name() == "uefi"
     var code = Code {
@@ -346,7 +359,7 @@ fn encode(
     inout code: Code,
     sources: diag.Sources,
     root: str,
-    optimize: bool, firmware: bool
+    optimize: bool, firmware: Option([str])
 ) -> Result(Vec(u8), String) {
     // Tinyasm uses PC-relative references with a signed 32-bit reach on
     // x86_64. Check the shared code model before materializing UEFI data.
@@ -359,7 +372,7 @@ fn encode(
         }
     }
     // External COFF linkers still receive initialized storage in the object.
-    for init in p.statics { code.static_def(init, !code.uefi || firmware)? }
+    for init in p.statics { code.static_def(init, !code.uefi || firmware.is_some())? }
     code.data.push(empty_data(String.from(".Ltinyasm.argc"), 8))
     code.data.push(empty_data(String.from(".Ltinyasm.argv"), 8))
     if code.uefi {
@@ -409,7 +422,7 @@ fn encode(
         if code.arm && p.entry.is_some() { code.arm_chkstk() }
     }
     code.sanitizer_runtime(p, root)
-    let result = if code.arm { code.asm.assemble_aarch64()? } else {
+    var result = if code.arm { code.asm.assemble_aarch64()? } else {
         match code.asm.assemble_with_labels() {
             Ok(a) => a
             Err(e) => return Err("tinyasm assembly: " + e.to_string().as_str())
@@ -429,7 +442,7 @@ fn encode(
         )
     } else { Vec(elf.ExtraSection).new() }
     for sec in sanitizer_sections(result).into_iter() { extra.push(sec) }
-    object_file(p, code, result, extra.as_slice(), firmware)
+    object_file(p, code, &result, extra.as_slice(), firmware)
 }
 
 struct Functions {
@@ -574,9 +587,9 @@ fn reference(inout referenced: Set(u32), target: SymbolRef) {
 fn object_file(
     p: mir.Program,
     code: Code,
-    result: assembler.Assembly,
+    inout result: assembler.Assembly,
     extra: [elf.ExtraSection],
-    firmware: bool
+    firmware: Option([str])
 ) -> Result(Vec(u8), String) {
     var referenced = Set(u32).new()
     for reloc in code.relocations { reference(&referenced, reloc.target) }
@@ -705,17 +718,23 @@ fn object_file(
         }
     }
     let machine = if code.arm { elf.Machine.Aarch64 } else { elf.Machine.X86_64 }
-    if firmware {
-        return pe.executable(
-            machine,
-            result.bytes.as_slice(),
-            rodata.as_slice(),
-            data.as_slice(),
-            bss_size,
-            file.symbols.as_slice(),
-            relocations.as_slice(),
-            extra
-        )
+    match firmware {
+        Some(paths) => {
+            if code.arm && paths.len > 0 {
+                return Err("the built-in COFF linker requires x86_64 inputs".to_string())
+            }
+            var sections = coff_input.Sections {
+                text: mem.replace(&result.bytes, Vec(u8).new()),
+                rodata, data, bss_size
+            }
+            for path in paths { sections.add(path, &file.symbols, &relocations)? }
+            return pe.executable(
+                machine, sections.text.as_slice(), sections.rodata.as_slice(),
+                sections.data.as_slice(), sections.bss_size, file.symbols.as_slice(),
+                relocations.as_slice(), extra
+            )
+        }
+        None => {}
     }
     if code.uefi {
         return coff.object(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
