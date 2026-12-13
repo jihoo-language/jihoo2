@@ -867,6 +867,37 @@ fn capture_avoiding_substitution() {
 }
 
 #[test]
+fn transported_path_body_has_both_endpoints() {
+    var k = Arena.new()
+    // p : Path(U, Bool, Nat) and u : PathP(i, at(p, i), true, zero).
+    // Move a constant path along the square p(i meet r). Reverse r to
+    // put the varying boundary on the other side of the square.
+    let p = k.var_node()
+    let u = k.var_node()
+    let i = k.fresh_dim()
+    let r = k.fresh_dim()
+    let edge = k.add(Op.At, u, i, TRUE, ZERO)
+    let j = k.fresh_dim()
+    let base = k.add(Op.Line, j, TRUE, TRUE, TRUE)
+    for reversed in [false, true] {
+        let axis = if reversed { k.rev(r) } else { r }
+        let point = k.meet(i, axis)
+        let family = k.add(Op.At, p, point, BOOL, NAT)
+        let a = if reversed { edge } else { TRUE }
+        let b = if reversed { TRUE } else { edge }
+        let ty = k.add(Op.Path, r, family, a, b)
+        let top = k.coe(i, ty, base)
+        let line = k.whnf(top)
+        assert(line.op == Op.Line, "transport exposes a line")
+        // At would return the stored endpoints without inspecting the body.
+        let left = k.subst(line.b, line.a, I0)
+        let right = k.subst(line.b, line.a, I1)
+        assert(k.same(left, if reversed { ZERO } else { TRUE }), "left side")
+        assert(k.same(right, if reversed { TRUE } else { ZERO }) && !k.limit, "right side")
+    }
+}
+
+#[test]
 fn resource_exhaustion_is_sticky() {
     var k = Arena.new()
     let x = k.var_node()
