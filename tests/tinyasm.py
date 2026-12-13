@@ -136,6 +136,40 @@ def check_pe(image, machine):
     assert int.from_bytes(image_bytes[pe + 180:pe + 184], "little") > 0  # base relocations
 
 
+def pe_fixups(data):
+    """Decode tinyasm's PE sections and DIR64 sites with their target RVAs."""
+    pe, = struct.unpack_from("<I", data, 60)
+    count, = struct.unpack_from("<H", data, pe + 6)
+    optional, = struct.unpack_from("<H", data, pe + 20)
+    base, = struct.unpack_from("<Q", data, pe + 24 + 24)
+    sections = {}
+    for i in range(count):
+        header = pe + 24 + optional + i * 40
+        name, size, rva, raw, offset = struct.unpack_from("<8sIIII", data, header)
+        if raw:
+            assert offset == rva and size <= raw <= len(data) - offset
+        sections[name.rstrip(b"\0")] = (rva, size)
+
+    pos, size = struct.unpack_from("<II", data, pe + 24 + 152)
+    assert (pos, size) == sections[b".reloc"]
+    end = pos + size
+    fixups = []
+    while pos < end:
+        page, length = struct.unpack_from("<II", data, pos)
+        assert page % 4096 == 0 and length >= 12 and length % 4 == 0 and pos + length <= end
+        for at in range(pos + 8, pos + length, 2):
+            entry, = struct.unpack_from("<H", data, at)
+            if entry == 0:  # IMAGE_REL_BASED_ABSOLUTE padding
+                assert at == pos + length - 2
+                continue
+            assert entry >> 12 == 10  # IMAGE_REL_BASED_DIR64
+            site = page + (entry & 0xfff)
+            pointer, = struct.unpack_from("<Q", data, site)
+            fixups.append((site, pointer - base))
+        pos += length
+    return sections, fixups
+
+
 def aarch64(compile, source, directory):
     obj = directory / "arm-linux.o"
     compile("emit-obj", "--target", "aarch64", "-g", source, "-o", obj)
@@ -214,10 +248,15 @@ def firmware_link(compiler, directory, env):
     root = directory / "client.jh"
     root.write_text("#![uefi]\nextern fn external_service() -> i32\n"
                     "fn main() -> i32 { unsafe { external_service() } }\n")
+    client = directory / "client.obj"
+    run([compiler, "emit-obj", "--target", "x86_64", root, "-o", client], env=env)
     shim, helper = directory / "shim.obj", directory / "helper.obj"
     for obj, source in [
         (shim, "extern fn helper() -> i32\n"
-               "export fn external_service() -> i32 { unsafe { helper() } }"),
+               "static PAD: [u8; 4096] = [42; 4096]\n"
+               'static LABEL: str = "COFF pointer"\n'
+               "export fn external_service() -> i32 {\n"
+               "    unsafe { helper() + PAD[0] as i32 + LABEL.len as i32 - 54 }\n}"),
         (helper, "export fn helper() -> i32 { 0 }"),
     ]:
         path = obj.with_suffix(".jh")
@@ -236,6 +275,23 @@ def firmware_link(compiler, directory, env):
     link(shim, helper)
     check_pe(image, b"\x64\x86")
     expected = image.read_bytes()
+    sections, fixups = pe_fixups(expected)
+    # The root's sole .data relocation is the entry pointer. Get its offsets
+    # independently from the unlinked COFF file, before PE address assignment.
+    obj = client.read_bytes()
+    symbols, = struct.unpack_from("<I", obj, 8)
+    section = 20 + 2 * 40
+    assert obj[section:section + 5] == b".data"
+    records, count = struct.unpack_from("<I4xH", obj, section + 24)
+    site, symbol, kind = struct.unpack_from("<IIH", obj, records)
+    entry, number = struct.unpack_from("<IH", obj, symbols + symbol * 18 + 8)
+    assert count == kind == number == 1  # one ADDR64 reference to .text
+    # The input object's string pointer is on another 4 KiB page. Each
+    # block needs a padding entry, and REL32 sites must not be rebased.
+    assert fixups == [
+        (sections[b".data"][0] + site, sections[b".text"][0] + entry),
+        (expected.index(b"*" * 4096) + 4096, expected.index(b"COFF pointer")),
+    ]
     assert b"undefined UEFI symbol helper" in link(shim, status=1)
     assert b"duplicate UEFI symbol helper" in link(shim, helper, helper, status=1)
     assert b"x86_64" in link(shim, helper, target="aarch64", status=1)

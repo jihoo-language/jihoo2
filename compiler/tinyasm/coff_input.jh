@@ -240,6 +240,13 @@ fn link_aligned_coff_sections() {
     let target = bytes.len() + 16
     assert(io.read(bytes.as_slice(), at, 4) == (target - at - 4 - 8) as u64, "signed REL32")
     assert(io.read(bytes.as_slice(), 8192, 8) == 0x140001000 - 3, "external ADDR64")
+    let pe = io.read(bytes.as_slice(), 60, 4) as i64
+    let directory = pe + 24 + 152
+    let block = io.read(bytes.as_slice(), directory, 4) as i64
+    assert(io.read(bytes.as_slice(), directory + 4, 4) == 12, "one base relocation block")
+    assert(io.read(bytes.as_slice(), block, 4) == 8192, "only the .rdata page")
+    assert(io.read(bytes.as_slice(), block + 4, 4) == 12, "aligned block size")
+    assert(io.read(bytes.as_slice(), block + 8, 4) == 0xA000, "DIR64 at offset zero and padding")
     let rel = io.read(file.as_slice(), 20 + 24, 4) as i64
     io.patch(&file, rel + 4, 1, 4)
     assert(image.merge(file.as_slice(), &symbols, &relocs).is_err(), "relocation on an aux symbol")
