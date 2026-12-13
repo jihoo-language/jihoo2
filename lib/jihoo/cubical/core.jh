@@ -384,7 +384,12 @@ impl Arena {
     // In a square A(i,r), both sides must land in A(1,r) even away from
     // their faces. Move from (i,0) or (i,1) to (1,r) along k. On r=0 or
     // r=1 respectively this is just the remaining vertical transport.
-    fn path_sides(inout self, i: i64, p: Node, r: i64, rest: i64) -> i64 {
+    fn path_sides(inout self, i: i64, p: Node, r: i64) -> i64 {
+        let low = self.rev(r)
+        if !self.free(p.b, p.a) && !self.free(p.b, i) {
+            let high = self.add(Op.Tube, i, p.d, r, 0)
+            return self.add(Op.Tube, i, p.c, low, high)
+        }
         let k = self.fresh_dim()
         let up = self.join(i, k)
         let from_zero = self.meet(r, k)
@@ -396,22 +401,25 @@ impl Arena {
         let right = self.subst(rhs, i, up)
         let a = self.coe(k, left, p.c)
         let b = self.coe(k, right, p.d)
-        let high = self.add(Op.Tube, i, b, r, rest)
-        let low = self.rev(r)
+        let high = self.add(Op.Tube, i, b, r, 0)
         self.add(Op.Tube, i, a, low, high)
     }
 
-    // Expose the square only when the transported path is applied. Eagerly
-    // expanding every higher path duplicates the boundaries of nested boxes.
-    fn transport_at(inout self, i: i64, p: Node, value: i64, r: i64) -> i64 {
+    // Expose the top edge as a line. Two such transports must compare
+    // pointwise even when neither one is paired with an explicit path.
+    fn transport_path(inout self, i: i64, p: Node, value: i64) -> i64 {
+        let r = self.fresh_dim()
         let carrier = self.subst(p.b, p.a, r)
         let a = self.subst(p.c, i, I0)
         let b = self.subst(p.d, i, I0)
         let bottom = self.add(Op.At, value, r, a, b)
         let base = self.coe(i, carrier, bottom)
-        let sides = self.path_sides(i, p, r, 0)
+        let sides = self.path_sides(i, p, r)
         let target = self.subst(carrier, i, I1)
-        self.add(Op.HComp, target, base, sides, 0)
+        let top = self.add(Op.HComp, target, base, sides, 0)
+        let left = self.subst(p.c, i, I1)
+        let right = self.subst(p.d, i, I1)
+        self.add(Op.Line, r, top, left, right)
     }
 
     // Leave a glued face by its forward map and enter it at the center
@@ -586,6 +594,7 @@ impl Arena {
         }
         let start = self.subst(family, i, I0)
         if self.same(family, start) { return n.c }
+        if f.op == Op.Path { return self.transport_path(i, f, n.c) }
         if f.op == Op.Pi || f.op == Op.Sigma {
             // Splitting a pair moves fst(value) inside the line for the
             // second projection. Keep all dimensions of the value free.
@@ -648,19 +657,6 @@ impl Arena {
                 if n.b == I1 { return n.d }
                 let p = self.whnf(n.a)
                 if p.op == Op.Line { return self.subst(p.b, p.a, n.b) }
-                if p.op == Op.Transport {
-                    let family = self.head(p.b)
-                    if self.node(family).op == Op.Path {
-                        // The application sits outside the transport binder.
-                        // It must stay free even in another use of the same term.
-                        if self.free(n.b, p.a) {
-                            let i = self.fresh_dim()
-                            let fresh = self.subst(family, p.a, i)
-                            return self.transport_at(i, self.node(fresh), p.c, n.b)
-                        }
-                        return self.transport_at(p.a, self.node(family), p.c, n.b)
-                    }
-                }
             }
             Glue | GlueIn | Unglue | HComp => return self.reduce_system(t, n)
             Transport => return self.transport(t, n)

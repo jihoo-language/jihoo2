@@ -665,10 +665,10 @@ impl Checker {
         let Some(plan) = tactic.simplify(&self.k, goal, equations.as_slice(), nat) else {
             return Err(self.mismatch(e, "could not close path", path.d, path.c))
         }
-        // Begin at reflexivity. Each step must continue the previous
-        // path and can only use a checked hint in the same carrier.
+        // Replay a first step directly. Composing with reflexivity can
+        // change the path even though it preserves the two endpoints.
         let j = self.k.fresh_dim()
-        var proof = self.k.add(Op.Line, j, path.c, path.c, path.c)
+        var proof = 0
         var endpoint = path.c
         for step in plan {
             let Some(hint) = hints.get(step.hint) else { return Err(error(e, "invalid hint")) }
@@ -682,11 +682,16 @@ impl Checker {
             for _ in 0..step.successors { next = self.k.unary(Op.Succ, next) }
             let start = self.k.subst(next, i, core.I0)
             if !self.k.same(start, endpoint) { return Err(error(e, "path hints do not meet")) }
-            let family = self.k.add(Op.Path, j, a, path.c, next)
-            proof = self.k.add(Op.Transport, i, family, proof, 0)
             endpoint = self.k.subst(next, i, core.I1)
+            if proof == 0 {
+                proof = self.k.add(Op.Line, i, next, start, endpoint)
+            } else {
+                let family = self.k.add(Op.Path, j, a, path.c, next)
+                proof = self.k.add(Op.Transport, i, family, proof, 0)
+            }
         }
         if !self.k.same(endpoint, path.d) { return Err(error(e, "incomplete path proof")) }
+        if proof == 0 { return Ok(self.k.add(Op.Line, j, path.c, path.c, path.c)) }
         Ok(proof)
     }
 }
@@ -1185,6 +1190,16 @@ fn finite_indices() {
 }
 
 #[test]
+fn simplify_preserves_a_single_step() {
+    accepts("def copy : Pi(A, U, Pi(B, U, Path(U, A, B) -> Path(U, A, B))) =" +
+        "fun(A, fun(B, fun(p, simp(p))));" +
+        "check fun(A, fun(B, fun(p, refl))) : Pi(A, U, Pi(B, U, Pi(p, Path(U, A, B)," +
+        "Path(Path(U, A, B), copy(A, B, p), p))));")
+    accepts("check fun(a, fun(b, fun(p, refl))) : Pi(a, Nat, Pi(b, Nat, Pi(p, Path(Nat, a, b)," +
+        "Path(Path(Nat, succ(b), succ(a)), simp(p), path(i, succ(at(p, rev(i))))))));")
+}
+
+#[test]
 fn simplify_and_rewrite_paths() {
     accepts("check fun(a, fun(b, fun(c, fun(p, fun(q, simp(q, p)))))) :" +
         "Pi(a, Nat, Pi(b, Nat, Pi(c, Nat, Path(Nat, a, b) -> Path(Nat, c, b) ->" +
@@ -1216,6 +1231,19 @@ fn compatible_faces() {
         "Pi(e, Equiv(Bool, Bool), PathP(i, V(i, Bool, Bool, e), true, false));",
         "does not map to the base")
     rejects("eval hcomp(Bool, true, face(1, j, false));", "disagrees with the base")
+}
+
+#[test]
+fn compare_two_transported_paths_pointwise() {
+    let loops = "def L : U1 = Path(U, Bool, Bool);"
+    accepts(loops + "def T : U = Path(Bool -> Bool, fun(x, true), fun(x, true));" +
+        "def t : L -> T = fun(p, transport(i," +
+        "Path(at(p, i) -> Bool, fun(x, true), fun(x, true)), refl));" +
+        "check fun(p, refl) : Pi(p, L, Path(T, t(p), path(j, fun(x, true))));" +
+        "check fun(p, fun(q, refl)) : Pi(p, L, Pi(q, L, Path(T, t(p), t(q))));")
+    rejects(loops + "def t : L -> L = fun(p, transport(i, Path(U, Bool, at(p, i)), refl));" +
+        "check fun(p, fun(q, refl)) : Pi(p, L, Pi(q, L, Path(L, t(p), t(q))));",
+        "could not close path")
 }
 
 #[test]
