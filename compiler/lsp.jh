@@ -3,20 +3,21 @@
 // loading, checking and diagnostics, finds definitions in the syntax trees
 // the loader builds, and formats documents with `format`.
 //
-// Each open document is checked as the root of a library (`check --lib`),
-// with the editor's unsaved text in place of the files on disk. Checking
-// waits until no more messages are pending, so a burst of edits is checked
-// once.
+// Check .jh documents as library roots (`check --lib`) and .jhp documents
+// as standalone cubical proofs. Both use the editor's unsaved text and
+// wait for pending messages, so a burst of edits is checked once.
 
 import std.mem
 import std.sys
 import ast
+import builtins
 import check
 import diag
 import adjoint
 import erasure
 import format
 import interp
+import jihoo.cubical
 import jihoo.json
 import lex
 import load
@@ -49,6 +50,23 @@ struct Doc {
     published: Vec(String)
     // Byte range and message of each published length-field suggestion.
     length_fixes: Vec((i64, i64, String))
+}
+
+impl Doc {
+    fn is_proof(self) -> bool { self.path.ends_with(".jhp") }
+
+    fn proof_diagnostics(self, inout sources: diag.Sources) -> Vec(Diag) {
+        var errors = Vec(Diag).new()
+        match cubical.prove(self.text.as_str()) {
+            Ok(_) => {}
+            Err(e) => {
+                let end = builtins.cubical_end(self.text.as_str(), e.offset)
+                let id = sources.add(self.path.clone(), self.text.clone())
+                errors.push(Diag.new(Span.new(id, e.offset, end), e.message.as_str()))
+            }
+        }
+        errors
+    }
 }
 
 struct Server {
@@ -389,6 +407,10 @@ impl Server {
             if request { reply_error(id, NOT_INITIALIZED, "the server is not initialized") }
             return
         }
+        let document = params.at(["textDocument"])
+        let uri = document.at(["uri"]).str_or("")
+        let open = self.doc(uri.as_str())
+        let proof = open.map(fn(i) { self.docs[i].is_proof() }).unwrap_or(false)
         if method == "shutdown" {
             self.shutdown = true
             self.cancel_job()
@@ -396,12 +418,8 @@ impl Server {
         } else if method == "textDocument/didOpen" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            let document = params.at(["textDocument"])
-            let uri = document.at(["uri"]).str_or("")
             let text = document.at(["text"]).str_or("")
-            self.invalidate_length_fixes()
-            self.close(uri.as_str())
-            self.docs.push(Doc {
+            let doc = Doc {
                 path: uri_path(uri.as_str()),
                 uri: uri,
                 text: text,
@@ -409,18 +427,19 @@ impl Server {
                 dirty: true,
                 published: Vec(String).new(),
                 length_fixes: Vec((i64, i64, String)).new()
-            })
+            }
+            if !doc.is_proof() { self.invalidate_length_fixes() }
+            self.close(doc.uri.as_str())
+            self.docs.push(doc)
         } else if method == "textDocument/didChange" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            let document = params.at(["textDocument"])
-            let uri = document.at(["uri"]).str_or("")
             // Full synchronization: the last change is the whole text.
             match params.at(["contentChanges"]) {
                 Arr(changes) => if changes.len() > 0 {
-                    let Some(i) = self.doc(uri.as_str()) else { return }
+                    let Some(i) = open else { return }
                     let text = changes[changes.len() - 1].at(["text"]).str_or("")
-                    self.invalidate_length_fixes()
+                    if !proof { self.invalidate_length_fixes() }
                     self.docs[i].text = text
                     self.docs[i].version = document_version(document)
                     self.docs[i].dirty = true
@@ -430,22 +449,25 @@ impl Server {
         } else if method == "textDocument/didSave" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            // Other documents may import the saved one.
+            // Other Jihoo documents may import the saved one. A proof is standalone.
             for i in 0..self.docs.len() {
+                if self.docs[i].uri != uri && (proof || self.docs[i].is_proof()) { continue }
                 self.docs[i].dirty = true
                 self.docs[i].length_fixes.clear()
             }
         } else if method == "textDocument/didClose" {
             // A check running now would publish for the old text.
             self.cancel_job()
-            let uri = params.at(["textDocument", "uri"]).str_or("")
-            if self.doc(uri.as_str()).is_some() { self.invalidate_length_fixes() }
+            if open.is_some() && !proof { self.invalidate_length_fixes() }
             self.close(uri.as_str())
+        } else if request && proof && method.starts_with("textDocument/") {
+            // Proof buffers support diagnostics only. In particular, never
+            // offer Jihoo edits, even if the current text parses as Jihoo.
+            reply(id, Json.Null)
         } else if method == "textDocument/definition" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let found = self.definition(i, line, character, &cache)
                     reply(id, found)
@@ -453,10 +475,9 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/hover" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let found = self.hover(i, line, character, &cache)
                     reply(id, found)
@@ -464,14 +485,13 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/references" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
             let declaration = match params.at(["context", "includeDeclaration"]) {
                 Bool(b) => b
                 _ => false
             }
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let found = self.references(i, line, character, declaration, &cache)
                     reply(id, found)
@@ -479,8 +499,7 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/codeAction" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let actions = self.code_actions(
                         i,
@@ -493,10 +512,9 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/documentHighlight" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let found = self.highlights(i, line, character, &cache)
                     reply(id, found)
@@ -504,8 +522,7 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/inlayHint" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let hints = self.inlay_hints(i, params.at(["range"]))
                     reply(id, hints)
@@ -513,10 +530,9 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/signatureHelp" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let help = self.signature_help(i, line, character, &cache)
                     reply(id, help)
@@ -524,10 +540,9 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/completion" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let items = self.completion(i, line, character)
                     reply(id, items)
@@ -535,19 +550,17 @@ impl Server {
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/prepareRename" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => reply(id, self.prepare_rename(i, line, character, &cache))
                 None => reply(id, Json.Null)
             }
         } else if method == "textDocument/rename" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
             let line = params.at(["position", "line"]).int_or(-1)
             let character = params.at(["position", "character"]).int_or(-1)
             let new_name = params.at(["newName"]).str_or("")
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => match self.rename(i, line, character, new_name.as_str(), &cache) {
                     Ok(edit) => reply(id, edit)
                     Err(m) => reply_error(id, REQUEST_FAILED, ("cannot rename: " + m).as_str())
@@ -555,8 +568,7 @@ impl Server {
                 None => reply_error(id, INVALID_PARAMS, "the document is not open")
             }
         } else if method == "textDocument/documentSymbol" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let symbols = self.symbols(i)
                     reply(id, symbols)
@@ -564,8 +576,7 @@ impl Server {
                 None => reply_error(id, INVALID_PARAMS, "the document is not open")
             }
         } else if method == "textDocument/formatting" {
-            let uri = params.at(["textDocument", "uri"]).str_or("")
-            match self.doc(uri.as_str()) {
+            match open {
                 Some(i) => {
                     let edits = self.formatting(i)
                     reply(id, edits)
@@ -602,6 +613,7 @@ impl Server {
     fn overlay(self) -> Map(String, String) {
         var m = Map(String, String).new()
         for d in self.docs {
+            if d.is_proof() { continue }
             m.insert(load.file_key(d.path.as_str()), d.text.clone())
         }
         m
@@ -761,21 +773,27 @@ impl Server {
     // Checks a document: the notifications that publish its diagnostics,
     // grouped by the document each belongs to, and those documents.
     fn check(self, i: i64) -> (Vec(Json), Vec(String)) {
-        // Imports use the last opened document for each overlay key. The
-        // checked document supplies its own text even if it has an alias.
+        let doc = self.docs[i]
+        let path = doc.path.as_str()
         var targets = Map(String, i64).new()
-        for j, d in self.docs {
-            if j != i { targets.insert(load.file_key(d.path.as_str()), j); }
-        }
-        let path = self.docs[i].path.as_str()
-        targets.insert(load.file_key(path), i)
-        var overlay = Map(String, String).new()
-        for key in targets.keys() {
-            let j = targets.get(key).unwrap()
-            overlay.insert(key.clone(), self.docs[j].text.clone())
-        }
         var sources = diag.Sources.new()
-        let errors = self.diagnostics(path, &sources, overlay)
+        let errors = if doc.is_proof() {
+            targets.insert(doc.path.clone(), i)
+            doc.proof_diagnostics(&sources)
+        } else {
+            // Imports use the last opened document for each overlay key. The
+            // checked document supplies its own text even if it has an alias.
+            for j, d in self.docs {
+                if j != i && !d.is_proof() { targets.insert(load.file_key(d.path.as_str()), j); }
+            }
+            targets.insert(load.file_key(path), i)
+            var overlay = Map(String, String).new()
+            for key in targets.keys() {
+                let j = targets.get(key).unwrap()
+                overlay.insert(key.clone(), self.docs[j].text.clone())
+            }
+            self.diagnostics(path, &sources, overlay)
+        }
         var uris = Vec(String).new()
         var lists = Vec(Vec(Json)).new()
         for d in errors {
@@ -1356,6 +1374,7 @@ impl Server {
         let key = load.file_key(sources.files[def.file as i64].path.as_str())
         let overlay = self.overlay()
         for d in self.docs {
+            if d.is_proof() { continue }
             let doc_key = load.file_key(d.path.as_str())
             var loaded = false
             for m in a.modules {
