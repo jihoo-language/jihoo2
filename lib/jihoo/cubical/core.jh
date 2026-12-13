@@ -364,10 +364,21 @@ impl Arena {
         self.binary(Op.Pair, left, right)
     }
 
+    pub fn empty_face(self, r: i64) -> bool {
+        dim.empty_face(self.interval(r))
+    }
+
     // A face is the constraint r = 1. Each consistent clause of its
     // disjunctive normal form restricts some dimensions to endpoints.
     pub fn on_face(inout self, r: i64, a: i64, b: i64) -> bool {
-        if a == b { return true }
+        self.disagreement(r, a, b).is_none()
+    }
+
+    // Keep the first pair of restricted terms that disagree. A diagnostic
+    // can then show the actual boundary values rather than two open terms.
+    pub fn disagreement(inout self, r: i64, a: i64, b: i64) -> Option((i64, i64)) {
+        if a == b { return None }
+        if r == I1 { return if self.same(a, b) { None } else { Some((a, b)) } }
         let cubes = dim.faces(self.interval(r))
         for cube in cubes {
             var left = a
@@ -377,9 +388,9 @@ impl Arena {
                 left = self.subst(left, x, endpoint)
                 right = self.subst(right, x, endpoint)
             }
-            if !self.same(left, right) { return false }
+            if !self.same(left, right) { return Some((left, right)) }
         }
-        true
+        None
     }
 
     // In a square A(i,r), both sides must land in A(1,r) even away from
@@ -475,7 +486,7 @@ impl Arena {
                 let t = self.node(b)
                 if s.op == Op.Tube {
                     let both = self.meet(s.c, t.c)
-                    if !dim.empty_face(self.interval(both)) {
+                    if !self.empty_face(both) {
                         let j = self.fresh_dim()
                         let u = self.subst(s.b, s.a, j)
                         let v = self.subst(t.b, t.a, j)
@@ -545,7 +556,7 @@ impl Arena {
         side = n.c
         while side != 0 {
             let s = self.node(side)
-            if !dim.empty_face(self.interval(s.c)) && !self.constant_tube(s) {
+            if !self.empty_face(s.c) && !self.constant_tube(s) {
                 return kan.structural(&self, t, n)
             }
             side = s.d
@@ -566,7 +577,7 @@ impl Arena {
                 let forward = self.unary(Op.Fst, s.c)
                 return self.binary(Op.App, forward, n.b)
             }
-            if !dim.empty_face(self.interval(s.a)) { empty = false }
+            if !self.empty_face(s.a) { empty = false }
             side = s.d
             if n.op == Op.GlueIn { parts = self.node(parts).b }
         }

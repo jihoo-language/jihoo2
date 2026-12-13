@@ -159,6 +159,27 @@ impl Checker {
     }
 
     fn check(inout self, e: Expr, ty: i64) -> Result(i64, Error) {
+        self.check_on(e, ty, core.I1)
+    }
+
+    fn agree(
+        inout self,
+        e: Expr,
+        r: i64,
+        expected: i64,
+        actual: i64,
+        message: str
+    ) -> Result((), Error) {
+        match self.k.disagreement(r, expected, actual) {
+            None => Ok(())
+            Some((a, b)) => Err(self.mismatch(e, message, a, b))
+        }
+    }
+
+    // A face can justify the final conversion of an independently typed
+    // term. It never changes inference, the types of locals, or conversion
+    // outside the face. Check dead branches at the full type as before.
+    fn check_on(inout self, e: Expr, ty: i64, face: i64) -> Result(i64, Error) {
         check_arity(e)?
         let a = e.args
         match e.name.as_str() {
@@ -200,9 +221,8 @@ impl Checker {
             }
             _ => {
                 let v = self.infer_with(e, ty)?
-                if !self.k.same(v.ty, ty) {
-                    return Err(self.mismatch(e, "type mismatch", ty, v.ty))
-                }
+                let r = if face != core.I1 && self.k.empty_face(face) { core.I1 } else { face }
+                self.agree(e, r, ty, v.ty, "type mismatch")?
                 Ok(v.term)
             }
         }
@@ -533,8 +553,8 @@ impl Checker {
         }
 }
 
-// Face terms are checked in the whole context. Their boundary equations
-// and agreement on overlaps are checked in the restricted contexts.
+// A tube or a glued value needs the expected type on its own face.
+// The base is total, and every pair of sides must agree on its overlap.
 impl Checker {
     fn face(inout self, e: Expr) -> Result(i64, Error) {
         if e.name != "face" { return Err(error(e, "expected a face")) }
@@ -559,17 +579,13 @@ impl Checker {
             // Each tube has its own source binder but runs along the
             // same axis. The face itself is outside the binder's scope.
             self.introduce(face.args[1], i, 0)?
-            let value = self.check(face.args[2], family)?
+            let value = self.check_on(face.args[2], family, r)?
             self.locals.pop()
             let start = self.k.subst(value, i, core.I0)
-            if !self.k.on_face(r, start, base) {
-                return Err(error(face, "composition face disagrees with the base"))
-            }
+            self.agree(face.args[2], r, base, start, "composition face disagrees with the base")?
             for old in tubes {
                 let both = self.k.meet(r, old.face)
-                if !self.k.on_face(both, value, old.body) {
-                    return Err(error(face, "incompatible composition faces"))
-                }
+                self.agree(face.args[2], both, old.body, value, "incompatible composition faces")?
             }
             tubes.push(kan.Tube { face: r, body: value })
         }
@@ -590,12 +606,11 @@ impl Checker {
             let (t, u) = self.formation(face.args[1])?
             if u != level { return Err(error(face, "glued types must share a universe")) }
             let equiv = self.k.equiv(t, a)
-            let f = self.check(face.args[2], equiv)?
+            let f = self.check_on(face.args[2], equiv, r)?
             for old in items {
                 let both = self.k.meet(r, old.a)
-                if !self.k.on_face(both, t, old.b) || !self.k.on_face(both, f, old.c) {
-                    return Err(error(face, "incompatible Glue faces"))
-                }
+                self.agree(face.args[1], both, old.b, t, "incompatible Glue faces")?
+                self.agree(face.args[2], both, old.c, f, "incompatible Glue faces")?
             }
             items.push(core.Node { op: Op.Side, a: r, b: t, c: f, d: 0 })
         }
@@ -623,19 +638,15 @@ impl Checker {
         for arg in e.args.as_slice()[2..] {
             if side == 0 { return Err(error(arg, "too many glued values")) }
             let s = self.k.node(side)
-            let x = self.check(arg, s.b)?
+            let x = self.check_on(arg, s.b, s.a)?
             let f = self.k.unary(Op.Fst, s.c)
             let image = self.k.binary(Op.App, f, x)
-            if !self.k.on_face(s.a, image, base) {
-                return Err(error(arg, "glued value does not map to the base on this face"))
-            }
+            self.agree(arg, s.a, base, image, "glued value does not map to the base on this face")?
             var other = glue.b
             for old in values {
                 let prev = self.k.node(other)
                 let both = self.k.meet(s.a, prev.a)
-                if !self.k.on_face(both, x, old) {
-                    return Err(error(arg, "incompatible glued values"))
-                }
+                self.agree(arg, both, old, x, "incompatible glued values")?
                 other = prev.d
             }
             values.push(x)
@@ -1263,6 +1274,28 @@ fn dependent_composition_and_filling() {
     rejects("eval fill(i, Bool, true" + ", face(0, j, true)".repeat(17) + ");", "16 faces")
     rejects("check fun(p, comp(i, U, Bool, face(1, j, at(p, j)), face(1, k, Bool))) :" +
         "Path(U, Bool, Nat) -> U;", "incompatible composition faces")
+}
+
+#[test]
+fn restrict_face_types_without_leaking_assumptions() {
+    let defs = "def E : U1 = Path(U, Bool, Nat);" +
+        "def P : E -> U = fun(t, PathP(i, at(t, i), true, zero));"
+    accepts(defs.as_str() + "def copy : Pi(t, E, P(t) -> P(t)) = fun(t, fun(p, path(r," +
+        "hcomp(at(t, r), at(p, r), face(rev(r), j, true), face(r, j, zero)))));" +
+        "check fun(t, fun(p, refl)) : Pi(t, E, Pi(p, P(t), Path(P(t), copy(t, p), p)));")
+    accepts(defs.as_str() + "def attach : E -> Equiv(Bool, Bool) -> E = fun(t, fun(e," +
+        "path(r, Glue(at(t, r), face(rev(r), Bool, e)))));")
+    // The first alternative of the union accepts zero. The other requires Bool.
+    rejects(defs.as_str() + "check fun(t, fun(p, path(r, hcomp(at(t, r), at(p, r)," +
+        "face(join(r, rev(r)), j, zero))))) : Pi(t, E, P(t) -> P(t));",
+        "type mismatch, expected Bool, found Nat")
+    rejects(defs.as_str() + "check fun(t, fun(p, path(r, hcomp(at(t, r), at(p, r)," +
+        "face(rev(r), j, true), face(r, k, true))))) : Pi(t, E, P(t) -> P(t));",
+        "type mismatch, expected Nat, found Bool")
+    rejects(defs + "check fun(t, fun(e, path(r, Glue(at(t, r), face(r, Bool, e))))) :" +
+        "E -> Equiv(Bool, Bool) -> E;", "type mismatch")
+    rejects("eval Glue(Bool, face(0, Bool, true));", "type mismatch")
+    rejects("eval hcomp(Bool, true, face(0, j, succ(false)));", "type mismatch")
 }
 
 #[test]

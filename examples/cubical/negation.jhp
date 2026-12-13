@@ -64,6 +64,18 @@ def project : Path(Bool, false, false) =
   path(i, unglue(V(i, Bool, Bool, negation), at(crossing, i)));
 check refl : Path(Path(Bool, false, false), project, path(i, false));
 
+// At each end of the loop the carrier is Bool. In the interior it is
+// a glued type. The two tube values need their types only on their faces.
+def bordered : PathP(i, at(loop, i), true, false) = path(i,
+  hcomp(at(loop, i), at(crossing, i),
+    face(rev(i), j, true), face(i, j, false)));
+check refl : Path(PathP(i, at(loop, i), true, false), bordered, crossing);
+
+// The source type of negation also agrees with at(loop,i) on i=0.
+def attached : PathP(i, Glue(Bool, face(rev(i), at(loop, i), negation)), true, false) =
+  path(i, glue(Glue(Bool, face(rev(i), at(loop, i), negation)), false, true));
+check refl : Path(PathP(i, at(loop, i), true, false), attached, crossing);
+
 // Fill a square from its bottom edge and two sides.
 def square : Path(U, Bool, Bool) = path(i,
   hcomp(U, at(loop, i), face(rev(i), j, Bool), face(i, j, at(loop, j))));
