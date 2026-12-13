@@ -212,8 +212,14 @@ the following functions. Each returns `Result(T, cubical.Error)`.
 | Function | Success type `T` |
 | --- | --- |
 | `cubical.prove(source)` | `String` containing all query lines, each ending in a newline |
+| `cubical.queries(source)` | `Vec(cubical.Query)` with one entry per `type` or `eval` in source order |
 | `cubical.scalar(source)` | `cubical.Scalar`, one of `Boolean(bool)`, `Natural(i64)` or `Index(i64, i64)` with index first and bound second |
 | `cubical.scalar_at(source)` | `(cubical.Scalar, i64)` with the byte offset of the evaluated expression |
+
+A query carries `kind` (`QueryKind.Type` or `QueryKind.Eval`), a `text`
+result without the newline, and two byte offsets. The slice
+`source[query.start..query.end]` covers the expression, including grouping
+parentheses and excluding the command word, trailing comments and semicolon.
 
 An error contains `offset: i64` and `message: String`. Offsets are
 zero-based byte positions in the supplied source. An error at end of

@@ -513,9 +513,20 @@ jihoo lsp -I src --target aarch64
 
 `lsp` speaks the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/)
 on standard input and output, for editors that start it as a server. It
-takes no files; `-I`, `--target` and `--freestanding` apply to every document. It provides:
+takes no files.
 
-- **Diagnostics.** Each open document is checked as `check --lib` would
+For [cubical proofs](cubical-proofs.md), configure the editor to send
+`.jhp` documents to the same server. It checks each unsaved buffer
+independently, highlights the first failing token and reports the goal
+and context at a hole. After a successful check, inlay hints show the
+inferred type beside each `type` expression and the value beside each
+`eval` expression. Long hints have a tooltip with the full result.
+Formatting, rename and other Jihoo-specific edits are disabled for proofs.
+
+For Jihoo documents, `-I`, `--target` and `--freestanding` apply to every
+document. The server provides the following features.
+
+- **Diagnostics.** Each open Jihoo document is checked as `check --lib` would
   check it, with the editor's unsaved text used for every open document in
   place of the file on disk, so a document checks against the open versions
   of the modules it imports. Checks run when a document is opened, changed

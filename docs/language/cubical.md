@@ -88,6 +88,11 @@ unsolved hole, goal A
   x : A
 ```
 
+If your editor runs [`jihoo lsp`](../reference/command-line.md#language-server)
+for `.jhp` files, the diagnostic follows your unsaved edits. Enable
+inlay hints to see the results of `type` and `eval` beside their expressions
+once the file checks.
+
 The local `x` has exactly the required type. Fill the hole with `x`.
 The same function can take its first argument implicitly.
 

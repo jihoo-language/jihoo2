@@ -79,7 +79,10 @@ requires convertible endpoints.
 
 ### Crossing into Jihoo
 
-`cubical.prove` buffers normal forms until every command succeeds.
+`cubical.queries` buffers normal forms and expression ranges until every
+command succeeds. `cubical.prove` joins the results with newlines. The
+[language server](../reference/command-line.md#language-server) uses
+the ranges to display inlay hints and invalidates them on each edit.
 `cubical.scalar_at` requests exactly one evaluation and returns its source
 offset along with a closed Boolean, natural or finite index. A stuck
 computation cannot produce a scalar. The [compiler](../../compiler/builtins.jh) maps proof byte offsets

@@ -5,11 +5,13 @@ pub struct Expr {
     pub offset: i64
 }
 
+#[derive(Eq)]
+pub enum QueryKind { Type, Eval }
+
 pub enum Command {
     Def(String, i64, Expr, Expr) // name, name offset, type, value
     Check(Expr, Expr) // value, type
-    Type(Expr)
-    Eval(Expr)
+    Query(QueryKind, Expr, i64, i64) // kind, expression, start and exclusive end
 }
 
 pub struct Error {
@@ -23,11 +25,12 @@ const MAX_NODES = 100000
 struct Reader {
     source: str
     pos: i64
+    token_end: i64
     nodes: i64
 }
 
 pub fn parse(source: str) -> Result(Vec(Command), Error) {
-    var reader = Reader { source: source, pos: 0, nodes: 0 }
+    var reader = Reader { source, pos: 0, token_end: 0, nodes: 0 }
     var commands = Vec(Command).new()
     reader.space()
     while reader.pos < source.len {
@@ -44,6 +47,7 @@ impl Reader {
 
     // After each token, stop at the next token or the end of the input.
     fn space(inout self) {
+        self.token_end = self.pos
         while self.pos < self.source.len {
             if self.source[self.pos].is_ascii_whitespace() {
                 self.pos += 1
@@ -100,8 +104,12 @@ impl Reader {
                 self.expect(":")?
                 Ok(Command.Check(value, self.expr(0)?.0))
             }
-            "type" => Ok(Command.Type(self.expr(0)?.0))
-            "eval" => Ok(Command.Eval(self.expr(0)?.0))
+            "type" | "eval" => {
+                let kind = if word == "type" { QueryKind.Type } else { QueryKind.Eval }
+                let from = self.pos
+                let (term, _) = self.expr(0)?
+                Ok(Command.Query(kind, term, from, self.token_end))
+            }
             _ => Err(Error {
                 offset: start,
                 message: "expected `def`, `check`, `type` or `eval`".to_string()
@@ -187,20 +195,20 @@ fn commands_and_arrows() {
     assert(codomain.name == "Pi" && codomain.args[1].args[0].name == "x", "right associative")
     let Check(term, expected) = commands[1] else { panic("expected check") }
     assert(term.name == "f1" && expected.name == "T", "check")
-    let Eval(point) = commands[2] else { panic("expected eval") }
+    let Query(Eval, point, _, _) = commands[2] else { panic("expected eval") }
     assert(point.name == "at" && point.args[1].name == "1", "endpoint")
-    let Type(f) = commands[3] else { panic("expected type query") }
+    let Query(Type, f, _, _) = commands[3] else { panic("expected type query") }
     assert(f.name == name, "type query")
 }
 
 #[test]
 fn calls_and_grouping() {
     let commands = parse("eval f(x, y)(z); eval (f)(x, y);").unwrap()
-    let Eval(first) = commands[0] else { panic("expected eval") }
+    let Query(Eval, first, _, _) = commands[0] else { panic("expected eval") }
     assert(first.name == "$app" && first.args[1].name == "z", "postfix")
     let callee = first.args[0]
     assert(callee.name == "f" && callee.args.len() == 2 && callee.args[1].offset == 10, "call")
-    let Eval(second) = commands[1] else { panic("expected eval") }
+    let Query(Eval, second, _, _) = commands[1] else { panic("expected eval") }
     assert(second.name == "$app" && second.args[0].name == "$app", "curried call")
     assert(second.args[0].args[0].name == "f" && second.args[1].name == "y", "arguments")
 }
@@ -235,6 +243,6 @@ fn bounded_depth() {
     assert(parse(groups).is_err(), "grouping")
     let chain = "eval (f)" + "(x)".repeat(MAX_DEPTH) + ";"
     assert(parse(chain).is_err(), "nested application")
-    var reader = Reader { source: "f(x,y)", pos: 0, nodes: MAX_NODES - 2 }
+    var reader = Reader { source: "f(x,y)", pos: 0, token_end: 0, nodes: MAX_NODES - 2 }
     assert(reader.expr(0).is_err(), "node budget includes call arguments")
 }

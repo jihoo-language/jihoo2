@@ -476,6 +476,11 @@ def cubical_diagnostics(compiler, directory):
                 assert report["version"] == version, report
                 return report["diagnostics"]
 
+            def hints(start=(0, 0), end=(100, 0)):
+                return client.request("textDocument/inlayHint", {"textDocument": proof, "range": {
+                    "start": {"line": start[0], "character": start[1]},
+                    "end": {"line": end[0], "character": end[1]}}})
+
             for version, before, token, after, message in [
                 (1, "eval true;\r\ncheck ", "path", "(i, true) : Path(Bool, true, false);", "endpoint at 1"),
                 (2, "eval ", "🙂", ";", "expected a name"),
@@ -490,10 +495,27 @@ def cubical_diagnostics(compiler, directory):
                 assert error["range"] == {
                     "start": position(source, start, utf8),
                     "end": position(source, start + len(token.encode()), utf8)}, error
+                assert hints() == []  # A failed file has no partial output.
 
             # Both silent checks and commands with output clear diagnostics.
             assert update(5, "check fun(A, fun(x, x)) : Pi(T, U, T -> T);") == []
-            assert update(6, "type true; eval false;") == []
+            assert hints() == []
+            query = "// π🙂\r\ntype (true) // comment ;\r  ; eval false; type\n  succ(zero) ;"
+            assert update(6, query) == []
+            expected = [
+                {"position": {"line": 1, "character": 11}, "label": ": Bool", "kind": 1},
+                {"position": {"line": 2, "character": 14}, "label": " = false"},
+                {"position": {"line": 3, "character": 12}, "label": ": Nat", "kind": 1},
+            ]
+            assert hints() == expected
+            assert hints((1, 11), (2, 14)) == expected[:1]
+            assert hints((2, 14), (3, 12)) == expected[1:2]
+            assert hints((2, 14), (2, 14)) == []
+            big = "succ(" * 15 + "zero" + ")" * 15
+            assert update(7, f"eval {big};") == []
+            long_hint, = hints()
+            assert long_hint["tooltip"] == big
+            assert long_hint["label"] == " = " + big[:77] + "..."
 
             # Only the .jh buffer accepts Jihoo edits, even when the proof
             # contains the same text and the client sends the same diagnostic.
@@ -502,7 +524,8 @@ def cubical_diagnostics(compiler, directory):
             client.notify("textDocument/didOpen", {"textDocument": {
                 **jihoo, "languageId": "jihoo", "version": 1, "text": program}})
             diagnostic, = client.diagnostics(jihoo["uri"])
-            assert update(7, program)
+            assert update(8, program)
+            assert hints() == []
             for method, params in [
                 ("textDocument/formatting", {"options": {}}),
                 ("textDocument/codeAction", {"range": diagnostic["range"],
@@ -512,7 +535,7 @@ def cubical_diagnostics(compiler, directory):
                 assert client.request(method, {"textDocument": jihoo, **params})
                 assert client.request(method, {"textDocument": proof, **params}) is None
             client.notify("textDocument/didClose", {"textDocument": proof})
-            assert client.diagnostic_report(proof["uri"]) == {**proof, "version": 7, "diagnostics": []}
+            assert client.diagnostic_report(proof["uri"]) == {**proof, "version": 8, "diagnostics": []}
             client.close()
 
 
