@@ -130,6 +130,15 @@ and run it under a fresh name. The installed `/cat.kef` stays in place.
 ./mycat.kef /user/cat.jh
 ```
 
+For the complete QEMU system build, use `KAGUYA_JIHOO=system ./run.sh`
+in kaguyaOS. Choose **1**, type `rebuild all` and wait for the build to
+finish. Then type `reboot` and choose **2**. The guest builds its ABI
+assembler with Jihoo, assembles the runtime and kernel sources, and links
+the EFI kernel with `JIHOO_LINKER=tinyasm`. The rebuilt shell can repeat
+the build with `rebuild all /build/jihoo3`. The kaguyaOS test
+`python3 tools/gpu-smoke.py --system --shutdown` edits the kernel in a
+disposable snapshot and compares the builds on both sides of the reboot.
+
 ## WebAssembly
 
 The compiler also runs as a [WASI command](../language/webassembly.md#run-the-compiler-inside-wasi).
