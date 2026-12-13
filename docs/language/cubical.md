@@ -197,15 +197,16 @@ points. For this constant trip the last line prints `true`.
 ### Complete a square
 
 Given a path `p` from `x` to `y` and `q` from `y` to `z`, keep the
-left side at `x` and run `q` up the right side.
+left side at `x` and run `q` up the right side. Call the whole filling
+`square(p, q)` and its top edge `then(p, q)`.
 
-```text
-           x ────── top ──────▶ z
-           │                    ▲
-      refl │       square       │ q
-           │                    │
-           x ─────── p ───────▶ y
-          r=0                  r=1
+```text diagram="cubical-square"
+     x ---- then(p,q) ----> z
+     |                      ^
+refl |     square(p,q)      | q
+     |                      |
+     x -------- p --------> y
+    r=0                    r=1
 ```
 
 At each horizontal coordinate `r`, start at `at(p, r)`. The first

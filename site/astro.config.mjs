@@ -17,6 +17,8 @@ const titles = {
     if (title) node.properties['data-title'] = title;
     const proof = title?.match(/^([\w-]+)\.jhp$/);
     if (proof) node.properties.id = `proof-${proof[1]}`;
+    const diagram = this.options.meta?.__raw?.match(/diagram="([\w-]+)"/)?.[1];
+    if (diagram) node.properties['data-diagram'] = diagram;
   },
 };
 

@@ -4,6 +4,7 @@
 import type { MarkdownHeading } from 'astro';
 import Base from './Base.astro';
 import Icon from '../components/Icon.astro';
+import CubicalSquare from '../components/CubicalSquare.astro';
 import { examples } from '../lib/catalog';
 import { GITHUB, contains, isPage, pages, sidebar, url, type NavGroup, type NavPage } from '../lib/site';
 
@@ -75,6 +76,7 @@ type Item = NavPage | NavGroup;
         </div>
         <div class="prose">
           <slot />
+          {slug === 'language/cubical' && <CubicalSquare />}
           {examples.filter((e) => e.doc === slug).map(({ id, file }) => (
             <a hidden data-proof={id} href={`${url()}?example=${encodeURIComponent(id)}#playground`}
               aria-label={`Open ${file} in the playground`}>
