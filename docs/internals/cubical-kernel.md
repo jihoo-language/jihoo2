@@ -172,6 +172,11 @@ then compare the data on all pairwise intersections. Tube bodies share a
 fresh direction during comparison. Values in a Glue introduction travel
 with their own faces even when the two lists have different orders.
 
+Face unions and intersections drop inconsistent assignments before counting
+clauses against the width limit. For example, an eight-clause face requiring
+`i = 0` and a nine-clause face requiring `i = 1` have no common corner.
+An ordinary interval meet must still retain the opposite literals.
+
 ## Transport
 
 Write `coe(i, A(i), x)` for transport from `A(0)` to `A(1)`. Here

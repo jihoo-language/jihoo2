@@ -621,7 +621,7 @@ impl Checker {
             let start = self.k.subst(value, i, core.I0)
             self.agree(face.args[2], r, base, start, "composition face disagrees with the base")?
             for old in tubes {
-                let both = self.k.meet(r, old.face)
+                let both = self.k.overlap(r, old.face)
                 self.agree(face.args[2], both, old.body, value, "incompatible composition faces")?
             }
             tubes.push(kan.Tube { face: r, body: value })
@@ -645,7 +645,7 @@ impl Checker {
             let equiv = self.k.equiv(t, a)
             let f = self.check_on(face.args[2], equiv, r)?
             for old in items {
-                let both = self.k.meet(r, old.a)
+                let both = self.k.overlap(r, old.a)
                 self.agree(face.args[1], both, old.b, t, "incompatible Glue faces")?
                 self.agree(face.args[2], both, old.c, f, "incompatible Glue faces")?
             }
@@ -682,7 +682,7 @@ impl Checker {
             var other = glue.b
             for old in values {
                 let prev = self.k.node(other)
-                let both = self.k.meet(s.a, prev.a)
+                let both = self.k.overlap(s.a, prev.a)
                 self.agree(arg, both, old, x, "incompatible glued values")?
                 other = prev.d
             }

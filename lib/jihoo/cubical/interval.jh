@@ -160,6 +160,28 @@ pub fn meet(x: Dim, y: Dim) -> Option(Dim) {
     product(x, y, &fuel)
 }
 
+// Only faces discard inconsistent assignments. Doing this before insertion
+// keeps impossible corners out of the width budget. An intersection visits
+// at most WIDTH * WIDTH clause pairs, within the product budget.
+pub fn overlap(x: Dim, y: Dim) -> Option(Dim) {
+    var result = zero()
+    for a in x.clauses {
+        if !consistent(a) { continue }
+        for b in y.clauses {
+            let clause = combine(a, b)
+            if consistent(clause) { insert(&result, clause)? }
+        }
+    }
+    Some(result)
+}
+
+pub fn extend_cover(inout cover: Dim, x: Dim) -> Option(()) {
+    for clause in x.clauses {
+        if consistent(clause) { insert(&cover, clause.clone())? }
+    }
+    Some(())
+}
+
 fn negate(x: Dim, inout fuel: i64) -> Option(Dim) {
     var result = one()
     for clause in x.clauses {
@@ -299,6 +321,52 @@ fn face_intersection() {
         restricted = subst(restricted, id, if high { one() } else { zero() }).unwrap()
     }
     assert(restricted == one(), "the assignment satisfies the face")
+}
+
+#[test]
+fn face_operations_match_interval_restriction() {
+    let i = variable(0)
+    let j = variable(1)
+    let ri = flip(i).unwrap()
+    let rj = flip(j).unwrap()
+    let forms = [
+        zero(), one(), i.clone(), j.clone(), ri.clone(), rj.clone(),
+        meet(i, ri).unwrap(), join(i, ri).unwrap(), meet(i, rj).unwrap(),
+        join(j, ri).unwrap(), join(meet(i, ri).unwrap(), j).unwrap()
+    ]
+    for a in forms {
+        for b in forms {
+            let intersection = overlap(a, b).unwrap()
+            assert(faces(intersection) == faces(meet(a, b).unwrap()), "intersection")
+            var cover = zero()
+            extend_cover(&cover, a).unwrap()
+            extend_cover(&cover, b).unwrap()
+            assert(faces(cover) == faces(join(a, b).unwrap()), "union")
+        }
+    }
+}
+
+#[test]
+fn impossible_corners_do_not_fill_a_face() {
+    var a = zero()
+    var b = zero()
+    for k in 1..9 { a = join(a, variable(k)).unwrap() }
+    for k in 9..18 { b = join(b, variable(k)).unwrap() }
+    assert(overlap(a, b).is_none(), "72 consistent corners exceed the width bound")
+    let i = variable(0)
+    let ri = flip(i).unwrap()
+    let left = meet(i, a).unwrap()
+    let right = meet(ri, b).unwrap()
+    assert(meet(left, right).is_none(), "72 interval clauses still exceed the bound")
+    assert(overlap(left, right).unwrap() == zero(), "no common face")
+    let j = variable(18)
+    let r = join(left, j).unwrap()
+    let s = join(right, j).unwrap()
+    assert(overlap(r, s).unwrap() == j, "preserve the one possible overlap")
+    var cover = zero()
+    extend_cover(&cover, meet(left, ri).unwrap()).unwrap()
+    extend_cover(&cover, meet(right, i).unwrap()).unwrap()
+    assert(cover == zero(), "drop empty alternatives before joining supports")
 }
 
 #[test]

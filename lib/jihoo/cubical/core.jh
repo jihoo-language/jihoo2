@@ -372,6 +372,13 @@ impl Arena {
         dim.empty_face(self.interval(r))
     }
 
+    pub fn overlap(inout self, r: i64, s: i64) -> i64 {
+        if r == I0 || s == I0 { return I0 }
+        if r == I1 || r == s { return s }
+        if s == I1 { return r }
+        self.dimension(dim.overlap(self.interval(r), self.interval(s)))
+    }
+
     // A face is the constraint r = 1. Each consistent clause of its
     // disjunctive normal form restricts some dimensions to endpoints.
     pub fn on_face(inout self, r: i64, a: i64, b: i64) -> bool {
@@ -461,13 +468,16 @@ impl Arena {
         self.unary(Op.Fst, center)
     }
 
-    fn cover(inout self, start: i64) -> i64 {
+    fn cover(inout self, start: i64) -> dim.Dim {
         var side = start
-        var r = I0
+        var r = dim.zero()
         while side != 0 {
             let s = self.node(side)
             let face = if s.op == Op.Tube { s.c } else { s.a }
-            r = if r == I0 { face } else { self.join(r, face) }
+            if dim.extend_cover(&r, self.interval(face)).is_none() {
+                self.limit = true
+                break
+            }
             side = s.d
         }
         r
@@ -479,7 +489,7 @@ impl Arena {
     fn compatible(inout self, lhs: i64, rhs: i64, xs: i64, ys: i64) -> bool {
         let l = self.cover(lhs)
         let r = self.cover(rhs)
-        if dim.faces(self.interval(l)) != dim.faces(self.interval(r)) { return false }
+        if self.limit || l != r { return false }
         var a = lhs
         var x = xs
         while a != 0 {
@@ -489,7 +499,7 @@ impl Arena {
             while b != 0 {
                 let t = self.node(b)
                 if s.op == Op.Tube {
-                    let both = self.meet(s.c, t.c)
+                    let both = self.overlap(s.c, t.c)
                     if !self.empty_face(both) {
                         let j = self.fresh_dim()
                         let u = self.subst(s.b, s.a, j)
@@ -497,7 +507,7 @@ impl Arena {
                         if !self.on_face(both, u, v) { return false }
                     }
                 } else {
-                    let both = self.meet(s.a, t.a)
+                    let both = self.overlap(s.a, t.a)
                     if x != 0 {
                         if !self.on_face(both, self.node(x).a, self.node(y).a) { return false }
                         y = self.node(y).b
@@ -518,7 +528,7 @@ impl Arena {
     // active faces neutral until a further substitution decides them.
     fn across(inout self, i: i64, base: i64, system: i64, value: i64) -> Option(i64) {
         let cover = self.cover(system)
-        for cube in dim.faces(self.interval(cover)) {
+        for cube in dim.faces(cover) {
             if cube.len() != 1 || cube[0].0 != i { return None }
         }
         var side = system
