@@ -1,0 +1,71 @@
+// Derived Kan operations. The checker gives the family and every tube
+// the same fresh direction i. Neither the faces nor the base may use i.
+import jihoo.cubical.core
+
+type Op = core.Op
+
+pub struct Tube {
+    pub face: i64
+    pub body: i64
+}
+
+// Move the base from 0 to 1 and each tube value from i to 1. The latter
+// journey follows k |-> join(i,k), so at i=0 both journeys coincide and
+// at i=1 the tube is unchanged. Now the box has a single fixed type.
+pub fn compose(
+    inout k: core.Arena, i: i64, family: i64, base: i64, tubes: [Tube]
+) -> i64 {
+    let bottom = k.coe(i, family, base)
+    if tubes.len == 0 { return bottom }
+    let target = k.subst(family, i, core.I1)
+    let moving = k.free(family, i)
+    let j = if moving { k.fresh_dim() } else { 0 }
+    let rest = if moving {
+        let up = k.join(i, j)
+        k.subst(family, i, up)
+    } else { family }
+    var system = 0
+    for n in 0..tubes.len {
+        let t = tubes[tubes.len - 1 - n]
+        let body = if moving { k.coe(j, rest, t.body) } else { t.body }
+        system = k.add(Op.Tube, i, body, t.face, system)
+    }
+    k.add(Op.HComp, target, bottom, system, 0)
+}
+
+// Fill up to i by composing a shorter box along j. At i=0 its tubes
+// are constant and hcomp returns the base. At i=1 it is the original box.
+pub fn fill(
+    inout k: core.Arena, i: i64, family: i64, base: i64, tubes: [Tube]
+) -> i64 {
+    let j = k.fresh_dim()
+    let end = k.meet(i, j)
+    let line = k.subst(family, i, end)
+    var sides = Vec(Tube).with_capacity(tubes.len)
+    for t in tubes {
+        sides.push(Tube { face: t.face, body: k.subst(t.body, i, end) })
+    }
+    compose(&k, j, line, base, sides.as_slice())
+}
+
+#[test]
+fn filler_boundaries_before_path_introduction() {
+    // Check the actual body, without using the endpoints stored on a Line.
+    var k = core.Arena.new()
+    let p = k.var_node()
+    let q = k.var_node()
+    let i = k.fresh_dim()
+    let r = k.fresh_dim()
+    let family = k.add(Op.At, p, i, core.BOOL, core.NAT)
+    let point = k.add(Op.At, q, i, core.TRUE, core.ZERO)
+    let sides = [Tube { face: r, body: point }]
+    let top = compose(&k, i, family, core.TRUE, sides)
+    let body = fill(&k, i, family, core.TRUE, sides)
+    let start = k.subst(body, i, core.I0)
+    let end = k.subst(body, i, core.I1)
+    assert(k.same(start, core.TRUE) && k.same(end, top), "both ends of the filler")
+    assert(k.on_face(r, body, point), "entire tube on the active face")
+    let empty = k.subst(top, r, core.I0)
+    let moved = k.coe(i, family, core.TRUE)
+    assert(k.same(empty, moved) && !k.limit, "transport on the opposite face")
+}

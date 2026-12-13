@@ -1,6 +1,7 @@
 // Bidirectional checker for the experimental cubical proof language.
 // Source expressions are untrusted. Only checked terms enter the context.
 import jihoo.cubical.core as core
+import jihoo.cubical.kan
 import jihoo.cubical.reader as reader
 import jihoo.cubical.tactic
 import jihoo.cubical.print as pretty
@@ -96,18 +97,23 @@ impl Checker {
         }
     }
 
-    // Dimensions have their own sort. They cannot be used as terms or
-    // quantified over by ordinary Pi types. An underscore never binds a name.
-    fn bind(inout self, e: Expr, ty: i64) -> Result(i64, Error) {
+    fn introduce(inout self, e: Expr, x: i64, ty: i64) -> Result((), Error) {
         if e.args.len() != 0 || arity(e.name.as_str()) >= 0 {
             return Err(error(e, "expected a binder name"))
         }
+        self.locals.push(Binding { name: e.name.clone(), value: typed(x, ty) })
+        Ok(())
+    }
+
+    // Dimensions have their own sort. They cannot be used as terms or
+    // quantified over by ordinary Pi types. An underscore never binds a name.
+    fn bind(inout self, e: Expr, ty: i64) -> Result(i64, Error) {
         let x = if ty == 0 { self.k.fresh_dim() } else { self.k.var_node() }
         if ty != 0 {
             let sort = self.k.whnf(ty)
             if sort.op == Op.Universe { self.levels.insert(x, sort.a) }
         }
-        self.locals.push(Binding { name: e.name.clone(), value: typed(x, ty) })
+        self.introduce(e, x, ty)?
         Ok(x)
     }
 
@@ -416,9 +422,10 @@ impl Checker {
                 Ok(typed(self.k.add(Op.Transport, i, family, x, 0), end))
             }
             "Equiv" | "ua" | "V" => self.equivalence(e)
-            "hcomp" | "Glue" => self.system(e)
+            "hcomp" => self.composition(e)
+            "Glue" => self.glue_type(e)
             "glue" | "unglue" => self.gluing(e)
-            "face" => Err(error(e, "face outside Glue or hcomp"))
+            "face" => Err(error(e, "face outside Glue or composition"))
             "if" => {
                 let b = self.check(a[0], core.BOOL)?
                 let yes = self.infer(a[1])?
@@ -442,6 +449,9 @@ impl Checker {
                     return Err(error(e, "dimension used as a term"))
                 }
                 let Some(value) = self.lookup(e.name) else {
+                    // Derived forms leave existing definitions such as
+                    // a user-written fill in scope.
+                    if e.name == "comp" || e.name == "fill" { return self.composition(e) }
                     return Err(error(e, "unknown name " + e.name.as_str()))
                 }
                 if e.name == "_" { return Err(error(e, "anonymous binder has no name")) }
@@ -526,53 +536,75 @@ impl Checker {
 // Face terms are checked in the whole context. Their boundary equations
 // and agreement on overlaps are checked in the restricted contexts.
 impl Checker {
-    fn system(inout self, e: Expr) -> Result(Typed, Error) {
-        let glue = e.name == "Glue"
-        let (a, level) = self.formation(e.args[0])?
-        let base = if glue { 0 } else { self.check(e.args[1], a)? }
-        let first = if glue { 1 } else { 2 }
-        var items = Vec(core.Node).new()
+    fn face(inout self, e: Expr) -> Result(i64, Error) {
+        if e.name != "face" { return Err(error(e, "expected a face")) }
+        check_arity(e)?
+        self.dimension(e.args[0])
+    }
+
+    fn composition(inout self, e: Expr) -> Result(Typed, Error) {
+        let fixed = e.name == "hcomp"
+        let first = if fixed { 2 } else { 3 }
+        if e.args.len() < first || e.args.len() > first + 16 {
+            return Err(error(e, "expected a direction, a type family, a base and up to 16 faces"))
+        }
+        let i = if fixed { self.k.fresh_dim() } else { self.bind(e.args[0], 0)? }
+        let (family, _) = self.formation(e.args[first - 2])?
+        if !fixed { self.locals.pop() }
+        let source = self.k.subst(family, i, core.I0)
+        let base = self.check(e.args[first - 1], source)?
+        var tubes = Vec(kan.Tube).new()
         for face in e.args.as_slice()[first..] {
-            if face.name != "face" { return Err(error(face, "expected a face")) }
-            check_arity(face)?
-            let r = self.dimension(face.args[0])?
-            if glue {
-                let (t, u) = self.formation(face.args[1])?
-                if u != level { return Err(error(face, "glued types must share a universe")) }
-                let equiv = self.k.equiv(t, a)
-                let f = self.check(face.args[2], equiv)?
-                for old in items {
-                    let both = self.k.meet(r, old.a)
-                    if !self.k.on_face(both, t, old.b) || !self.k.on_face(both, f, old.c) {
-                        return Err(error(face, "incompatible Glue faces"))
-                    }
-                }
-                items.push(core.Node { op: Op.Side, a: r, b: t, c: f, d: 0 })
-            } else {
-                let j = self.bind(face.args[1], 0)?
-                let value = self.check(face.args[2], a)?
-                self.locals.pop()
-                let start = self.k.subst(value, j, core.I0)
-                if !self.k.on_face(r, start, base) {
-                    return Err(error(face, "composition face disagrees with the base"))
-                }
-                for old in items {
-                    let both = self.k.meet(r, old.c)
-                    let previous = self.k.subst(old.b, old.a, j)
-                    if !self.k.on_face(both, value, previous) {
-                        return Err(error(face, "incompatible composition faces"))
-                    }
-                }
-                items.push(core.Node { op: Op.Tube, a: j, b: value, c: r, d: 0 })
+            let r = self.face(face)?
+            // Each tube has its own source binder but runs along the
+            // same axis. The face itself is outside the binder's scope.
+            self.introduce(face.args[1], i, 0)?
+            let value = self.check(face.args[2], family)?
+            self.locals.pop()
+            let start = self.k.subst(value, i, core.I0)
+            if !self.k.on_face(r, start, base) {
+                return Err(error(face, "composition face disagrees with the base"))
             }
+            for old in tubes {
+                let both = self.k.meet(r, old.face)
+                if !self.k.on_face(both, value, old.body) {
+                    return Err(error(face, "incompatible composition faces"))
+                }
+            }
+            tubes.push(kan.Tube { face: r, body: value })
+        }
+        let top = kan.compose(&self.k, i, family, base, tubes.as_slice())
+        if e.name == "fill" {
+            let body = kan.fill(&self.k, i, family, base, tubes.as_slice())
+            let line = self.k.add(Op.Line, i, body, base, top)
+            return Ok(typed(line, self.k.add(Op.Path, i, family, base, top)))
+        }
+        Ok(typed(top, self.k.subst(family, i, core.I1)))
+    }
+
+    fn glue_type(inout self, e: Expr) -> Result(Typed, Error) {
+        let (a, level) = self.formation(e.args[0])?
+        var items = Vec(core.Node).new()
+        for face in e.args.as_slice()[1..] {
+            let r = self.face(face)?
+            let (t, u) = self.formation(face.args[1])?
+            if u != level { return Err(error(face, "glued types must share a universe")) }
+            let equiv = self.k.equiv(t, a)
+            let f = self.check(face.args[2], equiv)?
+            for old in items {
+                let both = self.k.meet(r, old.a)
+                if !self.k.on_face(both, t, old.b) || !self.k.on_face(both, f, old.c) {
+                    return Err(error(face, "incompatible Glue faces"))
+                }
+            }
+            items.push(core.Node { op: Op.Side, a: r, b: t, c: f, d: 0 })
         }
         var system = 0
         for i in 0..items.len() {
             let n = items[items.len() - 1 - i]
             system = self.k.add(n.op, n.a, n.b, n.c, system)
         }
-        if glue { return Ok(typed(self.k.binary(Op.Glue, a, system), self.universe(level))) }
-        Ok(typed(self.k.add(Op.HComp, a, base, system, 0), a))
+        Ok(typed(self.k.binary(Op.Glue, a, system), self.universe(level)))
     }
 
     fn gluing(inout self, e: Expr) -> Result(Typed, Error) {
@@ -1211,6 +1243,26 @@ fn simplify_and_rewrite_paths() {
         "type family")
     rejects("eval rewrite(ann(refl, Path(Bool, true, true)), lam(x, Bool, Bool), zero);",
         "type mismatch")
+}
+
+#[test]
+fn dependent_composition_and_filling() {
+    let defs = "def E : U1 = Path(U, Bool, Nat);" +
+        "def P : E -> U = fun(t, PathP(i, at(t, i), true, zero));"
+    accepts(defs.as_str() + "check fun(t, fun(p, refl)) : Pi(t, E, Pi(p, P(t)," +
+        "Path(P(t), fill(i, at(t, i), true, face(1, j, at(p, j))), p)));")
+    accepts(defs.as_str() + "check fun(t, fun(p, refl)) : Pi(t, E, Pi(p, P(t)," +
+        "Path(Nat, comp(i, at(t, i), true, face(1, j, at(p, j))), zero)));")
+    rejects(defs + "check fun(t, comp(i, at(t, i), true, face(1, j, zero))) : E -> Nat;",
+        "type mismatch")
+    rejects("eval comp(i, Bool, zero);", "type mismatch")
+    rejects("eval fill(i, Bool, true, face(1, j, false));", "disagrees with the base")
+    rejects("eval comp(i, Bool, true, face(i, j, true));", "expected a dimension")
+    rejects("eval fill(i, Bool, true, face(1, i, i));", "dimension used as a term")
+    rejects("eval comp(i, Bool);", "direction")
+    rejects("eval fill(i, Bool, true" + ", face(0, j, true)".repeat(17) + ");", "16 faces")
+    rejects("check fun(p, comp(i, U, Bool, face(1, j, at(p, j)), face(1, k, Bool))) :" +
+        "Path(U, Bool, Nat) -> U;", "incompatible composition faces")
 }
 
 #[test]

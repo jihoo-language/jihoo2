@@ -329,7 +329,7 @@ impl Arena {
         self.binder(Op.Sigma, f, map, evidence)
     }
 
-    fn coe(inout self, i: i64, family: i64, x: i64) -> i64 {
+    pub fn coe(inout self, i: i64, family: i64, x: i64) -> i64 {
         if !self.free(family, i) { return x }
         self.add(Op.Transport, i, family, x, 0)
     }

@@ -1,5 +1,6 @@
 // input: examples/cubical/cell.jhp
 // input: examples/cubical/add_comm.jhp
+// input: examples/cubical/filling.jhp
 // input: examples/cubical/implicit.jhp
 // input: examples/cubical/negation.jhp
 // input: examples/cubical/square.jhp
@@ -23,6 +24,7 @@ fn example(file: str, expected: str) {
 fn main() {
     example("cell", "")
     example("add_comm", "succ(succ(succ(zero)))\n")
+    example("filling", "true\nfalse\n")
     example("implicit", "succ(zero)\n")
     example("negation", "false\ntrue\nfalse\ntrue\ntrue\n")
     example("square", "true\n")
