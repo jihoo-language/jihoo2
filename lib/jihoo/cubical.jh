@@ -694,6 +694,12 @@ impl Checker {
 // Implicit arguments are a calling convention on named definitions.
 // Their signatures elaborate to ordinary Pi types. No unknowns enter
 // conversion or the stored terms.
+enum Hint {
+    Ready(Typed)
+    NeedsGoal
+    Pending(Typed, Vec(Hint))
+}
+
 impl Checker {
     fn signature(inout self, e: Expr) -> Result((i64, i64, i64), Error) {
         if e.name != "implicit" {
@@ -728,19 +734,21 @@ impl Checker {
     }
 
     // Only called on types taken from a checked signature or argument.
-    // A computed nondependent product may not have a source annotation.
+    // Inferred products may lack a source annotation. The universe rule
+    // uses the levels of the domain and body even when the body is open.
     fn known_level(inout self, t: i64, depth: i64) -> Option(i64) {
         if depth > 64 || !self.k.spend() { return None }
         match self.levels.get(t) {
             Some(u) => return Some(u)
             None => {}
         }
-        let v = self.k.whnf(t)
+        let head = self.k.head(t)
+        if head != t { return self.known_level(head, depth + 1) }
+        let v = self.k.node(head)
         let u = match v.op {
             Bool | Nat | Fin => 0
             Universe => v.a + 1
             Pi | Sigma | Path => {
-                if self.k.free(v.b, v.a) { return None }
                 let b = self.known_level(v.b, depth + 1)?
                 if v.op == Op.Path { b } else { max(b, self.known_level(v.c, depth + 1)?) }
             }
@@ -751,102 +759,164 @@ impl Checker {
         Some(u)
     }
 
-    // Match only subterms whose type is known. In particular a type
-    // variable must be solved at its own universe level. Never take a
-    // candidate out from under a binder that it depends on.
-    fn candidate(inout self, pattern: i64, actual: i64, x: i64, sort: i64,
-        natural: bool, depth: i64) -> Option(i64) {
-            if depth > 64 || !self.k.spend() || !self.k.free(pattern, x) { return None }
-            let p = self.k.head(pattern)
-            let a = self.k.head(actual)
-            let v = self.k.node(a)
-            if p == x {
-                if natural { return if self.k.same(sort, core.NAT) { Some(actual) } else { None } }
-                let u = self.k.whnf(sort)
-                if u.op != Op.Universe { return None }
-                let level = self.known_level(actual, 0)?
-                return if level == u.a { Some(actual) } else { None }
+    // The actual subterm is either a type (ty = 0) or a term of known
+    // type ty. Every descent must preserve this invariant. In particular,
+    // the two endpoints of PathP can have different types.
+    fn candidate(
+        inout self, hidden: core.Node, pattern: i64, actual: i64, ty: i64, depth: i64
+    ) -> Option(i64) {
+        if depth > 64 || !self.k.spend() || !self.k.free(pattern, hidden.a) { return None }
+        let id = self.k.head(pattern)
+        if id == hidden.a {
+            if ty != 0 {
+                return if self.k.same(hidden.c, ty) { Some(actual) } else { None }
             }
-            let pat = self.k.node(p)
-            if pat.op != v.op { return None }
-            match pat.op {
-                Fin | Succ => self.candidate(pat.a, v.a, x, sort, true, depth + 1)
-                Pi | Sigma | Path => {
-                    if pat.op != Op.Path {
-                        match self.candidate(pat.c, v.c, x, sort, false, depth + 1) {
-                            Some(t) => return Some(t)
-                            None => {}
-                        }
-                    }
-                    if pat.op != Op.Path && pat.c == pat.b && v.c == v.b { return None }
-                    if self.k.free(v.b, v.a) { return None }
-                    self.candidate(pat.b, v.b, x, sort, false, depth + 1)
-                }
-                _ => None
-            }
+            let u = self.k.whnf(hidden.c)
+            if u.op != Op.Universe { return None }
+            let level = self.known_level(actual, 0)?
+            return if level == u.a { Some(actual) } else { None }
         }
-
-    fn insert_args(inout self, e: Expr, value: Typed, expected: i64) -> Result(Typed, Error) {
-        // Infer explicit argument types at most once. Introductions that
-        // need a goal wait until the hidden arguments have been supplied.
-        var hints = Vec(Option(Typed)).new()
-        for arg in e.args {
-            if arg.args.is_empty() {
-                match self.lookup(arg.name) {
-                    Some(v) if v.implicit > 0 => {
-                        hints.push(None)
-                        continue
+        let p = self.k.node(id)
+        let v = self.k.whnf(actual)
+        if p.op != v.op { return None }
+        let next = depth + 1
+        match p.op {
+            Fin | Succ | FZero => self.candidate(hidden, p.a, v.a, core.NAT, next)
+            FSucc => {
+                let fin = self.k.unary(Op.Fin, v.b)
+                self.candidate(hidden, p.a, v.a, fin, next)
+            }
+            Pi | Sigma | Path => {
+                if p.op != Op.Path {
+                    match self.candidate(hidden, p.c, v.c, 0, next) {
+                        Some(t) => return Some(t)
+                        None => {}
                     }
+                    if p.c == p.b && v.c == v.b { return None }
+                }
+                // A dependent body may still contain a closed solution.
+                // Check the solution itself at every binder it crosses.
+                match self.candidate(hidden, p.b, v.b, 0, next) {
+                    Some(t) if !self.k.free(t, v.a) => return Some(t)
                     _ => {}
                 }
+                if p.op != Op.Path { return None }
+                let left = self.k.subst(v.b, v.a, core.I0)
+                match self.candidate(hidden, p.c, v.c, left, next) {
+                    Some(t) => return Some(t)
+                    None => {}
+                }
+                let right = self.k.subst(v.b, v.a, core.I1)
+                if p.c == p.d && v.c == v.d && left == right { return None }
+                self.candidate(hidden, p.d, v.d, right, next)
             }
+            _ => None
+        }
+    }
+
+    // Prepare an argument tree once. A nested call that needs its result
+    // type keeps its checked arguments until the outer call supplies a goal.
+    // Retrying inference on the original expressions can duplicate work at
+    // every level of nesting.
+    fn argument_hints(inout self, e: Expr) -> Result(Vec(Hint), Error) {
+        var hints = Vec(Hint).new()
+        for arg in e.args {
             match arg.name.as_str() {
-                "fun" | "path" | "pair" | "?" | "simp" | "refl" => hints.push(None)
-                _ => hints.push(Some(self.infer(arg)?))
+                "fun" | "path" | "pair" | "?" | "simp" | "refl" => {
+                    hints.push(Hint.NeedsGoal)
+                    continue
+                }
+                _ => {}
+            }
+            match self.lookup(arg.name) {
+                Some(v) if v.implicit > 0 => {
+                    if arg.args.is_empty() {
+                        hints.push(Hint.NeedsGoal)
+                        continue
+                    }
+                    let args = self.argument_hints(arg)?
+                    let f = self.specialize(arg, v, 0, args.as_slice())?
+                    if f.implicit > 0 {
+                        hints.push(Hint.Pending(v, args))
+                    } else {
+                        let result = self.apply_hints(arg, f, 0, args.as_slice())?
+                        hints.push(Hint.Ready(result))
+                    }
+                }
+                _ => hints.push(Hint.Ready(self.infer(arg)?))
             }
         }
+        Ok(hints)
+    }
+
+    // Solve in signature order so each domain sees the earlier solutions.
+    // Stop at the first unknown and leave it for the expected type, if any.
+    fn specialize(
+        inout self, e: Expr, value: Typed, expected: i64, hints: [Hint]
+    ) -> Result(Typed, Error) {
         var f = value
-        for j in 0..value.implicit {
+        while f.implicit > 0 {
             let p = self.k.whnf(f.ty)
             if p.op != Op.Pi { return Err(error(e, "expected an implicit parameter")) }
             var rest = p.b
-            for _ in j + 1..value.implicit { rest = self.k.whnf(rest).b }
+            for _ in 1..f.implicit { rest = self.k.whnf(rest).b }
             var solution: Option(i64) = None
             for hint in hints {
+                if !self.k.spend() { return Ok(f) }
                 let arg = self.k.whnf(rest)
                 if arg.op != Op.Pi { return Err(error(e, "too many arguments")) }
-                match hint {
-                    Some(v) => solution = self.candidate(arg.c, v.ty, p.a, p.c, false, 0)
-                    None => {}
-                }
-                if solution.is_some() { break }
                 rest = arg.b
+                let Ready(v) = hint else { continue }
+                solution = self.candidate(p, arg.c, v.ty, 0, 0)
+                if solution.is_some() { break }
+                // Only specialize later patterns with a checked argument.
+                if self.k.free(rest, arg.a) && self.k.same(arg.c, v.ty) {
+                    rest = self.k.subst(rest, arg.a, v.term)
+                }
             }
             if solution.is_none() && expected != 0 {
-                solution = self.candidate(rest, expected, p.a, p.c, false, 0)
+                solution = self.candidate(p, rest, expected, 0, 0)
             }
-            let Some(ty) = solution else {
-                return Err(error(e, "cannot infer implicit argument " + (j + 1).to_string() +
-                    " of " + e.name.as_str() + ", use explicit(" + e.name.as_str() + ")"))
-            }
-            let result = self.k.subst(p.b, p.a, ty)
-            f = typed(self.k.binary(Op.App, f.term, ty), result)
-        }
-        for i, arg in e.args {
-            match hints[i] {
-                None => f = self.apply(f, arg)?
-                Some(v) => {
-                    let p = self.k.whnf(f.ty)
-                    if p.op != Op.Pi { return Err(error(arg, "expected a function")) }
-                    if !self.k.same(p.c, v.ty) {
-                        return Err(self.mismatch(arg, "type mismatch", p.c, v.ty))
-                    }
-                    let result = self.k.subst(p.b, p.a, v.term)
-                    f = typed(self.k.binary(Op.App, f.term, v.term), result)
-                }
+            let Some(t) = solution else { break }
+            let result = self.k.subst(p.b, p.a, t)
+            f = Typed {
+                term: self.k.binary(Op.App, f.term, t),
+                ty: result,
+                implicit: f.implicit - 1
             }
         }
         Ok(f)
+    }
+
+    fn apply_hints(
+        inout self, e: Expr, value: Typed, expected: i64, hints: [Hint]
+    ) -> Result(Typed, Error) {
+        var f = self.specialize(e, value, expected, hints)?
+        if f.implicit > 0 {
+            let position = value.implicit - f.implicit + 1
+            return Err(error(e, "cannot infer implicit argument " + position.to_string() +
+                " of " + e.name.as_str() + ", use explicit(" + e.name.as_str() + ")"))
+        }
+        for i, arg in e.args {
+            let p = self.k.whnf(f.ty)
+            if p.op != Op.Pi { return Err(error(arg, "expected a function")) }
+            let v = match hints[i] {
+                NeedsGoal => typed(self.check(arg, p.c)?, p.c)
+                Pending(g, args) => self.apply_hints(arg, g, p.c, args.as_slice())?
+                Ready(known) => known
+            }
+            if !self.k.same(p.c, v.ty) {
+                return Err(self.mismatch(arg, "type mismatch", p.c, v.ty))
+            }
+            let result = self.k.subst(p.b, p.a, v.term)
+            f = typed(self.k.binary(Op.App, f.term, v.term), result)
+        }
+        Ok(f)
+    }
+
+    fn insert_args(inout self, e: Expr, value: Typed, expected: i64) -> Result(Typed, Error) {
+        let hints = self.argument_hints(e)?
+        self.apply_hints(e, value, expected, hints.as_slice())
     }
 }
 
@@ -1035,6 +1105,71 @@ fn implicit_arguments_and_goals() {
     rejects("check fun(x, ?) : Bool -> Nat;", "unsolved hole, goal Nat")
     rejects("check fun(x, ?) : Bool -> Nat;", "x (x")
     rejects("eval ?;", "unsolved hole")
+}
+
+#[test]
+fn implicit_dependent_domains() {
+    let id = "def id : implicit(A, U, A -> A) = fun(A, fun(x, x));"
+    accepts(id + "eval id(lam(n, Nat, fzero(n)))(zero);")
+    accepts("def id : implicit(A, U1, A -> A) = fun(A, fun(x, x));" +
+        "eval id(lam(A, U, lam(x, A, x)))(Bool)(false);")
+    rejects(id + "eval id(lam(A, U, lam(x, A, x)));", "cannot infer implicit argument")
+    // The body depends on n, but the solution Bool itself does not.
+    accepts("def use : implicit(A, U, Pi(n, Nat, A -> Fin(succ(n))) -> A -> A) =" +
+        "fun(A, fun(f, fun(x, x))); eval use(lam(m, Nat, lam(b, Bool, fzero(m))))(false);")
+    // Specialize the domain of the second argument with the checked first one.
+    accepts("def size : implicit(n, Nat, Pi(b, Bool, if(b, Fin(n), Nat) -> Nat)) =" +
+        "fun(n, fun(b, fun(x, n))); check refl : Path(Nat, size(true, fzero(zero)), succ(zero));")
+}
+
+#[test]
+fn implicit_scope_and_universes() {
+    rejects("def escape : implicit(A, U, Pi(B, U, B -> A) -> U) = fun(A, fun(f, A));" +
+        "eval escape(lam(T, U, lam(x, T, x)));", "cannot infer implicit argument")
+    rejects("def escape : implicit(n, Nat, Sigma(k, Nat, Path(Nat, n, k)) -> Nat) =" +
+        "fun(n, fun(p, n)); eval escape(ann(pair(zero, refl), Sigma(j, Nat, Path(Nat, j, j))));",
+        "cannot infer implicit argument")
+    rejects("def escape : implicit(A, U, Path(A -> A, fun(x, x), fun(x, x)) -> U) =" +
+        "fun(A, fun(p, A)); check fun(q, escape(ann(path(i, fun(x, x))," +
+        "PathP(i, at(q, i) -> at(q, i), fun(x, x), fun(x, x))))) : Path(U, Bool, Bool) -> U;",
+        "cannot infer implicit argument")
+    rejects("def loop : implicit(A, U, Path(U, A, A) -> U) = fun(A, fun(p, A));" +
+        "eval loop(ann(refl, Path(U1, U, U)));", "cannot infer implicit argument")
+}
+
+#[test]
+fn implicit_path_endpoints() {
+    accepts(
+        "def end : implicit(y, Nat, Pi(p, Path(U, Bool, Nat), PathP(i, at(p, i), true, y) -> Nat)) =" +
+            "fun(y, fun(p, fun(q, y))); check fun(p, fun(n, fun(q, refl))) :" +
+            "Pi(p, Path(U, Bool, Nat), Pi(n, Nat, Pi(q, PathP(i, at(p, i), true, n)," +
+            "Path(Nat, end(p, q), n))));"
+    )
+    accepts(
+        "def pred : implicit(n, Nat, implicit(x, Fin(n)," +
+            "Path(Fin(succ(n)), fsucc(x), fsucc(x)) -> Fin(n))) = fun(n, fun(x, fun(p, x)));" +
+            "def k : Fin(succ(succ(zero))) = fsucc(fzero(zero));" +
+            "check refl : Path(Fin(succ(zero)), pred(ann(refl, Path(Fin(succ(succ(zero))), k, k))), fzero(zero));"
+    )
+    let point = "def point : implicit(n, Nat, Path(Nat, n, n) -> Nat) = fun(n, fun(p, n));"
+    rejects(
+        point + "eval point(ann(refl, Path(Bool, true, true)));",
+        "cannot infer implicit argument"
+    )
+    rejects(point + "check fun(n, fun(p, point(p))) : Pi(n, Nat, Path(Nat, zero, n) -> Nat);",
+        "type mismatch")
+}
+
+#[test]
+fn nested_implicit_calls() {
+    let defs = "def id : implicit(A, U, A -> A) = fun(A, fun(x, x));" +
+        "def base : implicit(A, U, implicit(n, Nat, A -> Fin(succ(n)))) =" +
+        "fun(A, fun(n, fun(x, fzero(n))));"
+    accepts(defs.as_str() + "def pick : implicit(A, U, A -> A -> A) = fun(A, fun(x, fun(y, x)));" +
+        "eval pick(base(true), id(fzero(zero)));")
+    let chain = "id(".repeat(100) + "base(false)" + ")".repeat(100)
+    accepts(defs.as_str() + "check " + chain + " : Fin(succ(succ(zero)));")
+    rejects(defs + "check id(base(true)) : Fin(zero);", "cannot infer implicit argument 2 of base")
 }
 
 #[test]

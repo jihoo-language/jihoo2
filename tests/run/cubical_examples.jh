@@ -1,5 +1,6 @@
 // input: examples/cubical/cell.jhp
 // input: examples/cubical/add_comm.jhp
+// input: examples/cubical/implicit.jhp
 // input: examples/cubical/negation.jhp
 // input: examples/cubical/swap.jhp
 // input: examples/cubical/univalence.jhp
@@ -21,6 +22,7 @@ fn example(file: str, expected: str) {
 fn main() {
     example("cell", "")
     example("add_comm", "succ(succ(succ(zero)))\n")
+    example("implicit", "succ(zero)\n")
     example("negation", "false\ntrue\nfalse\ntrue\ntrue\n")
     example("swap", "pair(succ(zero), true)\npair(true, succ(zero))\ntrue\n")
     example("vectors", "true\n")
