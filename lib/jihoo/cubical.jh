@@ -1,0 +1,1079 @@
+// Bidirectional checker for the experimental cubical proof language.
+// Source expressions are untrusted. Only checked terms enter the context.
+import jihoo.cubical.core as core
+import jihoo.cubical.reader as reader
+import jihoo.cubical.tactic
+import jihoo.cubical.print as pretty
+
+type Op = core.Op
+type Expr = reader.Expr
+pub type Error = reader.Error
+
+struct Typed {
+    term: i64
+    ty: i64
+    implicit: i64
+}
+
+struct Binding {
+    name: String
+    value: Typed
+}
+
+// The compiler can request a single primitive value instead of printed
+// normal forms. Inspect the type and constructors before returning a value.
+pub enum Scalar { Boolean(bool), Natural(i64), Index(i64, i64) }
+
+struct Checker {
+    k: core.Arena
+    globals: Map(String, Typed)
+    locals: Vec(Binding)
+    levels: Map(i64, i64)
+}
+
+fn error(e: Expr, message: str) -> Error {
+    Error { offset: e.offset, message: message.to_string() }
+}
+
+fn typed(term: i64, ty: i64) -> Typed { Typed { term, ty, implicit: 0 } }
+
+// Universe levels are non-cumulative. Leave room for inferred successors.
+fn level(name: str) -> Option(i64) {
+    if name == "U" { return Some(0) }
+    if name.len < 2 || name.len > 7 || name[0] != 'U' { return None }
+    var n = 0
+    for b in name[1..] {
+        if !is_digit(b) { return None }
+        n = n * 10 + (b - '0') as i64
+    }
+    Some(n)
+}
+
+fn arity(name: str) -> i64 {
+    match name {
+        "hcomp" | "Glue" | "glue" | "Bool" | "true" | "false" | "Nat" | "zero" | "0" | "1" | "?" |
+            "simp" | "refl" => 0
+        "explicit" | "fst" | "snd" | "succ" | "rev" | "Fin" | "fzero" | "fsucc" | "toNat" => 1
+        "unglue" | "fun" | "path" | "pair" | "ann" | "Equiv" | "at" | "join" | "meet" | "$app" => 2
+        "face" | "Pi" | "Sigma" | "implicit" | "lam" | "rewrite" | "Path" | "transport" | "ua" |
+            "if" => 3
+        "PathP" | "V" | "boolInd" | "natInd" | "finInd" => 4
+        _ => if level(name).is_some() { 0 } else { -1 }
+    }
+}
+
+fn check_arity(e: Expr) -> Result((), Error) {
+    if e.name == "Glue" || e.name == "glue" || e.name == "hcomp" {
+        let first = if e.name == "Glue" { 1 } else { 2 }
+        if e.args.len() <= first || e.args.len() > first + 16 {
+            return Err(error(e, "expected a system of 1 to 16 faces"))
+        }
+        return Ok(())
+    }
+    if e.name == "simp" {
+        if e.args.len() > 32 { return Err(error(e, "simp accepts at most 32 path hints")) }
+        return Ok(())
+    }
+    let n = arity(e.name.as_str())
+    if n >= 0 && e.args.len() != n {
+        return Err(error(e, e.name.as_str() + " expects " + n.to_string() + " arguments"))
+    }
+    Ok(())
+}
+
+impl Checker {
+    fn universe(inout self, n: i64) -> i64 { self.k.unary(Op.Universe, n) }
+
+    fn lookup(self, name: String) -> Option(Typed) {
+        var i = self.locals.len()
+        while i > 0 {
+            i -= 1
+            if self.locals[i].name == name { return Some(self.locals[i].value) }
+        }
+        match self.globals.get(name) {
+            Some(value) => Some(value)
+            None => None
+        }
+    }
+
+    // Dimensions have their own sort. They cannot be used as terms or
+    // quantified over by ordinary Pi types. An underscore never binds a name.
+    fn bind(inout self, e: Expr, ty: i64) -> Result(i64, Error) {
+        if e.args.len() != 0 || arity(e.name.as_str()) >= 0 {
+            return Err(error(e, "expected a binder name"))
+        }
+        let x = if ty == 0 { self.k.fresh_dim() } else { self.k.var_node() }
+        if ty != 0 {
+            let sort = self.k.whnf(ty)
+            if sort.op == Op.Universe { self.levels.insert(x, sort.a) }
+        }
+        self.locals.push(Binding { name: e.name.clone(), value: typed(x, ty) })
+        Ok(x)
+    }
+
+    fn dimension(inout self, e: Expr) -> Result(i64, Error) {
+        check_arity(e)?
+        match e.name.as_str() {
+            "0" => Ok(core.I0)
+            "1" => Ok(core.I1)
+            "rev" => {
+                let r = self.dimension(e.args[0])?
+                Ok(self.k.rev(r))
+            }
+            "meet" | "join" => {
+                let a = self.dimension(e.args[0])?
+                let b = self.dimension(e.args[1])?
+                Ok(if e.name == "meet" { self.k.meet(a, b) } else { self.k.join(a, b) })
+            }
+            _ => {
+                if e.args.is_empty() && e.name != "_" {
+                    match self.lookup(e.name) {
+                        Some(v) => if v.ty == 0 { return Ok(v.term) }
+                        None => {}
+                    }
+                }
+                Err(error(e, "expected a dimension"))
+            }
+        }
+    }
+
+    // Return a type and the universe level at which it was formed.
+    fn formation(inout self, e: Expr) -> Result((i64, i64), Error) {
+        let v = self.infer(e)?
+        let u = self.k.whnf(v.ty)
+        if u.op != Op.Universe { return Err(error(e, "expected a type")) }
+        self.levels.insert(v.term, u.a)
+        Ok((v.term, u.a))
+    }
+
+    fn mismatch(inout self, e: Expr, description: str, expected: i64, found: i64) -> Error {
+        let want = pretty.brief(&self.k, expected)
+        let got = pretty.brief(&self.k, found)
+        error(e, description + ", expected " + want + ", found " + got)
+    }
+
+    fn check(inout self, e: Expr, ty: i64) -> Result(i64, Error) {
+        check_arity(e)?
+        let a = e.args
+        match e.name.as_str() {
+            "?" => Err(self.goal(e, ty))
+            "simp" | "refl" => self.simplify(e, ty)
+            "fun" => {
+                let p = self.k.whnf(ty)
+                if p.op != Op.Pi { return Err(error(e, "function requires a Pi type")) }
+                let x = self.bind(a[0], p.c)?
+                let expected = self.k.subst(p.b, p.a, x)
+                let b = self.check(a[1], expected)?
+                self.locals.pop()
+                Ok(self.k.binder(Op.Lam, x, p.c, b))
+            }
+            "pair" => {
+                let p = self.k.whnf(ty)
+                if p.op != Op.Sigma { return Err(error(e, "pair requires a Sigma type")) }
+                let x = self.check(a[0], p.c)?
+                let expected = self.k.subst(p.b, p.a, x)
+                let y = self.check(a[1], expected)?
+                Ok(self.k.binary(Op.Pair, x, y))
+            }
+            "path" => {
+                let p = self.k.whnf(ty)
+                if p.op != Op.Path { return Err(error(e, "path requires a path type")) }
+                let i = self.bind(a[0], 0)?
+                let expected = self.k.subst(p.b, p.a, i)
+                let body = self.check(a[1], expected)?
+                self.locals.pop()
+                let left = self.k.subst(body, i, core.I0)
+                if !self.k.same(left, p.c) {
+                    return Err(self.mismatch(e, "path endpoint at 0", p.c, left))
+                }
+                let right = self.k.subst(body, i, core.I1)
+                if !self.k.same(right, p.d) {
+                    return Err(self.mismatch(e, "path endpoint at 1", p.d, right))
+                }
+                Ok(self.k.add(Op.Line, i, body, p.c, p.d))
+            }
+            _ => {
+                let v = self.infer_with(e, ty)?
+                if !self.k.same(v.ty, ty) {
+                    return Err(self.mismatch(e, "type mismatch", ty, v.ty))
+                }
+                Ok(v.term)
+            }
+        }
+    }
+
+    fn apply(inout self, f: Typed, arg: Expr) -> Result(Typed, Error) {
+        let p = self.k.whnf(f.ty)
+        if p.op != Op.Pi { return Err(error(arg, "expected a function before this argument")) }
+        let x = self.check(arg, p.c)?
+        let result = self.k.subst(p.b, p.a, x)
+        Ok(typed(self.k.binary(Op.App, f.term, x), result))
+    }
+
+    fn path_type(inout self, e: Expr) -> Result(Typed, Error) {
+        let a = e.args
+        let dependent = e.name == "PathP"
+        let i = if dependent { self.bind(a[0], 0)? } else { self.k.fresh_dim() }
+        let j = if dependent { 1 } else { 0 }
+        let (family, u) = self.formation(a[j])?
+        if dependent { self.locals.pop() }
+        let start = self.k.subst(family, i, core.I0)
+        let end = self.k.subst(family, i, core.I1)
+        let left = self.check(a[j + 1], start)?
+        let right = self.check(a[j + 2], end)?
+        let p = self.k.add(Op.Path, i, family, left, right)
+        Ok(typed(p, self.universe(u)))
+    }
+
+    fn equivalence(inout self, e: Expr) -> Result(Typed, Error) {
+        let args = e.args
+        let j = if e.name == "V" { 1 } else { 0 }
+        let (a, u) = self.formation(args[j])?
+        let (b, v) = self.formation(args[j + 1])?
+        if u != v { return Err(error(e, "equivalence requires types in the same universe")) }
+        let eq = self.k.equiv(a, b)
+        let universe = self.universe(u)
+        if e.name == "Equiv" { return Ok(typed(eq, universe)) }
+        let witness = self.check(args[j + 2], eq)?
+        let i = if j == 1 { self.dimension(args[0])? } else { self.k.fresh_dim() }
+        let r = self.k.rev(i)
+        let side = self.k.add(Op.Side, r, a, witness, 0)
+        let glue = self.k.binary(Op.Glue, b, side)
+        if j == 1 { return Ok(typed(glue, universe)) }
+        // ua is the line i |-> V(i,A,B,e), with the two V boundary rules.
+        let line = self.k.add(Op.Line, i, glue, a, b)
+        let ty = self.k.add(Op.Path, i, universe, a, b)
+        Ok(typed(line, ty))
+    }
+
+    fn induction(inout self, e: Expr) -> Result(Typed, Error) {
+        let a = e.args
+        let nat = e.name == "natInd"
+        let domain = if nat { core.NAT } else { core.BOOL }
+        let arg = self.check(a[0], domain)?
+        let motive = self.infer(a[1])?
+        let p = self.k.whnf(motive.ty)
+        if p.op != Op.Pi || !self.k.same(p.c, domain) || self.k.whnf(p.b).op != Op.Universe {
+            return Err(error(a[1], "expected a type family over the inductive type"))
+        }
+        let result = self.k.binary(Op.App, motive.term, arg)
+        let first = if nat { core.ZERO } else { core.TRUE }
+        let base_ty = self.k.binary(Op.App, motive.term, first)
+        let base = self.check(a[2], base_ty)?
+        let step_ty = if nat {
+            let n = self.k.var_node()
+            let ih = self.k.binary(Op.App, motive.term, n)
+            let succ = self.k.unary(Op.Succ, n)
+            let next = self.k.binary(Op.App, motive.term, succ)
+            let h = self.k.var_node()
+            let step = self.k.binder(Op.Pi, h, ih, next)
+            self.k.binder(Op.Pi, n, domain, step)
+        } else {
+            self.k.binary(Op.App, motive.term, core.FALSE)
+        }
+        let step = self.check(a[3], step_ty)?
+        let op = if nat { Op.NatInd } else { Op.BoolInd }
+        Ok(typed(self.k.add(op, arg, motive.term, base, step), result))
+    }
+
+    fn family_at(inout self, p: i64, n: i64, index: i64) -> i64 {
+        let family = self.k.binary(Op.App, p, n)
+        self.k.binary(Op.App, family, index)
+    }
+
+    // A motive sees both the bound and the index. The step obtains the
+    // induction hypothesis only for the predecessor index at the smaller bound.
+    fn fin_induction(inout self, e: Expr) -> Result(Typed, Error) {
+        let a = e.args
+        let x = self.infer(a[0])?
+        let fin = self.k.whnf(x.ty)
+        if fin.op != Op.Fin { return Err(error(a[0], "expected a Fin index")) }
+        let motive = self.infer(a[1])?
+        let outer = self.k.whnf(motive.ty)
+        if outer.op != Op.Pi || !self.k.same(outer.c, core.NAT) {
+            return Err(error(a[1], "expected a type family over bounds and indices"))
+        }
+        let k = self.k.var_node()
+        let args = self.k.subst(outer.b, outer.a, k)
+        let inner = self.k.whnf(args)
+        let domain = self.k.unary(Op.Fin, k)
+        if inner.op != Op.Pi || !self.k.same(inner.c, domain) ||
+            self.k.whnf(inner.b).op != Op.Universe {
+            return Err(error(a[1], "expected a type family over Fin(n)"))
+        }
+        let bound = self.k.unary(Op.Succ, k)
+        let zero = self.k.unary(Op.FZero, k)
+        let base_result = self.family_at(motive.term, bound, zero)
+        let base_ty = self.k.binder(Op.Pi, k, core.NAT, base_result)
+        let base = self.check(a[2], base_ty)?
+        let y = self.k.var_node()
+        let ih = self.family_at(motive.term, k, y)
+        let next = self.k.binary(Op.FSucc, y, k)
+        let step_result = self.family_at(motive.term, bound, next)
+        let h = self.k.var_node()
+        let use_ih = self.k.binder(Op.Pi, h, ih, step_result)
+        let step_at_k = self.k.binder(Op.Pi, y, domain, use_ih)
+        let step_ty = self.k.binder(Op.Pi, k, core.NAT, step_at_k)
+        let step = self.check(a[3], step_ty)?
+        let result = self.family_at(motive.term, fin.a, x.term)
+        Ok(typed(self.k.add(Op.FinInd, x.term, motive.term, base, step), result))
+    }
+
+    fn infer(inout self, e: Expr) -> Result(Typed, Error) {
+        self.infer_with(e, 0)
+    }
+
+    fn infer_with(inout self, e: Expr, expected: i64) -> Result(Typed, Error) {
+        check_arity(e)?
+        let a = e.args
+        match e.name.as_str() {
+            "?" => Err(self.goal(e, expected))
+            "rewrite" => self.rewrite(e)
+            "simp" | "refl" => Err(error(e, "expected a path goal"))
+            "implicit" => Err(error(e, "implicit parameters must lead a definition signature"))
+            "explicit" => {
+                if !a[0].args.is_empty() { return Err(error(a[0], "expected a definition name")) }
+                let Some(f) = self.lookup(a[0].name) else {
+                    return Err(error(a[0], "unknown definition"))
+                }
+                if f.implicit == 0 { return Err(error(a[0], "no implicit parameters")) }
+                Ok(typed(f.term, f.ty))
+            }
+            "true" => Ok(typed(core.TRUE, core.BOOL))
+            "false" => Ok(typed(core.FALSE, core.BOOL))
+            "Bool" => Ok(typed(core.BOOL, self.universe(0)))
+            "Nat" => Ok(typed(core.NAT, self.universe(0)))
+            "zero" => Ok(typed(core.ZERO, core.NAT))
+            "succ" => {
+                let x = self.check(a[0], core.NAT)?
+                Ok(typed(self.k.unary(Op.Succ, x), core.NAT))
+            }
+            "Fin" | "fzero" => {
+                let n = self.check(a[0], core.NAT)?
+                if e.name == "Fin" {
+                    return Ok(typed(self.k.unary(Op.Fin, n), self.universe(0)))
+                }
+                let bound = self.k.unary(Op.Succ, n)
+                Ok(typed(self.k.unary(Op.FZero, n), self.k.unary(Op.Fin, bound)))
+            }
+            "fsucc" | "toNat" => {
+                let x = self.infer(a[0])?
+                let ty = self.k.whnf(x.ty)
+                if ty.op != Op.Fin { return Err(error(e, "expected a Fin index")) }
+                if e.name == "toNat" {
+                    return Ok(typed(self.k.unary(Op.ToNat, x.term), core.NAT))
+                }
+                let bound = self.k.unary(Op.Succ, ty.a)
+                Ok(typed(self.k.binary(Op.FSucc, x.term, ty.a), self.k.unary(Op.Fin, bound)))
+            }
+            "ann" => {
+                let (ty, _) = self.formation(a[1])?
+                Ok(typed(self.check(a[0], ty)?, ty))
+            }
+            "fun" | "path" | "pair" => Err(error(
+                e,
+                "expected a type annotation, use ann(term, type)"
+            ))
+            "Pi" | "Sigma" | "lam" => {
+                let (dom, u) = self.formation(a[1])?
+                let x = self.bind(a[0], dom)?
+                if e.name == "lam" {
+                    let b = self.infer(a[2])?
+                    self.locals.pop()
+                    let ty = self.k.binder(Op.Pi, x, dom, b.ty)
+                    return Ok(typed(self.k.binder(Op.Lam, x, dom, b.term), ty))
+                }
+                let (codom, v) = self.formation(a[2])?
+                self.locals.pop()
+                let op = if e.name == "Pi" { Op.Pi } else { Op.Sigma }
+                Ok(typed(self.k.binder(op, x, dom, codom), self.universe(max(u, v))))
+            }
+            "fst" | "snd" => {
+                let pair = self.infer(a[0])?
+                let p = self.k.whnf(pair.ty)
+                if p.op != Op.Sigma { return Err(error(e, "expected a dependent pair")) }
+                let x = self.k.unary(Op.Fst, pair.term)
+                if e.name == "fst" { return Ok(typed(x, p.c)) }
+                let y = self.k.unary(Op.Snd, pair.term)
+                Ok(typed(y, self.k.subst(p.b, p.a, x)))
+            }
+            "Path" | "PathP" => self.path_type(e)
+            "at" => {
+                let p = self.infer(a[0])?
+                let ty = self.k.whnf(p.ty)
+                if ty.op != Op.Path { return Err(error(e, "expected a path")) }
+                let r = self.dimension(a[1])?
+                let t = self.k.add(Op.At, p.term, r, ty.c, ty.d)
+                Ok(typed(t, self.k.subst(ty.b, ty.a, r)))
+            }
+            "transport" => {
+                let i = self.bind(a[0], 0)?
+                let (family, _) = self.formation(a[1])?
+                self.locals.pop()
+                let start = self.k.subst(family, i, core.I0)
+                let end = self.k.subst(family, i, core.I1)
+                let x = self.check(a[2], start)?
+                Ok(typed(self.k.add(Op.Transport, i, family, x, 0), end))
+            }
+            "Equiv" | "ua" | "V" => self.equivalence(e)
+            "hcomp" | "Glue" => self.system(e)
+            "glue" | "unglue" => self.gluing(e)
+            "face" => Err(error(e, "face outside Glue or hcomp"))
+            "if" => {
+                let b = self.check(a[0], core.BOOL)?
+                let yes = self.infer(a[1])?
+                let no = self.check(a[2], yes.ty)?
+                let x = self.k.var_node()
+                let motive = self.k.binder(Op.Lam, x, core.BOOL, yes.ty)
+                Ok(typed(self.k.add(Op.BoolInd, b, motive, yes.term, no), yes.ty))
+            }
+            "finInd" => self.fin_induction(e)
+            "boolInd" | "natInd" => self.induction(e)
+            "$app" => {
+                let f = self.infer(a[0])?
+                self.apply(f, a[1])
+            }
+            _ => {
+                match level(e.name.as_str()) {
+                    Some(u) => return Ok(typed(self.universe(u), self.universe(u + 1)))
+                    None => {}
+                }
+                if arity(e.name.as_str()) >= 0 {
+                    return Err(error(e, "dimension used as a term"))
+                }
+                let Some(value) = self.lookup(e.name) else {
+                    return Err(error(e, "unknown name " + e.name.as_str()))
+                }
+                if e.name == "_" { return Err(error(e, "anonymous binder has no name")) }
+                if value.ty == 0 { return Err(error(e, "dimension used as a term")) }
+                if value.implicit > 0 && (!a.is_empty() || expected != 0) {
+                    return self.insert_args(e, value, expected)
+                }
+                var f = value
+                for arg in a { f = self.apply(f, arg)? }
+                Ok(f)
+            }
+        }
+    }
+
+    fn natural(inout self, e: Expr, value: i64) -> Result(i64, Error) {
+        var t = value
+        var n = 0
+        loop {
+            let h = self.k.whnf(t)
+            if h.op == Op.Zero { return Ok(n) }
+            if h.op != Op.Succ { break }
+            n += 1
+            t = h.a
+        }
+        Err(error(e, "expected a concrete natural number"))
+    }
+
+    fn extract(inout self, e: Expr, v: Typed) -> Result(Scalar, Error) {
+        let ty = self.k.whnf(v.ty)
+        match ty.op {
+            Bool => match self.k.whnf(v.term).op {
+                True => Ok(Scalar.Boolean(true))
+                False => Ok(Scalar.Boolean(false))
+                _ => Err(error(e, "term did not reduce to a constructor"))
+            }
+            Nat => Ok(Scalar.Natural(self.natural(e, v.term)?))
+            Fin => {
+                let size = self.natural(e, ty.a)?
+                let value = self.k.unary(Op.ToNat, v.term)
+                let n = self.natural(e, value)?
+                if n >= size { return Err(error(e, "invalid finite index")) }
+                Ok(Scalar.Index(n, size))
+            }
+            _ => Err(error(e, "expected a Bool, Nat or Fin result"))
+        }
+    }
+
+    fn command(inout self, cmd: reader.Command, inout output: String, scalar: bool,
+        inout result: Option(Scalar)) -> Result((), Error) {
+            match cmd {
+                Def(name, ty, term) => {
+                    if name == "_" || arity(name.as_str()) >= 0 || self.globals.contains(name) {
+                        return Err(error(ty, "reserved or duplicate definition " + name.as_str()))
+                    }
+                    let (t, _, implicit) = self.signature(ty)?
+                    let v = self.check(term, t)?
+                    self.globals.insert(name.clone(), Typed { term: v, ty: t, implicit });
+                }
+                Check(term, ty) => {
+                    let (t, _) = self.formation(ty)?
+                    self.check(term, t)?;
+                }
+                Eval(e) => {
+                    let v = self.infer(e)?
+                    if scalar {
+                        if result.is_some() {
+                            return Err(error(e, "scalar output requires exactly one eval"))
+                        }
+                        result = Some(self.extract(e, v)?)
+                    } else {
+                        let text = pretty.normal(&self.k, v.term)
+                        if output.len() + text.len() > 1048576 { self.k.limit = true }
+                        output.push_str(text.as_str())
+                        output.push('\n')
+                    }
+                }
+            }
+            Ok(())
+        }
+}
+
+// Face terms are checked in the whole context. Their boundary equations
+// and agreement on overlaps are checked in the restricted contexts.
+impl Checker {
+    fn system(inout self, e: Expr) -> Result(Typed, Error) {
+        let glue = e.name == "Glue"
+        let (a, level) = self.formation(e.args[0])?
+        let base = if glue { 0 } else { self.check(e.args[1], a)? }
+        let first = if glue { 1 } else { 2 }
+        var items = Vec(core.Node).new()
+        for face in e.args.as_slice()[first..] {
+            if face.name != "face" { return Err(error(face, "expected a face")) }
+            check_arity(face)?
+            let r = self.dimension(face.args[0])?
+            if glue {
+                let (t, u) = self.formation(face.args[1])?
+                if u != level { return Err(error(face, "glued types must share a universe")) }
+                let equiv = self.k.equiv(t, a)
+                let f = self.check(face.args[2], equiv)?
+                for old in items {
+                    let both = self.k.meet(r, old.a)
+                    if !self.k.on_face(both, t, old.b) || !self.k.on_face(both, f, old.c) {
+                        return Err(error(face, "incompatible Glue faces"))
+                    }
+                }
+                items.push(core.Node { op: Op.Side, a: r, b: t, c: f, d: 0 })
+            } else {
+                let j = self.bind(face.args[1], 0)?
+                let value = self.check(face.args[2], a)?
+                self.locals.pop()
+                let start = self.k.subst(value, j, core.I0)
+                if !self.k.on_face(r, start, base) {
+                    return Err(error(face, "composition face disagrees with the base"))
+                }
+                for old in items {
+                    let both = self.k.meet(r, old.c)
+                    let previous = self.k.subst(old.b, old.a, j)
+                    if !self.k.on_face(both, value, previous) {
+                        return Err(error(face, "incompatible composition faces"))
+                    }
+                }
+                items.push(core.Node { op: Op.Tube, a: j, b: value, c: r, d: 0 })
+            }
+        }
+        var system = 0
+        for i in 0..items.len() {
+            let n = items[items.len() - 1 - i]
+            system = self.k.add(n.op, n.a, n.b, n.c, system)
+        }
+        if glue { return Ok(typed(self.k.binary(Op.Glue, a, system), self.universe(level))) }
+        Ok(typed(self.k.add(Op.HComp, a, base, system, 0), a))
+    }
+
+    fn gluing(inout self, e: Expr) -> Result(Typed, Error) {
+        let (ty, _) = self.formation(e.args[0])?
+        // Retain the system even when a face is already fully active.
+        let g = if self.k.node(ty).op == Op.Glue { ty } else { self.k.head(ty) }
+        let glue = self.k.node(g)
+        if glue.op != Op.Glue { return Err(error(e, "expected a Glue type with visible faces")) }
+        if e.name == "unglue" {
+            let x = self.check(e.args[1], g)?
+            return Ok(typed(self.k.binary(Op.Unglue, g, x), glue.a))
+        }
+        let base = self.check(e.args[1], glue.a)?
+        var side = glue.b
+        var values = Vec(i64).new()
+        for arg in e.args.as_slice()[2..] {
+            if side == 0 { return Err(error(arg, "too many glued values")) }
+            let s = self.k.node(side)
+            let x = self.check(arg, s.b)?
+            let f = self.k.unary(Op.Fst, s.c)
+            let image = self.k.binary(Op.App, f, x)
+            if !self.k.on_face(s.a, image, base) {
+                return Err(error(arg, "glued value does not map to the base on this face"))
+            }
+            var other = glue.b
+            for old in values {
+                let prev = self.k.node(other)
+                let both = self.k.meet(s.a, prev.a)
+                if !self.k.on_face(both, x, old) {
+                    return Err(error(arg, "incompatible glued values"))
+                }
+                other = prev.d
+            }
+            values.push(x)
+            side = s.d
+        }
+        if side != 0 { return Err(error(e, "missing glued value")) }
+        var parts = 0
+        for i in 0..values.len() {
+            parts = self.k.binary(Op.Part, values[values.len() - 1 - i], parts)
+        }
+        Ok(typed(self.k.add(Op.GlueIn, g, base, parts, 0), g))
+    }
+}
+
+impl Checker {
+    fn carrier(inout self, e: Expr, path: core.Node) -> Result(i64, Error) {
+        if path.op != Op.Path { return Err(error(e, "expected a path type")) }
+        let a = self.k.subst(path.b, path.a, core.I0)
+        if !self.k.same(path.b, a) {
+            return Err(error(e, "expected a path in a constant type"))
+        }
+        Ok(a)
+    }
+
+    // rewrite(p, P, x) elaborates to transport(i, P(at(p, i)), x).
+    fn rewrite(inout self, e: Expr) -> Result(Typed, Error) {
+        let p = self.infer(e.args[0])?
+        let path = self.k.whnf(p.ty)
+        let a = self.carrier(e.args[0], path)?
+        let motive = self.infer(e.args[1])?
+        let ty = self.k.whnf(motive.ty)
+        if ty.op != Op.Pi || !self.k.same(ty.c, a) || self.k.whnf(ty.b).op != Op.Universe {
+            return Err(error(e.args[1], "expected a type family over the path's carrier"))
+        }
+        let start = self.k.binary(Op.App, motive.term, path.c)
+        let x = self.check(e.args[2], start)?
+        let i = self.k.fresh_dim()
+        let point = self.k.add(Op.At, p.term, i, path.c, path.d)
+        let family = self.k.binary(Op.App, motive.term, point)
+        let end = self.k.binary(Op.App, motive.term, path.d)
+        Ok(typed(self.k.add(Op.Transport, i, family, x, 0), end))
+    }
+
+    fn simplify(inout self, e: Expr, ty: i64) -> Result(i64, Error) {
+        let path = self.k.whnf(ty)
+        let a = self.carrier(e, path)?
+        let goal = tactic.Equation { left: path.c, right: path.d }
+        var hints = Vec(Typed).new()
+        var equations = Vec(tactic.Equation).new()
+        for arg in e.args {
+            let proof = self.infer(arg)?
+            let p = self.k.whnf(proof.ty)
+            let b = self.carrier(arg, p)?
+            if !self.k.same(a, b) { return Err(error(arg, "path hint has a different carrier")) }
+            hints.push(proof)
+            equations.push(tactic.Equation { left: p.c, right: p.d })
+        }
+        let nat = self.k.same(a, core.NAT)
+        let Some(plan) = tactic.simplify(&self.k, goal, equations.as_slice(), nat) else {
+            return Err(self.mismatch(e, "could not close path", path.d, path.c))
+        }
+        // Begin at reflexivity. Each step must continue the previous
+        // path and can only use a checked hint in the same carrier.
+        let j = self.k.fresh_dim()
+        var proof = self.k.add(Op.Line, j, path.c, path.c, path.c)
+        var endpoint = path.c
+        for step in plan {
+            let Some(hint) = hints.get(step.hint) else { return Err(error(e, "invalid hint")) }
+            if step.successors < 0 || step.successors > 16 || (!nat && step.successors != 0) {
+                return Err(error(e, "invalid successor congruence"))
+            }
+            let p = self.k.whnf(hint.ty)
+            let i = self.k.fresh_dim()
+            let r = if step.reverse { self.k.rev(i) } else { i }
+            var next = self.k.add(Op.At, hint.term, r, p.c, p.d)
+            for _ in 0..step.successors { next = self.k.unary(Op.Succ, next) }
+            let start = self.k.subst(next, i, core.I0)
+            if !self.k.same(start, endpoint) { return Err(error(e, "path hints do not meet")) }
+            let family = self.k.add(Op.Path, j, a, path.c, next)
+            proof = self.k.add(Op.Transport, i, family, proof, 0)
+            endpoint = self.k.subst(next, i, core.I1)
+        }
+        if !self.k.same(endpoint, path.d) { return Err(error(e, "incomplete path proof")) }
+        Ok(proof)
+    }
+}
+
+// Implicit arguments are a calling convention on named definitions.
+// Their signatures elaborate to ordinary Pi types. No unknowns enter
+// conversion or the stored terms.
+impl Checker {
+    fn signature(inout self, e: Expr) -> Result((i64, i64, i64), Error) {
+        if e.name != "implicit" {
+            let (t, u) = self.formation(e)?
+            return Ok((t, u, 0))
+        }
+        check_arity(e)?
+        let (a, u) = self.formation(e.args[1])?
+        let x = self.bind(e.args[0], a)?
+        let (b, v, n) = self.signature(e.args[2])?
+        self.locals.pop()
+        Ok((self.k.binder(Op.Pi, x, a, b), max(u, v), n + 1))
+    }
+
+    fn goal(inout self, e: Expr, expected: i64) -> Error {
+        var msg = "unsolved hole".to_string()
+        if expected != 0 {
+            msg.push_str(", goal ")
+            msg.push_str(pretty.brief(&self.k, expected).as_str())
+        }
+        for local in self.locals {
+            if local.name == "_" { continue }
+            msg.push_str("\n  ")
+            msg.push_str(local.name.as_str())
+            msg.push_str(" (")
+            msg.push_str(pretty.brief(&self.k, local.value.term).as_str())
+            msg.push_str(") : ")
+            if local.value.ty == 0 { msg.push_str("dimension") }
+            else { msg.push_str(pretty.brief(&self.k, local.value.ty).as_str()) }
+        }
+        error(e, msg.as_str())
+    }
+
+    // Only called on types taken from a checked signature or argument.
+    // A computed nondependent product may not have a source annotation.
+    fn known_level(inout self, t: i64, depth: i64) -> Option(i64) {
+        if depth > 64 || !self.k.spend() { return None }
+        match self.levels.get(t) {
+            Some(u) => return Some(u)
+            None => {}
+        }
+        let v = self.k.whnf(t)
+        let u = match v.op {
+            Bool | Nat | Fin => 0
+            Universe => v.a + 1
+            Pi | Sigma | Path => {
+                if self.k.free(v.b, v.a) { return None }
+                let b = self.known_level(v.b, depth + 1)?
+                if v.op == Op.Path { b } else { max(b, self.known_level(v.c, depth + 1)?) }
+            }
+            Glue => self.known_level(v.a, depth + 1)?
+            _ => return None
+        }
+        self.levels.insert(t, u)
+        Some(u)
+    }
+
+    // Match only subterms whose type is known. In particular a type
+    // variable must be solved at its own universe level. Never take a
+    // candidate out from under a binder that it depends on.
+    fn candidate(inout self, pattern: i64, actual: i64, x: i64, sort: i64,
+        natural: bool, depth: i64) -> Option(i64) {
+            if depth > 64 || !self.k.spend() || !self.k.free(pattern, x) { return None }
+            let p = self.k.head(pattern)
+            let a = self.k.head(actual)
+            let v = self.k.node(a)
+            if p == x {
+                if natural { return if self.k.same(sort, core.NAT) { Some(actual) } else { None } }
+                let u = self.k.whnf(sort)
+                if u.op != Op.Universe { return None }
+                let level = self.known_level(actual, 0)?
+                return if level == u.a { Some(actual) } else { None }
+            }
+            let pat = self.k.node(p)
+            if pat.op != v.op { return None }
+            match pat.op {
+                Fin | Succ => self.candidate(pat.a, v.a, x, sort, true, depth + 1)
+                Pi | Sigma | Path => {
+                    if pat.op != Op.Path {
+                        match self.candidate(pat.c, v.c, x, sort, false, depth + 1) {
+                            Some(t) => return Some(t)
+                            None => {}
+                        }
+                    }
+                    if pat.op != Op.Path && pat.c == pat.b && v.c == v.b { return None }
+                    if self.k.free(v.b, v.a) { return None }
+                    self.candidate(pat.b, v.b, x, sort, false, depth + 1)
+                }
+                _ => None
+            }
+        }
+
+    fn insert_args(inout self, e: Expr, value: Typed, expected: i64) -> Result(Typed, Error) {
+        // Infer explicit argument types at most once. Introductions that
+        // need a goal wait until the hidden arguments have been supplied.
+        var hints = Vec(Option(Typed)).new()
+        for arg in e.args {
+            if arg.args.is_empty() {
+                match self.lookup(arg.name) {
+                    Some(v) if v.implicit > 0 => {
+                        hints.push(None)
+                        continue
+                    }
+                    _ => {}
+                }
+            }
+            match arg.name.as_str() {
+                "fun" | "path" | "pair" | "?" | "simp" | "refl" => hints.push(None)
+                _ => hints.push(Some(self.infer(arg)?))
+            }
+        }
+        var f = value
+        for j in 0..value.implicit {
+            let p = self.k.whnf(f.ty)
+            if p.op != Op.Pi { return Err(error(e, "expected an implicit parameter")) }
+            var rest = p.b
+            for _ in j + 1..value.implicit { rest = self.k.whnf(rest).b }
+            var solution: Option(i64) = None
+            for hint in hints {
+                let arg = self.k.whnf(rest)
+                if arg.op != Op.Pi { return Err(error(e, "too many arguments")) }
+                match hint {
+                    Some(v) => solution = self.candidate(arg.c, v.ty, p.a, p.c, false, 0)
+                    None => {}
+                }
+                if solution.is_some() { break }
+                rest = arg.b
+            }
+            if solution.is_none() && expected != 0 {
+                solution = self.candidate(rest, expected, p.a, p.c, false, 0)
+            }
+            let Some(ty) = solution else {
+                return Err(error(e, "cannot infer implicit argument " + (j + 1).to_string() +
+                    " of " + e.name.as_str() + ", use explicit(" + e.name.as_str() + ")"))
+            }
+            let result = self.k.subst(p.b, p.a, ty)
+            f = typed(self.k.binary(Op.App, f.term, ty), result)
+        }
+        for i, arg in e.args {
+            match hints[i] {
+                None => f = self.apply(f, arg)?
+                Some(v) => {
+                    let p = self.k.whnf(f.ty)
+                    if p.op != Op.Pi { return Err(error(arg, "expected a function")) }
+                    if !self.k.same(p.c, v.ty) {
+                        return Err(self.mismatch(arg, "type mismatch", p.c, v.ty))
+                    }
+                    let result = self.k.subst(p.b, p.a, v.term)
+                    f = typed(self.k.binary(Op.App, f.term, v.term), result)
+                }
+            }
+        }
+        Ok(f)
+    }
+}
+
+// Return the normal forms requested by eval, one per line. An error or
+// exhausted budget invalidates the whole file, including earlier output.
+pub fn prove(source: str) -> Result(String, Error) {
+    var output = String.new()
+    run(source, &output, false)?
+    Ok(output)
+}
+
+pub fn scalar(source: str) -> Result(Scalar, Error) {
+    var output = String.new()
+    match run(source, &output, true)? {
+        Some(v) => Ok(v)
+        None => Err(Error {
+            offset: source.len,
+            message: "scalar output requires exactly one eval".to_string()
+        })
+    }
+}
+
+fn run(source: str, inout output: String, scalar: bool) -> Result(Option(Scalar), Error) {
+    let commands = reader.parse(source)?
+    var checker = Checker {
+        k: core.Arena.new(),
+        globals: Map(String, Typed).new(),
+        locals: Vec(Binding).new(),
+        levels: Map(i64, i64).new()
+    }
+    var value: Option(Scalar) = None
+    for cmd in commands {
+        let result = checker.command(cmd, &output, scalar, &value)
+        if checker.k.limit {
+            let offset = match cmd {
+                Def(_, ty, _) => ty.offset
+                Check(e, _) | Eval(e) => e.offset
+            }
+            return Err(Error {
+                offset,
+                message: "cubical checker resource limit exceeded".to_string()
+            })
+        }
+        result?
+    }
+    Ok(value)
+}
+
+fn accepts(source: str) {
+    match prove(source) {
+        Ok(_) => {}
+        Err(e) => panic(e.message.as_str())
+    }
+}
+
+fn rejects(source: str, reason: str) {
+    let Err(e) = prove(source) else { panic("unexpectedly accepted " + source) }
+    assert(e.message.as_str().contains(reason), e.message.as_str())
+}
+
+#[test]
+fn dependent_computation() {
+    accepts("check U : U1; check U1 : U2; check Pi(A, U, A -> A) : U1;")
+    accepts("check lam(A, U, lam(x, A, x)) : Pi(T, U, T -> T);")
+    accepts("def p : Sigma(A, U, A) = pair(Bool, true); check snd(p) : fst(p);")
+    accepts("def B : Bool -> U = fun(b, if(b, Bool, Nat));" +
+        "def pick : Pi(b, Bool, B(b)) = fun(b, boolInd(b, B, true, zero));" +
+        "check path(i, zero) : Path(Nat, pick(false), zero);")
+    let expr = "eval natInd(succ(succ(zero)), lam(n, Nat, Nat), zero, fun(n, fun(h, succ(h))));"
+    let Natural(n) = scalar(expr).unwrap() else { panic("wrong value type") }
+    assert(n == 2, "primitive recursion")
+}
+
+#[test]
+fn reject_malformed_types_and_terms() {
+    rejects("check U : U;", "type mismatch")
+    rejects("check Bool : U1;", "type mismatch")
+    rejects("check true : true;", "expected a type")
+    rejects("check pair(Bool, zero) : Sigma(A, U, A);", "type mismatch")
+    rejects("check fun(A, true) : Pi(A, U, A);", "type mismatch")
+    rejects("check fun(x, _) : Bool -> Bool;", "unknown name")
+    rejects("def self : Bool = self;", "unknown name")
+    rejects("def T : U = Bool; def T : U = Nat;", "duplicate")
+    rejects("eval natInd(zero, lam(n, Nat, Nat), zero, fun(n, fun(h, false)));", "type mismatch")
+    rejects("eval boolInd(true, lam(x, Bool, x), true, false);", "type family")
+    rejects("eval true(false);", "expects 0")
+    rejects("eval fst(true);", "dependent pair")
+    rejects("eval 1;", "dimension used as a term")
+    rejects("check path(i, i) : Path(Bool, true, true);", "dimension used as a term")
+    rejects("check path(i, false) : Path(Bool, true, false);", "endpoint at 0")
+    rejects("check path(i, true) : Path(Bool, true, false);", "endpoint at 1")
+    rejects("eval transport(i, Bool, i);", "unknown name")
+}
+
+#[test]
+fn dependent_paths_and_extensionality() {
+    // A partial trip along an unknown type path is a dependent line.
+    accepts("def fill : Pi(A, U, Pi(B, U, Pi(p, Path(U, A, B), Pi(x, A," +
+        "PathP(i, at(p, i), x, transport(j, at(p, j), x)))))) =" +
+        "fun(A, fun(B, fun(p, fun(x, path(i, transport(j, at(p, meet(i, j)), x))))));")
+    accepts("def ext : Pi(f, Bool -> Bool, Pi(g, Bool -> Bool," +
+        "Pi(h, Pi(x, Bool, Path(Bool, f(x), g(x))), Path(Bool -> Bool, f, g)))) =" +
+        "fun(f, fun(g, fun(h, path(i, fun(x, at(h(x), i))))));")
+    accepts("def sym : Pi(A, U, Pi(x, A, Pi(y, A, Path(A, x, y) -> Path(A, y, x)))) =" +
+        "fun(A, fun(x, fun(y, fun(p, path(i, at(p, rev(i)))))));")
+    rejects("def bad : Pi(p, Path(U, Bool, Nat), PathP(i, at(p, i), true, zero)) =" +
+        "fun(p, path(i, true));", "type mismatch")
+    rejects("check path(i, true) : PathP(i, Bool, true, i);", "unknown name")
+    rejects("def f : Path(U, Bool, Bool) -> U = fun(p, at(p, true));", "expected a dimension")
+}
+
+#[test]
+fn check_equivalence_data() {
+    // The beta rule holds in an open context, without knowing either type
+    // or how the map and its fiber contractions are implemented.
+    accepts("def beta : Pi(A, U, Pi(B, U, Pi(e, Equiv(A, B), Pi(x, A," +
+        "Path(B, transport(i, at(ua(A, B, e), i), x), fst(e)(x)))))) =" +
+        "fun(A, fun(B, fun(e, fun(x, path(i, fst(e)(x))))));")
+    rejects("eval Equiv(Bool, U);", "same universe")
+    rejects("eval ua(Bool, Bool, pair(fun(x, true), fun(y," +
+        "pair(pair(false, path(i, true)), fun(z, path(i, z))))));", "endpoint at 1")
+    rejects("eval V(1, Bool, Bool, true);", "type mismatch")
+    rejects("def f : Equiv(Bool, Nat) -> Bool = fun(e," +
+        "transport(i, at(ua(Bool, Nat, e), i), zero));", "type mismatch")
+}
+
+#[test]
+fn no_partial_success() {
+    rejects("eval true; check false : Nat;", "type mismatch")
+    assert(scalar("eval true; eval true;").is_err(), "ambiguous extraction")
+    assert(scalar("eval Bool;").is_err(), "extracting a type")
+    assert(scalar("check true : Bool;").is_err(), "absent value")
+    let large = "eval " + "succ(".repeat(100) + "zero" + ")".repeat(100) + ";"
+    rejects(large.repeat(2000), "too many expressions")
+}
+
+#[test]
+fn shared_sigma_transport_preserves_free_dimensions() {
+    // G occurs twice under its own binder during reduction. Substituting
+    // the endpoint into the argument of the inner G would turn a trip
+    // along an unknown p into the identity and make the two functions agree.
+    let source = "def id : U -> U = fun(x, x);" +
+        "def G : Path(U, Bool, Bool) -> Pi(k, U -> U, k(Bool) -> (U -> U) -> U -> Sigma(y, U, k(Bool))) =" +
+        " fun(p, fun(k, fun(a, fun(g, fun(x, transport(i, Sigma(y, U, k(at(p, i))), pair(g(x), a)))))));" +
+        "def K : Path(U, Bool, Bool) -> U -> U -> U =" +
+        " fun(p, fun(x, fun(z, fst(G(p, id, true, fun(v, lam(drop, U, v)(x)), z)))));" +
+        "def bad : Pi(p, Path(U, Bool, Bool), Path(U -> Sigma(y, U, Bool)," +
+        " G(p, id, true, fun(x, Bool))," +
+        " G(p, id, true, fun(x, if(snd(G(p, K(p, x), true, id, Bool)), Bool, Nat))))) =" +
+        " fun(p, path(i, G(p, id, true, fun(x, Bool))));"
+    rejects(source, "endpoint at 1")
+}
+
+#[test]
+fn implicit_arguments_and_goals() {
+    let id = "def id : implicit(A, U, A -> A) = fun(A, fun(x, x));"
+    accepts(
+        id + "check id(true) : Bool; check id : Nat -> Nat; check explicit(id)(Nat, zero) : Nat;"
+    )
+    accepts(id + "check id(lam(x, Bool, x))(true) : Bool;" +
+        "check fun(A, fun(x, id(x))) : Pi(A, U, A -> A);")
+    accepts(id + "def first : implicit(n, Nat, Fin(succ(n))) = fun(n, fzero(n));" +
+        "check id(first) : Fin(succ(zero));")
+    accepts("def keep : implicit(A, U, implicit(B, U, A -> B -> A)) =" +
+        "fun(A, fun(B, fun(x, fun(y, x)))); check keep(true, zero) : Bool;")
+    rejects(id + "eval id(Bool);", "cannot infer implicit argument")
+    rejects(id + "eval id(lam(x, U, x));", "cannot infer implicit argument")
+    rejects(id + "check id(true) : Nat;", "type mismatch")
+    rejects("def escape : implicit(n, Nat, (Nat -> Fin(n)) -> Nat) = fun(n, fun(f, n));" +
+        "eval escape(lam(x, Nat, fzero(x)));", "cannot infer implicit argument")
+    rejects("check fun(x, ?) : Bool -> Nat;", "unsolved hole, goal Nat")
+    rejects("check fun(x, ?) : Bool -> Nat;", "x (x")
+    rejects("eval ?;", "unsolved hole")
+}
+
+#[test]
+fn finite_indices() {
+    let Index(n, size) = scalar("eval fsucc(fzero(succ(zero)));").unwrap() else {
+        panic("expected an index")
+    }
+    assert(n == 1 && size == 3, "index and bound")
+    rejects("check fzero(zero) : Fin(zero);", "type mismatch")
+    rejects("eval fsucc(zero);", "expected a Fin")
+    rejects("eval finInd(fzero(zero), lam(n, Nat, lam(i, Fin(zero), Nat))," +
+        "fun(n, zero), fun(n, fun(i, fun(ih, succ(ih)))));", "type family over Fin")
+}
+
+#[test]
+fn simplify_and_rewrite_paths() {
+    accepts("check fun(a, fun(b, fun(c, fun(p, fun(q, simp(q, p)))))) :" +
+        "Pi(a, Nat, Pi(b, Nat, Pi(c, Nat, Path(Nat, a, b) -> Path(Nat, c, b) ->" +
+        "Path(Nat, succ(a), succ(c)))));")
+    rejects("check refl : Path(Bool, true, false);", "could not close path")
+    rejects("check simp(ann(refl, Path(Bool, true, true))) : Path(Nat, zero, zero);",
+        "different carrier")
+    rejects("eval rewrite(ann(refl, Path(Bool, true, true)), lam(x, Nat, Bool), false);",
+        "type family")
+    rejects("eval rewrite(ann(refl, Path(Bool, true, true)), lam(x, Bool, Bool), zero);",
+        "type mismatch")
+}
+
+#[test]
+fn compatible_faces() {
+    // The base only agrees with each tube after restricting to that face.
+    accepts("check fun(p, path(i, hcomp(U, at(p, i), face(rev(i), j, Bool), face(i, j, Nat)))) :" +
+        "Path(U, Bool, Nat) -> Path(U, Bool, Nat);")
+    accepts("check path(i, hcomp(Bool, true, face(meet(i, rev(i)), j, false))) :" +
+        "Path(Bool, true, true);")
+    rejects("check path(i, hcomp(Bool, true, face(join(i, rev(i)), j, false))) :" +
+        "Path(Bool, true, true);", "disagrees with the base")
+    rejects("check fun(p, path(i, hcomp(U, Bool, face(i, j, Bool), face(i, k, at(p, k))))) :" +
+        "Path(U, Bool, Nat) -> Path(U, Bool, Bool);", "incompatible composition faces")
+    rejects("check fun(e, fun(f, path(i, Glue(Bool, face(i, Bool, e), face(i, Bool, f))))) :" +
+        "Equiv(Bool, Bool) -> Equiv(Bool, Bool) -> Path(U, Bool, Bool);",
+        "incompatible Glue faces")
+    rejects("check fun(e, path(i, glue(V(i, Bool, Bool, e), false, true))) :" +
+        "Pi(e, Equiv(Bool, Bool), PathP(i, V(i, Bool, Bool, e), true, false));",
+        "does not map to the base")
+    rejects("eval hcomp(Bool, true, face(1, j, false));", "disagrees with the base")
+}
+
+#[test]
+fn composition_specializes_to_constant_tubes() {
+    accepts("def L : U1 = Path(U, Bool, Bool); def r : L = refl;" +
+        "def top : L -> L = fun(p, transport(j, Path(U, Bool, at(p, j)), refl));" +
+        "def sq : L -> L = fun(p, path(i, hcomp(U, Bool," +
+        "face(rev(i), j, Bool), face(i, j, at(p, j)))));" +
+        "check fun(p, refl) : Pi(p, L, Path(L, top(p), sq(p)));" +
+        "check refl : Path(L, top(r), sq(r));")
+}

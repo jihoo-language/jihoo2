@@ -1,0 +1,39 @@
+// An equivalence between two different types. Swapping twice computes
+// to the original pair by the eta rule for Sigma.
+def A : U = Sigma(b, Bool, Nat);
+def B : U = Sigma(n, Nat, Bool);
+def swap : A -> B = fun(x, pair(snd(x), fst(x)));
+def back : B -> A = fun(x, pair(snd(x), fst(x)));
+
+def exchange : Equiv(A, B) =
+  pair(swap, fun(y, pair(pair(back(y), path(i, y)), fun(z,
+    path(i, pair(back(at(snd(z), rev(i))),
+                 path(j, at(snd(z), join(rev(i), j)))))))));
+
+def p : Path(U, A, B) = ua(A, B, exchange);
+def a : A = pair(true, succ(zero));
+def b : B = transport(i, at(p, i), a);
+eval b;
+eval transport(i, at(p, rev(i)), b);
+
+// In a function domain the argument travels in the reverse direction.
+def first : A -> Bool = fun(x, fst(x));
+def last : B -> Bool = transport(i, at(p, i) -> Bool, first);
+eval last(b);
+
+// Moving an entire pair changes the type of its second projection.
+def boxed : Sigma(T, U, T) = pair(A, a);
+def repack : Sigma(T, U, T) = pair(B, b);
+check path(i, b) : Path(B, swap(snd(boxed)), snd(repack));
+
+// The second projection here has both endpoints indexed by the first.
+def moved : Sigma(y, B, Path(B, y, y)) =
+  transport(i, Sigma(x, at(p, i), Path(at(p, i), x, x)), pair(a, path(j, a)));
+check path(i, b) : Path(B, fst(moved), b);
+check path(i, b) : Path(B, at(snd(moved), 1), b);
+
+// Moving the domain of a reflexive path down the left side of a square
+// reverses the equivalence. Travelling back reverses the order again.
+def q : Path(U, B, A) = transport(j, Path(U, at(p, j), A), path(i, A));
+check path(i, a) : Path(A, transport(i, at(q, i), b), a);
+check path(i, b) : Path(B, transport(i, at(q, rev(i)), a), b);

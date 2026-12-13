@@ -1,0 +1,72 @@
+// The natural-number obligation of cell() in compiler/fvdd/claims.jh.
+// Addition recurses on its right argument, multiplication on its left.
+// Thus a + 1 is succ(a) and (i + 1) * w is i * w + w by computation.
+def one : Nat = succ(zero);
+def add : Nat -> Nat -> Nat = fun(a, fun(b,
+  natInd(b, lam(_, Nat, Nat), a, fun(k, fun(ih, succ(ih))))));
+def times : Nat -> Nat -> Nat = fun(n, fun(w,
+  natInd(n, lam(_, Nat, Nat), zero, fun(k, fun(ih, add(ih, w))))));
+
+// A bound carries both the unused space and the equation accounting for it.
+def Le : Nat -> Nat -> U =
+  fun(a, fun(b, Sigma(d, Nat, Path(Nat, add(a, d), b))));
+
+def Assoc : Nat -> Nat -> Nat -> U = fun(a, fun(b, fun(c,
+  Path(Nat, add(add(a, b), c), add(a, add(b, c))))));
+def assoc : Pi(a, Nat, Pi(b, Nat, Pi(c, Nat, Assoc(a, b, c)))) =
+  fun(a, fun(b, fun(c, natInd(c, Assoc(a, b), refl,
+    fun(k, fun(ih, simp(ih)))))));
+
+// Prefix both sides of a bound by the same offset, preserving the slack.
+def offset : Pi(n, Nat, Pi(a, Nat, Pi(b, Nat,
+    Le(a, b) -> Le(add(n, a), add(n, b))))) =
+  fun(n, fun(a, fun(b, fun(p,
+    pair(fst(p), rewrite(snd(p),
+      lam(t, Nat, Path(Nat, add(add(n, a), fst(p)), add(n, t))),
+      assoc(n, a, fst(p))))))));
+
+// Joining two blocks of equal-width rows adds their lengths.
+def Blocks : Nat -> Nat -> Nat -> U = fun(w, fun(a, fun(b,
+  Path(Nat, add(times(a, w), times(b, w)), times(add(a, b), w)))));
+def blocks : Pi(w, Nat, Pi(a, Nat, Pi(b, Nat, Blocks(w, a, b)))) =
+  fun(w, fun(a, fun(b, natInd(b, Blocks(w, a), path(i, times(a, w)),
+    fun(k, fun(ih, transport(i,
+      Path(Nat, at(assoc(times(a, w), times(k, w), w), i), add(times(add(a, k), w), w)),
+      path(j, add(at(ih, j), w)))))))));
+
+// A slack of d rows contributes d * w unused cells.
+def rows : Pi(w, Nat, Pi(a, Nat, Pi(b, Nat,
+    Le(a, b) -> Le(times(a, w), times(b, w))))) =
+  fun(w, fun(a, fun(b, fun(p,
+    pair(times(fst(p), w), rewrite(snd(p),
+      lam(t, Nat, Path(Nat, add(times(a, w), times(fst(p), w)), times(t, w))),
+      blocks(w, a, fst(p))))))));
+
+// Transitivity adds the two slacks. Move the start of the second
+// equation back along the first, then reassociate the sum.
+def trans : Pi(a, Nat, Pi(b, Nat, Pi(c, Nat,
+    Le(a, b) -> Le(b, c) -> Le(a, c)))) =
+  fun(a, fun(b, fun(c, fun(p, fun(q,
+    pair(add(fst(p), fst(q)), transport(i,
+      Path(Nat, at(assoc(a, fst(p), fst(q)), i), c),
+      transport(j, Path(Nat, add(at(snd(p), rev(j)), fst(q)), c), snd(q)))))))));
+
+// First reach the end of row i, then the end of the entire rectangle.
+def cell : Pi(i, Nat, Pi(j, Nat, Pi(h, Nat, Pi(w, Nat,
+    Le(add(i, one), h) -> Le(add(j, one), w) ->
+    Le(add(add(times(i, w), j), one), times(h, w)))))) =
+  fun(i, fun(j, fun(h, fun(w, fun(hi, fun(hj,
+    trans(add(add(times(i, w), j), one), times(add(i, one), w), times(h, w),
+      offset(times(i, w), add(j, one), w, hj),
+      rows(w, add(i, one), h, hi))))))));
+
+// Cell (1, 1) of a three-by-four rectangle leaves two cells in the
+// current row and a further four in the last row.
+def two : Nat = succ(one);
+def three : Nat = succ(two);
+def four : Nat = succ(three);
+def rowBound : Le(add(one, one), three) = pair(one, refl);
+def colBound : Le(add(one, one), four) = pair(two, refl);
+def sample : Le(add(add(times(one, four), one), one), times(three, four)) =
+  cell(one, one, three, four, rowBound, colBound);
+check path(i, add(two, four)) : Path(Nat, fst(sample), succ(succ(four)));

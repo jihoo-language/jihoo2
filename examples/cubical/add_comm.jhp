@@ -1,0 +1,27 @@
+// Addition recurses on the first argument. The left unit and successor
+// equations compute, while their right-hand versions need induction.
+def add : Nat -> Nat -> Nat = fun(n, fun(m,
+  natInd(n, lam(_, Nat, Nat), m, fun(k, fun(ih, succ(ih))))));
+
+def addZero : Pi(n, Nat, Path(Nat, add(n, zero), n)) =
+  fun(n, natInd(n, lam(k, Nat, Path(Nat, add(k, zero), k)),
+    refl, fun(k, fun(ih, simp(ih)))));
+
+def addSucc : Pi(n, Nat, Pi(m, Nat,
+    Path(Nat, add(n, succ(m)), succ(add(n, m))))) =
+  fun(n, fun(m, natInd(n,
+    lam(k, Nat, Path(Nat, add(k, succ(m)), succ(add(k, m)))),
+    refl, fun(k, fun(ih, simp(ih))))));
+
+// The base case reverses the right unit law. In the inductive step,
+// move the endpoint of succ(ih) backwards along the right successor law.
+def addComm : Pi(n, Nat, Pi(m, Nat, Path(Nat, add(n, m), add(m, n)))) =
+  fun(n, fun(m, natInd(n,
+    lam(k, Nat, Path(Nat, add(k, m), add(m, k))),
+    simp(addZero(m)),
+    fun(k, fun(ih, simp(ih, addSucc(m, k)))))));
+
+def one : Nat = succ(zero);
+def two : Nat = succ(one);
+check addComm(one, two) : Path(Nat, add(one, two), add(two, one));
+eval add(one, two);

@@ -1,0 +1,76 @@
+// Search produces instructions, never a term to trust. The checker replays
+// each instruction with the original typed paths and checks both endpoints.
+import jihoo.cubical.core
+
+pub struct Equation {
+    pub left: i64
+    pub right: i64
+}
+
+pub struct Step {
+    pub hint: i64
+    pub reverse: bool
+    pub successors: i64
+}
+
+struct Visit {
+    term: i64
+    previous: i64
+    step: Step
+}
+
+fn seen(inout k: core.Arena, queue: Vec(Visit), t: i64) -> bool {
+    for old in queue {
+        if k.same(old.term, t) { return true }
+    }
+    false
+}
+
+fn steps(queue: Vec(Visit), end: i64) -> Vec(Step) {
+    var i = end
+    var result = Vec(Step).new()
+    while i > 0 {
+        result.push(queue[i].step)
+        i = queue[i].previous
+    }
+    result.reverse()
+    result
+}
+
+// Search in order of proof length, modulo conversion. For naturals the
+// same path may be used under a prefix of successor constructors.
+pub fn simplify(
+    inout k: core.Arena,
+    goal: Equation,
+    hints: [Equation],
+    nat: bool
+) -> Option(Vec(Step)) {
+    if k.same(goal.left, goal.right) { return Some(Vec(Step).new()) }
+    var queue = Vec(Visit).new()
+    queue.push(Visit {
+        term: goal.left, previous: -1, step: Step { hint: -1, reverse: false, successors: 0 }
+    })
+    var i = 0
+    while i < queue.len() && !k.limit {
+        var t = queue[i].term
+        for n in 0..17 {
+            for h, rule in hints {
+                let reverse = k.same(t, rule.right)
+                if !reverse && !k.same(t, rule.left) { continue }
+                var next = if reverse { rule.left } else { rule.right }
+                for _ in 0..n { next = k.unary(core.Op.Succ, next) }
+                if seen(&k, queue, next) { continue }
+                let step = Step { hint: h, reverse, successors: n }
+                queue.push(Visit { term: next, previous: i, step })
+                if k.same(next, goal.right) { return Some(steps(queue, queue.len() - 1)) }
+                if queue.len() >= 128 { return None }
+            }
+            if !nat { break }
+            let head = k.whnf(t)
+            if head.op != core.Op.Succ { break }
+            t = head.a
+        }
+        i += 1
+    }
+    None
+}

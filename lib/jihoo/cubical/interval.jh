@@ -1,0 +1,325 @@
+import std.mem
+
+// The free De Morgan algebra. A dimension is a join of incomparable meets.
+// Each meet is a sorted set of literals. The low bit marks reversal, so
+// i and rev(i) can occur together without collapsing their meet to zero.
+type Clause = Vec(u64)
+
+#[derive(Clone, Eq)]
+pub struct Dim {
+    clauses: Vec(Clause)
+}
+
+// Distribution can expand exponentially. Refuse intermediate forms with
+// more than 64 clauses or 64 literals per clause, and charge every pair
+// of clauses distributed in one operation against a shared budget.
+const WIDTH = 64
+const PRODUCTS = 8192
+
+pub fn zero() -> Dim {
+    Dim { clauses: Vec(Clause).new() }
+}
+
+fn single(sink clause: Clause) -> Dim {
+    var x = zero()
+    x.clauses.push(clause)
+    x
+}
+
+pub fn one() -> Dim {
+    single(Clause.new())
+}
+
+pub fn variable(id: i64) -> Dim {
+    assert(id >= 0, "negative dimension identifier")
+    single([id as u64 * 2].to_vec())
+}
+
+// Account for the vector header and literals of every retained clause.
+pub fn words(r: Dim) -> i64 {
+    var total = 3 * r.clauses.len()
+    for clause in r.clauses { total += clause.len() }
+    total
+}
+
+// Opposite literals of the same variable are adjacent in a sorted clause.
+// They can coexist in an interval expression but never both equal one.
+fn consistent(clause: Clause) -> bool {
+    for i in 1..clause.len() {
+        if clause[i - 1] / 2 == clause[i] / 2 { return false }
+    }
+    true
+}
+
+pub fn empty_face(r: Dim) -> bool {
+    for clause in r.clauses {
+        if consistent(clause) { return false }
+    }
+    true
+}
+
+// Each alternative gives a minimal assignment making r equal one.
+// The two endpoints of a variable give separate faces of the cube.
+pub fn faces(r: Dim) -> Vec(Vec((i64, bool))) {
+    var result = Vec(Vec((i64, bool))).new()
+    for clause in r.clauses {
+        if !consistent(clause) { continue }
+        var cube = Vec((i64, bool)).with_capacity(clause.len())
+        for lit in clause {
+            cube.push(((lit / 2) as i64, lit & 1 == 0))
+        }
+        result.push(cube)
+    }
+    result
+}
+
+fn subset(a: Clause, b: Clause) -> bool {
+    if a.len() > b.len() { return false }
+    var i = 0
+    for lit in a {
+        while i < b.len() && b[i] < lit { i += 1 }
+        if i == b.len() || b[i] != lit { return false }
+        i += 1
+    }
+    true
+}
+
+fn before(a: Clause, b: Clause) -> bool {
+    if a.len() != b.len() { return a.len() < b.len() }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+// A smaller set of literals absorbs a superset in a join.
+fn insert(inout x: Dim, sink clause: Clause) -> Option(()) {
+    for old in x.clauses {
+        if subset(old, clause) { return Some(()) }
+    }
+    if clause.len() > WIDTH { return None }
+    x.clauses.retain(fn(old) { !subset(clause, old) })
+    if x.clauses.len() == WIDTH { return None }
+    var i = 0
+    while i < x.clauses.len() && before(x.clauses[i], clause) { i += 1 }
+    x.clauses.insert(i, clause)
+    Some(())
+}
+
+pub fn join(x: Dim, y: Dim) -> Option(Dim) {
+    var result = x.clone()
+    for clause in y.clauses {
+        insert(&result, clause.clone())?
+    }
+    Some(result)
+}
+
+fn combine(a: Clause, b: Clause) -> Clause {
+    var result = Clause.with_capacity(a.len() + b.len())
+    var j = 0
+    for lit in a {
+        while j < b.len() && b[j] < lit {
+            result.push(b[j])
+            j += 1
+        }
+        if j < b.len() && b[j] == lit { j += 1 }
+        result.push(lit)
+    }
+    result.extend_from_slice(b.as_slice()[j..])
+    result
+}
+
+fn product(x: Dim, y: Dim, inout fuel: i64) -> Option(Dim) {
+    if x == y { return Some(x.clone()) }
+    var result = zero()
+    for a in x.clauses {
+        for b in y.clauses {
+            if fuel == 0 { return None }
+            fuel -= 1
+            insert(&result, combine(a, b))?
+        }
+    }
+    Some(result)
+}
+
+pub fn meet(x: Dim, y: Dim) -> Option(Dim) {
+    var fuel = PRODUCTS
+    product(x, y, &fuel)
+}
+
+fn negate(x: Dim, inout fuel: i64) -> Option(Dim) {
+    var result = one()
+    for clause in x.clauses {
+        var factor = zero()
+        for lit in clause {
+            insert(&factor, [lit ^ 1].to_vec())?
+        }
+        result = product(result, factor, &fuel)?
+    }
+    Some(result)
+}
+
+pub fn flip(x: Dim) -> Option(Dim) {
+    var fuel = PRODUCTS
+    negate(x, &fuel)
+}
+
+pub fn occurs(x: Dim, id: i64) -> bool {
+    for clause in x.clauses {
+        for lit in clause {
+            if lit / 2 == id as u64 { return true }
+        }
+    }
+    false
+}
+
+pub fn subst(x: Dim, id: i64, value: Dim) -> Option(Dim) {
+    if !occurs(x, id) { return Some(x.clone()) }
+    var fuel = PRODUCTS
+    var result = zero()
+    var reversed: Option(Dim) = None
+    for clause in x.clauses {
+        var rest = Clause.new()
+        var positive = false
+        var negative = false
+        for lit in clause {
+            if lit / 2 != id as u64 { rest.push(lit) }
+            else if lit & 1 == 0 { positive = true }
+            else { negative = true }
+        }
+        var part = single(rest)
+        if positive { part = product(part, value, &fuel)? }
+        if negative {
+            if reversed.is_none() { reversed = Some(negate(value, &fuel)?) }
+            let Some(neg) = reversed else { return None }
+            part = product(part, neg, &fuel)?
+        }
+        for term in mem.take(&part.clauses).into_iter() {
+            insert(&result, term)?
+        }
+    }
+    Some(result)
+}
+
+pub fn render(x: Dim) -> String {
+    if x.clauses.is_empty() { return String.from("0") }
+    if x.clauses[0].is_empty() { return String.from("1") }
+    var s = String.new()
+    for i, clause in x.clauses {
+        if i > 0 { s.push_str(", ") }
+        if i + 1 < x.clauses.len() { s.push_str("join(") }
+        for j, lit in clause {
+            if j > 0 { s.push_str(", ") }
+            if j + 1 < clause.len() { s.push_str("meet(") }
+            if lit & 1 == 1 { s.push_str("rev(") }
+            s.push('i')
+            s.push_str((lit / 2).to_string().as_str())
+            if lit & 1 == 1 { s.push(')') }
+        }
+        for _ in 1..clause.len() { s.push(')') }
+    }
+    for _ in 1..x.clauses.len() { s.push(')') }
+    s
+}
+
+#[test]
+fn de_morgan_laws() {
+    let i = variable(0)
+    let j = variable(1)
+    let k = variable(2)
+    let ni = flip(i).unwrap()
+    let nj = flip(j).unwrap()
+    assert(flip(zero()) == Some(one()) && flip(one()) == Some(zero()), "reversed endpoints")
+    assert(meet(i, ni).unwrap() != zero(), "reversal is not complementation")
+    assert(join(i, ni).unwrap() != one(), "no excluded middle")
+    assert(meet(i, i) == Some(i.clone()) && join(j, j) == Some(j.clone()), "idempotence")
+    assert(join(i, meet(i, j).unwrap()) == Some(i.clone()), "join absorbs meet")
+    assert(meet(j, join(i, j).unwrap()) == Some(j.clone()), "meet absorbs join")
+    let both = meet(i, j).unwrap()
+    let either = join(i, j).unwrap()
+    assert(flip(both) == join(ni, nj) && flip(either) == meet(ni, nj), "De Morgan laws")
+    let left = meet(either, join(k, ni).unwrap()).unwrap()
+    let right = join(meet(either, k).unwrap(), meet(ni, either).unwrap()).unwrap()
+    assert(
+        left == right && flip(flip(left).unwrap()).unwrap() == left,
+        "distributivity and involution"
+    )
+}
+
+#[test]
+fn endpoint_faces() {
+    assert(empty_face(zero()) && faces(zero()).is_empty(), "empty boundary")
+    let top = faces(one())
+    assert(!empty_face(one()) && top.len() == 1 && top[0].is_empty(), "whole cube")
+    let i = variable(2)
+    let ni = flip(i).unwrap()
+    let impossible = meet(i, ni).unwrap()
+    assert(impossible != zero() && empty_face(impossible), "inconsistent endpoints")
+    assert(faces(impossible).is_empty(), "no assignments")
+    let ends = faces(join(i, ni).unwrap())
+    assert(ends.len() == 2 && ends[0] == [(2, true)].to_vec() &&
+        ends[1] == [(2, false)].to_vec(), "two proper faces")
+    assert(words(zero()) == 0 && words(one()) == 3 && words(impossible) == 5, "storage")
+}
+
+#[test]
+fn face_intersection() {
+    let i = variable(0)
+    let j = variable(1)
+    let r = meet(i, join(flip(i).unwrap(), flip(j).unwrap()).unwrap()).unwrap()
+    let cover = faces(r)
+    assert(cover.len() == 1 && cover[0] == [(0, true), (1, false)].to_vec(), "corner")
+    assert(!empty_face(r) && words(r) == 10, "omit the inconsistent clause only on faces")
+    assert(empty_face(subst(r, 1, i).unwrap()), "diagonal misses the corner")
+    assert(faces(subst(r, 1, flip(i).unwrap()).unwrap()) == faces(i), "reversed diagonal")
+    var restricted = r.clone()
+    for (id, high) in cover[0] {
+        restricted = subst(restricted, id, if high { one() } else { zero() }).unwrap()
+    }
+    assert(restricted == one(), "the assignment satisfies the face")
+}
+
+#[test]
+fn dimension_substitution() {
+    let i = variable(1)
+    let ni = flip(i).unwrap()
+    let j = variable(2)
+    let k = variable(3)
+    let x = join(meet(j, i).unwrap(), meet(k, ni).unwrap()).unwrap()
+    assert(occurs(x, 1) && !occurs(x, 0), "free dimensions")
+    assert(subst(x, 1, zero()).unwrap() == k && subst(x, 1, one()).unwrap() == j, "endpoints")
+    assert(subst(x, 0, k).unwrap() == x, "absent variable")
+    assert(subst(x, 1, ni) == join(meet(j, ni).unwrap(), meet(k, i).unwrap()), "reversal")
+    let replacement = join(j, k).unwrap()
+    assert(
+        subst(meet(i, ni).unwrap(), 1, replacement) ==
+            meet(replacement, flip(replacement).unwrap()),
+        "both signs"
+    )
+    assert(subst(x, 1, i).unwrap() == x, "identity")
+    assert(render(zero()) == "0" && render(one()) == "1", "render endpoints")
+    assert(render(x) == "join(meet(i1, i2), meet(rev(i1), i3))", "render composition")
+    let max = variable(9223372036854775807)
+    assert(render(flip(max).unwrap()) == "rev(i9223372036854775807)", "full dimension identifier")
+}
+
+#[test]
+fn bounded_distribution() {
+    var wide = zero()
+    var long = one()
+    for i in 0..WIDTH {
+        wide = join(wide, variable(i)).unwrap()
+        long = meet(long, variable(i)).unwrap()
+    }
+    assert(join(wide, variable(WIDTH)).is_none(), "too many clauses")
+    assert(meet(long, variable(WIDTH)).is_none(), "too many literals")
+    var small = zero()
+    for i in 0..7 {
+        small = join(small, meet(variable(2 * i), variable(2 * i + 1)).unwrap()).unwrap()
+    }
+    assert(flip(small).is_none(), "reversal would need 128 clauses")
+    assert(subst(variable(0), 0, small).unwrap() == small, "avoid unused reversal")
+    assert(subst(flip(variable(0)).unwrap(), 0, small).is_none(), "propagate exhaustion")
+    var fuel = 1
+    assert(product(small, one(), &fuel).is_none(), "product budget")
+}

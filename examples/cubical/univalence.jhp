@@ -1,0 +1,134 @@
+// Univalence for U. We use ua and its forward transport rule. Both
+// inverse laws and contractibility of the fibers are proved below.
+
+def Contr : U -> U =
+  fun(X, Sigma(c, X, Pi(x, X, Path(X, c, x))));
+
+def Fiber : Pi(A, U, Pi(B, U, (A -> B) -> B -> U)) =
+  fun(A, fun(B, fun(f, fun(y, Sigma(x, A, Path(B, f(x), y))))));
+
+def IsEquiv : Pi(A, U, Pi(B, U, (A -> B) -> U)) =
+  fun(A, fun(B, fun(f, Pi(y, B, Contr(Fiber(A, B, f, y))))));
+
+// Any two paths in a contractible type agree. Move both paths out
+// from the center of contraction, including their endpoints.
+def pathsAgree : Pi(X, U, Pi(c, Contr(X), Pi(x, X, Pi(y, X,
+    Pi(p, Path(X, x, y), Pi(q, Path(X, x, y), Path(Path(X, x, y), p, q))))))) =
+  fun(X, fun(c, fun(x, fun(y, fun(p, fun(q,
+    transport(t,
+      Path(Path(X, at(snd(c)(x), t), at(snd(c)(y), t)),
+        path(i, at(snd(c)(at(p, i)), t)),
+        path(i, at(snd(c)(at(q, i)), t))),
+      path(k, path(i, fst(c))))))))));
+
+def recenter : Pi(X, U, Pi(c, Contr(X), Pi(z, X, Pi(x, X, Path(X, z, x))))) =
+  fun(X, fun(c, fun(z, fun(x,
+    transport(j, Path(X, at(snd(c)(z), j), x), snd(c)(x))))));
+
+// To identify two contractions, first move one center to the other.
+// The two remaining families agree pointwise by pathsAgree.
+def contrProp : Pi(X, U, Pi(c, Contr(X), Pi(d, Contr(X), Path(Contr(X), c, d)))) =
+  fun(X, fun(c, fun(d,
+    transport(t,
+      Path(Contr(X), c, pair(fst(d), fun(x,
+        at(pathsAgree(X, c, fst(d), x, recenter(X, c, fst(d), x), snd(d)(x)), t)))),
+      path(i, pair(at(snd(c)(fst(d)), i), fun(x,
+        transport(j, Path(X, at(snd(c)(fst(d)), meet(i, j)), x), snd(c)(x)))))))));
+
+// The fiber over y contracts to (y, refl). At z the second component
+// is a path from fst(z) to y. Run it backwards and shorten it at the same time.
+def idEquiv : Pi(A, U, Equiv(A, A)) =
+  fun(A, pair(fun(x, x), fun(y,
+    pair(pair(y, path(i, y)), fun(z,
+      path(i, pair(at(snd(z), rev(i)), path(j, at(snd(z), join(rev(i), j))))))))));
+
+def pathToEquiv : Pi(A, U, Pi(B, U, Path(U, A, B) -> Equiv(A, B))) =
+  fun(A, fun(B, fun(p,
+    pair(fun(x, transport(i, at(p, i), x)),
+      transport(i,
+        IsEquiv(A, at(p, i), fun(x, transport(j, at(p, meet(i, j)), x))),
+        snd(idEquiv(A)))))));
+
+// Forward transport computes on ua. Only the proof fields remain.
+def uaBeta : Pi(A, U, Pi(B, U, Pi(e, Equiv(A, B),
+    Path(Equiv(A, B), pathToEquiv(A, B, ua(A, B, e)), e)))) =
+  fun(A, fun(B, fun(e, path(i,
+    pair(fst(e), fun(y,
+      at(contrProp(Fiber(A, B, fst(e), y),
+        snd(pathToEquiv(A, B, ua(A, B, e)))(y), snd(e)(y)), i)))))));
+
+// Contract the total space of equivalences out of A to the identity.
+def Total : U -> U1 = fun(A, Sigma(B, U, Equiv(A, B)));
+def base : Pi(A, U, Total(A)) = fun(A, pair(A, idEquiv(A)));
+
+def contract : Pi(A, U, Pi(z, Total(A), Path(Total(A), base(A), z))) =
+  fun(A, fun(z,
+    transport(j,
+      Path(Total(A), base(A), pair(fst(z), at(uaBeta(A, fst(z), snd(z)), j))),
+      path(i, pair(at(ua(A, fst(z), snd(z)), i),
+        pathToEquiv(A, at(ua(A, fst(z), snd(z)), i),
+          path(k, at(ua(A, fst(z), snd(z)), meet(i, k)))))))));
+
+// At the base point this contraction is a loop. Contract that loop too.
+def contractBase : Pi(A, U, Path(Path(Total(A), base(A), base(A)),
+    contract(A, base(A)), path(i, base(A)))) =
+  fun(A, transport(t,
+    Path(Path(Total(A), at(contract(A, base(A)), t), at(contract(A, base(A)), t)),
+      path(i, at(contract(A, at(contract(A, base(A)), i)), t)),
+      path(i, at(contract(A, base(A)), t))),
+    path(k, path(i, base(A)))));
+
+// The fiber over e consists of p and a proof that pathToEquiv(p) is e.
+// Choose a center in each fiber by extending the one over the identity.
+def PFiber : Pi(A, U, Total(A) -> U1) =
+  fun(A, fun(z, Sigma(p, Path(U, A, fst(z)),
+    Path(Equiv(A, fst(z)), pathToEquiv(A, fst(z), p), snd(z)))));
+
+def anchor : Pi(A, U, PFiber(A, base(A))) =
+  fun(A, pair(path(i, A), path(i, idEquiv(A))));
+
+def center : Pi(A, U, Pi(z, Total(A), PFiber(A, z))) =
+  fun(A, fun(z, transport(i, PFiber(A, at(contract(A, z), i)), anchor(A))));
+
+def centerBase : Pi(A, U, Path(PFiber(A, base(A)), center(A, base(A)), anchor(A))) =
+  fun(A, path(i, transport(j, PFiber(A, at(at(contractBase(A), i), j)), anchor(A))));
+
+// Path induction twice. First vary p, with the second component reflexive.
+def OnPath : Pi(A, U, Pi(B, U, Path(U, A, B) -> U1)) =
+  fun(A, fun(B, fun(p,
+    Path(PFiber(A, pair(B, pathToEquiv(A, B, p))),
+      center(A, pair(B, pathToEquiv(A, B, p))),
+      pair(p, path(i, pathToEquiv(A, B, p)))))));
+
+def onPath : Pi(A, U, Pi(B, U, Pi(p, Path(U, A, B), OnPath(A, B, p)))) =
+  fun(A, fun(B, fun(p,
+    transport(i, OnPath(A, at(p, i), path(j, at(p, meet(i, j)))), centerBase(A)))));
+
+// Now vary the second component. Every fiber of pathToEquiv is contractible.
+def Contr1 : U1 -> U1 =
+  fun(X, Sigma(c, X, Pi(x, X, Path(X, c, x))));
+
+def univalence : Pi(A, U, Pi(B, U, Pi(e, Equiv(A, B),
+    Contr1(PFiber(A, pair(B, e)))))) =
+  fun(A, fun(B, fun(e,
+    pair(center(A, pair(B, e)), fun(w,
+      transport(i,
+        Path(PFiber(A, pair(B, at(snd(w), i))),
+          center(A, pair(B, at(snd(w), i))),
+          pair(fst(w), path(j, at(snd(w), meet(i, j))))),
+        onPath(A, B, fst(w))))))));
+
+// The witness supplied by ua agrees with every other witness.
+def unique : Pi(A, U, Pi(B, U, Pi(e, Equiv(A, B), Pi(w, PFiber(A, pair(B, e)),
+    Path(Path(U, A, B), ua(A, B, e), fst(w)))))) =
+  fun(A, fun(B, fun(e, fun(w,
+    transport(i,
+      Path(Path(U, A, B),
+        fst(at(snd(univalence(A, B, e))(pair(ua(A, B, e), uaBeta(A, B, e))), i)),
+        fst(at(snd(univalence(A, B, e))(w), i))),
+      path(j, fst(fst(univalence(A, B, e)))))))));
+
+def uaEta : Pi(A, U, Pi(B, U, Pi(p, Path(U, A, B),
+    Path(Path(U, A, B), ua(A, B, pathToEquiv(A, B, p)), p)))) =
+  fun(A, fun(B, fun(p,
+    unique(A, B, pathToEquiv(A, B, p), pair(p, path(i, pathToEquiv(A, B, p)))))));
