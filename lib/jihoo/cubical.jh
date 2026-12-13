@@ -11,6 +11,7 @@ type Expr = reader.Expr
 pub type Error = reader.Error
 pub type QueryKind = reader.QueryKind
 const MAX_NAME_HINT = 64
+const MAX_MATCH_DEPTH = 64
 
 struct Typed {
     term: i64
@@ -861,7 +862,7 @@ impl Checker {
     // or fst(p). Follow eliminations back to a checked local or motive.
     // Never guess a universe when the head is out of scope.
     fn neutral_type(inout self, term: i64, depth: i64) -> Option(i64) {
-        if depth > 64 || !self.k.spend() { return None }
+        if depth > MAX_MATCH_DEPTH || !self.k.spend() { return None }
         let head = self.k.head(term)
         let n = self.k.node(head)
         match n.op {
@@ -898,7 +899,7 @@ impl Checker {
     // Inferred products may lack a source annotation. The universe rule
     // uses the levels of the domain and body even when the body is open.
     fn known_level(inout self, t: i64, depth: i64) -> Option(i64) {
-        if depth > 64 || !self.k.spend() { return None }
+        if depth > MAX_MATCH_DEPTH || !self.k.spend() { return None }
         match self.levels.get(t) {
             Some(u) => return Some(u)
             None => {}
@@ -925,13 +926,28 @@ impl Checker {
         Some(u)
     }
 
+    // The pattern Pi(x, A, F(x)) or Sigma(x, A, F(x)) determines F.
+    // Abstract the actual body over its own binder, after verifying the
+    // complete function type, including the universe of the result.
+    fn family_candidate(inout self, hidden: core.Node, p: core.Node, v: core.Node) -> Option(i64) {
+        let body = self.k.node(p.b)
+        if body.op != Op.App || body.a != hidden.a || body.b != p.a { return None }
+        let u = self.known_level(v.b, 0)?
+        let sort = self.universe(u)
+        let ty = self.k.binder(Op.Pi, v.a, v.c, sort)
+        if !self.k.same(hidden.c, ty) { return None }
+        Some(self.k.binder(Op.Lam, v.a, v.c, v.b))
+    }
+
     // The actual subterm is either a type (ty = 0) or a term of known
     // type ty. Every descent must preserve this invariant. In particular,
     // the two endpoints of PathP can have different types.
     fn candidate(
         inout self, hidden: core.Node, pattern: i64, actual: i64, ty: i64, depth: i64
     ) -> Option(i64) {
-        if depth > 64 || !self.k.spend() || !self.k.free(pattern, hidden.a) { return None }
+        if depth > MAX_MATCH_DEPTH || !self.k.spend() || !self.k.free(pattern, hidden.a) {
+            return None
+        }
         let id = self.k.head(pattern)
         if id == hidden.a {
             if ty != 0 {
@@ -952,6 +968,19 @@ impl Checker {
                 let fin = self.k.unary(Op.Fin, v.b)
                 self.candidate(hidden, p.a, v.a, fin, next)
             }
+            App => {
+                // An open application retains the type of its head. Only
+                // match indices once the two family heads agree.
+                let ty = self.neutral_type(v.a, next)?
+                let f = self.k.whnf(ty)
+                if f.op != Op.Pi { return None }
+                match self.candidate(hidden, p.a, v.a, ty, next) {
+                    Some(t) => return Some(t)
+                    None => {}
+                }
+                if !self.k.same(p.a, v.a) { return None }
+                self.candidate(hidden, p.b, v.b, f.c, next)
+            }
             Pi | Sigma | Path => {
                 if p.op != Op.Path {
                     match self.candidate(hidden, p.c, v.c, 0, next) {
@@ -959,6 +988,10 @@ impl Checker {
                         None => {}
                     }
                     if p.c == p.b && v.c == v.b { return None }
+                    match self.family_candidate(hidden, p, v) {
+                        Some(t) => return Some(t)
+                        None => {}
+                    }
                 }
                 // A dependent body may still contain a closed solution.
                 // Check the solution itself at every binder it crosses.
@@ -1368,6 +1401,44 @@ fn implicit_open_type_families() {
         "type lam(n, Nat, lam(x, Fin(n), id(elem(n, x))));")
     rejects(id + "type lam(p, Sigma(A, U1, A), id(snd(p)));", "cannot infer implicit argument")
     rejects(id + "type lam(F, Bool -> U1, lam(f, Pi(b, Bool, F(b)), id(f(true))));",
+        "cannot infer implicit argument")
+}
+
+#[test]
+fn implicit_family_patterns() {
+    let at_true = "def atTrue : implicit(F, Bool -> U, Pi(b, Bool, F(b)) -> F(true)) =" +
+        " fun(F, fun(f, f(true)));"
+    accepts(at_true.as_str() + "def Answer : Bool -> U = fun(b, if(b, Nat, Bool));" +
+        "def answer : Pi(b, Bool, Answer(b)) = fun(b, boolInd(b, Answer, zero, true));" +
+        "check refl : Path(Nat, atTrue(answer), zero);" +
+        "check fun(G, fun(f, atTrue(f))) : Pi(G, Bool -> U, Pi(f, Pi(x, Bool, G(x)), G(true)));")
+    accepts("def change : implicit(F, Bool -> U, Sigma(b, Bool, F(b)) -> U) =" +
+        " fun(F, fun(p, F(true)));" +
+        "def p : Sigma(a, Bool, if(a, Nat, Bool)) = pair(false, false);" +
+        "check refl : Path(U, change(p), Nat);")
+    rejects(
+        at_true.as_str() + "eval atTrue(lam(n, Nat, fzero(n)));",
+        "cannot infer implicit argument"
+    )
+    rejects(at_true.as_str() + "eval atTrue(lam(b, Bool, Bool));", "cannot infer implicit argument")
+    // Abstracting the inner argument must not let the outer T escape.
+    rejects("def leak : implicit(F, Bool -> U, Pi(A, U, Pi(b, Bool, F(b))) -> U) =" +
+        " fun(F, fun(f, F(true))); eval leak(lam(T, U, lam(b, Bool, lam(x, T, x))));",
+        "cannot infer implicit argument")
+}
+
+#[test]
+fn implicit_neutral_applications() {
+    let index = "def index : implicit(b, Bool, Pi(F, Bool -> U, F(b) -> Bool)) =" +
+        " fun(b, fun(F, fun(x, b)));"
+    accepts(index.as_str() + "check fun(G, fun(x, fun(y, refl))) :" +
+        " Pi(G, Bool -> U, Pi(x, Bool, Pi(y, G(x), Path(Bool, index(G, y), x))));")
+    rejects(index + "check fun(G, fun(H, fun(y, index(G, y)))) :" +
+        " Pi(G, Bool -> U, Pi(H, Bool -> U, H(true) -> Bool));", "cannot infer implicit argument")
+    let recall = "def recall : implicit(F, Bool -> U, F(true) -> U) = fun(F, fun(x, F(false)));"
+    accepts(recall + "check fun(G, fun(x, refl)) :" +
+        " Pi(G, Bool -> U, Pi(x, G(true), Path(U, recall(x), G(false))));")
+    rejects(recall + "check fun(G, fun(x, recall(x))) : Pi(G, Bool -> U1, G(true) -> U);",
         "cannot infer implicit argument")
 }
 

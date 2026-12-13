@@ -77,6 +77,27 @@ can fail even if an explicit application checks.
 * In `check f : T;` the expected type can supply implicit arguments.
 * Use `explicit(f)(a, b, x)` to supply every argument in binder order.
 
+A signature can ask for a whole family `F`. In `Pi(n, Nat, F(n))`
+the argument of `F` is exactly the bound variable. The function below
+receives `lam(k, Nat, fzero(k))`, whose result has type `Fin(succ(k))`.
+The checker infers `F = lam(k, Nat, Fin(succ(k)))`.
+
+```jhp title="at-zero.jhp"
+def atZero : implicit(F, Nat -> U, Pi(n, Nat, F(n)) -> F(zero)) =
+  fun(F, fun(f, f(zero)));
+type atZero(lam(k, Nat, fzero(k)));
+eval atZero(lam(k, Nat, fzero(k)));
+```
+
+```text
+Fin(succ(zero))
+fzero(zero)
+```
+
+The same pattern works for `Sigma(x, A, F(x))`. For an open family
+`G`, matching `G(b)` with `G(true)` can also recover the index `b`.
+Once a family computes away, use an explicit index if needed.
+
 ## Data and induction
 
 `Bool`, `Nat` and `Fin(n)` are in `U`. The bound `n` has type `Nat`.

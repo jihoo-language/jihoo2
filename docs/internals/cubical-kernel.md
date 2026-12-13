@@ -59,6 +59,14 @@ body must be free of the binder it would escape. The checker also checks
 the candidate's type or universe. It substitutes earlier arguments into
 later domains only after checking them.
 
+For the pattern `Pi(x, A, F(x))`, the actual type `Pi(y, B, C)`
+supplies the candidate `lam(y, B, C)`. The checker compares its whole
+type, including the universe of `C`, with the declared type of `F`.
+The abstraction binds `y` only. A candidate depending on another binder
+that it would escape still fails. The same rule applies to `Sigma`.
+When matching two neutral applications, the checked type of the head
+supplies the argument type. Matching the indices requires equal heads.
+
 Substitution can produce types with no source annotation. For example,
 if `p : Sigma(A, U, A)`, then `snd(p)` has type `fst(p)`. To infer the
 implicit type in `id(snd(p))`, follow the projection to the checked
