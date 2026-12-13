@@ -17,6 +17,8 @@ import std.ffi
 //> 396
 //> 15
 
+static SCRATCH: [u8; 65537] = zeroed([u8; 65537])
+
 struct Wide {
     tag: u8
     x: u128
@@ -37,6 +39,9 @@ fn main() {
     assert(size_of(ffi.c_long) == 4 && size_of(ffi.size_t) == 8, "UEFI LLP64")
     let st = uefi.system_table()
     unsafe {
+        assert(SCRATCH[0] == 0 && SCRATCH[65536] == 0, "firmware clears .bss")
+        SCRATCH[65536] = 42
+        assert(SCRATCH[65536] == 42 && SCRATCH[0] == 0, "writable .bss")
         // "IBI SYST", "BOOTSERV", "RUNTSERV"
         println(st.hdr.signature == 0x5453595320494249)
         println(st.boot_services.hdr.signature == 0x56524553544f4f42)

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import resource
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -111,6 +112,18 @@ def debug_info(compile, directory):
     assert dump.stderr == b"", dump.stderr
     for path in [b"debug_library.jh", b"debug_client.jh"]:
         assert re.search(path + rb"\s+\d+\s+0x[0-9a-f]+", dump.stdout), path
+
+
+def virtual_storage(image):
+    data = image.read_bytes()
+    pe, = struct.unpack_from("<I", data, 60)
+    sections, = struct.unpack_from("<H", data, pe + 6)
+    full_size, = struct.unpack_from("<I", data, pe + 24 + 56)
+    last = pe + 24 + 240 + (sections - 1) * 40
+    name, size, rva, raw, offset = struct.unpack_from("<8sIIII", data, last)
+    assert name.rstrip(b"\0") == b".bss" and size >= 65537
+    assert raw == offset == 0 and rva + size <= full_size
+    assert len(data) < rva + 4096  # Only the optional DWARF string table can follow.
 
 
 def check_pe(image, machine):
@@ -515,6 +528,7 @@ def test(compiler, directory):
         run([shutil.which(compiler), "build", "-g", "--target", arch,
              "tests/uefi/services.jh", "-o", image], env=standalone)
         check_pe(image, machine_id)
+        virtual_storage(image)
         data = image.read_bytes()
         assert b".debug_line" in data and b".debug_info" in data and b"services.jh" in data
         # A host binutils build may understand only its native PE target.

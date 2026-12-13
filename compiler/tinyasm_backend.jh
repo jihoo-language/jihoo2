@@ -87,7 +87,7 @@ struct DataDef {
     name: String
     bytes: Vec(u8)
     pointers: Vec(DataPointer)
-    // An ELF .bss reservation has no initialized bytes or relocations.
+    // A .bss reservation has no initialized bytes or relocations.
     bss_size: i64
 }
 
@@ -358,7 +358,8 @@ fn encode(
             return Err("tinyasm: static storage is too large at " + init.symbol.as_str())
         }
     }
-    for init in p.statics { code.static_def(init)? }
+    // External COFF linkers still receive initialized storage in the object.
+    for init in p.statics { code.static_def(init, !code.uefi || firmware)? }
     code.data.push(empty_data(String.from(".Ltinyasm.argc"), 8))
     code.data.push(empty_data(String.from(".Ltinyasm.argv"), 8))
     if code.uefi {
@@ -705,8 +706,16 @@ fn object_file(
     }
     let machine = if code.arm { elf.Machine.Aarch64 } else { elf.Machine.X86_64 }
     if firmware {
-        return pe.executable(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
-            file.symbols.as_slice(), relocations.as_slice(), extra)
+        return pe.executable(
+            machine,
+            result.bytes.as_slice(),
+            rodata.as_slice(),
+            data.as_slice(),
+            bss_size,
+            file.symbols.as_slice(),
+            relocations.as_slice(),
+            extra
+        )
     }
     if code.uefi {
         return coff.object(machine, result.bytes.as_slice(), rodata.as_slice(), data.as_slice(),
@@ -3062,7 +3071,7 @@ impl Code {
         id
     }
 
-    fn static_def(inout self, init: mir.StaticDef) -> Result((), String) {
+    fn static_def(inout self, init: mir.StaticDef, bss: bool) -> Result((), String) {
         let name = if init.symbol.is_empty() {
             ".Ltinyasm.unused." + self.data.len().to_string().as_str()
         } else { init.symbol.clone() }
@@ -3070,7 +3079,7 @@ impl Code {
         let storage = if self.address_sanitizer() && size > 0 {
             asan_global_size(size)
         } else { max(size, 1) }
-        if !self.uefi && zero_initializer(init.value) {
+        if bss && zero_initializer(init.value) {
             var def = empty_data(name, 0)
             def.bss_size = storage
             self.data.push(def)
