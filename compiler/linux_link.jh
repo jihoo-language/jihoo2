@@ -9,6 +9,28 @@ import tinyasm.elf_link
 import tinyasm.elf_dynamic
 import target
 
+fn parse_base(text: str) -> Option(u64) {
+    if !text.starts_with("0x") && !text.starts_with("0X") { return text.parse_u64() }
+    if text.len == 2 { return None }
+    var base: u64 = 0
+    for c in text[2..text.len] {
+        if !c.is_ascii_hexdigit() || base >> 60 != 0 { return None }
+        let digit = if c.is_ascii_digit() { c - '0' } else { c.to_ascii_lowercase() - 'a' + 10 }
+        base = (base << 4) | digit as u64
+    }
+    Some(base)
+}
+
+pub fn freestanding_base() -> Result(u64, String) {
+    let Some(text) = env.get("JIHOO_ELF_BASE") else { return Ok(elf_link.DEFAULT_BASE) }
+    let Some(base) = parse_base(text) else {
+        return Err(
+            "JIHOO_ELF_BASE must be a decimal or 0x-prefixed hexadecimal address".to_string()
+        )
+    }
+    Ok(base)
+}
+
 pub fn host_libraries(
     tgt: target.Target, machine: elf.Machine, args: Vec(str)
 ) -> Option(Vec(String)) {
@@ -55,7 +77,7 @@ pub fn freestanding(
             return Err("unsupported ELF linker option " + arg)
         } else { paths.push(arg.to_string()) }
     }
-    elf_link.executable(machine, paths)
+    elf_link.executable(machine, paths, freestanding_base()?)
 }
 
 pub fn executable(

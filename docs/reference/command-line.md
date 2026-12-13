@@ -726,6 +726,7 @@ stores, bulk memory operations, atomic operations and fences.
 | `JIHOO_CC` | native linker driver and compiler for C source inputs (default `cc` on the host, `clang` for cross compilation) |
 | `JIHOO_LD` | external freestanding and UEFI linker. External UEFI links default to `ld.lld -flavor link` |
 | `JIHOO_LINKER` | `tinyasm` selects the in-process ELF linker for Linux. Plain tinyasm host builds use the built-in linker when no driver is configured. |
+| `JIHOO_ELF_BASE` | First load address for a freestanding executable built by the [in-process ELF linker](#the-tinyasm-backend). Defaults to `0x400000`. |
 | `JIHOO_BACKEND` | `tinyasm` (default), `llvm` for the LLVM 23 C API on native hosts, `clang` for the IR-file pipeline, or `wasm` to require direct WebAssembly emission |
 | `JIHOO_CODEGEN_UNITS` | override the number of LLVM code generation units for `build`, `run` and `test` (the default is one per 20,000 LLVM instructions, at most eight) |
 | `JIHOO_THREADS` | cap active compiler workers including the calling worker. Unset or unparseable values use the online CPU count. Integers are clamped to 1 through that count |
@@ -832,6 +833,21 @@ additional inputs the object goes straight to the linker in memory.
 ```sh
 JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm jihoo build examples/freestanding.jh -o sum
 ```
+
+Set `JIHOO_ELF_BASE` when the target reserves low addresses. For example,
+the x86-64 Linux compatibility layer in kaguyaOS provides a private user
+region starting at `0x400000000000`. Link the static compiler there with
+
+```sh
+JIHOO_ELF_BASE=0x400000000000 jihoo build --freestanding --release compiler/main.jh -o jihoo-static
+```
+
+Use a positive decimal or `0x`-prefixed hexadecimal address aligned to
+4 KiB on x86-64 or 64 KiB on AArch64 and to every loaded section's
+alignment. The last mapped byte must fit in 47 bits on x86-64 or 48 bits
+on AArch64. Check that the target makes the range available. An absolute
+32-bit relocation can still fail at a high address. Native builds, UEFI
+images and external linkers ignore this variable.
 
 For plain native tinyasm builds on glibc Linux, the compiler supplies
 `_start` and links a PIE directly against the host runtime. This includes

@@ -119,6 +119,53 @@ def static(compile, directory, env):
     assert exe.read_bytes() == data
 
 
+def image_base(compile, directory, env):
+    exe = directory / "high"
+    source = "examples/freestanding.jh"
+    # kaguyaOS leaves low firmware mappings in place on x86-64.
+    for machine, base in [("x86_64", 0x400000000000), ("aarch64", 0x100000000)]:
+        args = ["build", "--target", machine, "-g", source, "-o", exe]
+        compile(*args)
+        entry = int.from_bytes(exe.read_bytes()[24:32], "little")
+        compile(*args, base=hex(base))
+        data = exe.read_bytes()
+        assert int.from_bytes(data[24:32], "little") == entry - 0x400000 + base
+        loads = [line.split() for line in run(["readelf", "-Wl", exe]).stdout.splitlines()
+                 if line.strip().startswith(b"LOAD")]
+        assert loads and all(int(row[2], 16) == base + int(row[1], 16) for row in loads)
+        if machine == platform.machine():
+            assert run([exe]).stdout == b"5050\n"
+        compile(*args, base=str(base))
+        assert exe.read_bytes() == data
+
+    # Check the entire image, including segments beyond the first page.
+    for invalid in ("", "-1", "0x", "0x1z", "0x10000000000001000", "0", "4097",
+                    "0x800000000000", "0x7ffffffff000"):
+        result = compile("build", "--target", "x86_64", source, "-o", exe, base=invalid, status=1)
+        assert b"JIHOO_ELF_BASE" in result.stderr
+        assert exe.read_bytes() == data
+
+    # The object-file path must honor input alignment and range-check
+    # an absolute 32-bit relocation even when the program fits at 4 MiB.
+    assembly = directory / "pointer.s"
+    assembly.write_text(".data\n.balign 131072\n.long _start\n")
+    obj = assembly.with_suffix(".o")
+    run([env.get("JIHOO_CC", "cc"), "-c", assembly, "-o", obj])
+    args = ["build", source, obj, "-o", exe]
+    compile(*args)
+    previous = exe.read_bytes()
+    result = compile(*args, base="0x410000", status=1)
+    assert b"JIHOO_ELF_BASE" in result.stderr and b"131072" in result.stderr
+    result = compile(*args, base="0x100000000", status=1)
+    assert b"relocation overflow" in result.stderr
+    assert exe.read_bytes() == previous
+    assembly.write_text(".data\n.quad _start\n")
+    run([env.get("JIHOO_CC", "cc"), "-c", assembly, "-o", obj])
+    compile(*args, base="0x100000000")
+    assert int.from_bytes(exe.read_bytes()[24:32], "little") >= 0x100000000
+    assert run([exe]).stdout == b"5050\n"
+
+
 def zero_statics(compile, directory):
     source = directory / "globals.jh"
     source.write_text(
@@ -190,7 +237,7 @@ def decimal_output(compile, directory):
 
 def native(compile, directory, env):
     hello = directory / "hello"
-    compile("build", "examples/hello.jh", "-o", hello)
+    compile("build", "examples/hello.jh", "-o", hello, base="ignored")
     assert int.from_bytes(hello.read_bytes()[16:18], "little") == 2
     assert run([hello]).stdout == b"Hello, jihoo!\n"
     assert b"INTERP" in run(["readelf", "-Wl", hello]).stdout
@@ -416,10 +463,14 @@ def test(compiler, directory):
         "JIHOO_LD": "/no-external-linker",
     }
 
-    def compile(*args, status=0):
-        return run([compiler, *args], env=env, status=status)
+    env.pop("JIHOO_ELF_BASE", None)
+
+    def compile(*args, status=0, base=None):
+        settings = env if base is None else {**env, "JIHOO_ELF_BASE": base}
+        return run([compiler, *args], env=settings, status=status)
 
     static(compile, directory, env)
+    image_base(compile, directory, env)
     zero_statics(compile, directory)
     decimal_output(compile, directory)
     native(compile, directory, env)

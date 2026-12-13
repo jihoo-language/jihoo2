@@ -871,7 +871,10 @@ fn link_native(
     let linker = env.get("JIHOO_LINKER")
     if profile.name() == "freestanding" && link.is_empty() &&
         (linker == Some("tinyasm") || (linker.is_none() && env.get("JIHOO_LD").is_none())) {
-        let linked = save_elf(exe, elf_link.standalone(machine, obj))
+        let linked = save_elf(
+            exe,
+            elf_link.standalone(machine, obj, linux_link.freestanding_base()?)
+        )
         timer.lap("link")
         return linked
     }

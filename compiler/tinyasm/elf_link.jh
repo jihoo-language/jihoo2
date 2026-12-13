@@ -9,7 +9,7 @@ import elf_link_input as input
 import elf_reloc
 import elf_start
 
-const BASE: u64 = 0x400000
+pub const DEFAULT_BASE: u64 = 0x400000
 const ELF_HEADER: i64 = 64
 const PROGRAM_HEADER: i64 = 56
 const SECTION_HEADER: i64 = 64
@@ -76,6 +76,7 @@ struct Import {
 struct Linker {
     machine: elf.Machine
     pie: bool
+    base: u64
     files: Vec(Object)
     sections: Vec(OutputSection)
     by_name: Map(String, i64)
@@ -116,14 +117,18 @@ struct Layout {
 fn align(n: i64, a: i64) -> i64 { (n + a - 1) & -a }
 
 // A standalone program needs no intermediate object on disk.
-pub fn standalone(machine: elf.Machine, sink object: Vec(u8)) -> Result(Vec(u8), String) {
-    var link = Linker.new(machine, false)
+pub fn standalone(
+    machine: elf.Machine,
+    sink object: Vec(u8),
+    base: u64
+) -> Result(Vec(u8), String) {
+    var link = Linker.new(machine, false, base)
     link.add(input.parse("<program>", object, machine, false)?)?
     link.finish("")
 }
 
-pub fn executable(machine: elf.Machine, paths: Vec(String)) -> Result(Vec(u8), String) {
-    var link = Linker.new(machine, false)
+pub fn executable(machine: elf.Machine, paths: Vec(String), base: u64) -> Result(Vec(u8), String) {
+    var link = Linker.new(machine, false, base)
     for path in paths {
         link.read(path.as_str(), false)?
     }
@@ -150,7 +155,7 @@ pub fn host(
 }
 
 fn dynamic_linker(machine: elf.Machine, pie: bool) -> Linker {
-    var link = Linker.new(machine, pie)
+    var link = Linker.new(machine, pie, DEFAULT_BASE)
     let interp = link.section(".interp", input.PROGBITS, input.ALLOC, 1, 0)
     let loader = dynamic.interpreter(machine)
     link.append(interp, 1, loader.len + 1, loader.as_bytes())
@@ -167,10 +172,11 @@ fn dynamic_linker(machine: elf.Machine, pie: bool) -> Linker {
 }
 
 impl Linker {
-    fn new(machine: elf.Machine, pie: bool) -> Linker {
+    fn new(machine: elf.Machine, pie: bool, base: u64) -> Linker {
         Linker {
             machine: machine,
             pie: pie,
+            base: if pie { 0 } else { base },
             files: Vec(Object).new(),
             sections: Vec(OutputSection).new(),
             by_name: Map(String, i64).new(),
@@ -189,8 +195,6 @@ impl Linker {
             dynamic: None,
         }
     }
-
-    fn base(self) -> u64 { if self.pie { 0 } else { BASE } }
 
     fn read(inout self, path: str, native: bool) -> Result((), String) {
         let bytes = match fs.read_bytes(path) {
@@ -563,7 +567,7 @@ impl Linker {
     }
 
     fn tls_offset(self, address: u64) -> u64 {
-        address - (self.base() + self.tls.start as u64)
+        address - (self.base + self.tls.start as u64)
     }
 
     fn tp_offset(self, address: u64) -> u64 {
@@ -954,7 +958,7 @@ impl Linker {
     fn place_section(inout self, i: i64, region: i64, start: i64) -> i64 {
         let offset = align(start, self.sections[i].alignment)
         self.sections[i].offset = offset
-        if region != 4 { self.sections[i].address = self.base() + offset as u64 }
+        if region != 4 { self.sections[i].address = self.base + offset as u64 }
         offset + self.sections[i].size
     }
 
@@ -974,13 +978,24 @@ impl Linker {
         offset
     }
 
-    fn layout(inout self) -> Layout {
+    fn layout(inout self) -> Result(Layout, String) {
         var page = if self.machine == elf.Machine.Aarch64 { 65536 } else { 4096 }
+        var alignment = page
         var tls_align = 0
         for sec in self.sections {
             if sec.flags & input.TLS != 0 { tls_align = max(tls_align, sec.alignment) }
             // The load bias must preserve the alignment of all loaded data.
-            if self.pie && sec.flags & input.ALLOC != 0 { page = max(page, sec.alignment) }
+            if sec.flags & input.ALLOC != 0 { alignment = max(alignment, sec.alignment) }
+        }
+        if self.pie { page = alignment }
+        let limit: u64 = if self.machine == elf.Machine.Aarch64 { 1 << 48 } else { 1 << 47 }
+        if self.base >= limit || (!self.pie && self.base == 0) {
+            return Err("JIHOO_ELF_BASE is outside the user address range".to_string())
+        }
+        if self.base % alignment as u64 != 0 {
+            return Err(
+                "JIHOO_ELF_BASE must be aligned to " + alignment.to_string().as_str() + " bytes"
+            )
         }
         let count = (if self.dynamic.is_some() { 7 } else { 5 }) +
             (if tls_align > 0 { 1 } else { 0 })
@@ -1002,12 +1017,15 @@ impl Linker {
         }
         let write_end = max(data_end, self.tls.file_end)
         let memory_end = self.place(3, max(write_end, self.tls.memory_end))
+        if memory_end as u64 > limit - self.base {
+            return Err("ELF image at JIHOO_ELF_BASE exceeds the user address range".to_string())
+        }
         let file_end = self.place(4, write_end)
-        Layout {
+        Ok(Layout {
             count: count, page: page, read_end: read_end, execute_begin: execute_begin,
             execute_end: execute_end, write_begin: write_begin, write_end: write_end,
             memory_end: memory_end, file_end: file_end,
-        }
+        })
     }
 
     fn symtab(
@@ -1046,7 +1064,7 @@ impl Linker {
             Some(sections) => Some(self.reserve_dynamic(sections, runpath)?)
             None => None
         }
-        let layout = self.layout()
+        let layout = self.layout()?
         self.relocate()?
         match tables {
             Some(tables) => {
@@ -1116,7 +1134,7 @@ impl Linker {
             sym_index + 2
         )
         let phsize = layout.count * PROGRAM_HEADER
-        let base = self.base()
+        let base = self.base
         phdr(&head, base, 6, 4, ELF_HEADER, phsize, phsize, 8) // PT_PHDR
         match self.dynamic {
             Some(sections) => {

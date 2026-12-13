@@ -60,8 +60,10 @@ rule above: a reproducer the existing model cannot express.
 
 ## Next
 
-The compiler can now build itself as a static Linux executable with
-`--freestanding`. The [WebAssembly target](../language/webassembly.md)
+The compiler can build itself as a static Linux executable with
+`--freestanding`. The built-in linker accepts a [custom load address](../reference/command-line.md#the-tinyasm-backend)
+for hosts such as kaguyaOS that reserve low addresses.
+The [WebAssembly target](../language/webassembly.md)
 supports commands and exported libraries, with C ABI and runtime tests
 in `tests/wasm.py`. These paths keep the same ownership and effect checks
 as native builds.

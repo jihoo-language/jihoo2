@@ -362,6 +362,8 @@ Supported pipelines also run in the compile-time interpreter.
 
 Tinyasm emits native objects without loading LLVM. Plain native and freestanding Linux
 builds use the in-process ELF linker unless a linker is configured.
+For freestanding executables, [`JIHOO_ELF_BASE`](docs/reference/command-line.md#the-tinyasm-backend)
+sets the load address when the target reserves low memory.
 With the optional driver, `JIHOO_BACKEND=llvm` selects LLVM 23's C API, with loop and SLP
 vectorization at `-O2`/`-O3`. `JIHOO_BACKEND=clang` selects the IR-file
 pipeline. [Backend benchmarks](docs/internals/testing.md#backend-performance)
