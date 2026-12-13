@@ -1219,6 +1219,20 @@ fn compatible_faces() {
 }
 
 #[test]
+fn transport_in_a_path_type() {
+    let defs = "def L : U = Path(Bool, true, true);" +
+        "def top : L -> L = fun(p, transport(j, Path(Bool, true, at(p, j)), refl));"
+    accepts(defs.as_str() + "check fun(p, refl) : Pi(p, L, Path(L, top(p)," +
+        "path(i, hcomp(Bool, true, face(i, j, at(p, j)), face(rev(i), j, true)))));")
+    // The two endpoints agree even if the varying edge is on the wrong side.
+    rejects(defs + "check fun(p, refl) : Pi(p, L, Path(L, top(p)," +
+        "path(i, hcomp(Bool, true, face(rev(i), j, at(p, j)), face(i, j, true)))));",
+        "could not close path")
+    accepts("def const : Bool -> Nat = fun(_, zero);" +
+        "check refl : Path(Nat, const(true), const(false));")
+}
+
+#[test]
 fn composition_specializes_to_constant_tubes() {
     accepts("def L : U1 = Path(U, Bool, Bool); def r : L = refl;" +
         "def top : L -> L = fun(p, transport(j, Path(U, Bool, at(p, j)), refl));" +

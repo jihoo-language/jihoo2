@@ -330,6 +330,7 @@ impl Arena {
     }
 
     fn coe(inout self, i: i64, family: i64, x: i64) -> i64 {
+        if !self.free(family, i) { return x }
         self.add(Op.Transport, i, family, x, 0)
     }
 
@@ -380,21 +381,37 @@ impl Arena {
         true
     }
 
-    // A square of types with changing endpoints. The top edge is a
-    // homogeneous composition with the old path at the bottom and the
-    // two endpoint families as tubes.
-    fn square(inout self, top: Node, r: i64) -> Option(i64) {
-        let sides = self.whnf(top.b)
-        if sides.op != Op.Path { return None }
-        let u = self.head(sides.b)
-        if self.node(u).op != Op.Universe { return None }
-        let a = self.subst(sides.c, top.a, I0)
-        let b = self.subst(sides.d, top.a, I0)
-        let base = self.add(Op.At, top.c, r, a, b)
-        let right = self.add(Op.Tube, top.a, sides.d, r, 0)
-        let opposite = self.rev(r)
-        let left = self.add(Op.Tube, top.a, sides.c, opposite, right)
-        Some(self.add(Op.HComp, u, base, left, 0))
+    // In a square A(i,r), both sides must land in A(1,r) even away from
+    // their faces. Move from (i,0) or (i,1) to (1,r) along k. On r=0 or
+    // r=1 respectively this is just the remaining vertical transport.
+    fn path_sides(inout self, i: i64, p: Node, r: i64, rest: i64) -> i64 {
+        let k = self.fresh_dim()
+        let up = self.join(i, k)
+        let from_zero = self.meet(r, k)
+        let back = self.rev(k)
+        let from_one = self.join(r, back)
+        let lhs = self.subst(p.b, p.a, from_zero)
+        let rhs = self.subst(p.b, p.a, from_one)
+        let left = self.subst(lhs, i, up)
+        let right = self.subst(rhs, i, up)
+        let a = self.coe(k, left, p.c)
+        let b = self.coe(k, right, p.d)
+        let high = self.add(Op.Tube, i, b, r, rest)
+        let low = self.rev(r)
+        self.add(Op.Tube, i, a, low, high)
+    }
+
+    // Expose the square only when the transported path is applied. Eagerly
+    // expanding every higher path duplicates the boundaries of nested boxes.
+    fn transport_at(inout self, i: i64, p: Node, value: i64, r: i64) -> i64 {
+        let carrier = self.subst(p.b, p.a, r)
+        let a = self.subst(p.c, i, I0)
+        let b = self.subst(p.d, i, I0)
+        let bottom = self.add(Op.At, value, r, a, b)
+        let base = self.coe(i, carrier, bottom)
+        let sides = self.path_sides(i, p, r, 0)
+        let target = self.subst(carrier, i, I1)
+        self.add(Op.HComp, target, base, sides, 0)
     }
 
     // Leave a glued face by its forward map and enter it at the center
@@ -449,10 +466,12 @@ impl Arena {
                 let t = self.node(b)
                 if s.op == Op.Tube {
                     let both = self.meet(s.c, t.c)
-                    let j = self.fresh_dim()
-                    let u = self.subst(s.b, s.a, j)
-                    let v = self.subst(t.b, t.a, j)
-                    if !self.on_face(both, u, v) { return false }
+                    if !dim.empty_face(self.interval(both)) {
+                        let j = self.fresh_dim()
+                        let u = self.subst(s.b, s.a, j)
+                        let v = self.subst(t.b, t.a, j)
+                        if !self.on_face(both, u, v) { return false }
+                    }
                 } else {
                     let both = self.meet(s.a, t.a)
                     if x != 0 {
@@ -498,8 +517,10 @@ impl Arena {
     // starting point on the face. Coinciding endpoints do not suffice.
     fn constant_tube(inout self, s: Node) -> bool {
         if !self.free(s.b, s.a) { return true }
-        let j = self.fresh_dim()
-        let line = self.subst(s.b, s.a, j)
+        let line = if self.free(s.c, s.a) {
+            let j = self.fresh_dim()
+            self.subst(s.b, s.a, j)
+        } else { s.b }
         let start = self.subst(s.b, s.a, I0)
         self.on_face(s.c, line, start)
     }
@@ -524,11 +545,23 @@ impl Arena {
                     _ => {}
                 }
             }
-            if trivial && !dim.empty_face(self.interval(r)) {
-                trivial = s.op == Op.Tube && self.constant_tube(s)
-            }
+            if !dim.empty_face(self.interval(r)) { trivial = false }
             side = s.d
             if n.op == Op.GlueIn { parts = self.node(parts).b }
+        }
+        if !trivial && n.op == Op.HComp {
+            // Active faces take precedence over checking whether all other
+            // tubes compute to constant lines, which can force nested boxes.
+            trivial = true
+            side = n.c
+            while side != 0 {
+                let s = self.node(side)
+                if !dim.empty_face(self.interval(s.c)) && !self.constant_tube(s) {
+                    trivial = false
+                    break
+                }
+                side = s.d
+            }
         }
         if trivial { return if n.op == Op.Glue { n.a } else { n.b } }
         if n.op == Op.Unglue {
@@ -616,9 +649,16 @@ impl Arena {
                 let p = self.whnf(n.a)
                 if p.op == Op.Line { return self.subst(p.b, p.a, n.b) }
                 if p.op == Op.Transport {
-                    match self.square(p, n.b) {
-                        Some(v) => return v
-                        None => {}
+                    let family = self.head(p.b)
+                    if self.node(family).op == Op.Path {
+                        // The application sits outside the transport binder.
+                        // It must stay free even in another use of the same term.
+                        if self.free(n.b, p.a) {
+                            let i = self.fresh_dim()
+                            let fresh = self.subst(family, p.a, i)
+                            return self.transport_at(i, self.node(fresh), p.c, n.b)
+                        }
+                        return self.transport_at(p.a, self.node(family), p.c, n.b)
                     }
                 }
             }
@@ -656,8 +696,8 @@ impl Arena {
         self.node(id)
     }
 
-    // Eta for functions, pairs and paths. Open both sides with a fresh
-    // variable, even if their binders came from the same global definition.
+    // Eta for functions, pairs and paths. Apply the neutral term to a
+    // fresh variable to avoid capturing a free occurrence of this binder.
     fn eta(inout self, n: Node, other: i64) -> bool {
         match n.op {
             Pair => {
@@ -697,6 +737,11 @@ impl Arena {
         if binds(l.op) {
             if !self.same(l.c, r.c) || !self.same(l.d, r.d) { return false }
             if l.a == r.a { return self.same(l.b, r.b) }
+            // Reuse the left binder when it is fresh for the right body.
+            if !self.free(r.b, l.a) {
+                let rhs = self.subst(r.b, r.a, l.a)
+                return self.same(l.b, rhs)
+            }
             let x = if self.node(l.a).op == Op.Dim { self.fresh_dim() } else { self.var_node() }
             let lhs = self.subst(l.b, l.a, x)
             let rhs = self.subst(r.b, r.a, x)
@@ -705,16 +750,30 @@ impl Arena {
         self.same(l.a, r.a) && self.same(l.b, r.b) && self.same(l.c, r.c) && self.same(l.d, r.d)
     }
 
+    fn convert(inout self, a: i64, b: i64) -> bool {
+        let l = self.node(a)
+        let r = self.node(b)
+        // Congruence can settle a shared application or transport without
+        // unfolding a large definition. A mismatch proves nothing here:
+        // a function may ignore its argument, so still try reduction.
+        if (l.op == Op.App || l.op == Op.Transport) && l.op == r.op &&
+            l.a == r.a && l.c == r.c && self.same(l.b, r.b) {
+            return true
+        }
+        let left = self.head(a)
+        let right = self.head(b)
+        if a != left || b != right { return self.same(left, right) }
+        self.compare_heads(left, right)
+    }
+
     pub fn same(inout self, a: i64, b: i64) -> bool {
         if a == b { return true }
         if a == 0 || b == 0 || !self.enter() { return false }
-        let left = self.head(a)
-        let right = self.head(b)
-        let key = (min(left, right) as u64 << 32) | max(left, right) as u64
+        let key = (min(a, b) as u64 << 32) | max(a, b) as u64
         let result = match self.equal.get(key) {
             Some(v) => v
             None => {
-                let v = self.compare_heads(left, right)
+                let v = self.convert(a, b)
                 if self.equal.len() < MAX_NODES { self.equal.insert(key, v) }
                 v
             }

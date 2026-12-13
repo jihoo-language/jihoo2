@@ -1,0 +1,26 @@
+// A loop of types can change what happens to true. The partial trip up
+// to i gives a point of the type at i, including the two endpoints.
+def Loop : U1 = Path(U, Bool, Bool);
+def Trace : Loop -> U = fun(p,
+  PathP(i, at(p, i), true, transport(j, at(p, j), true)));
+def trace : Pi(p, Loop, Trace(p)) =
+  fun(p, path(i, transport(k, at(p, meet(i, k)), true)));
+
+// Start with a constant path. Move its right endpoint along trace(p)
+// while its interior ranges over the square of types p(i meet r).
+def top : Pi(p, Loop, Trace(p)) = fun(p,
+  transport(i, PathP(r, at(p, meet(i, r)), true, at(trace(p), i)), refl));
+
+// Compute the same top edge point by point. The left side stays at
+// true on r=0. On r=1, the right side completes the trip from i to 1.
+// Away from that face the second coordinate brings it back to r.
+def byBox : Pi(p, Loop, Trace(p)) = fun(p,
+  path(r, hcomp(at(p, r), at(trace(p), r),
+    face(rev(r), i, at(trace(p), r)),
+    face(r, i, transport(k,
+      at(p, meet(join(i, k), join(r, rev(k)))), at(trace(p), i))))));
+
+check fun(p, refl) : Pi(p, Loop, Path(Trace(p), top(p), byBox(p)));
+def stay : Loop = refl;
+check refl : Path(Trace(stay), top(stay), refl);
+eval at(top(stay), 1);
