@@ -12,6 +12,7 @@ pub type Error = reader.Error
 pub type QueryKind = reader.QueryKind
 const MAX_NAME_HINT = 64
 const MAX_MATCH_DEPTH = 64
+const MAX_QUERY_BYTES = 1 << 20
 
 struct Typed {
     term: i64
@@ -616,9 +617,13 @@ impl Checker {
                     let term = if kind == QueryKind.Type { v.ty } else { v.term }
                     var p = pretty.printer(self.names)
                     let text = p.normal(&self.k, term)
-                    output.bytes += text.len() + 1
-                    if output.bytes > 1048576 { self.k.limit = true }
-                    if !self.k.limit { output.queries.push(Query { kind, start, end, text }) }
+                    if !self.k.limit {
+                        output.bytes += text.len() + 1
+                        if output.bytes > MAX_QUERY_BYTES {
+                            return Err(error(e, "combined query output exceeds 1 MiB"))
+                        }
+                        output.queries.push(Query { kind, start, end, text })
+                    }
                 }
             }
         }

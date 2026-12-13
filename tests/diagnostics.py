@@ -80,6 +80,23 @@ def cubical_diagnostics(compiler, path):
     ok = run(compiler, "prove", "--error-format=json", path)
     assert ok.returncode == 0 and ok.stdout == b"Bool\ntrue\n" and not ok.stderr, ok
 
+    # Each line takes 64 bytes including its newline. Change only the last
+    # true to false to cross the aggregate limit by one byte.
+    line = b"lam(" + b"x" * 46 + b", Bool, true)"
+    count = (1 << 20) // (len(line) + 1)
+    prefix = b"def f : Bool -> Bool = " + line + b";\n" + b"eval f;\n" * (count - 1) + b"eval "
+    path.write_bytes(prefix + line + b";")
+    exact = run(compiler, "prove", path)
+    assert exact.returncode == 0 and not exact.stderr, exact.stderr
+    assert len(exact.stdout) == 1 << 20 and exact.stdout == (line + b"\n") * count
+    source = prefix + line.replace(b"true", b"false") + b";"
+    path.write_bytes(source)
+    over = run(compiler, "prove", path, "--error-format=json")
+    assert over.returncode == 1 and not over.stdout, over.stderr
+    error, = document(over.stderr)["diagnostics"]
+    assert "combined query output" in error["message"], error
+    assert error["span"]["start"] == position(source, len(prefix)), error
+
 
 def cubical_literal_spans(compiler, path):
     # Select the original spelling of the token, including whole escapes.
