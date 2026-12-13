@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { repo } from './toc.mjs';
+import { docs, readToc, repo } from './toc.mjs';
 import { programs, proofs, readExample } from './example.mjs';
 import { run } from '../src/lib/playground.ts';
 import { samples } from '../src/lib/samples.ts';
@@ -64,8 +64,34 @@ const examples = [...selected, ...proofs].map(({ id, title, file: pathInExamples
   return { id, title, file, code, output: result.output.trimEnd() };
 });
 
+// Check each proof block as a fresh file. An immediately following text
+// block is its expected output. Named blocks can open in the playground.
+for (const page of readToc().pages) {
+  const source = fs.readFileSync(path.join(docs, page.file), 'utf8').replaceAll('\r\n', '\n');
+  const blocks = source.matchAll(/^```jhp\b([^\n]*)\n([\s\S]*?)^```[ \t]*$/gm);
+  for (const block of blocks) {
+    const line = source.slice(0, block.index).split('\n').length;
+    const where = `docs/${page.file}:${line}`;
+    const name = block[1].match(/title="([\w-]+)\.jhp"/)?.[1];
+    const file = name ? `${name}.jhp` : 'proof.jhp';
+    const code = block[2].trimEnd();
+    assert.ok(code.length <= 32768, `${where} exceeds the playground source limit`);
+    const result = run({ compiler, library }, file, code);
+    assert.equal(result.status, 0, `${where}\n${result.output}`);
+    const after = source.slice(block.index + block[0].length);
+    const expected = after.match(/^\n\n?```text\n([\s\S]*?)\n```(?:\n|$)/);
+    if (expected) assert.equal(result.output, expected[1] + '\n', where);
+    if (name) {
+      const id = `proof-${name}`;
+      assert.ok(!examples.some((e) => e.id === id), `${where} duplicates ${id}`);
+      examples.push({ id, title: file, file, code, doc: page.slug, output: result.output.trimEnd() });
+    }
+    console.log(`checked ${where} (${file})`);
+  }
+}
+
 // A failed check must discard any output from earlier commands.
-const rejected = run({ compiler, library }, 'broken.jhp', 'eval true;\ncheck path(i, true) : Path(Bool, true, false);');
+const rejected = run({ compiler, library }, 'broken.jhp', 'type true; eval true;\ncheck path(i, true) : Path(Bool, true, false);');
 assert.equal(rejected.phase, 'prove');
 assert.equal(rejected.status, 1);
 assert.match(rejected.output, /^error: broken\.jhp:2:7: .*endpoint at 1/);

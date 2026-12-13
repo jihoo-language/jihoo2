@@ -138,7 +138,7 @@ The following operations use a path in a constant type `A`.
 For example, the following motive remembers both the endpoint and the path
 in a pair. The starting pair is `(true, refl)`.
 
-```jhp
+```jhp title="based.jhp"
 def Based : U = Sigma(b, Bool, Path(Bool, true, b));
 def start : Based = pair(true, refl);
 def P : Pi(b, Bool, Path(Bool, true, b) -> U) =

@@ -75,6 +75,12 @@ type Item = NavPage | NavGroup;
         </div>
         <div class="prose">
           <slot />
+          {examples.filter((e) => e.doc === slug).map(({ id, file }) => (
+            <a hidden data-proof={id} href={`${url()}?example=${encodeURIComponent(id)}#playground`}
+              aria-label={`Open ${file} in the playground`}>
+              <Icon name="play" size={13} /> Try it
+            </a>
+          ))}
         </div>
       </article>
       <footer class="doc-footer">

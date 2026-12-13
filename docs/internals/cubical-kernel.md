@@ -133,7 +133,7 @@ evaluations at the same interior coordinate and transports. A failed
 shortcut must allow reduction. In the example below the function ignores
 its argument, so distinct inputs give equal results.
 
-```jhp
+```jhp title="ignore.jhp"
 def ignore : Bool -> Nat = fun(_, zero);
 check refl : Path(Nat, ignore(true), ignore(false));
 ```

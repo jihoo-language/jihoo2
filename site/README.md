@@ -41,9 +41,15 @@ records their output for the preview. It checks every
 and checks that a failed proof discards earlier output. An **Open in
 playground** link appears on each runnable example page.
 
+Each `jhp` code block in the documentation runs as an independent proof.
+An immediately following `text` block gives its expected output. Use
+a unique filename such as `title="answer.jhp"` on the opening fence to
+add a **Try it** link and a matching entry in **Proofs from the docs**.
+The playground links back to that exact block.
+
 After compiler or library changes, rerun `./dev` in the
 repository root. Run `npm run playground` in `site/` after changing the
-compiler, library, starters or selected examples. The generated files in
+compiler, library, starters, proof blocks or selected examples. The generated files in
 `src/generated/playground/` are ignored by Git.
 
 The browser loads the compiler and library on the first run. A

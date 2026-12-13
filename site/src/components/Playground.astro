@@ -7,7 +7,8 @@ import { url } from '../lib/site';
 const first = samples[0];
 const groups = [
   { label: 'Jihoo programs', items: examples.filter((e) => e.file.endsWith('.jh')) },
-  { label: 'Cubical proofs', items: examples.filter((e) => e.file.endsWith('.jhp')) },
+  { label: 'Cubical proofs', items: examples.filter((e) => e.file.endsWith('.jhp') && !e.doc) },
+  { label: 'Proofs from the docs', items: examples.filter((e) => e.doc) },
 ];
 ---
 
@@ -32,8 +33,10 @@ const groups = [
           <option value="" disabled selected>More examples…</option>
           {groups.map((group) => (
             <optgroup label={group.label}>
-              {group.items.map(({ id, title, file }) => (
-                <option value={id} data-href={url(`examples/${id}`)}>{file.endsWith('.jhp') ? title : file}</option>
+              {group.items.map(({ id, title, file, doc }) => (
+                <option value={id} data-href={doc ? `${url(doc)}#${id}` : url(`examples/${id}`)}>
+                  {file.endsWith('.jhp') ? title : file}
+                </option>
               ))}
             </optgroup>
           ))}

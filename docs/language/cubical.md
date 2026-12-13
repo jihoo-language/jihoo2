@@ -21,7 +21,7 @@ example from a checkout.
 out/dev-jihoo prove examples/cubical/intro.jhp
 ```
 
-```jhp
+```jhp title="answer.jhp"
 def Answer : Bool -> U = fun(b, if(b, Nat, Bool));
 def answer : Pi(b, Bool, Answer(b)) =
   fun(b, boolInd(b, Answer, succ(zero), false));
@@ -91,7 +91,7 @@ unsolved hole, goal A
 The local `x` has exactly the required type. Fill the hole with `x`.
 The same function can take its first argument implicitly.
 
-```jhp
+```jhp title="identity.jhp"
 def id : implicit(A, U, A -> A) = fun(A, fun(x, x));
 type id;
 type id(true);
@@ -117,7 +117,7 @@ inferable body or supply an annotation such as `ann(refl, Path(Bool, true, true)
 A dependent pair `Sigma(x, A, B)` lets the type of the second component
 mention the first. Here the first component is itself a type.
 
-```jhp
+```jhp title="packet.jhp"
 def packet : Sigma(T, U, T) = pair(Bool, true);
 check snd(packet) : fst(packet);
 type snd(packet);
@@ -132,7 +132,7 @@ definition of `packet` to reduce `fst(packet)`.
 Define addition by induction on the first argument. At zero the result
 is the second argument. At a successor, apply `succ` to the previous result.
 
-```jhp
+```jhp title="add-zero.jhp"
 def add : Nat -> Nat -> Nat = fun(n, fun(m,
   natInd(n, lam(_, Nat, Nat), m, fun(k, fun(ih, succ(ih))))));
 
@@ -161,7 +161,7 @@ at `1` it reaches the right endpoint. Inside the interval we can evaluate
 it, reverse it with `rev`, or shorten it with `meet`. These operations
 work even when the path is a variable.
 
-```jhp
+```jhp title="reverse.jhp"
 def reverse : Pi(A, U, Pi(x, A, Pi(y, A,
     Path(A, x, y) -> Path(A, y, x)))) =
   fun(A, fun(x, fun(y, fun(p, path(i, at(p, rev(i)))))));
@@ -181,7 +181,7 @@ If the **type** varies along the line, use `PathP(i, T, a, b)`.
 The value `a` belongs to `T` at `0`, and `b` belongs to `T` at `1`.
 The following definition records a whole journey along a path of types.
 
-```jhp
+```jhp title="carry.jhp"
 def carry : Pi(A, U, Pi(B, U, Pi(p, Path(U, A, B), Pi(x, A,
     PathP(i, at(p, i), x, transport(j, at(p, j), x)))))) =
   fun(A, fun(B, fun(p, fun(x, fill(i, at(p, i), x)))));
@@ -212,7 +212,7 @@ At each horizontal coordinate `r`, start at `at(p, r)`. The first
 face applies where `rev(r)` equals `1`, the second where `r` equals
 `1`. The vertical coordinate `j` belongs to the body of each face.
 
-```jhp
+```jhp title="compose.jhp"
 def then : implicit(A, U, implicit(x, A, implicit(y, A, implicit(z, A,
     Path(A, x, y) -> Path(A, y, z) -> Path(A, x, z))))) =
   fun(A, fun(x, fun(y, fun(z, fun(p, fun(q,
@@ -248,7 +248,7 @@ out/dev-jihoo prove examples/cubical/negation.jhp
 The computation works for a variable equivalence `e` too. Its first
 projection `fst(e)` is the forward map.
 
-```jhp
+```jhp title="ua-beta.jhp"
 def beta : Pi(A, U, Pi(B, U, Pi(e, Equiv(A, B), Pi(x, A,
     Path(B, transport(i, at(ua(A, B, e), i), x), fst(e)(x)))))) =
   fun(A, fun(B, fun(e, fun(x, refl))));

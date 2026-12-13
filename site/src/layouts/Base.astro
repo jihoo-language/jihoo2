@@ -172,6 +172,13 @@ const logo = `${url()}favicon.svg`;
           title.className = 'code-title';
           const language = pre.dataset.language ?? 'Code';
           title.textContent = pre.dataset.title ?? codeLabels.get(language) ?? language;
+          if (pre.id && language === 'jhp') {
+            const link = document.querySelector<HTMLAnchorElement>(`a[data-proof="${CSS.escape(pre.id)}"]`);
+            if (link) {
+              link.hidden = false;
+              title.append(link);
+            }
+          }
           frame.append(title);
         }
         frame.append(pre);

@@ -15,6 +15,8 @@ const titles = {
   pre(node) {
     const title = this.options.meta?.__raw?.match(/title="([^"]*)"/)?.[1];
     if (title) node.properties['data-title'] = title;
+    const proof = title?.match(/^([\w-]+)\.jhp$/);
+    if (proof) node.properties.id = `proof-${proof[1]}`;
   },
 };
 

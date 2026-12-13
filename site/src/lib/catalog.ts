@@ -9,6 +9,6 @@ export const library = assets['../generated/playground/std.json'];
 export const compiler = library && assets['../generated/playground/jihoo.wasm'];
 
 // The route, display title and in-memory filename can all differ.
-type Example = Sample & { id: string };
+type Example = Sample & { id: string; doc?: string };
 const lists = import.meta.glob<Example[]>('../generated/playground/examples*.json', { eager: true, import: 'default' });
 export const examples = compiler ? Object.values(lists)[0] ?? [] : [];
