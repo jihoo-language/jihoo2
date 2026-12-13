@@ -10,6 +10,19 @@ pub struct Dim {
     clauses: Vec(Clause)
 }
 
+// Hash the boundaries as well as the literals of the canonical clauses.
+// The arena checks the complete normal form on every hash hit.
+impl Hash for Dim {
+    fn hash(self) -> u64 {
+        var h = self.clauses.len() as u64
+        for clause in self.clauses {
+            h = h *% 1000003 +% clause.len() as u64
+            for lit in clause { h = h *% 1000003 +% lit }
+        }
+        h.hash()
+    }
+}
+
 // Distribution can expand exponentially. Refuse intermediate forms with
 // more than 64 clauses or 64 literals per clause, and charge every pair
 // of clauses distributed in one operation against a shared budget.

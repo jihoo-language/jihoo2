@@ -48,7 +48,8 @@ pub enum Op {
 // Induction: scrutinee, motive, base, step. Glue: base type, sides.
 // Side: face, type, equivalence, rest. GlueIn: Glue type, base, parts.
 // Part: value, rest. Unglue: Glue type, value. HComp: type, base, tubes.
-// Tube: binder, body, face, rest. Var, Universe and Dim have scalar payloads.
+// Tube: binder, body, face, rest. Var and Universe have scalar payloads.
+// Dim: normal form index, previous dimension node with the same hash.
 #[derive(Eq)]
 pub struct Node {
     pub op: Op
@@ -92,6 +93,7 @@ const MAX_STEPS = 4000000
 pub struct Arena {
     nodes: Vec(Node)
     dims: Vec(dim.Dim)
+    dim_index: Map(u64, i64)
     dim_words: i64
     heads: Vec(i64)
     intern: Map(Node, i64)
@@ -107,7 +109,8 @@ pub struct Arena {
 impl Arena {
     pub fn new() -> Arena {
         var k = Arena {
-            nodes: Vec(Node).new(), dims: Vec(dim.Dim).new(), dim_words: 0, heads: Vec(i64).new(),
+            nodes: Vec(Node).new(), dims: Vec(dim.Dim).new(), dim_index: Map(u64, i64).new(),
+            dim_words: 0, heads: Vec(i64).new(),
             intern: Map(Node, i64).new(), substitutions: Map(Node, i64).new(),
             occurs: Map(u64, bool).new(), equal: Map(u64, bool).new(),
             depth: 0, steps: 0, limit: false
@@ -167,16 +170,28 @@ impl Arena {
         self.add(Op.Var, self.nodes.len(), 0, 0, 0)
     }
 
+    // Give each normal form one node, including the two endpoints. Reusing
+    // a dimension also lets the node interner share the terms mentioning it.
     fn put_dim(inout self, sink r: dim.Dim) -> i64 {
         if self.limit { return 0 }
+        let hash = r.hash()
+        let first = match self.dim_index.get(hash) { Some(id) => id as i64, None => 0 }
+        var old = first
+        while old != 0 {
+            if !self.spend() { return 0 }
+            if self.interval(old) == r { return old }
+            old = self.node(old).b
+        }
         self.dim_words += dim.words(r)
         if self.dim_words > 1000000 {
             self.limit = true
             return 0
         }
-        let id = self.dims.len()
+        let id = self.add(Op.Dim, self.dims.len(), first, 0, 0)
+        if id == 0 { return 0 }
         self.dims.push(r)
-        self.add(Op.Dim, id, 0, 0, 0)
+        self.dim_index.insert(hash, id)
+        id
     }
 
     pub fn fresh_dim(inout self) -> i64 {
@@ -189,11 +204,7 @@ impl Arena {
 
     fn dimension(inout self, sink r: Option(dim.Dim)) -> i64 {
         match r {
-            Some(x) => {
-                if x == self.interval(I0) { return I0 }
-                if x == self.interval(I1) { return I1 }
-                self.put_dim(x)
-            }
+            Some(x) => self.put_dim(x)
             None => {
                 self.limit = true
                 0
@@ -712,6 +723,39 @@ impl Arena {
         result
     }
 }
+
+#[test]
+fn share_normal_dimensions() {
+    var k = Arena.new()
+    let i = k.fresh_dim()
+    let j = k.fresh_dim()
+    let ni = k.rev(i)
+    let union = k.join(i, j)
+    let p = k.var_node()
+    let at = k.add(Op.At, p, union, TRUE, FALSE)
+    let count = k.nodes.len() as i64
+    let words = k.dim_words as i64
+    assert(k.rev(ni) == i && k.rev(I1) == I0, "involution reuses nodes")
+    let other = k.join(j, i)
+    assert(k.add(Op.At, p, other, TRUE, FALSE) == at, "share terms over equal dimensions")
+    assert(k.meet(i, other) == i && k.subst(union, j, I0) == i, "simplified variable")
+    assert(k.nodes.len() == count && k.dim_words == words, "charge only retained normal forms")
+    let impossible = k.meet(i, ni)
+    assert(impossible != I0 && !k.limit, "an empty face need not be the zero dimension")
+}
+
+#[test]
+fn distinct_dimensions_in_one_bucket() {
+    var k = Arena.new()
+    let i = k.fresh_dim()
+    let j = k.fresh_dim()
+    // Simulate a collision without depending on a particular hash function.
+    let r = dim.meet(k.interval(i), k.interval(j)).unwrap()
+    k.dim_index.insert(r.hash(), i)
+    let both = k.meet(i, j)
+    assert(both != i && both == k.meet(j, i), "compare complete normal forms")
+}
+
 #[test]
 fn capture_avoiding_substitution() {
     var k = Arena.new()
