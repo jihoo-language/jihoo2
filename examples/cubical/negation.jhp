@@ -68,3 +68,12 @@ check refl : Path(Path(Bool, false, false), project, path(i, false));
 def square : Path(U, Bool, Bool) = path(i,
   hcomp(U, at(loop, i), face(rev(i), j, Bool), face(i, j, at(loop, j))));
 check refl : Path(Bool, transport(i, at(square, i), true), true);
+
+// Writing the two endpoint faces as a single union gives the same
+// line. The forward map and its inverse cancel on a closed input.
+def both : Path(U, Bool, Bool) =
+  path(i, Glue(Bool, face(join(i, rev(i)), Bool, negation)));
+check refl : Path(Path(U, Bool, Bool), both, path(i,
+  Glue(Bool, face(i, Bool, negation), face(rev(i), Bool, negation))));
+check refl : Path(Bool, transport(i, at(both, i), true), true);
+check refl : Path(Bool, unglue(lam(_, U, V(0, Bool, Bool, negation))(Bool), true), false);

@@ -578,7 +578,7 @@ impl Checker {
     fn gluing(inout self, e: Expr) -> Result(Typed, Error) {
         let (ty, _) = self.formation(e.args[0])?
         // Retain the system even when a face is already fully active.
-        let g = if self.k.node(ty).op == Op.Glue { ty } else { self.k.head(ty) }
+        let g = self.k.expose_glue(ty)
         let glue = self.k.node(g)
         if glue.op != Op.Glue { return Err(error(e, "expected a Glue type with visible faces")) }
         if e.name == "unglue" {
@@ -1076,4 +1076,19 @@ fn composition_specializes_to_constant_tubes() {
         "face(rev(i), j, Bool), face(i, j, at(p, j)))));" +
         "check fun(p, refl) : Pi(p, L, Path(L, top(p), sq(p)));" +
         "check refl : Path(L, top(r), sq(r));")
+}
+
+#[test]
+fn compare_data_on_common_faces() {
+    accepts("def L : U1 = Path(U, Bool, Bool);" +
+        "def a : L -> L = fun(p, path(i, hcomp(U, Bool, face(i, j, at(p, meet(i, j))))));" +
+        "def b : L -> L = fun(p, path(i, hcomp(U, Bool, face(i, j, at(p, j)))));" +
+        "check fun(p, refl) : Pi(p, L, Path(L, a(p), b(p)));")
+    let g = "def E : U = Equiv(Bool, Bool); def L : U1 = Path(U, Bool, Bool);" +
+        "def line : E -> E -> L = fun(e, fun(f, path(i, Glue(Bool," +
+        "face(i, Bool, e), face(rev(i), Bool, f)))));"
+    accepts(g.as_str() + "check fun(e, fun(f, refl)) : Pi(e, E, Pi(f, E, Path(L, line(e, f)," +
+        "path(i, Glue(Bool, face(rev(i), Bool, f), face(i, Bool, e))))));")
+    rejects(g + "check fun(e, fun(f, refl)) : Pi(e, E, Pi(f, E, Path(L, line(e, f), line(f, e))));",
+        "could not close path")
 }

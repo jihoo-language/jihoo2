@@ -409,19 +409,72 @@ impl Arena {
         self.unary(Op.Fst, center)
     }
 
+    fn cover(inout self, start: i64) -> i64 {
+        var side = start
+        var r = I0
+        while side != 0 {
+            let s = self.node(side)
+            let face = if s.op == Op.Tube { s.c } else { s.a }
+            r = if r == I0 { face } else { self.join(r, face) }
+            side = s.d
+        }
+        r
+    }
+
+    // Systems represent partial elements. Compare their supports, then
+    // compare the data on each common face independently of listing order.
+    // For Glue introductions the values must follow their respective faces.
+    fn compatible(inout self, lhs: i64, rhs: i64, xs: i64, ys: i64) -> bool {
+        let l = self.cover(lhs)
+        let r = self.cover(rhs)
+        if dim.faces(self.interval(l)) != dim.faces(self.interval(r)) { return false }
+        var a = lhs
+        var x = xs
+        while a != 0 {
+            let s = self.node(a)
+            var b = rhs
+            var y = ys
+            while b != 0 {
+                let t = self.node(b)
+                if s.op == Op.Tube {
+                    let both = self.meet(s.c, t.c)
+                    let j = self.fresh_dim()
+                    let u = self.subst(s.b, s.a, j)
+                    let v = self.subst(t.b, t.a, j)
+                    if !self.on_face(both, u, v) { return false }
+                } else {
+                    let both = self.meet(s.a, t.a)
+                    if x != 0 {
+                        if !self.on_face(both, self.node(x).a, self.node(y).a) { return false }
+                        y = self.node(y).b
+                    } else if !self.on_face(both, s.b, t.b) || !self.on_face(both, s.c, t.c) {
+                        return false
+                    }
+                }
+                b = t.d
+            }
+            a = s.d
+            if x != 0 { x = self.node(x).b }
+        }
+        true
+    }
+
     // Compute across systems supported at the endpoints of the direction
-    // of transport. Keep partially active faces neutral.
+    // of transport. A single face can cover both endpoints. Keep partially
+    // active faces neutral until a further substitution decides them.
     fn across(inout self, i: i64, base: i64, system: i64, value: i64) -> Option(i64) {
-        let reverse = self.rev(i)
+        let cover = self.cover(system)
+        for cube in dim.faces(self.interval(cover)) {
+            if cube.len() != 1 || cube[0].0 != i { return None }
+        }
         var side = system
         var left = 0
         var right = 0
         while side != 0 {
             let s = self.node(side)
             let r = if s.op == Op.Tube { s.c } else { s.a }
-            if self.interval(r) == self.interval(i) { right = side }
-            else if self.interval(r) == self.interval(reverse) { left = side }
-            else if !dim.empty_face(self.interval(r)) { return None }
+            if self.subst(r, i, I0) == I1 { left = side }
+            if self.subst(r, i, I1) == I1 { right = side }
             side = s.d
         }
         let start = if left == 0 { value } else { self.cross(i, self.node(left), false, value) }
@@ -565,6 +618,18 @@ impl Arena {
         t
     }
 
+    // Glue introduction and elimination need the actual system even
+    // when its type would reduce immediately to the type of a face.
+    pub fn expose_glue(inout self, t: i64) -> i64 {
+        var id = t
+        while self.node(id).op != Op.Glue && self.spend() {
+            let next = self.step(id)
+            if next == id { break }
+            id = next
+        }
+        id
+    }
+
     pub fn head(inout self, t: i64) -> i64 {
         if self.heads[t] != 0 { return self.heads[t] }
         if !self.enter() { return 0 }
@@ -611,6 +676,11 @@ impl Arena {
         match l.op {
             Universe | Var | Invalid => return false
             Dim => return self.interval(left) == self.interval(right)
+            Glue => return self.same(l.a, r.a) && self.compatible(l.b, r.b, 0, 0)
+            HComp => return self.same(l.a, r.a) && self.same(l.b, r.b) &&
+                self.compatible(l.c, r.c, 0, 0)
+            GlueIn => return self.same(l.a, r.a) && self.same(l.b, r.b) &&
+                self.compatible(self.node(l.a).b, self.node(r.a).b, l.c, r.c)
             _ => {}
         }
         if binds(l.op) {
