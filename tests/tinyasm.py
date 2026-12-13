@@ -209,6 +209,55 @@ def uefi(compile, directory):
         assert re.search(path + rb"\s+\d+\s+0x14[0-9a-f]+", dump.stdout), path
 
 
+def firmware_link(compiler, directory, env):
+    # Build two COFF inputs without requiring a Windows assembler or lld.
+    root = directory / "client.jh"
+    root.write_text("#![uefi]\nextern fn external_service() -> i32\n"
+                    "fn main() -> i32 { unsafe { external_service() } }\n")
+    shim, helper = directory / "shim.obj", directory / "helper.obj"
+    for obj, source in [
+        (shim, "extern fn helper() -> i32\n"
+               "export fn external_service() -> i32 { unsafe { helper() } }"),
+        (helper, "export fn helper() -> i32 { 0 }"),
+    ]:
+        path = obj.with_suffix(".jh")
+        path.write_text("#![uefi]\n" + source + "\n")
+        run([compiler, "emit-obj", "--lib", "--target", "x86_64", path, "-o", obj], env=env)
+
+    image = directory / "linked.efi"
+    external = dict(env, JIHOO_LD="/no-external-linker")
+    internal = dict(external, JIHOO_LINKER="tinyasm", TMPDIR=str(directory / "missing"))
+
+    def link(*inputs, status=0, target="x86_64", settings=internal):
+        return run([compiler, "build", "--target", target, root, *inputs, "-o", image],
+                   env=settings, status=status).stderr
+
+    assert b"/no-external-linker" in link(shim, helper, settings=external, status=1)
+    link(shim, helper)
+    check_pe(image, b"\x64\x86")
+    expected = image.read_bytes()
+    assert b"undefined UEFI symbol helper" in link(shim, status=1)
+    assert b"duplicate UEFI symbol helper" in link(shim, helper, helper, status=1)
+    assert b"x86_64" in link(shim, helper, target="aarch64", status=1)
+
+    data = shim.read_bytes()
+    reloc, = struct.unpack_from("<I", data, 20 + 24)
+    assert reloc > 0
+    broken = directory / "broken.obj"
+    for offset, width, message in [
+        (0, 2, b"expected an x86_64 COFF object"),
+        (20 + 16, 4, b"invalid COFF section bounds"),
+        (reloc + 8, 2, b"unsupported AMD64 COFF relocation"),
+        (reloc + 4, 4, b"invalid COFF relocation"),
+        (reloc, 4, b"invalid COFF relocation"),
+    ]:
+        broken.write_bytes(data[:offset] + b"\xff" * width + data[offset + width:])
+        assert b"broken.obj: " + message in link(broken, helper, status=1)
+    broken.write_bytes(data[:-1])
+    assert b"broken.obj: invalid COFF string table" in link(broken, helper, status=1)
+    assert image.read_bytes() == expected
+
+
 def firmware_objects(compile, directory):
     # The Jihoo side of each mixed-language firmware fixture can be compiled
     # on either host without a cross C compiler or an external COFF linker.
@@ -523,6 +572,7 @@ def test(compiler, directory):
     for key in ("JIHOO_LD", "JIHOO_LINKER", "JIHOO_CC"):
         standalone.pop(key, None)
     freestanding_flag(shutil.which(compiler), directory, standalone)
+    firmware_link(shutil.which(compiler), directory, standalone)
     for arch, machine_id in (("x86_64", b"\x64\x86"), ("aarch64", b"\x64\xaa")):
         image = directory / f"direct-{arch}.efi"
         run([shutil.which(compiler), "build", "-g", "--target", arch,
