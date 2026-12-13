@@ -72,12 +72,29 @@ fn relocations(sites: Vec(i64)) -> Vec(u8) {
     out
 }
 
+// _fltused is emitted even when unused. Reserve space on the first reference,
+// after any input .bss contributions. A common symbol's start is its alignment.
+fn common_offset(
+    symbol: elf.Symbol, index: i64, inout offsets: Map(i64, i64), inout storage: i64
+) -> Result(i64, String) {
+    match offsets.get(index) { Some(offset) => return Ok(offset), None => {} }
+    let align = symbol.start
+    if align < 1 || align > PAGE || align & (align - 1) != 0 ||
+        symbol.size < 1 || symbol.size > 0x7FFF_FFFF {
+        return Err("invalid common UEFI symbol " + symbol.name.as_str())
+    }
+    let offset = (storage + align - 1) & -align
+    if offset > 0x7FFF_FFFF - symbol.size { return Err(String.from("UEFI .bss is too large")) }
+    storage = offset + symbol.size
+    offsets.insert(index, offset)
+    Ok(offset)
+}
+
 pub fn executable(
     machine: elf.Machine, text: [u8], rodata: [u8], data: [u8], bss_size: i64,
     symbols: [elf.ObjectSymbol], relocs: [elf.Relocation], extra: [elf.ExtraSection]
 ) -> Result(Vec(u8), String) {
-    let count = if bss_size > 0 { 5 } else { 4 }
-    if TABLE + (count + extra.len) * 40 > PAGE { return Err(String.from("too many PE sections")) }
+    if TABLE + (4 + extra.len) * 40 > PAGE { return Err(String.from("too many PE sections")) }
     let arm = machine == elf.Machine.Aarch64
     var image = Image { bytes: Vec(u8).new(), strings: Vec(u8).new(), count: 0 }
     image.bytes.resize(PAGE, 0)
@@ -89,7 +106,7 @@ pub fn executable(
     var entry = 0
     // An extern declaration and its definition can have different symbol
     // indices in the same compilation unit. A named export takes precedence
-    // over the weak definitions supplied by the runtime.
+    // over the weak and common symbols supplied by the runtime.
     var definitions = Map(String, i64).new()
     for i, item in symbols {
         let name = item.symbol.name
@@ -104,7 +121,7 @@ pub fn executable(
                     None => {}
                 }
             }
-            Weak => if !definitions.contains(name) { definitions.insert(name.clone(), i); }
+            Weak | Common => if !definitions.contains(name) { definitions.insert(name.clone(), i); }
             _ => {}
         }
     }
@@ -131,10 +148,8 @@ pub fn executable(
         }
     }
     let size = image.bytes.len()
-    // Place virtual storage last so all file-backed sections keep file offset == RVA.
-    let zeroes = (bss_size + PAGE - 1) & -PAGE
-    if size + zeroes > 0xFFFFFFFF { return Err(String.from("UEFI image exceeds 4 GiB")) }
-    if bss_size > 0 { image.header(".bss", 0xC0000080, bss_size); }
+    var storage = bss_size
+    var commons = Map(i64, i64).new()
     for rel in relocs {
         let at = starts[coff.index(rel.section)?] + rel.offset
         let symbol = symbols[rel.symbol].symbol
@@ -146,11 +161,11 @@ pub fn executable(
             _ => rel.symbol
         }
         let item = symbols[index]
-        let start = match item.section {
-            Bss => size
-            _ => starts[coff.index(item.section)?]
-        }
-        let target = (start + item.symbol.start) as u64
+        let target = match (item.symbol.binding, item.section) {
+            (Common, _) => size + common_offset(item.symbol, index, &commons, &storage)?
+            (_, Bss) => size + item.symbol.start
+            _ => starts[coff.index(item.section)?] + item.symbol.start
+        } as u64
         let pc = at as u64
         match rel.kind {
             Absolute => {
@@ -183,6 +198,13 @@ pub fn executable(
                 }
             }
         }
+    }
+    // Place virtual storage last so all file-backed sections keep file offset == RVA.
+    let zeroes = (storage + PAGE - 1) & -PAGE
+    if size + zeroes > 0xFFFFFFFF { return Err(String.from("UEFI image exceeds 4 GiB")) }
+    if storage > 0 {
+        if TABLE + (image.count + 1) * 40 > PAGE { return Err(String.from("too many PE sections")) }
+        image.header(".bss", 0xC0000080, storage)
     }
     if image.strings.len() > 4 {
         // Long DWARF section names use the COFF string table.
@@ -247,4 +269,34 @@ fn resolve_external_in_same_image() {
     assert(io.read(strong.as_slice(), PAGE * 2, 8) == BASE + PAGE as u64 + 12, "strong export")
     symbols.push(symbol("func", elf.Binding.Global, 4))
     assert(build(symbols.as_slice()).is_err(), "duplicate exports")
+}
+
+#[test]
+fn allocate_referenced_common_once() {
+    let symbol = fn(name: str, section: elf.Section, binding: elf.Binding, start: i64) {
+        elf.ObjectSymbol {
+            section, symbol: elf.Symbol { name: name.to_string(), binding, start, size: 4 }
+        }
+    }
+    var symbols = Vec(elf.ObjectSymbol).new()
+    symbols.push(symbol("efi_main", elf.Section.Text, elf.Binding.Global, 0))
+    symbols.push(symbol("_fltused", elf.Section.Data, elf.Binding.Common, 4))
+    symbols.push(symbol("_fltused", elf.Section.Text, elf.Binding.External, 0))
+    let pointer = fn(offset: i64, symbol: i64) {
+        elf.Relocation { section: elf.Section.Data, offset, symbol, kind: elf.RelocKind.Absolute }
+    }
+    let build = fn(items: [elf.ObjectSymbol], bss: i64) {
+        executable(elf.Machine.X86_64, [0 as u8; 4], [], [0 as u8; 20], bss, items,
+            [pointer(0, 1), pointer(8, 2)], [])
+    }
+    let common = build(symbols.as_slice(), 3).unwrap()
+    let target = BASE + common.len() as u64 + 4
+    assert(io.read(common.as_slice(), PAGE * 2, 8) == target, "align common after three .bss bytes")
+    assert(io.read(common.as_slice(), PAGE * 2 + 8, 8) == target, "external shares common storage")
+    assert(io.read(common.as_slice(), TABLE + 3 * 40 + 8, 4) == 8, "one allocation")
+    assert(build(symbols.as_slice(), 0x7FFF_FFFF).is_err(), "common exceeds .bss limit")
+    symbols.push(symbol("_fltused", elf.Section.Data, elf.Binding.Global, 16))
+    let strong = build(symbols.as_slice(), 0).unwrap()
+    assert(io.read(strong.as_slice(), PAGE * 2, 8) == BASE + PAGE as u64 * 2 + 16, "strong wins")
+    assert(io.read(strong.as_slice(), OPT + 12, 4) == 0, "overridden common needs no .bss")
 }

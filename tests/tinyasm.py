@@ -170,6 +170,17 @@ def pe_fixups(data):
     return sections, fixups
 
 
+def coff_pointer(obj):
+    """Locate the fixture's sole .data ADDR64 site and COFF symbol record."""
+    symbols, = struct.unpack_from("<I", obj, 8)
+    section = 20 + 2 * 40
+    assert obj[section:section + 5] == b".data"
+    records, count = struct.unpack_from("<I4xH", obj, section + 24)
+    site, symbol, kind = struct.unpack_from("<IIH", obj, records)
+    assert count == 1 and kind == 1
+    return site, symbols + symbol * 18
+
+
 def aarch64(compile, source, directory):
     obj = directory / "arm-linux.o"
     compile("emit-obj", "--target", "aarch64", "-g", source, "-o", obj)
@@ -279,13 +290,9 @@ def firmware_link(compiler, directory, env):
     # The root's sole .data relocation is the entry pointer. Get its offsets
     # independently from the unlinked COFF file, before PE address assignment.
     obj = client.read_bytes()
-    symbols, = struct.unpack_from("<I", obj, 8)
-    section = 20 + 2 * 40
-    assert obj[section:section + 5] == b".data"
-    records, count = struct.unpack_from("<I4xH", obj, section + 24)
-    site, symbol, kind = struct.unpack_from("<IIH", obj, records)
-    entry, number = struct.unpack_from("<IH", obj, symbols + symbol * 18 + 8)
-    assert count == kind == number == 1  # one ADDR64 reference to .text
+    site, symbol = coff_pointer(obj)
+    entry, number = struct.unpack_from("<IH", obj, symbol + 8)
+    assert number == 1  # .text
     # The input object's string pointer is on another 4 KiB page. Each
     # block needs a padding entry, and REL32 sites must not be rebased.
     assert fixups == [
@@ -312,6 +319,20 @@ def firmware_link(compiler, directory, env):
     broken.write_bytes(data[:-1])
     assert b"broken.obj: invalid COFF string table" in link(broken, helper, status=1)
     assert image.read_bytes() == expected
+
+    # The compiler emits _fltused as a four-byte common in the root object.
+    # Redirect the shim's pointer to an undefined external of that name.
+    assert struct.pack("<8sIHHBB", b"_fltused", 4, 0, 0, 2, 0) in obj
+    assert b".bss" not in sections
+    reference = bytearray(data)
+    _, record = coff_pointer(reference)
+    struct.pack_into("<8sIHHBB", reference, record, b"_fltused", 0, 0, 0, 2, 0)
+    shim.write_bytes(reference)
+    link(shim, helper)
+    linked = image.read_bytes()
+    resolved, pointers = pe_fixups(linked)
+    assert resolved[b".bss"] == (len(linked), 4)
+    assert pointers == [fixups[0], (fixups[1][0], len(linked))]
 
 
 def firmware_objects(compile, directory):
