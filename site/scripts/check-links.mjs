@@ -23,6 +23,8 @@ const idsOf = (file) => {
   return ids.get(file);
 };
 
+const home = html.get(path.join(dist, 'index.html'));
+const examples = new Set([...home.matchAll(/<option\s[^>]*value="([^"]+)"/g)].map((m) => m[1]));
 const problems = [];
 for (const [file, page] of html) {
   const url = base + path.relative(dist, file).replace(/index\.html$/, '').split(path.sep).join('/');
@@ -38,6 +40,10 @@ for (const [file, page] of html) {
     if (!p.startsWith(base)) {
       problems.push(`${url}: ${href} is outside the site (${base})`);
       continue;
+    }
+    const example = target.searchParams.get('example');
+    if (example !== null && !examples.has(example)) {
+      problems.push(`${url}: ${href}: no such playground example`);
     }
     const rel = p.slice(base.length);
     const candidates = [path.join(dist, rel, 'index.html'), path.join(dist, rel)];

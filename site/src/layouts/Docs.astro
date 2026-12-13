@@ -4,7 +4,7 @@
 import type { MarkdownHeading } from 'astro';
 import Base from './Base.astro';
 import Icon from '../components/Icon.astro';
-import { programs } from '../lib/catalog';
+import { examples } from '../lib/catalog';
 import { GITHUB, contains, isPage, pages, sidebar, url, type NavGroup, type NavPage } from '../lib/site';
 
 interface Props {
@@ -24,7 +24,7 @@ const next = at >= 0 && at < order.length - 1 ? order[at + 1] : undefined;
 const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
 const section = slug.startsWith('examples/') ? 'examples' : slug === 'reference/standard-library' ? 'library' : 'docs';
 const editUrl = source ? `${GITHUB}/blob/main/${source}` : undefined;
-const program = programs.find((p) => slug === `examples/${p.title}`);
+const example = examples.find(({ id }) => slug === `examples/${id}`);
 
 type Item = NavPage | NavGroup;
 ---
@@ -67,8 +67,8 @@ type Item = NavPage | NavGroup;
         </div>
         <div class="doc-heading">
           <h1 class="doc-title">{title}</h1>
-          {program && (
-            <a class="button primary open-program" href={`${url()}?example=${program.title}#playground`}>
+          {example && (
+            <a class="button primary open-program" href={`${url()}?example=${encodeURIComponent(example.id)}#playground`}>
               <Icon name="play" size={15} /> Open in playground
             </a>
           )}

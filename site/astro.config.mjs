@@ -2,8 +2,10 @@
 import fs from 'node:fs';
 import { defineConfig } from 'astro/config';
 
-// Syntax highlighting for ```jihoo code blocks.
-const jihoo = JSON.parse(fs.readFileSync(new URL('./src/jihoo.tmLanguage.json', import.meta.url), 'utf-8'));
+// Syntax highlighting for Jihoo programs and cubical proofs.
+const langs = ['jihoo', 'jhp'].map((name) =>
+  JSON.parse(fs.readFileSync(new URL(`./src/${name}.tmLanguage.json`, import.meta.url), 'utf-8')),
+);
 
 // ```lang title="file.jh" puts the title above the block: the layout draws the
 // frame from data-title (see src/styles/global.css and the copy button script).
@@ -29,7 +31,7 @@ export default defineConfig({
     shikiConfig: {
       themes: { light: 'github-light', dark: 'github-dark-dimmed' },
       defaultColor: false,
-      langs: [jihoo],
+      langs,
       transformers: [titles],
     },
   },

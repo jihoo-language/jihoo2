@@ -161,6 +161,7 @@ const logo = `${url()}favicon.svg`;
       }
 
       const touch = matchMedia('(hover: none)').matches;
+      const codeLabels = new Map([['sh', 'Shell'], ['jhp', 'Cubical proof'], ['plaintext', 'Text'], ['text', 'Text']]);
       for (const pre of document.querySelectorAll<HTMLPreElement>('.prose pre.astro-code')) {
         const frame = document.createElement('div');
         frame.className = 'code-frame';
@@ -169,7 +170,8 @@ const logo = `${url()}favicon.svg`;
         if (pre.dataset.title || touch) {
           const title = document.createElement('div');
           title.className = 'code-title';
-          title.textContent = pre.dataset.title ?? (pre.dataset.language === 'sh' ? 'Shell' : pre.dataset.language ?? 'Code');
+          const language = pre.dataset.language ?? 'Code';
+          title.textContent = pre.dataset.title ?? codeLabels.get(language) ?? language;
           frame.append(title);
         }
         frame.append(pre);

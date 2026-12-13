@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { repo } from './toc.mjs';
-import { readExample } from './example.mjs';
+import { programs, proofs, readExample } from './example.mjs';
 import { run } from '../src/lib/playground.ts';
 import { samples } from '../src/lib/samples.ts';
 
@@ -39,14 +39,34 @@ for (const sample of samples) {
   console.log(`checked ${sample.file}`);
 }
 
-// Only offer examples that run without command-line input or host files.
-const examples = ['hello', 'closures', 'generics', 'ownership', 'words', 'extents', 'reversible', 'adjoint'];
-const programs = examples.map((name) => {
-  const file = `${name}.jh`;
-  const { code } = readExample(file);
+// Only offer programs that run without command-line input or host files.
+const runnable = ['hello', 'closures', 'generics', 'ownership', 'words', 'extents', 'reversible', 'adjoint', 'cubical'];
+const selected = runnable.map((id) => {
+  const example = programs.find((p) => p.id === id);
+  assert.ok(example, `Missing example ${id}`);
+  return example;
+});
+const examples = [...selected, ...proofs].map(({ id, title, file: pathInExamples }) => {
+  const file = path.posix.basename(pathInExamples);
+  const proof = file.endsWith('.jhp');
+  // Preserve proof diagrams, comments and original line numbers in the editor.
+  const example = readExample(pathInExamples);
+  const code = proof ? example.source : example.code;
+  assert.ok(code.length <= 32768, `${file} exceeds the playground source limit`);
   const result = run({ compiler, library }, file, code);
   assert.equal(result.status, 0, `${file}\n${result.output}`);
-  console.log(`checked examples/${file}`);
-  return { title: name, file, code, output: result.output.trimEnd() };
+  assert.equal(result.phase, proof ? 'prove' : 'run');
+  if (proof) {
+    const expected = execFileSync('out/dev-jihoo', ['prove', `examples/${pathInExamples}`], { cwd: repo, encoding: 'utf8' });
+    assert.equal(result.output, expected, file);
+  }
+  console.log(`checked examples/${pathInExamples}`);
+  return { id, title, file, code, output: result.output.trimEnd() };
 });
-fs.writeFileSync(path.join(dir, 'examples.json'), JSON.stringify(programs));
+
+// A failed check must discard any output from earlier commands.
+const rejected = run({ compiler, library }, 'broken.jhp', 'eval true;\ncheck path(i, true) : Path(Bool, true, false);');
+assert.equal(rejected.phase, 'prove');
+assert.equal(rejected.status, 1);
+assert.match(rejected.output, /^error: broken\.jhp:2:7: .*endpoint at 1/);
+fs.writeFileSync(path.join(dir, 'examples.json'), JSON.stringify(examples));

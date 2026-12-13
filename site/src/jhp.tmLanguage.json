@@ -1,0 +1,21 @@
+{
+  "name": "jhp",
+  "scopeName": "source.jhp",
+  "fileTypes": ["jhp"],
+  "patterns": [
+    { "name": "comment.line.double-slash.jhp", "match": "//.*$" },
+    {
+      "match": "\\b(def)\\s+([A-Za-z_]\\w*)",
+      "captures": {
+        "1": { "name": "storage.type.function.jhp" },
+        "2": { "name": "entity.name.function.jhp" }
+      }
+    },
+    { "name": "keyword.control.jhp", "match": "\\b(def|check|eval|type|fun|lam|path|implicit|explicit|if)\\b" },
+    { "name": "support.type.jhp", "match": "\\b(U[0-9]*|Nat|Bool|Fin|Pi|Sigma|PathP?|Equiv|Glue|V)\\b" },
+    { "name": "constant.language.jhp", "match": "\\b(true|false|zero|refl|[01])\\b|\\?" },
+    { "name": "entity.name.type.jhp", "match": "\\b[A-Z]\\w*\\b" },
+    { "name": "entity.name.function.call.jhp", "match": "\\b[a-z_]\\w*(?=\\s*\\()" },
+    { "name": "keyword.operator.jhp", "match": "->|=|:" }
+  ]
+}

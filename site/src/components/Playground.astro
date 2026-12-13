@@ -1,10 +1,14 @@
 ---
 import Icon from './Icon.astro';
-import { compiler, library, programs } from '../lib/catalog';
+import { compiler, library, examples } from '../lib/catalog';
 import { samples } from '../lib/samples';
 import { url } from '../lib/site';
 
 const first = samples[0];
+const groups = [
+  { label: 'Jihoo programs', items: examples.filter((e) => e.file.endsWith('.jh')) },
+  { label: 'Cubical proofs', items: examples.filter((e) => e.file.endsWith('.jhp')) },
+];
 ---
 
 <section class="playground inner" id="playground" aria-labelledby="play-title" data-compiler={compiler} data-library={library}>
@@ -12,7 +16,7 @@ const first = samples[0];
     <h2 id="play-title">{compiler ? 'Try jihoo2' : 'Code examples'}</h2>
     <p>
       {compiler
-        ? 'Edit and run jihoo2 code in your browser. The compiler runs locally with WebAssembly.'
+        ? 'Run a program or check a cubical proof. The compiler runs locally in your browser with WebAssembly.'
         : 'Explore the syntax and copy an example to run with the jihoo compiler.'}
     </p>
     <div class="samples" role="group" aria-label="Choose an example">
@@ -23,11 +27,15 @@ const first = samples[0];
           <Icon name="arrow" size={17} />
         </button>
       ))}
-      {programs.length > 0 && (
+      {examples.length > 0 && (
         <select class="more-examples" aria-label="More runnable examples" aria-controls="editor">
           <option value="" disabled selected>More examples…</option>
-          {programs.map((program) => (
-            <option value={program.title} data-href={url(`examples/${program.title}`)}>{program.file}</option>
+          {groups.map((group) => (
+            <optgroup label={group.label}>
+              {group.items.map(({ id, title, file }) => (
+                <option value={id} data-href={url(`examples/${id}`)}>{file.endsWith('.jhp') ? title : file}</option>
+              ))}
+            </optgroup>
           ))}
         </select>
       )}
@@ -76,10 +84,10 @@ const first = samples[0];
 <script>
   import { copy } from '../lib/clipboard';
   import { highlight } from '../lib/highlight';
-  import { programs } from '../lib/catalog';
+  import { examples } from '../lib/catalog';
   import { samples as starters } from '../lib/samples';
 
-  const samples = [...starters, ...programs];
+  const samples = [...starters, ...examples];
   const root = document.querySelector<HTMLElement>('#playground')!;
   const buttons = [...root.querySelectorAll<HTMLButtonElement>('.samples button')];
   const more = root.querySelector<HTMLSelectElement>('.more-examples');
@@ -96,6 +104,7 @@ const first = samples[0];
   const status = root.querySelector('.console-head span')!;
   const drafts = samples.map((sample) => sample.code);
   let index = 0;
+  let proof = false;
   let worker: Worker | undefined;
   let timeout: number | undefined;
 
@@ -106,14 +115,17 @@ const first = samples[0];
     output.scrollTop = 0;
   }
 
+  function setBusy(busy: boolean) {
+    if (!run) return;
+    run.toggleAttribute('data-busy', busy);
+    run.querySelector('span')!.textContent = busy ? 'Stop' : proof ? 'Check' : 'Run';
+    run.title = busy ? 'Stop' : `${proof ? 'Check proof' : 'Run code'} (Ctrl or ⌘ + Enter)`;
+  }
+
   function stop() {
     clearTimeout(timeout);
     timeout = undefined;
-    if (run) {
-      run.removeAttribute('data-busy');
-      run.querySelector('span')!.textContent = 'Run';
-      run.title = 'Run code (Ctrl or ⌘ + Enter)';
-    }
+    setBusy(false);
   }
 
   function cancel(message?: string) {
@@ -132,30 +144,38 @@ const first = samples[0];
   function render() {
     const sample = samples[index];
     const text = drafts[index] = input.value;
-    highlight(source, text);
+    highlight(source, text, proof);
     const lines = text.split('\n');
     numbers.textContent = lines.map((_, i) => i + 1).join('\n');
     root.style.setProperty('--lines', String(lines.length));
     syncScroll();
     reset.disabled = text === sample.code;
-    if (reset.disabled) show(sample.error ? 'Expected error' : 'Example output', sample.output, !!sample.error);
-    else show('Output', 'Run the program to see your changes.');
+    if (!reset.disabled) {
+      show('Output', proof ? 'Check the proof to see your changes.' : 'Run the program to see your changes.');
+    } else if (proof && !sample.output) {
+      show('Expected result', 'The proof checks without printing a value.');
+    } else {
+      show(sample.error ? 'Expected error' : 'Example output', sample.output, !!sample.error);
+    }
   }
 
   function select(i: number, updateUrl = true) {
     cancel();
     index = i;
     const sample = samples[i];
-    const program = programs[i - starters.length];
+    const example = examples[i - starters.length];
+    proof = sample.file.endsWith('.jhp');
+    setBusy(false);
+    input.setAttribute('aria-label', proof ? 'Cubical proof source' : 'jihoo2 source code');
     buttons.forEach((button, j) => button.setAttribute('aria-pressed', String(j === i)));
     if (more) {
-      more.value = program?.title ?? '';
-      if (program) read.href = more.selectedOptions[0].dataset.href!;
+      more.value = example?.id ?? '';
+      if (example) read.href = more.selectedOptions[0].dataset.href!;
     }
     if (updateUrl) {
       const url = new URL(location.href);
-      if (program) {
-        url.searchParams.set('example', program.title);
+      if (example) {
+        url.searchParams.set('example', example.id);
         url.hash = 'playground';
       } else {
         url.searchParams.delete('example');
@@ -164,24 +184,29 @@ const first = samples[0];
     }
     filename.textContent = sample.file;
     hint.textContent = sample.hint ?? '';
-    read.hidden = !program;
+    read.hidden = !example;
+    read.textContent = proof ? 'Read about this proof' : 'Read about this example';
     input.value = drafts[i];
     input.setSelectionRange(0, 0);
     input.scrollTop = input.scrollLeft = 0;
     render();
   }
 
+  function selectExample(id: string | null, updateUrl = true) {
+    const i = examples.findIndex((example) => example.id === id);
+    select(i >= 0 ? starters.length + i : 0, updateUrl);
+  }
+
   function execute() {
     if (!run) return;
     if (timeout !== undefined) {
-      cancel('Run cancelled.');
+      cancel(proof ? 'Check cancelled.' : 'Run cancelled.');
       return;
     }
 
-    run.setAttribute('data-busy', '');
-    run.querySelector('span')!.textContent = 'Stop';
-    run.title = 'Stop running';
-    show('Output', worker ? 'Compiling…' : 'Loading the WebAssembly compiler…');
+    setBusy(true);
+    const working = proof ? 'Checking proof…' : 'Compiling and running…';
+    show('Output', worker ? working : 'Loading the WebAssembly compiler…');
     output.closest('.console')!.scrollIntoView({ block: 'nearest' });
     timeout = window.setTimeout(() => cancel('Compiler took too long to load. Try again.'), 30000);
 
@@ -191,12 +216,15 @@ const first = samples[0];
       worker.onmessage = ({ data }) => {
         if (data.phase === 'working') {
           clearTimeout(timeout);
-          timeout = window.setTimeout(() => cancel('The program exceeded the 8 second limit.'), 8000);
-          show('Output', 'Compiling and running…');
+          timeout = window.setTimeout(() => cancel('The 8-second time limit expired.'), 8000);
+          show('Output', working);
           return;
         }
         stop();
-        if (data.phase === 'error' || data.phase === 'compile') {
+        if (data.phase === 'prove') {
+          if (data.status === 0) show('Proof checked', data.output || 'All checks passed.');
+          else show('Proof error', data.output, true);
+        } else if (data.phase === 'error' || data.phase === 'compile') {
           show(data.phase === 'compile' ? 'Compiler error' : 'Error', data.output, true);
         } else {
           const ok = data.status === 0;
@@ -212,7 +240,7 @@ const first = samples[0];
   buttons.forEach((button, i) => button.addEventListener('click', () => {
     if (i !== index) select(i);
   }));
-  more?.addEventListener('change', () => select(starters.length + more.selectedIndex - 1));
+  more?.addEventListener('change', () => selectExample(more.value));
   reset.addEventListener('click', () => {
     drafts[index] = samples[index].code;
     select(index, false);
@@ -232,8 +260,6 @@ const first = samples[0];
     }
   });
   input.readOnly = !run;
-  const requested = new URLSearchParams(location.search).get('example');
-  const program = programs.findIndex((sample) => sample.title === requested);
-  select(program >= 0 ? starters.length + program : 0, false);
+  selectExample(new URLSearchParams(location.search).get('example'), false);
   root.dataset.ready = '';
 </script>

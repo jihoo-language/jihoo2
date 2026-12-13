@@ -152,6 +152,8 @@
 
 .more-examples {
   grid-column: 1 / -1;
+  min-width: 0;
+  width: 100%;
   margin-top: 0.5rem;
   padding: 0.6rem 0.8rem;
   border: 1px solid var(--border-strong);
@@ -209,6 +211,9 @@
   font-size: 0.91rem;
   margin-right: auto;
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .toolbar .icon-button {
@@ -619,11 +624,14 @@
     font-size: 0.82rem;
     padding-inline: 0.7rem;
   }
-  .toolbar > svg {
+  .toolbar > svg, .run svg {
     display: none;
   }
   .toolbar {
     padding-inline: 0.5rem;
+  }
+  .run {
+    min-width: 3.25rem;
   }
   .platforms {
     gap: 0.35rem;
