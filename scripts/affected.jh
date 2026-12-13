@@ -179,6 +179,17 @@ fn dependencies(
         // The compiler sees source imports, but the C driver also sees
         // linked files and headers in tests/ffi.
         let source = fs.read_file(path).map_err(fn(e) { e.to_string() })?
+        // Some programs read fixtures such as .jhp proofs at run time.
+        // Record the paths without opening anything outside the inventory.
+        for line in source.lines() {
+            let Some(input) = line.trim_start().strip_prefix("// input:") else { continue }
+            let file = input.trim()
+            if file.is_empty() || file.contains("\0") {
+                return Err("invalid test input for " + path)
+            }
+            deps.push('\0')
+            deps.push_str(file)
+        }
         for line in source.lines() {
             let Some(link) = line.trim_start().strip_prefix("// link:") else { continue }
             if link.contains("\0") { return Err("invalid link input for " + path) }

@@ -56,6 +56,21 @@ def validate_span(span):
     assert span["end"] == position(source, end), span
 
 
+def cubical_diagnostics(compiler, path):
+    # Only a fully checked input may produce evaluation output.
+    source = b"eval true;\ncheck path(i, true) : Path(Bool, true, false);\n"
+    path.write_bytes(source)
+    result = run(compiler, "prove", path, "--error-format=json")
+    assert result.returncode == 1 and not result.stdout, result
+    diagnostic, = document(result.stderr)["diagnostics"]
+    assert "endpoint at 1" in diagnostic["message"], diagnostic
+    assert diagnostic["span"]["start"] == position(source, source.index(b"path")), diagnostic
+    validate_span(diagnostic["span"])
+    path.write_bytes(b"eval true;\n")
+    ok = run(compiler, "prove", "--error-format=json", path)
+    assert ok.returncode == 0 and ok.stdout == b"true\n" and not ok.stderr, ok
+
+
 def tabbed_diagnostic_snippets(compiler, path):
     source = (
         'fn main() {\n'
@@ -326,7 +341,7 @@ def main():
     # Both renderers may be asked to report a file that could not be read.
     with tempfile.TemporaryDirectory(prefix="jihoo-diagnostics-") as directory:
         missing = Path(directory) / "missing.jh"
-        for command in ["check", "fmt", "emit-tokens", "emit-ast"]:
+        for command in ["check", "fmt", "emit-tokens", "emit-ast", "prove"]:
             result = run(compiler, command, missing, "--error-format=json")
             assert result.returncode == 1 and not result.stdout
             value = document(result.stderr)
@@ -334,6 +349,7 @@ def main():
             assert value["diagnostics"][0]["kind"] == "io", value
             assert "cannot read" in value["diagnostics"][0]["message"], value
 
+        cubical_diagnostics(compiler, Path(directory) / "proof.jhp")
         tabbed_diagnostic_snippets(compiler, Path(directory) / "tabbed.jh")
 
         # Every unsuccessful invocation has one document: usage errors,

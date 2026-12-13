@@ -1,0 +1,34 @@
+// input: examples/cubical/cell.jhp
+// input: examples/cubical/add_comm.jhp
+// input: examples/cubical/negation.jhp
+// input: examples/cubical/swap.jhp
+// input: examples/cubical/univalence.jhp
+// input: examples/cubical/vectors.jhp
+import jihoo.cubical
+import std.fs
+
+fn read_proof(file: str) -> String {
+    fs.read_file("examples/cubical/" + file + ".jhp").unwrap()
+}
+
+fn example(file: str, expected: str) {
+    match cubical.prove(read_proof(file).as_str()) {
+        Ok(output) => assert(output == expected, file)
+        Err(e) => panic(file + ": " + e.message.as_str())
+    }
+}
+
+fn main() {
+    example("cell", "")
+    example("add_comm", "succ(succ(succ(zero)))\n")
+    example("negation", "false\ntrue\nfalse\ntrue\ntrue\n")
+    example("swap", "pair(succ(zero), true)\npair(true, succ(zero))\ntrue\n")
+    example("vectors", "true\n")
+    example("univalence", "")
+    let joined = read_proof("univalence") + read_proof("swap") +
+        "def recovered : Path(U, A, B) = ua(A, B, pathToEquiv(A, B, p));" +
+        "check path(i, b) : Path(B, transport(i, at(recovered, i), a), b);" +
+        "check path(i, a) : Path(A, transport(i, at(recovered, rev(i)), b), a);" +
+        "check uaEta(A, B, p) : Path(Path(U, A, B), recovered, p);"
+    assert(cubical.prove(joined.as_str()).is_ok(), "specialize univalence to the swap")
+}

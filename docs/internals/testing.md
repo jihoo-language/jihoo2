@@ -44,6 +44,19 @@ the [runner cache](#incremental-local-runs) and leave the affected baseline
 alone. Use suites for compiler unit tests, LSP, formatting, cross-target
 comparisons, UEFI and other integration checks.
 
+### Cubical proofs
+
+Run the checker, the proof examples and the compile-time bridge together.
+
+```sh
+./dev test lib/jihoo/cubical.jh tests/run/cubical*.jh tests/fail/cubical*.jh
+```
+
+A local case that reads a fixture at run time can declare its checkout-relative
+path on a `// input: examples/cubical/cell.jhp` line. Use one line per file.
+This gives the affected-case selector the dependency even though the fixture
+is outside the import graph. Keep such cases out of `tests/cache-pure.txt`.
+
 ### Extent proofs
 
 Run `out/dev-jihoo test compiler/extent.jh` for the compiler cases and the
