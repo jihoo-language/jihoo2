@@ -9,6 +9,7 @@ import jihoo.cubical.print as pretty
 type Op = core.Op
 type Expr = reader.Expr
 pub type Error = reader.Error
+const MAX_NAME_HINT = 64
 
 struct Typed {
     term: i64
@@ -30,6 +31,23 @@ struct Checker {
     globals: Map(String, Typed)
     locals: Vec(Binding)
     levels: Map(i64, i64)
+    names: Map(i64, String)
+}
+
+// Give the innermost binder its source spelling. A shadowed local may
+// still occur in the goal or the type of a later hypothesis.
+fn context(names: Map(i64, String), locals: Vec(Binding)) -> pretty.Printer {
+    var p = pretty.printer(names)
+    var i = locals.len()
+    while i > 0 {
+        i -= 1
+        let local = locals[i]
+        if local.name == "_" { continue }
+        let fallback = if local.value.ty == 0 { "i" } else { "x" }
+        let hint = if local.name.len() <= MAX_NAME_HINT { local.name.as_str() } else { fallback }
+        p.bind(local.value.term, hint)
+    }
+    p
 }
 
 fn error(e: Expr, message: str) -> Error {
@@ -101,6 +119,9 @@ impl Checker {
         if e.args.len() != 0 || arity(e.name.as_str()) >= 0 {
             return Err(error(e, "expected a binder name"))
         }
+        if e.name != "_" && e.name.len() <= MAX_NAME_HINT && !self.names.contains(x) {
+            self.names.insert(x, e.name.clone())
+        }
         self.locals.push(Binding { name: e.name.clone(), value: typed(x, ty) })
         Ok(())
     }
@@ -153,8 +174,9 @@ impl Checker {
     }
 
     fn mismatch(inout self, e: Expr, description: str, expected: i64, found: i64) -> Error {
-        let want = pretty.brief(&self.k, expected)
-        let got = pretty.brief(&self.k, found)
+        var p = context(self.names, self.locals)
+        let want = p.brief(&self.k, expected)
+        let got = p.brief(&self.k, found)
         error(e, description + ", expected " + want + ", found " + got)
     }
 
@@ -524,7 +546,8 @@ impl Checker {
     }
 
     fn display(inout self, inout output: String, term: i64) {
-        let text = pretty.normal(&self.k, term)
+        var p = pretty.printer(self.names)
+        let text = p.normal(&self.k, term)
         if output.len() + text.len() + 1 > 1048576 { self.k.limit = true }
         if self.k.limit { return }
         output.push_str(text.as_str())
@@ -803,19 +826,22 @@ impl Checker {
 
     fn goal(inout self, e: Expr, expected: i64) -> Error {
         var msg = "unsolved hole".to_string()
+        var p = context(self.names, self.locals)
         if expected != 0 {
             msg.push_str(", goal ")
-            msg.push_str(pretty.brief(&self.k, expected).as_str())
+            msg.push_str(p.brief(&self.k, expected).as_str())
         }
         for local in self.locals {
             if local.name == "_" { continue }
             msg.push_str("\n  ")
-            msg.push_str(local.name.as_str())
-            msg.push_str(" (")
-            msg.push_str(pretty.brief(&self.k, local.value.term).as_str())
-            msg.push_str(") : ")
+            let name = p.brief(&self.k, local.value.term)
+            msg.push_str(name.as_str())
+            if name != local.name && local.name.len() <= MAX_NAME_HINT {
+                msg.push_str(" (outer " + local.name.as_str() + ")")
+            }
+            msg.push_str(" : ")
             if local.value.ty == 0 { msg.push_str("dimension") }
-            else { msg.push_str(pretty.brief(&self.k, local.value.ty).as_str()) }
+            else { msg.push_str(p.brief(&self.k, local.value.ty).as_str()) }
         }
         error(e, msg.as_str())
     }
@@ -1038,7 +1064,8 @@ fn run(source: str, inout output: String, scalar: bool) -> Result(Option((Scalar
         k: core.Arena.new(),
         globals: Map(String, Typed).new(),
         locals: Vec(Binding).new(),
-        levels: Map(i64, i64).new()
+        levels: Map(i64, i64).new(),
+        names: Map(i64, String).new()
     }
     var value: Option((Scalar, i64)) = None
     for cmd in commands {
@@ -1093,6 +1120,34 @@ fn type_queries() {
     assert(scalar("type true;").is_err(), "require an evaluation")
     assert(scalar("eval true; type missing;").is_err(), "check every query")
     rejects("type false; type fst(zero);", "dependent pair")
+}
+
+#[test]
+fn readable_normal_forms() {
+    let id = "def id : implicit(A, U, A -> A) = fun(A, fun(x, x)); type id; eval id;"
+    let expected = "Pi(A, U, A -> A)\nlam(A, U, lam(x, A, x))\n"
+    assert(prove(id).unwrap() == expected, "named binders")
+    assert(prove("check U : U1; check path(t, true) : Path(Bool, true, true);" + id).unwrap() ==
+        expected, "unrelated binders do not affect display")
+    let src = "type lam(f, Bool -> Bool, lam(b, Bool, f(b)));" +
+        "eval lam(b, Bool, if(b, Nat, Bool));" +
+        "eval lam(p, Path(Bool, true, false), ann(path(r, at(p, rev(r))), Path(Bool, false, true)));"
+    let lines = "(Bool -> Bool) -> Bool -> Bool\nlam(b, Bool, if(b, Nat, Bool))\n" +
+        "lam(p, Path(Bool, true, false), path(r, at(p, rev(r))))\n"
+    assert(prove(src.as_str()).unwrap() == lines, "precedence and dimension names")
+}
+
+#[test]
+fn shadowing_and_hole_contexts() {
+    let src = "eval lam(x, Bool, lam(x_2, Bool, lam(x, Bool, x)));"
+    let expected = "lam(x, Bool, lam(x_2, Bool, lam(x_3, Bool, x_3)))\n"
+    assert(prove(src).unwrap() == expected, "skip existing suffixes")
+    rejects("check fun(A, fun(x, fun(A, ?))) : Pi(T, U, T -> U -> T);",
+        "goal A_2\n  A_2 (outer A) : U\n  x : A_2\n  A : U")
+    rejects(
+        "check fun(p, path(t, ?)) : Pi(p, Path(U, Bool, Bool), PathP(i, at(p, i), true, true));",
+        "goal at(p, t)\n  p : Path(U, Bool, Bool)\n  t : dimension"
+    )
 }
 
 #[test]
@@ -1202,7 +1257,7 @@ fn implicit_arguments_and_goals() {
     rejects("def escape : implicit(n, Nat, (Nat -> Fin(n)) -> Nat) = fun(n, fun(f, n));" +
         "eval escape(lam(x, Nat, fzero(x)));", "cannot infer implicit argument")
     rejects("check fun(x, ?) : Bool -> Nat;", "unsolved hole, goal Nat")
-    rejects("check fun(x, ?) : Bool -> Nat;", "x (x")
+    rejects("check fun(x, ?) : Bool -> Nat;", "x : Bool")
     rejects("eval ?;", "unsolved hole")
 }
 

@@ -7,27 +7,86 @@ import jihoo.cubical.core
 const MAX_DEPTH = 256
 const MAX_BYTES = 65536
 
-pub fn normal(inout k: core.Arena, term: i64) -> String {
-    var p = Printer { out: String.new(), budget: MAX_BYTES, cut: false }
-    p.write(&k, term, 0)
-    if p.cut { k.limit = true }
-    mem.take(&p.out)
-}
-
-pub fn brief(inout k: core.Arena, term: i64) -> String {
-    var p = Printer { out: String.new(), budget: 197, cut: false }
-    p.write(&k, term, 0)
-    if p.cut { p.out.push_str("...") }
-    mem.take(&p.out)
-}
-
-struct Printer {
+// Names are presentation hints only. Allocate them within one response so
+// changes to earlier commands or arena sharing do not change printed names.
+// A diagnostic uses the same names for the goal and all its hypotheses.
+#[view]
+pub struct Printer {
+    hints: ref Map(i64, String)
+    names: Map(i64, String)
+    next: Map(String, i64)
     out: String
     budget: i64
     cut: bool
 }
 
+pub fn printer(hints: Map(i64, String)) -> Printer {
+    Printer {
+        hints,
+        names: Map(i64, String).new(),
+        next: Map(String, i64).new(),
+        out: String.new(),
+        budget: 0,
+        cut: false
+    }
+}
+
+pub fn normal(inout k: core.Arena, term: i64) -> String {
+    let hints = Map(i64, String).new()
+    var p = printer(hints)
+    p.normal(&k, term)
+}
+
+pub fn brief(inout k: core.Arena, term: i64) -> String {
+    let hints = Map(i64, String).new()
+    var p = printer(hints)
+    p.brief(&k, term)
+}
+
 impl Printer {
+    pub fn normal(inout self, inout k: core.Arena, term: i64) -> String {
+        self.budget = MAX_BYTES
+        self.cut = false
+        self.write(&k, term, 0)
+        if self.cut { k.limit = true }
+        mem.take(&self.out)
+    }
+
+    pub fn brief(inout self, inout k: core.Arena, term: i64) -> String {
+        self.budget = 197
+        self.cut = false
+        self.write(&k, term, 0)
+        if self.cut { self.out.push_str("...") }
+        mem.take(&self.out)
+    }
+
+    // A repeated binder name gets a suffix even when the outer variable
+    // occurs only after reduction. Also skip existing names like x_2.
+    pub fn bind(inout self, id: i64, hint: str) {
+        if self.names.contains(id) { return }
+        var name = hint.to_string()
+        if self.next.contains(name) {
+            var i = self.next.get(name).unwrap().clone()
+            loop {
+                name = hint + "_" + i.to_string()
+                i += 1
+                if !self.next.contains(name) { break }
+            }
+            self.next.insert(hint.to_string(), i)
+        }
+        self.next.insert(name.clone(), 2)
+        self.names.insert(id, name)
+    }
+
+    fn choose(inout self, id: i64, fallback: str) {
+        if self.names.contains(id) { return }
+        let hint = match self.hints.get(id) {
+            Some(s) => s.clone()
+            None => fallback.to_string()
+        }
+        self.bind(id, hint.as_str())
+    }
+
     fn text(inout self, s: str) {
         if self.cut { return }
         let n = min(self.budget, s.len)
@@ -61,10 +120,11 @@ impl Printer {
                 if n.a != 0 { self.text(n.a.to_string().as_str()) }
             }
             Var => {
-                self.text("x")
-                self.text(id.to_string().as_str())
+                self.choose(id, "x")
+                let name = self.names.get(id).unwrap().clone()
+                self.text(name.as_str())
             }
-            Dim => self.text(k.render_dim(id).as_str())
+            Dim => self.text(k.render_named_dim(id, self.names).as_str())
             Bool => self.text("Bool")
             True => self.text("true")
             False => self.text("false")
@@ -75,7 +135,19 @@ impl Printer {
             FZero => self.call(&k, "fzero", [n.a], depth)
             FSucc => self.call(&k, "fsucc", [n.a], depth)
             ToNat => self.call(&k, "toNat", [n.a], depth)
-            Pi => self.call(&k, "Pi", [n.a, n.c, n.b], depth)
+            Pi => {
+                if k.free(n.b, n.a) {
+                    self.call(&k, "Pi", [n.a, n.c, n.b], depth)
+                } else {
+                    let domain = k.whnf(n.c)
+                    let parens = domain.op == core.Op.Pi && !k.free(domain.b, domain.a)
+                    if parens { self.text("(") }
+                    self.write(&k, n.c, depth + 1)
+                    if parens { self.text(")") }
+                    self.text(" -> ")
+                    self.write(&k, n.b, depth + 1)
+                }
+            }
             Sigma => self.call(&k, "Sigma", [n.a, n.c, n.b], depth)
             Lam => self.call(&k, "lam", [n.a, n.c, n.b], depth)
             App => {
@@ -85,20 +157,33 @@ impl Printer {
             Pair => self.call(&k, "pair", [n.a, n.b], depth)
             Fst => self.call(&k, "fst", [n.a], depth)
             Snd => self.call(&k, "snd", [n.a], depth)
-            BoolInd => self.call(&k, "boolInd", [n.a, n.b, n.c, n.d], depth)
+            BoolInd => {
+                let motive = k.whnf(n.b)
+                if motive.op == core.Op.Lam && !k.free(motive.b, motive.a) {
+                    self.call(&k, "if", [n.a, n.c, n.d], depth)
+                } else {
+                    self.call(&k, "boolInd", [n.a, n.b, n.c, n.d], depth)
+                }
+            }
             FinInd => self.call(&k, "finInd", [n.a, n.b, n.c, n.d], depth)
             NatInd => self.call(&k, "natInd", [n.a, n.b, n.c, n.d], depth)
             Path => {
-                // A family allocated before the dimension cannot depend on it.
-                if n.b < n.a {
+                if !k.free(n.b, n.a) {
                     self.call(&k, "Path", [n.b, n.c, n.d], depth)
                 } else {
+                    self.choose(n.a, "i")
                     self.call(&k, "PathP", [n.a, n.b, n.c, n.d], depth)
                 }
             }
-            Line => self.call(&k, "path", [n.a, n.b], depth)
+            Line => {
+                self.choose(n.a, "i")
+                self.call(&k, "path", [n.a, n.b], depth)
+            }
             At => self.call(&k, "at", [n.a, n.b], depth)
-            Transport => self.call(&k, "transport", [n.a, n.b, n.c], depth)
+            Transport => {
+                self.choose(n.a, "i")
+                self.call(&k, "transport", [n.a, n.b, n.c], depth)
+            }
             Glue | HComp | GlueIn => {
                 let name = match n.op { Glue => "Glue(", HComp => "hcomp(", _ => "glue(" }
                 self.text(name)
@@ -112,7 +197,10 @@ impl Printer {
                     let s = k.node(item)
                     self.text(", ")
                     match s.op {
-                        Tube => self.call(&k, "face", [s.c, s.a, s.b], depth + 1)
+                        Tube => {
+                            self.choose(s.a, "i")
+                            self.call(&k, "face", [s.c, s.a, s.b], depth + 1)
+                        }
                         Side => self.call(&k, "face", [s.a, s.b, s.c], depth + 1)
                         _ => self.write(&k, s.a, depth + 1)
                     }
@@ -130,15 +218,14 @@ impl Printer {
 fn normal_under_binders() {
     var k = core.Arena.new()
     let x = k.var_node()
-    let name = "x" + x.to_string()
     let id = k.binder(core.Op.Lam, x, core.BOOL, x)
     let beta = k.binary(core.Op.App, id, core.TRUE)
     let lam = k.binder(core.Op.Lam, x, core.BOOL, beta)
-    assert(normal(&k, lam) == "lam(" + name.as_str() + ", Bool, true)", "normalize under a lambda")
+    assert(normal(&k, lam) == "lam(x, Bool, true)", "normalize under a lambda")
     let i = k.fresh_dim()
     let eq = k.add(core.Op.Path, i, core.BOOL, beta, x)
     let pi = k.binder(core.Op.Pi, x, core.BOOL, eq)
-    let expected = "Pi(" + name.as_str() + ", Bool, Path(Bool, true, " + name.as_str() + "))"
+    let expected = "Pi(x, Bool, Path(Bool, true, x))"
     assert(normal(&k, pi) == expected, "domain and codomain")
 }
 
@@ -150,8 +237,7 @@ fn normal_dimensions() {
     let p = k.var_node()
     let at = k.add(core.Op.At, p, j, core.FALSE, core.TRUE)
     let path = k.add(core.Op.Line, i, at, core.TRUE, core.FALSE)
-    let expected = "path(i" + i.to_string() + ", at(x" + p.to_string() + ", rev(i" +
-        i.to_string() + ")))"
+    let expected = "path(i, at(x, rev(i)))"
     assert(normal(&k, path) == expected, "dimension identifiers agree")
 }
 
@@ -171,7 +257,7 @@ fn bounded_application_depth() {
     let x = k.var_node()
     var app = k.binary(core.Op.App, x, core.FALSE)
     app = k.binary(core.Op.App, app, core.TRUE)
-    assert(normal(&k, app) == "x" + x.to_string() + "(false)(true)", "curried application")
+    assert(normal(&k, app) == "x(false)(true)", "curried application")
     for _ in 0..MAX_DEPTH { app = k.binary(core.Op.App, app, core.TRUE) }
     assert(brief(&k, app) == "..." && !k.limit, "deep operator in a diagnostic")
     let _ = normal(&k, app)

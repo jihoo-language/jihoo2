@@ -215,6 +215,10 @@ pub fn subst(x: Dim, id: i64, value: Dim) -> Option(Dim) {
 }
 
 pub fn render(x: Dim) -> String {
+    render_named(x, Map(i64, String).new())
+}
+
+pub fn render_named(x: Dim, names: Map(i64, String)) -> String {
     if x.clauses.is_empty() { return String.from("0") }
     if x.clauses[0].is_empty() { return String.from("1") }
     var s = String.new()
@@ -225,8 +229,13 @@ pub fn render(x: Dim) -> String {
             if j > 0 { s.push_str(", ") }
             if j + 1 < clause.len() { s.push_str("meet(") }
             if lit & 1 == 1 { s.push_str("rev(") }
-            s.push('i')
-            s.push_str((lit / 2).to_string().as_str())
+            match names.get((lit / 2) as i64) {
+                Some(name) => s.push_str(name.as_str())
+                None => {
+                    s.push('i')
+                    s.push_str((lit / 2).to_string().as_str())
+                }
+            }
             if lit & 1 == 1 { s.push(')') }
         }
         for _ in 1..clause.len() { s.push(')') }

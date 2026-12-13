@@ -149,6 +149,10 @@ impl Arena {
 
     pub fn render_dim(self, id: i64) -> String { dim.render(self.interval(id)) }
 
+    pub fn render_named_dim(self, id: i64, names: Map(i64, String)) -> String {
+        dim.render_named(self.interval(id), names)
+    }
+
     pub fn add(inout self, op: Op, a: i64, b: i64, c: i64, d: i64) -> i64 {
         if self.limit { return 0 }
         let n = Node { op, a, b, c, d }
