@@ -60,6 +60,9 @@ def cubical_diagnostics(compiler, path):
     # Only a fully checked input may produce evaluation output.
     for before, token, after, message in [
         (b"eval true;\ncheck ", b"path", b"(i, true) : Path(Bool, true, false);\n", "endpoint at 1"),
+        (b"def Ty : U = Bool; type Ty; def ", b"Ty", b" : U = Nat;", "duplicate definition"),
+        (b"type true; def ", b"false", b" : U = Nat;", "reserved"),
+        (b"type true; type ", b"unknown", b";", "unknown name"),
         (b"eval ", "가".encode(), b";", "expected a name"),
         (b"eval true", b"", b"", "expected `;`"),
     ]:
@@ -73,9 +76,9 @@ def cubical_diagnostics(compiler, path):
             "file": str(path), "start": position(source, len(before)),
             "end": position(source, len(before) + len(token)),
         }, diagnostic
-    path.write_bytes(b"eval true;\n")
+    path.write_bytes(b"type true; eval true;\n")
     ok = run(compiler, "prove", "--error-format=json", path)
-    assert ok.returncode == 0 and ok.stdout == b"true\n" and not ok.stderr, ok
+    assert ok.returncode == 0 and ok.stdout == b"Bool\ntrue\n" and not ok.stderr, ok
 
 
 def cubical_literal_spans(compiler, path):

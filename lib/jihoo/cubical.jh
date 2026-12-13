@@ -523,12 +523,23 @@ impl Checker {
         }
     }
 
+    fn display(inout self, inout output: String, term: i64) {
+        let text = pretty.normal(&self.k, term)
+        if output.len() + text.len() + 1 > 1048576 { self.k.limit = true }
+        if self.k.limit { return }
+        output.push_str(text.as_str())
+        output.push('\n')
+    }
+
     fn command(inout self, cmd: reader.Command, inout output: String, scalar: bool,
         inout result: Option((Scalar, i64))) -> Result((), Error) {
             match cmd {
-                Def(name, ty, term) => {
+                Def(name, offset, ty, term) => {
                     if name == "_" || arity(name.as_str()) >= 0 || self.globals.contains(name) {
-                        return Err(error(ty, "reserved or duplicate definition " + name.as_str()))
+                        return Err(Error {
+                            offset,
+                            message: "reserved or duplicate definition " + name.as_str()
+                        })
                     }
                     let (t, _, implicit) = self.signature(ty)?
                     let v = self.check(term, t)?
@@ -538,6 +549,10 @@ impl Checker {
                     let (t, _) = self.formation(ty)?
                     self.check(term, t)?;
                 }
+                Type(e) => {
+                    let v = self.infer(e)?
+                    if !scalar { self.display(&output, v.ty) }
+                }
                 Eval(e) => {
                     let v = self.infer(e)?
                     if scalar {
@@ -545,12 +560,7 @@ impl Checker {
                             return Err(error(e, "scalar output requires exactly one eval"))
                         }
                         result = Some((self.extract(e, v)?, e.offset))
-                    } else {
-                        let text = pretty.normal(&self.k, v.term)
-                        if output.len() + text.len() > 1048576 { self.k.limit = true }
-                        output.push_str(text.as_str())
-                        output.push('\n')
-                    }
+                    } else { self.display(&output, v.term) }
                 }
             }
             Ok(())
@@ -997,7 +1007,7 @@ impl Checker {
     }
 }
 
-// Return the normal forms requested by eval, one per line. An error or
+// Return the normal forms requested by type and eval, one per line. An error or
 // exhausted budget invalidates the whole file, including earlier output.
 pub fn prove(source: str) -> Result(String, Error) {
     var output = String.new()
@@ -1035,8 +1045,8 @@ fn run(source: str, inout output: String, scalar: bool) -> Result(Option((Scalar
         let result = checker.command(cmd, &output, scalar, &value)
         if checker.k.limit {
             let offset = match cmd {
-                Def(_, ty, _) => ty.offset
-                Check(e, _) | Eval(e) => e.offset
+                Def(_, _, ty, _) => ty.offset
+                Check(e, _) | Type(e) | Eval(e) => e.offset
             }
             return Err(Error {
                 offset,
@@ -1071,6 +1081,18 @@ fn dependent_computation() {
     let expr = "eval natInd(succ(succ(zero)), lam(n, Nat, Nat), zero, fun(n, fun(h, succ(h))));"
     let Natural(n) = scalar(expr).unwrap() else { panic("wrong value type") }
     assert(n == 2, "primitive recursion")
+}
+
+#[test]
+fn type_queries() {
+    let id = "def id : implicit(A, U, A -> A) = fun(A, fun(x, x));"
+    let src = id + "type id(false); eval id(true); type id(fzero(zero)); type U1;"
+    assert(prove(src.as_str()).unwrap() == "Bool\ntrue\nFin(succ(zero))\nU2\n", "inferred types")
+    let Boolean(b) = scalar(src.as_str()).unwrap() else { panic("missing Boolean") }
+    assert(b, "a type query is not an evaluation")
+    assert(scalar("type true;").is_err(), "require an evaluation")
+    assert(scalar("eval true; type missing;").is_err(), "check every query")
+    rejects("type false; type fst(zero);", "dependent pair")
 }
 
 #[test]

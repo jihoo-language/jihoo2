@@ -6,8 +6,9 @@ pub struct Expr {
 }
 
 pub enum Command {
-    Def(String, Expr, Expr) // name, type, value
+    Def(String, i64, Expr, Expr) // name, name offset, type, value
     Check(Expr, Expr) // value, type
+    Type(Expr)
     Eval(Expr)
 }
 
@@ -87,21 +88,23 @@ impl Reader {
         let word = self.ident()?
         match word.as_str() {
             "def" => {
+                let offset = self.pos
                 let name = self.ident()?
                 self.expect(":")?
                 let (ty, _) = self.expr(0)?
                 self.expect("=")?
-                Ok(Command.Def(name, ty, self.expr(0)?.0))
+                Ok(Command.Def(name, offset, ty, self.expr(0)?.0))
             }
             "check" => {
                 let (value, _) = self.expr(0)?
                 self.expect(":")?
                 Ok(Command.Check(value, self.expr(0)?.0))
             }
+            "type" => Ok(Command.Type(self.expr(0)?.0))
             "eval" => Ok(Command.Eval(self.expr(0)?.0))
             _ => Err(Error {
                 offset: start,
-                message: "expected `def`, `check` or `eval`".to_string()
+                message: "expected `def`, `check`, `type` or `eval`".to_string()
             })
         }
     }
@@ -173,10 +176,11 @@ impl Reader {
 #[test]
 fn commands_and_arrows() {
     let commands = parse(
-        "// a declaration\r\ndef f1 : A -> B(x) -> C = g(_x, y); check f1 : T; eval at(p, 1); // end"
+        "// a declaration\r\ndef f1 : A -> B(x) -> C = g(_x, y); check f1 : T; eval at(p, 1); type f1; // end"
     ).unwrap()
-    assert(commands.len() == 3, "all commands")
-    let Def(name, ty, value) = commands[0] else { panic("expected definition") }
+    assert(commands.len() == 4, "all commands")
+    let Def(name, offset, ty, value) = commands[0] else { panic("expected definition") }
+    assert(offset == "// a declaration\r\ndef ".len, "name offset")
     assert(name == "f1" && value.name == "g" && value.args[0].name == "_x", "definition")
     assert(ty.name == "Pi" && ty.args[0].name == "_" && ty.args[1].name == "A", "arrow")
     let codomain = ty.args[2]
@@ -185,6 +189,8 @@ fn commands_and_arrows() {
     assert(term.name == "f1" && expected.name == "T", "check")
     let Eval(point) = commands[2] else { panic("expected eval") }
     assert(point.name == "at" && point.args[1].name == "1", "endpoint")
+    let Type(f) = commands[3] else { panic("expected type query") }
+    assert(f.name == name, "type query")
 }
 
 #[test]
