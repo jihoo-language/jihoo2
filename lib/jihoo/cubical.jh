@@ -302,9 +302,9 @@ impl Checker {
         Ok(typed(self.k.add(op, arg, motive.term, base, step), result))
     }
 
-    fn family_at(inout self, p: i64, n: i64, index: i64) -> i64 {
-        let family = self.k.binary(Op.App, p, n)
-        self.k.binary(Op.App, family, index)
+    fn family_at(inout self, p: i64, x: i64, y: i64) -> i64 {
+        let family = self.k.binary(Op.App, p, x)
+        self.k.binary(Op.App, family, y)
     }
 
     // A motive sees both the bound and the index. The step obtains the
@@ -354,7 +354,7 @@ impl Checker {
         let a = e.args
         match e.name.as_str() {
             "?" => Err(self.goal(e, expected))
-            "rewrite" => self.rewrite(e)
+            "rewrite" => self.eliminate_path(e)
             "simp" | "refl" => Err(error(e, "expected a path goal"))
             "implicit" => Err(error(e, "implicit parameters must lead a definition signature"))
             "explicit" => {
@@ -472,6 +472,10 @@ impl Checker {
                     // Derived forms leave existing definitions such as
                     // a user-written fill in scope.
                     if e.name == "comp" || e.name == "fill" { return self.composition(e) }
+                    if e.name == "pathInd" {
+                        if a.len() != 3 { return Err(error(e, "pathInd expects 3 arguments")) }
+                        return self.eliminate_path(e)
+                    }
                     return Err(error(e, "unknown name " + e.name.as_str()))
                 }
                 if e.name == "_" { return Err(error(e, "anonymous binder has no name")) }
@@ -671,23 +675,48 @@ impl Checker {
         Ok(a)
     }
 
-    // rewrite(p, P, x) elaborates to transport(i, P(at(p, i)), x).
-    fn rewrite(inout self, e: Expr) -> Result(Typed, Error) {
+    // Rewriting follows the endpoint of p. Path induction also supplies
+    // the path up to that point to a motive P(y, q) with q : a = y.
+    fn eliminate_path(inout self, e: Expr) -> Result(Typed, Error) {
         let p = self.infer(e.args[0])?
         let path = self.k.whnf(p.ty)
         let a = self.carrier(e.args[0], path)?
         let motive = self.infer(e.args[1])?
         let ty = self.k.whnf(motive.ty)
-        if ty.op != Op.Pi || !self.k.same(ty.c, a) || self.k.whnf(ty.b).op != Op.Universe {
+        if ty.op != Op.Pi || !self.k.same(ty.c, a) {
             return Err(error(e.args[1], "expected a type family over the path's carrier"))
         }
-        let start = self.k.binary(Op.App, motive.term, path.c)
-        let x = self.check(e.args[2], start)?
         let i = self.k.fresh_dim()
         let point = self.k.add(Op.At, p.term, i, path.c, path.d)
-        let family = self.k.binary(Op.App, motive.term, point)
-        let end = self.k.binary(Op.App, motive.term, path.d)
-        Ok(typed(self.k.add(Op.Transport, i, family, x, 0), end))
+        if e.name == "rewrite" {
+            if self.k.whnf(ty.b).op != Op.Universe {
+                return Err(error(e.args[1], "expected a type family over the path's carrier"))
+            }
+            let start = self.k.binary(Op.App, motive.term, path.c)
+            let x = self.check(e.args[2], start)?
+            let family = self.k.binary(Op.App, motive.term, point)
+            let end = self.k.binary(Op.App, motive.term, path.d)
+            return Ok(typed(self.k.coe(i, family, x), end))
+        }
+        let j = self.k.fresh_dim()
+        let y = self.k.var_node()
+        let paths = self.k.add(Op.Path, j, a, path.c, y)
+        let args = self.k.subst(ty.b, ty.a, y)
+        let inner = self.k.whnf(args)
+        if inner.op != Op.Pi || !self.k.same(inner.c, paths) ||
+            self.k.whnf(inner.b).op != Op.Universe {
+            return Err(error(e.args[1], "expected a type family over the endpoint and its path"))
+        }
+        let refl = self.k.add(Op.Line, j, path.c, path.c, path.c)
+        let start = self.family_at(motive.term, path.c, refl)
+        let x = self.check(e.args[2], start)?
+        // The prefix j |-> p(i meet j) starts at refl and ends at p by eta.
+        let r = self.k.meet(i, j)
+        let segment = self.k.add(Op.At, p.term, r, path.c, path.d)
+        let prefix = self.k.add(Op.Line, j, segment, path.c, point)
+        let family = self.family_at(motive.term, point, prefix)
+        let end = self.family_at(motive.term, path.d, p.term)
+        Ok(typed(self.k.coe(i, family, x), end))
     }
 
     fn simplify(inout self, e: Expr, ty: i64) -> Result(i64, Error) {
@@ -1230,6 +1259,28 @@ fn finite_indices() {
     rejects("eval fsucc(zero);", "expected a Fin")
     rejects("eval finInd(fzero(zero), lam(n, Nat, lam(i, Fin(zero), Nat))," +
         "fun(n, zero), fun(n, fun(i, fun(ih, succ(ih)))));", "type family over Fin")
+}
+
+#[test]
+fn path_induction_checks_the_whole_motive() {
+    rejects("eval pathInd(true);", "expects 3 arguments")
+    accepts("def pathInd : Bool = true; check pathInd : Bool;")
+    accepts("def Motive : Pi(A, U, A -> U1) = fun(A, fun(a, Pi(b, A, Path(A, a, b) -> U)));" +
+        "def J : Pi(A, U, Pi(a, A, Pi(P, Motive(A, a), P(a, refl) -> " +
+        "Pi(b, A, Pi(p, Path(A, a, b), P(b, p)))))) =" +
+        "fun(A, fun(a, fun(P, fun(x, fun(b, fun(p, pathInd(p, P, x)))))));" +
+        "check fun(A, fun(a, fun(P, fun(x, refl)))) : " +
+        "Pi(A, U, Pi(a, A, Pi(P, Motive(A, a), Pi(x, P(a, refl)," +
+        "Path(P(a, refl), J(A, a, P, x, a, refl), x)))));")
+    let start = "eval pathInd(ann(refl, Path(Bool, true, true)), "
+    rejects(start + "lam(y, Bool, Nat), zero);", "endpoint and its path")
+    rejects(start + "lam(y, Bool, lam(q, Path(Bool, y, true), Nat)), zero);",
+        "endpoint and its path")
+    rejects(start + "lam(y, Bool, lam(q, Path(Bool, true, y), zero)), zero);",
+        "endpoint and its path")
+    rejects(start + "lam(y, Bool, lam(q, Path(Bool, true, y), Nat)), true);", "type mismatch")
+    rejects("check fun(t, fun(p, pathInd(p, Bool, true))) : Pi(t, Path(U, Bool, Nat)," +
+        "PathP(i, at(t, i), true, zero) -> Bool);", "constant type")
 }
 
 #[test]

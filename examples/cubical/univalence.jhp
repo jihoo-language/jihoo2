@@ -101,8 +101,7 @@ def OnPath : Pi(A, U, Pi(B, U, Path(U, A, B) -> U1)) =
       pair(p, path(i, pathToEquiv(A, B, p)))))));
 
 def onPath : Pi(A, U, Pi(B, U, Pi(p, Path(U, A, B), OnPath(A, B, p)))) =
-  fun(A, fun(B, fun(p,
-    transport(i, OnPath(A, at(p, i), path(j, at(p, meet(i, j)))), centerBase(A)))));
+  fun(A, fun(B, fun(p, pathInd(p, OnPath(A), centerBase(A)))));
 
 // Now vary the second component. Every fiber of pathToEquiv is contractible.
 def Contr1 : U1 -> U1 =
