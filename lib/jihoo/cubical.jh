@@ -490,7 +490,7 @@ impl Checker {
     }
 
     fn command(inout self, cmd: reader.Command, inout output: String, scalar: bool,
-        inout result: Option(Scalar)) -> Result((), Error) {
+        inout result: Option((Scalar, i64))) -> Result((), Error) {
             match cmd {
                 Def(name, ty, term) => {
                     if name == "_" || arity(name.as_str()) >= 0 || self.globals.contains(name) {
@@ -510,7 +510,7 @@ impl Checker {
                         if result.is_some() {
                             return Err(error(e, "scalar output requires exactly one eval"))
                         }
-                        result = Some(self.extract(e, v)?)
+                        result = Some((self.extract(e, v)?, e.offset))
                     } else {
                         let text = pretty.normal(&self.k, v.term)
                         if output.len() + text.len() > 1048576 { self.k.limit = true }
@@ -859,6 +859,12 @@ pub fn prove(source: str) -> Result(String, Error) {
 }
 
 pub fn scalar(source: str) -> Result(Scalar, Error) {
+    Ok(scalar_at(source)?.0)
+}
+
+// Retain the byte offset of the evaluated expression so clients can point
+// to the value when it has the wrong kind or bound for its use in Jihoo.
+pub fn scalar_at(source: str) -> Result((Scalar, i64), Error) {
     var output = String.new()
     match run(source, &output, true)? {
         Some(v) => Ok(v)
@@ -869,7 +875,7 @@ pub fn scalar(source: str) -> Result(Scalar, Error) {
     }
 }
 
-fn run(source: str, inout output: String, scalar: bool) -> Result(Option(Scalar), Error) {
+fn run(source: str, inout output: String, scalar: bool) -> Result(Option((Scalar, i64)), Error) {
     let commands = reader.parse(source)?
     var checker = Checker {
         k: core.Arena.new(),
@@ -877,7 +883,7 @@ fn run(source: str, inout output: String, scalar: bool) -> Result(Option(Scalar)
         locals: Vec(Binding).new(),
         levels: Map(i64, i64).new()
     }
-    var value: Option(Scalar) = None
+    var value: Option((Scalar, i64)) = None
     for cmd in commands {
         let result = checker.command(cmd, &output, scalar, &value)
         if checker.k.limit {
@@ -971,6 +977,15 @@ fn check_equivalence_data() {
     rejects("eval V(1, Bool, Bool, true);", "type mismatch")
     rejects("def f : Equiv(Bool, Nat) -> Bool = fun(e," +
         "transport(i, at(ua(Bool, Nat, e), i), zero));", "type mismatch")
+}
+
+#[test]
+fn scalar_location() {
+    let prefix = "// π\r\ndef i : Fin(succ(zero)) = fzero(zero);\neval  "
+    let (v, offset) = scalar_at(prefix + "i; check true : Bool;").unwrap()
+    let Index(n, size) = v else { panic("expected an index") }
+    assert(n == 0 && size == 1 && offset == prefix.len, "eval expression byte offset")
+    assert(scalar_at("eval true; check false : Nat;").is_err(), "later errors invalidate eval")
 }
 
 #[test]
