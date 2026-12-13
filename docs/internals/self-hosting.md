@@ -97,6 +97,30 @@ dependency. These released binaries remain a trusted bootstrap input;
 vendoring them does not prove their correspondence with source or remove
 the compiler's other trust assumptions.
 
+## kaguyaOS
+
+The freestanding x86-64 compiler can rebuild itself under the static
+Linux ABI in kaguyaOS. Build the host compiler with `./dev`, then run
+`KAGUYA_JIHOO=selfhost ./run.sh` in a sibling kaguyaOS checkout with
+its development environment active. The VM has 1 GiB of RAM by default.
+The guest sets [`JIHOO_ELF_BASE`](../reference/command-line.md#the-tinyasm-backend)
+to `0x400000000000` so the compiler fits above the firmware mappings.
+
+Run these commands at the guest prompt. The first build uses the
+installed seed. The second uses the compiler just built in the guest.
+Both use the built-in ELF linker.
+
+```text
+jihoo build --no-cache --freestanding --release compiler/main.jh -o jihoo2
+./jihoo2 build --no-cache --freestanding --release compiler/main.jh -o jihoo3
+./jihoo3 build --freestanding lib/compare.jh -o compare
+./compare jihoo2 jihoo3
+```
+
+The comparison checks every byte and prints the SHA-256 digest on
+success. After shutdown, `python3 tools/gpu-smoke.py --selfhost --shutdown`
+in the kaguyaOS checkout repeats the test in a disposable snapshot.
+
 ## WebAssembly
 
 The compiler also runs as a [WASI command](../language/webassembly.md#run-the-compiler-inside-wasi).
