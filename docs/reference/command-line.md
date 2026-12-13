@@ -25,9 +25,10 @@ jihoo --version                               print the compiler's version
 belongs to, such as `jihoo 0.2.0`; `jihoo --help` prints the usage.
 
 `jihoo prove` takes one [cubical proof file](../language/cubical.md)
-and the optional `--error-format=text|json` flag. Each `eval` prints
-one result after the entire file checks. A file with only definitions
-and checks succeeds silently.
+and the optional `--error-format=text|json` flag. Each `type` prints the
+inferred type and each `eval` prints the value, in source order, after
+the entire file checks. A file with only definitions and checks succeeds
+silently. See [proof commands](cubical-proofs.md#commands-and-expressions).
 
 `emit-tokens` prints one token per line (its byte range, whether a newline
 came before it, the token), and `emit-ast` the syntax tree as

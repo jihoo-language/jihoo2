@@ -48,6 +48,11 @@ literals per call and joins them with newlines.
 | `cubical_eval("...", ...)` | extract one `Bool` or `Nat` result as a constant `bool` or `i64` |
 | `fin_at(xs, "...", ...)` | copy a Plain element of `[T; N]` using a closed proof-language `Fin(N)` index |
 
+`cubical_eval` and `fin_at` require exactly one `eval`. They check every
+command, including any `type` queries, before extracting the result.
+A failed proof is a compile error. See the [proof language reference](cubical-proofs.md#jihoo-interfaces)
+for the accepted forms and the runtime library API.
+
 ## In `unsafe` code
 
 | builtin | |

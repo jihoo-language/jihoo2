@@ -29,7 +29,7 @@ fn main() {
     example("boxes", "")
     example("filling", "true\nfalse\n")
     example("implicit", "succ(zero)\n")
-    example("intro", "succ(zero)\nfalse\n")
+    example("intro", "Nat\nsucc(zero)\nBool\nfalse\n")
     example("negation", "false\ntrue\nfalse\ntrue\ntrue\n")
     example("square", "true\n")
     example("swap", "pair(succ(zero), true)\npair(true, succ(zero))\ntrue\n")

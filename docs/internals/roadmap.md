@@ -2,11 +2,17 @@
 
 ## Direction
 
-jihoo2 is [jihoo](https://github.com/jihoo-language/jihoo) without
-dependent types. The dependent core (`#![dependent_core]`, `jihoo core`,
-`.jhc` files), its `lib/dependent` libraries and its Lean proofs were
-removed and continue in jihoo. jihoo2 retains type families, histories and
+jihoo2 continues [jihoo](https://github.com/jihoo-language/jihoo)'s
+systems language. The earlier dependent core (`#![dependent_core]`,
+`jihoo core`, `.jhc` files), its `lib/dependent` libraries and its Lean
+proofs continue in jihoo. jihoo2 retains type families, histories and
 divisor types, and checks effect attributes structurally on MIR.
+
+The experimental [cubical proof language](../language/cubical.md) in
+jihoo2 checks standalone `.jhp` files and proof literals. Its
+[kernel](cubical-kernel.md) computes with dependent paths, composition,
+filling and equivalences. The interface to ordinary programs is limited
+to checked proofs, concrete scalar results and finite array indices.
 
 jihoo2 should make real systems programs easy to develop while retaining
 memory safety without lifetime annotations, a garbage collector or implicit
@@ -809,7 +815,8 @@ pointer without `(*p)`.
 ## Deferred features
 
 - **Program-level dependent types** and proofs for that language continue
-  in jihoo. The [proof kernel for extent tests](fvdd.md) represents a
+  in jihoo. The [cubical checker](cubical-kernel.md) has its own proof
+  language. The [proof kernel for extent tests](fvdd.md) represents a
   natural-indexed logic as ordinary jihoo data.
 - **Generic derives**: inferred derived bounds on generic types and
   user-written derives, when concrete library users need them.

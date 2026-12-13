@@ -46,7 +46,8 @@ comparisons, UEFI and other integration checks.
 
 ### Cubical proofs
 
-Run the checker, the proof examples and the compile-time bridge together.
+Run the [kernel tests](cubical-kernel.md#testing-a-change), the
+[proof examples](../language/cubical.md) and the compile-time bridge together.
 
 ```sh
 ./dev test lib/jihoo/cubical.jh tests/run/cubical*.jh tests/fail/cubical*.jh

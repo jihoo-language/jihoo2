@@ -7,5 +7,7 @@ def answer : Pi(b, Bool, Answer(b)) =
 // The type and the value both compute once the input is known.
 check answer(true) : Nat;
 check refl : Path(Nat, answer(true), succ(zero));
+type answer(true);
 eval answer(true);
+type answer(false);
 eval answer(false);
