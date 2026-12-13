@@ -109,6 +109,8 @@ impl Profile {
 pub struct Codegen {
     pub no_red_zone: bool
     pub general_regs_only: bool
+    // Native kaguyaOS programs use the x86-64 ABI and a separate syscall table.
+    pub kaguya: bool
     pub sanitize: Sanitizer
 }
 
@@ -135,6 +137,11 @@ impl Sanitizer {
 
 impl Codegen {
     pub fn default() -> Codegen {
-        Codegen { no_red_zone: false, general_regs_only: false, sanitize: Sanitizer.Off }
+        Codegen {
+            no_red_zone: false,
+            general_regs_only: false,
+            kaguya: false,
+            sanitize: Sanitizer.Off
+        }
     }
 }

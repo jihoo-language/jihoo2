@@ -27,6 +27,7 @@ pub fn entry(
     h.field(opt.as_bytes())
     h.field(codegen.no_red_zone.to_string().as_str().as_bytes())
     h.field(codegen.general_regs_only.to_string().as_str().as_bytes())
+    h.field(codegen.kaguya.to_string().as_str().as_bytes())
     h.field(codegen.sanitize.name().as_bytes())
     let fields = load.identity(a, sources, tgt, checked, library)
     for s in fields { h.field(s.as_str().as_bytes()) }

@@ -1,10 +1,11 @@
-"""Exercise the in-process Linux linker using real ELF objects."""
+"""Exercise the in-process Linux and kaguyaOS linkers using real ELF objects."""
 
 import argparse
 import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -164,6 +165,70 @@ def image_base(compile, directory, env):
     compile(*args, base="0x100000000")
     assert int.from_bytes(exe.read_bytes()[24:32], "little") >= 0x100000000
     assert run([exe]).stdout == b"5050\n"
+
+
+def kaguya(compile, directory):
+    # Build an x86-64 startup object on either supported host. Leave room
+    # before _start so the test observes a nonzero KEF entry offset.
+    runtime = directory / "entry.jh"
+    runtime.write_text(
+        "extern fn kaguya_main(args: *u8, count: i64) -> never\n"
+        "export fn padding() { trap() }\n"
+        "export fn _start(args: *u8, count: i64) -> never { unsafe { kaguya_main(args, count) } }\n"
+    )
+    sdk = directory / "sdk"
+    sdk.mkdir()
+    obj = sdk / "runtime.o"
+    emit = ["emit-obj", "--lib", "--freestanding", "--no-prelude", runtime, "-o", obj]
+    compile(*emit, "--target", "x86_64")
+    source = directory / "app.jh"
+    source.write_text(
+        'static WORD: str = "kaguya marker"\n'
+        "static BIG: [u8; 1048576] = zeroed([u8; 1048576])\n"
+        "export fn kaguya_main(args: *u8, count: i64) -> never {\n"
+        "    unsafe { BIG[0] = WORD[0] }\n"
+        "    trap()\n"
+        "}\n"
+    )
+    image = directory / "app.kef"
+    build = ["build", "--target", "kaguya", source, "-o", image]
+    compile("check", "--target", "kaguya", source)
+    assert b"runtime.o" in compile(*build, status=1).stderr
+    compile(*build, obj, "-O0")
+    compile(*build, "-I", sdk, base="ignored")
+    data = image.read_bytes()
+    magic, entry, start, memory, stored = struct.unpack_from("<4sIIII", data)
+    assert magic == b"KEF\x01" and start == 32 and data[20:32] == bytes(12)
+    assert 0 < entry < stored < 1048576 and start + stored == len(data)
+    assert memory >= stored + 1048576
+    payload = data[start:]
+    pointer = 0x400000000000 + payload.index(b"kaguya marker")
+    assert struct.pack("<QQ", pointer, len(b"kaguya marker")) in payload
+
+    local = directory / "runtime.o"
+    local.write_bytes(obj.read_bytes())
+    compile(*build)
+    assert image.read_bytes() == data
+    local.write_bytes(b"\x7fELF")
+    assert b"ELF64" in compile(*build, status=1).stderr
+    compile(*build, obj)  # an explicit input overrides the local runtime
+    compile(*emit, "--target", "aarch64")
+    assert b"different architecture" in compile(*build, obj, status=1).stderr
+    runtime.write_text("export fn other() { trap() }\n")
+    compile(*emit, "--target", "x86_64")
+    assert b"_start" in compile(*build, obj, status=1).stderr
+    for text in [
+        "fn main() {}",
+        "fn kaguya_main(args: *u8, count: i64) -> never { trap() }",
+        "export fn kaguya_main(args: *u8, count: i64) {}",
+        "export fn kaguya_main(args: *i32, count: i64) -> never { trap() }",
+    ]:
+        source.write_text(text + "\n")
+        assert b"export fn kaguya_main" in compile(*build, status=1).stderr
+    source.write_text("export fn kaguya_main(a: *u8, n: i64) -> never { println(n); trap() }\n")
+    assert b"Linux system calls" in compile(*build, status=1).stderr
+    assert b"kaguyaOS" in compile("run", "--target", "kaguya", source, status=2).stderr
+    assert image.read_bytes() == data
 
 
 def zero_statics(compile, directory):
@@ -471,6 +536,7 @@ def test(compiler, directory):
 
     static(compile, directory, env)
     image_base(compile, directory, env)
+    kaguya(compile, directory)
     zero_statics(compile, directory)
     decimal_output(compile, directory)
     native(compile, directory, env)

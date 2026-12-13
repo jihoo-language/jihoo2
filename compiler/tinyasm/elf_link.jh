@@ -1,4 +1,4 @@
-// Linux ELF link editing. Input sections are placed before relocations are
+// ELF link editing. Input sections are placed before relocations are
 // applied, so symbols in different objects use the same address space.
 import std.fs
 import std.sort
@@ -13,6 +13,8 @@ pub const DEFAULT_BASE: u64 = 0x400000
 const ELF_HEADER: i64 = 64
 const PROGRAM_HEADER: i64 = 56
 const SECTION_HEADER: i64 = 64
+const KEF_HEADER: i64 = 32
+const KEF_FILE_LIMIT: i64 = 8 * 1024 * 1024
 
 struct Location {
     section: i64
@@ -76,6 +78,7 @@ struct Import {
 struct Linker {
     machine: elf.Machine
     pie: bool
+    kef: bool
     base: u64
     files: Vec(Object)
     sections: Vec(OutputSection)
@@ -135,6 +138,26 @@ pub fn executable(machine: elf.Machine, paths: Vec(String), base: u64) -> Result
     link.finish("")
 }
 
+// kaguyaOS maps the payload, without its header, at a fixed user address.
+// The startup object owns _start and the system call ABI. Keep the same
+// object order and section order as the OS's user/linker.ld.
+pub fn kaguya(runtime: str, sink obj: Vec(u8)) -> Result(Vec(u8), String) {
+    let machine = elf.Machine.X86_64
+    var link = Linker.new(machine, false, 0x4000_0000_0000)
+    link.kef = true
+    let startup = match fs.read_bytes(runtime) {
+        Ok(data) => data
+        Err(e) => return Err(runtime + ": " + e.to_string().as_str())
+    }
+    let file = match input.parse(runtime, startup, machine, false) {
+        Ok(file) => file
+        Err(e) => return Err(runtime + ": " + e.as_str())
+    }
+    link.add(file)?
+    link.add(input.parse("<program>", obj, machine, false)?)?
+    link.kef_image()
+}
+
 pub fn native(
     machine: elf.Machine, paths: Vec(String), runtime: Vec(String), runpath: str, pie: bool
 ) -> Result(Vec(u8), String) {
@@ -176,6 +199,7 @@ impl Linker {
         Linker {
             machine: machine,
             pie: pie,
+            kef: false,
             base: if pie { 0 } else { base },
             files: Vec(Object).new(),
             sections: Vec(OutputSection).new(),
@@ -344,7 +368,8 @@ impl Linker {
     ) -> Location {
         let at = align(self.sections[section].size, alignment)
         if self.sections[section].kind != input.NOBITS {
-            self.sections[section].bytes.resize(at, 0)
+            let code = self.kef && self.sections[section].flags & input.EXEC != 0
+            self.sections[section].bytes.resize(at, if code { 0xCC } else { 0 })
             self.sections[section].bytes.extend_from_slice(bytes)
             self.sections[section].bytes.resize(at + count, 0)
         }
@@ -356,6 +381,11 @@ impl Linker {
         var placements = Vec(Option(Location)).new()
         for sh in file.sections {
             let name = sh.name.as_str()
+            let discard = name == ".eh_frame" || name == ".note.gnu.property"
+            if self.kef && (sh.flags & input.ALLOC == 0 || discard) {
+                placements.push(None)
+                continue
+            }
             if sh.flags & input.TLS != 0 {
                 if self.dynamic.is_none() {
                     return Err(
@@ -396,6 +426,22 @@ impl Linker {
             let target = self.section(name, kind, flags, sh.align, sh.entsize)
             if self.sections[target].kind != kind || self.sections[target].flags != flags {
                 return Err(file.path.as_str() + ": incompatible sections named " + name)
+            }
+            if self.kef {
+                let expected = match name {
+                    ".text" => input.ALLOC | input.EXEC
+                    ".rodata" => input.ALLOC
+                    ".data" | ".bss" => input.ALLOC | input.WRITE
+                    _ => return Err(file.path.as_str() + ": unsupported KEF section " + name)
+                }
+                let bss = name == ".bss"
+                if flags != expected || kind != (if bss { input.NOBITS } else { input.PROGBITS }) {
+                    return Err(file.path.as_str() + ": invalid KEF section " + name)
+                }
+                let limit = if bss { 0xFFFF_FFFF } else { KEF_FILE_LIMIT - KEF_HEADER }
+                if sh.size > limit - align(self.sections[target].size, sh.align) {
+                    return Err(file.path.as_str() + ": KEF section too large: " + name)
+                }
             }
             let bytes = file.bytes.as_slice()
             let contents = if sh.kind == input.NOBITS { bytes[0..0] }
@@ -1084,6 +1130,46 @@ impl Linker {
             return Err("_start is outside an executable ELF section".to_string())
         }
         self.image(layout, entry)
+    }
+
+    fn kef_image(inout self) -> Result(Vec(u8), String) {
+        self.symbols()?
+        self.fixups()?
+        var stored = 0
+        var memory = 0
+        for name in [".text", ".rodata", ".got", ".data", ".bss"] {
+            let i = match self.by_name.get(name) { Some(i) => i.clone(), None => continue }
+            if self.sections[i].size == 0 { continue }
+            memory = self.place_section(i, 0, memory)
+            // The file ends before alignment padding for zero-filled BSS.
+            if name != ".bss" { stored = memory }
+        }
+        if stored > KEF_FILE_LIMIT - KEF_HEADER || memory > 0xFFFF_FFFF {
+            return Err("KEF image too large".to_string())
+        }
+        let Some(start) = self.definitions.get("_start") else {
+            return Err("KEF runtime has no _start entry point".to_string())
+        }
+        let symbol = self.files[start.0].file.symbols[start.1]
+        let sections = self.files[start.0].file.sections
+        if start.0 != 0 || symbol.section >= input.ABS || symbol.section >= sections.len() ||
+            sections[symbol.section].flags & input.EXEC == 0 ||
+            symbol.value >= sections[symbol.section].size as u64 {
+            return Err("KEF _start must point inside the runtime's code".to_string())
+        }
+        let (entry, _) = self.position(start)?
+        self.relocate()?
+        var out = Vec(u8).new()
+        out.extend_from_slice(['K', 'E', 'F', 1])
+        input.append(&out, entry - self.base, 4)
+        input.append(&out, KEF_HEADER as u64, 4)
+        input.append(&out, memory as u64, 4)
+        input.append(&out, stored as u64, 4)
+        out.resize(KEF_HEADER + stored, 0)
+        for s in self.sections {
+            for i, b in s.bytes { out[KEF_HEADER + s.offset + i] = b }
+        }
+        Ok(out)
     }
 
     fn image(self, layout: Layout, entry: u64) -> Result(Vec(u8), String) {

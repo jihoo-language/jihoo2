@@ -44,7 +44,7 @@ import tinyasm.elf_link
 // The release this compiler belongs to; scripts/bump-version.sh moves it.
 const VERSION = "0.6.0"
 
-const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo deps --inputs-batch <files...>       list opened files per root, including errors\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR (jihoo-compat)\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output (jihoo-compat)\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo deps --inputs-batch <files...>       list opened files per root, including errors\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR (jihoo-compat)\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI), kaguya (x86_64 KEF)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output (jihoo-compat)\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
 
 // The optional compatibility driver shares the parser, frontend, native
 // linker, test harness and diagnostics. Only its entry point imports the IR
@@ -205,11 +205,13 @@ fn drive(extra: Option(dyn Compatibility)) {
             i += 1
             var t: Option(target.Target) = None
             if i < args.len() {
-                t = target.Target.parse(args[i])
+                codegen.kaguya = args[i] == "kaguya"
+                t = if codegen.kaguya { Some(target.Target.X86_64) }
+                else { target.Target.parse(args[i]) }
             }
             match t {
                 Some(t) => tgt = t
-                None => usage("unknown target; use x86_64, aarch64 or wasm32")
+                None => usage("unknown target; use x86_64, aarch64, wasm32 or kaguya")
             }
         } else if a == "--wasm-stack-size" {
             i += 1
@@ -298,6 +300,24 @@ fn drive(extra: Option(dyn Compatibility)) {
             link.push(a)
         }
         i += 1
+    }
+    let kef = cmd == "build" && codegen.kaguya
+    if codegen.kaguya {
+        match cmd {
+            "build" | "check" | "deps" | "emit-mir" | "emit-obj" => {}
+            _ => usage("use build --target kaguya and run the .kef file in kaguyaOS")
+        }
+        if (kef || cmd == "emit-obj") && (selected != "tinyasm" || keep_ll) {
+            usage("--target kaguya requires tinyasm without --keep-ll")
+        }
+        if kef && debug { usage("KEF has no debug sections; use emit-obj for DWARF") }
+        if !link.is_empty() && (!kef || link.len() != 1 || !link[0].ends_with(".o")) {
+            usage("--target kaguya accepts only an optional runtime.o with build")
+        }
+        freestanding = true
+        library = true
+        codegen.no_red_zone = true
+        codegen.general_regs_only = true
     }
     if wasm_stack.is_some() && (!tgt.wasm() || (cmd != "build" && cmd != "run" && cmd != "test")) {
         usage("--wasm-stack-size requires build, run or test with --target wasm32")
@@ -439,7 +459,7 @@ fn drive(extra: Option(dyn Compatibility)) {
         return
     }
     timer.lap("load")
-    if library && ((cmd == "build" && !tgt.wasm()) || cmd == "run" || cmd == "test") {
+    if library && ((cmd == "build" && !tgt.wasm() && !kef) || cmd == "run" || cmd == "test") {
         usage("use `emit-obj --lib` to build a C-linkable library object")
     }
     match comptime_report {
@@ -497,9 +517,10 @@ fn drive(extra: Option(dyn Compatibility)) {
             }
             None => print(ll)
         }
-    } else if cmd == "emit-obj" {
+    } else if cmd == "emit-obj" || kef {
         let output = match out {
             Some(o) => String.from(o)
+            None if kef => file_stem(file) + ".kef"
             None => with_extension(file_stem(file), "o")
         }
         let emitted: Result((), String) = if tinyasm {
@@ -511,6 +532,7 @@ fn drive(extra: Option(dyn Compatibility)) {
                 }
             }
             match bytes {
+                Ok(bytes) if kef => link_kaguya(bytes, file, search, link, output.as_str(), &timer)
                 Ok(bytes) => match fs.write_bytes(output.as_str(), bytes.as_slice()) {
                     Ok(_) => Ok(())
                     Err(e) => Err("cannot write " + output.as_str() + ": " + e.to_string().as_str())
@@ -667,6 +689,16 @@ fn analyze(
             source_error(sources, d, json_errors)
         }
     }
+    if codegen.kaguya {
+        let root = a.modules[a.root as i64].ast.file
+        match kaguya_entry(prog, root) {
+            Ok(_) => {}
+            Err(d) => {
+                report_times(timer, time_passes)
+                source_error(sources, d, json_errors)
+            }
+        }
+    }
     if codegen.sanitize.name().len > 0 && prog.profile.bare() {
         failure(
             diag.Kind.Usage,
@@ -688,6 +720,22 @@ fn analyze(
         }
     }
     prog
+}
+
+fn kaguya_entry(prog: mir.Program, root: u32) -> Result((), diag.Diag) {
+    let message = "kaguyaOS needs `export fn kaguya_main(args: *u8, count: i64) -> never`"
+    for f in prog.fns {
+        let Export = f.linkage else { continue }
+        if f.symbol != "kaguya_main" { continue }
+        let params = f.sig.params
+        if params.len() != 2 || !prog.types.is_ptr(params[0]) ||
+            prog.types.pointee(params[0]) != Some(types.U8) || params[1] != types.I64 ||
+            f.sig.ret != types.NEVER {
+            return Err(diag.Diag.new(f.span, message))
+        }
+        return Ok(())
+    }
+    Err(diag.Diag.new(diag.Span.new(root, 0, 0), message))
 }
 
 fn remove_temporary_executable(exe: str, scratch: Option(String)) {
@@ -823,6 +871,30 @@ fn batch_link(
     let prog = mem.replace(&slot, None).unwrap()
     var timer = timing.Timer.start()
     link_tinyasm(prog, sources, file, false, exe, opt, Vec(str).new(), false, None, None, &timer)
+}
+
+fn kaguya_runtime(file: str, search: Vec(String), link: Vec(str)) -> Result(String, String) {
+    if !link.is_empty() { return Ok(link[0].to_string()) }
+    let local = os.join(os.parent(file), "runtime.o")
+    if os.exists(local.as_str()) { return Ok(local) }
+    for dir in load.default_search(search) {
+        let path = os.join(dir.as_str(), "runtime.o")
+        if os.exists(path.as_str()) { return Ok(path) }
+    }
+    Err("cannot find the kaguyaOS runtime.o; supply its path or use -I".to_string())
+}
+
+fn link_kaguya(
+    sink obj: Vec(u8), file: str, search: Vec(String), link: Vec(str), output: str,
+    inout timer: timing.Timer
+) -> Result((), String) {
+    let runtime = kaguya_runtime(file, search, link)?
+    let image = elf_link.kaguya(runtime.as_str(), obj)?
+    timer.lap("link")
+    if !cache.materialize_executable(output, image.as_slice()) {
+        return Err("cannot write KEF executable " + output)
+    }
+    Ok(())
 }
 
 fn link_tinyasm(

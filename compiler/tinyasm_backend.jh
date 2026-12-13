@@ -112,6 +112,7 @@ struct Code {
     sanitize: target.Sanitizer
     arm: bool
     uefi: bool
+    kaguya: bool
     efi_traps: bool
     debug: bool
     optimize: bool
@@ -324,6 +325,7 @@ pub fn object(
         sanitize: p.codegen.sanitize,
         arm: arm,
         uefi: uefi,
+        kaguya: p.codegen.kaguya,
         efi_traps: false,
         efi_image: p.statics.len() + 2,
         efi_table: p.statics.len() + 3,
@@ -449,9 +451,12 @@ impl Functions {
 
 fn encode_functions(p: mir.Program, inout code: Code, optimize: bool) -> Result((), String) {
     let candidates = code.inline_candidates(p)?
+    // Even at -O0, leave unused Linux system calls from the freestanding
+    // standard library out of native kaguyaOS programs.
+    let reachable_only = optimize || code.kaguya
     var work = Functions { queued: Set(u32).new(), pending: Vec(u32).new() }
     for i, f in p.fns {
-        if !optimize || is_export(f.linkage) { work.add(p, i as u32) }
+        if !reachable_only || is_export(f.linkage) { work.add(p, i as u32) }
     }
     match p.entry { Some(id) => work.add(p, id), None => {} }
     match p.panic_handler { Some(id) => work.add(p, id), None => {} }
@@ -462,7 +467,7 @@ fn encode_functions(p: mir.Program, inout code: Code, optimize: bool) -> Result(
     loop {
         // Function addresses can appear in static data, vtables, and
         // relocations from generated destructors as well as direct calls.
-        if optimize {
+        if reachable_only {
             for i in next_reloc..code.relocations.len() {
                 work.reference(p, code.relocations[i].target)
             }
@@ -1017,6 +1022,10 @@ impl Code {
         }
         if self.uefi {
             self.efi_panic(message)
+            return
+        }
+        if self.kaguya {
+            self.put(Instruction.Ud2)
             return
         }
         let text = "panic: " + message + "\n"
@@ -2398,6 +2407,9 @@ impl Code {
                 self.store_value(ty)
             }
             Syscall => {
+                if self.kaguya {
+                    return Err("use the kaguyaOS runtime instead of Linux system calls".to_string())
+                }
                 let regs = [A, Register.RDI, Register.RSI, D, ADDRESS, Register.R8, Register.R9]
                 for j, arg in args {
                     // R10 is also the address scratch register. Load it last.
