@@ -28,6 +28,7 @@ same on GitHub.
 - [Structs, enums and patterns](language/data.md)
 - [Generics and traits](language/generics.md)
 - [Closed type families](language/type-families.md)
+- [Dependent types and cubical proofs](language/cubical.md)
 - [Observer-indexed history types](language/observed-histories.md)
 - [Graph divisor types](language/divisor-classes.md)
 - [Compile-time evaluation](language/comptime.md)

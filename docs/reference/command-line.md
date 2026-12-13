@@ -6,6 +6,7 @@ jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files
 jihoo deps --manifest-batch <files...>     write one manifest result per file
 jihoo deps --inputs-batch <files...>       list inputs even for failed loads
 jihoo check <file.jh> [--lib]                check without generating code
+jihoo prove <file.jhp>                      check cubical proofs and evaluate terms
 jihoo daemon [requests.jsonl]                process foreground compiler jobs
 jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio
 jihoo run <file.jh> [link inputs] [-- args]   compile and run a program
@@ -22,6 +23,11 @@ jihoo --version                               print the compiler's version
 
 `jihoo --version` (or `-V`) prints `jihoo` and the release the compiler
 belongs to, such as `jihoo 0.2.0`; `jihoo --help` prints the usage.
+
+`jihoo prove` takes one [cubical proof file](../language/cubical.md)
+and the optional `--error-format=text|json` flag. Each `eval` prints
+one result after the entire file checks. A file with only definitions
+and checks succeeds silently.
 
 `emit-tokens` prints one token per line (its byte range, whether a newline
 came before it, the token), and `emit-ast` the syntax tree as
