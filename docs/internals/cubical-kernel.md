@@ -59,6 +59,13 @@ body must be free of the binder it would escape. The checker also checks
 the candidate's type or universe. It substitutes earlier arguments into
 later domains only after checking them.
 
+Substitution can produce types with no source annotation. For example,
+if `p : Sigma(A, U, A)`, then `snd(p)` has type `fst(p)`. To infer the
+implicit type in `id(snd(p))`, follow the projection to the checked
+declaration of `p` and recover the universe of `fst(p)`. The same method
+works for applications of an open family and evaluations of a variable
+path. An unknown universe leaves the implicit argument unsolved.
+
 A nested call can need an expected result before it can resolve its own
 arguments. The checker retains the partially prepared argument tree in
 that case. It can resume checking when the outer call supplies a goal.

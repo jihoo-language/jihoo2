@@ -846,6 +846,43 @@ impl Checker {
         error(e, msg.as_str())
     }
 
+    // Substitution can expose a previously unseen type such as F(true)
+    // or fst(p). Follow eliminations back to a checked local or motive.
+    // Never guess a universe when the head is out of scope.
+    fn neutral_type(inout self, term: i64, depth: i64) -> Option(i64) {
+        if depth > 64 || !self.k.spend() { return None }
+        let head = self.k.head(term)
+        let n = self.k.node(head)
+        match n.op {
+            Var => {
+                for local in self.locals {
+                    if local.value.term == head { return Some(local.value.ty) }
+                }
+                None
+            }
+            App | Fst | Snd | At | FinInd => {
+                let domain = self.neutral_type(n.a, depth + 1)?
+                let ty = self.k.whnf(domain)
+                match n.op {
+                    App if ty.op == Op.Pi => Some(self.k.subst(ty.b, ty.a, n.b))
+                    Fst if ty.op == Op.Sigma => Some(ty.c)
+                    Snd if ty.op == Op.Sigma => {
+                        let first = self.k.unary(Op.Fst, n.a)
+                        Some(self.k.subst(ty.b, ty.a, first))
+                    }
+                    At if ty.op == Op.Path => Some(self.k.subst(ty.b, ty.a, n.b))
+                    FinInd if ty.op == Op.Fin => Some(self.family_at(n.b, ty.a, n.a))
+                    _ => None
+                }
+            }
+            BoolInd | NatInd => Some(self.k.binary(Op.App, n.b, n.a))
+            Transport => Some(self.k.subst(n.b, n.a, core.I1))
+            HComp => Some(n.a)
+            Unglue => Some(self.k.node(n.a).a)
+            _ => None
+        }
+    }
+
     // Only called on types taken from a checked signature or argument.
     // Inferred products may lack a source annotation. The universe rule
     // uses the levels of the domain and body even when the body is open.
@@ -866,7 +903,12 @@ impl Checker {
                 if v.op == Op.Path { b } else { max(b, self.known_level(v.c, depth + 1)?) }
             }
             Glue => self.known_level(v.a, depth + 1)?
-            _ => return None
+            _ => {
+                let ty = self.neutral_type(head, depth)?
+                let sort = self.k.whnf(ty)
+                if sort.op != Op.Universe { return None }
+                sort.a
+            }
         }
         self.levels.insert(t, u)
         Some(u)
@@ -1274,6 +1316,26 @@ fn implicit_dependent_domains() {
     // Specialize the domain of the second argument with the checked first one.
     accepts("def size : implicit(n, Nat, Pi(b, Bool, if(b, Fin(n), Nat) -> Nat)) =" +
         "fun(n, fun(b, fun(x, n))); check refl : Path(Nat, size(true, fzero(zero)), succ(zero));")
+}
+
+#[test]
+fn implicit_open_type_families() {
+    let id = "def id : implicit(A, U, A -> A) = fun(A, fun(x, x));"
+    accepts(id + "type lam(p, Sigma(A, U, A), id(snd(p)));" +
+        "type lam(F, Bool -> U, lam(f, Pi(b, Bool, F(b)), id(f(true))));" +
+        "type lam(F, Bool -> Nat -> U, lam(f, Pi(b, Bool, Pi(n, Nat, F(b, n)))," +
+        " id(f(true, zero))));")
+    accepts(id + "check fun(p, fun(q, path(j, id(at(q, j))))) :" +
+        " Pi(p, Path(U, Bool, Bool), Pi(q, PathP(i, at(p, i), true, true)," +
+        " PathP(i, at(p, i), true, true)));")
+    accepts(id + "def El : Pi(n, Nat, Fin(n) -> U) = fun(n, fun(x," +
+        " finInd(x, lam(k, Nat, lam(j, Fin(k), U)), fun(k, Bool), fun(k, fun(j, fun(t, t))))));" +
+        "def elem : Pi(n, Nat, Pi(x, Fin(n), El(n, x))) = fun(n, fun(x," +
+        " finInd(x, El, fun(k, true), fun(k, fun(j, fun(t, t))))));" +
+        "type lam(n, Nat, lam(x, Fin(n), id(elem(n, x))));")
+    rejects(id + "type lam(p, Sigma(A, U1, A), id(snd(p)));", "cannot infer implicit argument")
+    rejects(id + "type lam(F, Bool -> U1, lam(f, Pi(b, Bool, F(b)), id(f(true))));",
+        "cannot infer implicit argument")
 }
 
 #[test]
