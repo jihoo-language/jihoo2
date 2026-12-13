@@ -48,6 +48,82 @@ pub fn fill(
     compose(&k, j, line, base, sides.as_slice())
 }
 
+// Open all tubes with a fresh axis before moving applications, path
+// coordinates or projections under their binders.
+fn open_tubes(inout k: core.Arena, system: i64, i: i64) -> Vec(Tube) {
+    var result = Vec(Tube).new()
+    var side = system
+    while side != 0 {
+        let s = k.node(side)
+        result.push(Tube { face: s.c, body: k.subst(s.b, s.a, i) })
+        side = s.d
+    }
+    result
+}
+
+fn functions(inout k: core.Arena, n: core.Node, ty: core.Node) -> i64 {
+    let i = k.fresh_dim()
+    let x = k.var_node()
+    let base = k.binary(Op.App, n.b, x)
+    let codomain = k.subst(ty.b, ty.a, x)
+    var tubes = open_tubes(&k, n.c, i)
+    for j in 0..tubes.len() {
+        tubes[j].body = k.binary(Op.App, tubes[j].body, x)
+    }
+    let body = compose(&k, i, codomain, base, tubes.as_slice())
+    k.binder(Op.Lam, x, ty.c, body)
+}
+
+fn paths(inout k: core.Arena, n: core.Node, ty: core.Node) -> i64 {
+    let i = k.fresh_dim()
+    let r = k.fresh_dim()
+    let base = k.add(Op.At, n.b, r, ty.c, ty.d)
+    let carrier = k.subst(ty.b, ty.a, r)
+    var tubes = open_tubes(&k, n.c, i)
+    for j in 0..tubes.len() {
+        tubes[j].body = k.add(Op.At, tubes[j].body, r, ty.c, ty.d)
+    }
+    // Keep both endpoints fixed. On either end the base already has
+    // the required value, including when the carrier depends on r.
+    let low = k.rev(r)
+    tubes.push(Tube { face: k.join(r, low), body: base })
+    let body = compose(&k, i, carrier, base, tubes.as_slice())
+    k.add(Op.Line, r, body, ty.c, ty.d)
+}
+
+fn pairs(inout k: core.Arena, n: core.Node, ty: core.Node) -> i64 {
+    let i = k.fresh_dim()
+    let x = k.unary(Op.Fst, n.b)
+    let y = k.unary(Op.Snd, n.b)
+    var first = Vec(Tube).new()
+    var second = Vec(Tube).new()
+    for t in open_tubes(&k, n.c, i) {
+        first.push(Tube { face: t.face, body: k.unary(Op.Fst, t.body) })
+        second.push(Tube { face: t.face, body: k.unary(Op.Snd, t.body) })
+    }
+    let left = compose(&k, i, ty.c, x, first.as_slice())
+    // On each face the filler agrees with the first projection throughout
+    // the tube. Only there does its second projection need this type.
+    let family = if k.free(ty.b, ty.a) {
+        let line = fill(&k, i, ty.c, x, first.as_slice())
+        k.subst(ty.b, ty.a, line)
+    } else { ty.b }
+    let right = compose(&k, i, family, y, second.as_slice())
+    k.binary(Op.Pair, left, right)
+}
+
+// The boundary and constant-tube rules take priority. A neutral type
+// leaves the original box available for later specialization.
+pub fn structural(inout k: core.Arena, t: i64, n: core.Node) -> i64 {
+    let ty = k.whnf(n.a)
+    match ty.op {
+        Pi => functions(&k, n, ty)
+        Sigma => pairs(&k, n, ty)
+        Path => paths(&k, n, ty)
+        _ => t
+    }
+}
+
 #[test]
 fn filler_boundaries_before_path_introduction() {
     // Check the actual body, without using the endpoints stored on a Line.

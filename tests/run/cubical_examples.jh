@@ -1,5 +1,6 @@
 // input: examples/cubical/cell.jhp
 // input: examples/cubical/add_comm.jhp
+// input: examples/cubical/boxes.jhp
 // input: examples/cubical/filling.jhp
 // input: examples/cubical/implicit.jhp
 // input: examples/cubical/negation.jhp
@@ -24,6 +25,7 @@ fn example(file: str, expected: str) {
 fn main() {
     example("cell", "")
     example("add_comm", "succ(succ(succ(zero)))\n")
+    example("boxes", "")
     example("filling", "true\nfalse\n")
     example("implicit", "succ(zero)\n")
     example("negation", "false\ntrue\nfalse\ntrue\ntrue\n")
@@ -31,6 +33,10 @@ fn main() {
     example("swap", "pair(succ(zero), true)\npair(true, succ(zero))\ntrue\n")
     example("vectors", "true\n")
     example("univalence", "")
+    let boxes = read_proof("negation") + read_proof("boxes") +
+        "check crossing : Crossing(loop);" +
+        "check refl : Path(Functions(loop), projected(loop), separately(loop));"
+    assert(cubical.prove(boxes.as_str()).is_ok(), "compose over the negation loop")
     let joined = read_proof("univalence") + read_proof("swap") +
         "def recovered : Path(U, A, B) = ua(A, B, pathToEquiv(A, B, p));" +
         "check path(i, b) : Path(B, transport(i, at(recovered, i), a), b);" +

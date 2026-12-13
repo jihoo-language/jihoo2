@@ -2,6 +2,7 @@
 // node. It scopes only field b, never the domain or the endpoints. Sharing
 // keeps a reference to a transparent definition as cheap as a local variable.
 import jihoo.cubical.interval as dim
+import jihoo.cubical.kan
 
 #[derive(Eq)]
 pub enum Op {
@@ -533,45 +534,43 @@ impl Arena {
         self.on_face(s.c, line, start)
     }
 
-    fn reduce_system(inout self, t: i64, n: Node) -> i64 {
-        let glue = if n.op == Op.Glue { n } else { self.node(n.a) }
-        var parts = n.c
-        var side = if n.op == Op.HComp { n.c } else { glue.b }
-        var trivial = true
+    fn reduce_hcomp(inout self, t: i64, n: Node) -> i64 {
+        // An active face decides the result before any other tube is forced.
+        var side = n.c
         while side != 0 {
             let s = self.node(side)
-            let r = if s.op == Op.Tube { s.c } else { s.a }
-            if r == I1 {
-                match n.op {
-                    HComp => return self.subst(s.b, s.a, I1)
-                    Glue => return s.b
-                    GlueIn => return self.node(parts).a
-                    Unglue => {
-                        let forward = self.unary(Op.Fst, s.c)
-                        return self.binary(Op.App, forward, n.b)
-                    }
-                    _ => {}
-                }
+            if s.c == I1 { return self.subst(s.b, s.a, I1) }
+            side = s.d
+        }
+        side = n.c
+        while side != 0 {
+            let s = self.node(side)
+            if !dim.empty_face(self.interval(s.c)) && !self.constant_tube(s) {
+                return kan.structural(&self, t, n)
             }
-            if !dim.empty_face(self.interval(r)) { trivial = false }
+            side = s.d
+        }
+        n.b
+    }
+
+    fn reduce_glue(inout self, t: i64, n: Node) -> i64 {
+        let glue = if n.op == Op.Glue { n } else { self.node(n.a) }
+        var parts = n.c
+        var side = glue.b
+        var empty = true
+        while side != 0 {
+            let s = self.node(side)
+            if s.a == I1 {
+                if n.op == Op.Glue { return s.b }
+                if n.op == Op.GlueIn { return self.node(parts).a }
+                let forward = self.unary(Op.Fst, s.c)
+                return self.binary(Op.App, forward, n.b)
+            }
+            if !dim.empty_face(self.interval(s.a)) { empty = false }
             side = s.d
             if n.op == Op.GlueIn { parts = self.node(parts).b }
         }
-        if !trivial && n.op == Op.HComp {
-            // Active faces take precedence over checking whether all other
-            // tubes compute to constant lines, which can force nested boxes.
-            trivial = true
-            side = n.c
-            while side != 0 {
-                let s = self.node(side)
-                if !dim.empty_face(self.interval(s.c)) && !self.constant_tube(s) {
-                    trivial = false
-                    break
-                }
-                side = s.d
-            }
-        }
-        if trivial { return if n.op == Op.Glue { n.a } else { n.b } }
+        if empty { return if n.op == Op.Glue { n.a } else { n.b } }
         if n.op == Op.Unglue {
             let v = self.whnf(n.b)
             if v.op == Op.GlueIn { return v.b }
@@ -658,7 +657,8 @@ impl Arena {
                 let p = self.whnf(n.a)
                 if p.op == Op.Line { return self.subst(p.b, p.a, n.b) }
             }
-            Glue | GlueIn | Unglue | HComp => return self.reduce_system(t, n)
+            HComp => return self.reduce_hcomp(t, n)
+            Glue | GlueIn | Unglue => return self.reduce_glue(t, n)
             Transport => return self.transport(t, n)
             _ => {}
         }
@@ -715,7 +715,7 @@ impl Arena {
         }
     }
 
-    fn compare_heads(inout self, left: i64, right: i64) -> bool {
+    fn compare_shape(inout self, left: i64, right: i64) -> bool {
         if left == right { return true }
         let l = self.node(left)
         let r = self.node(right)
@@ -749,17 +749,21 @@ impl Arena {
     fn convert(inout self, a: i64, b: i64) -> bool {
         let l = self.node(a)
         let r = self.node(b)
-        // Congruence can settle a shared application or transport without
-        // unfolding a large definition. A mismatch proves nothing here:
-        // a function may ignore its argument, so still try reduction.
-        if (l.op == Op.App || l.op == Op.Transport) && l.op == r.op &&
-            l.a == r.a && l.c == r.c && self.same(l.b, r.b) {
-            return true
+        // Congruence can settle applications and transports without
+        // expanding nested boxes. Always reduce endpoint applications
+        // directly. A function can ignore a mismatching argument, so a
+        // failed shortcut must still allow computation.
+        let try_shape = l.op == r.op && match l.op {
+            App => l.a == r.a
+            At => l.b == r.b && l.b != I0 && l.b != I1
+            Transport => true
+            _ => false
         }
+        if try_shape && self.compare_shape(a, b) { return true }
         let left = self.head(a)
         let right = self.head(b)
         if a != left || b != right { return self.same(left, right) }
-        self.compare_heads(left, right)
+        !try_shape && self.compare_shape(left, right)
     }
 
     pub fn same(inout self, a: i64, b: i64) -> bool {

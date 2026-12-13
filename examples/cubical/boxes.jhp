@@ -1,0 +1,46 @@
+// Composing functions is pointwise, even when the result depends on n.
+def F : U = Pi(n, Nat, Fin(succ(n)));
+def firstIndex : F = fun(n, fzero(n));
+def L : U = Path(F, firstIndex, firstIndex);
+check fun(p, refl) : Pi(p, L, Path(L,
+  path(r, hcomp(F, firstIndex, face(r, i, at(p, i)))),
+  path(r, fun(n, hcomp(Fin(succ(n)), fzero(n), face(r, i, at(p, i)(n)))))));
+
+// Package a type with its identity function. A loop of types gives a
+// loop of packages. Follow the type by projecting from the whole box
+// or by composing the types alone.
+def Box : U1 = Sigma(A, U, A -> A);
+def box : U -> Box = fun(A, pair(A, fun(x, x)));
+def Loop : U1 = Path(U, Bool, Bool);
+def packed : Loop -> Path(Box, box(Bool), box(Bool)) =
+  fun(p, path(r, hcomp(Box, box(Bool), face(r, i, box(at(p, i))))));
+def types : Loop -> Loop =
+  fun(p, path(r, hcomp(U, Bool, face(r, i, at(p, i)))));
+check fun(p, refl) : Pi(p, Loop,
+  Path(Loop, path(r, fst(at(packed(p), r))), types(p)));
+
+// To compose the functions we need the type at every height i,
+// so fill the box of types before composing in the function family.
+def Functions : Loop -> U = fun(p,
+  PathP(r, at(types(p), r) -> at(types(p), r), fun(x, x), fun(x, x)));
+def projected : Pi(p, Loop, Functions(p)) =
+  fun(p, path(r, snd(at(packed(p), r))));
+def separately : Pi(p, Loop, Functions(p)) = fun(p, path(r,
+  comp(i, at(fill(_, U, Bool, face(r, k, at(p, k))), i) ->
+          at(fill(_, U, Bool, face(r, k, at(p, k))), i),
+       fun(x, x), face(r, j, fun(x, x)))));
+check fun(p, refl) : Pi(p, Loop, Path(Functions(p), projected(p), separately(p)));
+
+// Composing paths keeps both endpoints fixed. The interior of the
+// square below has type at(t,k), which may vary with k.
+def Crossing : Loop -> U = fun(t, PathP(k, at(t, k), true, false));
+def Square : Pi(t, Loop, Crossing(t) -> Crossing(t) -> U) =
+  fun(t, fun(a, fun(b, Path(Crossing(t), a, b))));
+check fun(t, fun(a, fun(b, fun(p, refl)))) :
+  Pi(t, Loop, Pi(a, Crossing(t), Pi(b, Crossing(t), Pi(p, Square(t, a, b),
+    Path(Square(t, a, b),
+      path(r, hcomp(Crossing(t), a, face(r, i, at(p, i)))),
+      path(r, path(k, hcomp(at(t, k), at(a, k),
+        face(r, i, at(at(p, i), k)),
+        face(k, i, at(a, k)),
+        face(rev(k), i, at(a, k))))))))));

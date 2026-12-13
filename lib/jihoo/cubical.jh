@@ -1286,6 +1286,22 @@ fn compatible_faces() {
 }
 
 #[test]
+fn structural_composition_preserves_nonconstant_sides() {
+    // Both ends and the first projection of this path are constant.
+    // Its second projection still contains a potentially nontrivial loop.
+    rejects("def P : U1 = Sigma(b, Bool, U); def x : P = pair(true, Bool);" +
+        "def f : Path(U, Bool, Bool) -> Path(P, x, x) = fun(p," +
+        "path(r, hcomp(P, x, face(r, j, pair(true, at(p, j))))));" +
+        "check fun(p, refl) : Pi(p, Path(U, Bool, Bool), Path(Path(P, x, x), f(p), refl));",
+        "could not close path")
+    rejects("def F : U1 = Bool -> U; def b : F = fun(_, Bool);" +
+        "def f : Path(U, Bool, Bool) -> Path(F, b, b) = fun(p," +
+        "path(r, hcomp(F, b, face(r, j, fun(_, at(p, j))))));" +
+        "check fun(p, refl) : Pi(p, Path(U, Bool, Bool), Path(Path(F, b, b), f(p), refl));",
+        "could not close path")
+}
+
+#[test]
 fn compare_two_transported_paths_pointwise() {
     let loops = "def L : U1 = Path(U, Bool, Bool);"
     accepts(loops + "def T : U = Path(Bool -> Bool, fun(x, true), fun(x, true));" +
