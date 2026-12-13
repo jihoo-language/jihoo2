@@ -74,6 +74,16 @@ fn error(e: Expr, message: str) -> Error {
 
 fn typed(term: i64, ty: i64) -> Typed { Typed { term, ty, implicit: 0 } }
 
+// These introductions can use a type supplied by a surrounding expression.
+// Leave malformed conditionals to the regular arity check.
+fn needs_goal(e: Expr) -> bool {
+    match e.name.as_str() {
+        "fun" | "path" | "pair" | "?" | "simp" | "refl" => true
+        "if" => e.args.len() == 3 && needs_goal(e.args[1]) && needs_goal(e.args[2])
+        _ => false
+    }
+}
+
 // Universe levels are non-cumulative. Leave room for inferred successors.
 fn level(name: str) -> Option(i64) {
     if name == "U" { return Some(0) }
@@ -389,6 +399,27 @@ impl Checker {
         self.infer_with(e, 0)
     }
 
+    // A nondependent conditional has one branch type. Prefer the first
+    // branch when it synthesizes a type, otherwise use the surrounding
+    // goal or infer the other branch. Always check both, even at a literal.
+    fn conditional(inout self, e: Expr, expected: i64) -> Result(Typed, Error) {
+        let a = e.args
+        let b = self.check(a[0], core.BOOL)?
+        let (yes, no, ty) = if !needs_goal(a[1]) {
+            let v = self.infer(a[1])?
+            (v.term, self.check(a[2], v.ty)?, v.ty)
+        } else if expected != 0 {
+            let t = self.check(a[1], expected)?
+            (t, self.check(a[2], expected)?, expected)
+        } else {
+            let v = self.infer(a[2])?
+            (self.check(a[1], v.ty)?, v.term, v.ty)
+        }
+        let x = self.k.var_node()
+        let motive = self.k.binder(Op.Lam, x, core.BOOL, ty)
+        Ok(typed(self.k.add(Op.BoolInd, b, motive, yes, no), ty))
+    }
+
     fn infer_with(inout self, e: Expr, expected: i64) -> Result(Typed, Error) {
         check_arity(e)?
         let a = e.args
@@ -486,14 +517,7 @@ impl Checker {
             "Glue" => self.glue_type(e)
             "glue" | "unglue" => self.gluing(e)
             "face" => Err(error(e, "face outside Glue or composition"))
-            "if" => {
-                let b = self.check(a[0], core.BOOL)?
-                let yes = self.infer(a[1])?
-                let no = self.check(a[2], yes.ty)?
-                let x = self.k.var_node()
-                let motive = self.k.binder(Op.Lam, x, core.BOOL, yes.ty)
-                Ok(typed(self.k.add(Op.BoolInd, b, motive, yes.term, no), yes.ty))
-            }
+            "if" => self.conditional(e, expected)
             "finInd" => self.fin_induction(e)
             "boolInd" | "natInd" => self.induction(e)
             "$app" => {
@@ -1020,12 +1044,9 @@ impl Checker {
     fn argument_hints(inout self, e: Expr) -> Result(Vec(Hint), Error) {
         var hints = Vec(Hint).new()
         for arg in e.args {
-            match arg.name.as_str() {
-                "fun" | "path" | "pair" | "?" | "simp" | "refl" => {
-                    hints.push(Hint.NeedsGoal)
-                    continue
-                }
-                _ => {}
+            if needs_goal(arg) {
+                hints.push(Hint.NeedsGoal)
+                continue
             }
             match self.lookup(arg.name) {
                 Some(v) if v.implicit > 0 => {
@@ -1201,6 +1222,24 @@ fn dependent_computation() {
     let expr = "eval natInd(succ(succ(zero)), lam(n, Nat, Nat), zero, fun(n, fun(h, succ(h))));"
     let Natural(n) = scalar(expr).unwrap() else { panic("wrong value type") }
     assert(n == 2, "primitive recursion")
+}
+
+#[test]
+fn conditional_branch_goals() {
+    let defs = "def choose : Bool -> Bool -> Bool = fun(b, if(b, fun(x, x), fun(_, false)));" +
+        "def packet : Sigma(T, U, T) = if(false, pair(Nat, zero), pair(Bool, true));"
+    assert(prove(defs + "eval choose(true, true); eval choose(false, true);" +
+        "type snd(packet); eval snd(packet);").unwrap() == "true\nfalse\nBool\ntrue\n",
+        "both branches use the declared type")
+    accepts("check if(true, refl, path(j, true)) : Path(Bool, true, true);" +
+        "check if(false, fun(b, b), lam(b, Bool, true))(false) : Bool;")
+    accepts("def id : implicit(A, U, A -> A) = fun(A, fun(x, x));" +
+        "check id(if(true, if(false, refl, refl), path(i, zero))) : Path(Nat, zero, zero);")
+    rejects("check if(true, fun(b, b), fun(b, zero)) : Bool -> Bool;", "type mismatch")
+    rejects("check if(false, path(i, true), refl) : Path(Bool, false, false);", "endpoint at 0")
+    rejects("check if(true, ?, false) : Bool;", "unsolved hole, goal Bool")
+    rejects("def id : implicit(A, U, A -> A) = fun(A, fun(x, x)); eval id(if(true));",
+        "if expects 3 arguments")
 }
 
 #[test]

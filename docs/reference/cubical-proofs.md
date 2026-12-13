@@ -110,8 +110,14 @@ Once a family computes away, use an explicit index if needed.
 | `fsucc(j)` for `j : Fin(k)` | `Fin(succ(k))` |
 
 `toNat(j)` forgets the bound. It sends `fzero(k)` to `zero` and
-`fsucc(j)` to `succ(toNat(j))`. `if(b, t, f)` infers the type of `t`
-and checks `f` at that type.
+`fsucc(j)` to `succ(toNat(j))`.
+
+`if(b, t, f)` checks both branches at one type, even for a literal
+condition. It normally infers the type from `t`. If `t` needs a goal,
+the enclosing type or the type of `f` can supply it. For example,
+`check if(true, fun(x, x), fun(_, false)) : Bool -> Bool;` checks both
+functions at `Bool -> Bool`. Use `boolInd` when the two branch types
+depend on the value of the condition.
 
 For induction, the motive `P` is an inferable function returning types
 in a universe. It determines both the type of each branch and the result.
