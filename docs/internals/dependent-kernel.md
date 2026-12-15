@@ -158,6 +158,27 @@ catches the error.
 intersection. The checker takes the filling as input. It does not infer
 a missing side of an arbitrary open box.
 
+## Erasure
+
+[`Tm.erase`](../../kernel/Kernel/Erasure.lean) removes the interval
+binders, coordinates, applications to dimensions and annotations.
+The runtime language has variables, unit, functions, applications,
+pairs and projections. It keeps ordinary arguments, including an
+explicit type argument translated to unit.
+
+`execute goal candidate` first checks both terms. It then calls
+[the runtime evaluator](../../kernel/Kernel/Runtime.lean) with the erased
+program. `execute_correct` proves that this yields exactly the same
+result as full evaluation followed by erasure, including on errors.
+The proof uses typing to exclude new redexes exposed by dropping a
+dimension binder.
+
+`HasPath.execute_eq` proves that the endpoints of a checked path in
+the empty context have the same runtime result, even when their types
+differ. For example, `sample 0` and `sample 1` both erase to the identity
+function. This result applies to the current calculus. Any extension
+that can compute on paths must revisit the erasure proof.
+
 ## Guarantees and scope
 
 - [Soundness and completeness](../../kernel/Kernel/Decision.lean).

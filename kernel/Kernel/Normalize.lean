@@ -24,9 +24,9 @@ private theorem reaches (p : Steps t v) (d : v.normal) : ∃ n, passes n t = v :
     obtain ⟨n, rfl⟩ := ih d
     exact ⟨n+1, ((parallel_passes q.triangle n).normal d).symm⟩
 
-private def Next (u t : Tm) := ¬ t.normal ∧ u = t.dev
+def Tm.Develops (u t : Tm) := ¬ t.normal ∧ u = t.dev
 
-private theorem terminates (h : Normalizes t) : Acc Next t := by
+theorem Normalizes.terminates (h : Normalizes t) : Acc Tm.Develops t := by
   obtain ⟨v, p, d⟩ := h
   obtain ⟨n, rfl⟩ := reaches p d
   clear p
@@ -40,8 +40,8 @@ private theorem terminates (h : Normalizes t) : Acc Next t := by
 abbrev NormalForm (t : Tm) := { u // Steps t u ∧ u.normal }
 
 private local instance : WellFoundedRelation { t // Normalizes t } where
-  rel := InvImage Next Subtype.val
-  wf := ⟨fun t => InvImage.accessible Subtype.val (terminates t.property)⟩
+  rel := InvImage Tm.Develops Subtype.val
+  wf := ⟨fun t => InvImage.accessible Subtype.val t.property.terminates⟩
 
 def normalize (t : Tm) (h : Normalizes t) : NormalForm t :=
   if d : t.normal then ⟨t, .refl _, d⟩

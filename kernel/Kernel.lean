@@ -1,4 +1,4 @@
-import Kernel.Cube
+import Kernel.Runtime
 
 namespace Jihoo
 
@@ -47,6 +47,48 @@ theorem evaluate_dsub {a t u : Tm} (h : (evaluate a t).map Subtype.val = .ok u)
     (evaluate (a.dsub θ) (t.dsub θ)).map Subtype.val = .ok (u.dsub θ) := by
   obtain ⟨typed, path, done⟩ := evaluate_eq.mp h
   exact evaluate_eq.mpr ⟨typed.dsub θ, path.map _ fun p => p.dsub θ, by rwa [Tm.normal_dsub]⟩
+
+/-- Check both inputs, then run with all dimension operations and
+    annotations erased. The proof of termination is absent at runtime. -/
+def execute (goal candidate : Tm) : Result Run := do
+  let ⟨_, _, h⟩ ← check goal candidate
+  return (candidate.erase.eval (h.erased_normalizes .nil)).val
+
+/-- Both pipelines return the same error or exactly the same erased value. -/
+theorem execute_correct (a t : Tm) :
+    execute a t = (evaluate a t).map fun v => v.val.erase := by
+  unfold execute evaluate
+  cases check a t with
+  | error => rfl
+  | ok v =>
+    obtain ⟨_, _, ht⟩ := v
+    let u := normalize t (ht.normalizes .nil)
+    let runtime := t.erase.eval (ht.erased_normalizes .nil)
+    have h := ht.preserveSteps .nil u.property.1
+    have target : t.erase.Produces u.val.erase :=
+      ⟨u.property.1.erase, by rw [← Run.embed_normal]; exact h.erase_normal u.property.2⟩
+    exact congrArg Except.ok (runtime.property.unique target)
+
+theorem execute_produces {a t : Tm} (h : HasType [] t a) :
+    ∃ v, execute a t = .ok v ∧ t.erase.Produces v := by
+  unfold execute
+  have ok := check_complete h
+  cases e : check a t with
+  | error => rw [e] at ok; contradiction
+  | ok r =>
+    obtain ⟨_, _, ht⟩ := r
+    exact ⟨_, rfl, (t.erase.eval (ht.erased_normalizes .nil)).property⟩
+
+/-- The types at the two ends can differ. Both programs still produce
+    the same erased normal form. -/
+theorem HasPath.execute_eq {a x y p : Tm} (h : HasPath [] a x y p) :
+    execute (a.dinst Dim.zero) x = execute (a.dinst Dim.one) y := by
+  obtain ⟨u, left, pu⟩ := execute_produces h.left.1
+  obtain ⟨v, right, pv⟩ := execute_produces h.right.1
+  have eq := pu.1.conv.symm.trans (h.erase.trans pv.1.conv)
+  have same : u = v := Run.embed_inj
+    (eq.normal (by rw [Run.embed_normal]; exact pu.2) (by rw [Run.embed_normal]; exact pv.2))
+  rw [left, right, same]
 
 theorem reject_false (i : Nat) (t : Tm) :
     (check (.pi (.univ i) (.var 0)) t).isOk = false :=

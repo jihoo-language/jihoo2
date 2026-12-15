@@ -178,6 +178,22 @@ example : bentEdge.dsub (Dim.cons i (Dim.single Dim.one)) = sample Dim.zero := b
    ⟨i, sample (j.join k)⟩, ⟨j, sample (i.join k)⟩]).isOk
 end
 
+section
+open Jihoo.Examples
+-- The source observations disagree by conversion, but their erased
+-- implementations and execution results coincide.
+example : start.erase = finish.erase := sweep_path.same_code rfl rfl
+example : execute sampleType start = execute sampleType finish := sweep_path.execute_eq
+#guard (execute sampleType start).toOption == some (.lam (.var 0))
+#guard (execute sampleType finish).toOption == some (.lam (.var 0))
+#guard (execute (line sampleType) sweep).toOption == some (.lam (.var 0))
+#guard (execute sampleType tile).toOption == some (.lam (.var 0))
+#guard (execute bit (app flip no)).toOption == some yes.erase
+#guard (execute (univ 1) (app unpack package)).toOption == some Run.unit
+#guard (execute (univ 1) loopTerm).isOk == false
+#guard (execute (univ 1) (fst (pair (univ 0) (univ 0) (var 0)))).isOk == false
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
@@ -190,6 +206,8 @@ run_cmd do
                ``Jihoo.checkPath_iff, ``Jihoo.HasPath.dsub, ``Jihoo.HasPath.reverse,
                ``Jihoo.HasPath.refl, ``Jihoo.HasPath.funExt, ``Jihoo.HasPath.ap,
                ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,
+               ``Jihoo.Tm.erase_dsub, ``Jihoo.Par.erase, ``Jihoo.HasType.erase_normal,
+               ``Jihoo.HasPath.same_code, ``Jihoo.HasPath.execute_eq, ``Jihoo.execute_correct,
                ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.evaluate_dsub, ``Jihoo.progress,
                ``Jihoo.HasType.dsub, ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
                ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,
