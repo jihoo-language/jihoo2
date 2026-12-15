@@ -62,7 +62,7 @@ def faces (d : Dim) : List Face := d.clauses.filter Face.consistent
 
 variable {d : Dim} {θ : Nat → Dim}
 
-private theorem literal_iff (θ : Nat → Dim) (k : Literal) :
+theorem literal_iff (θ : Nat → Dim) (k : Literal) :
     mapEnv θ (fun _ => false) k ↔ θ k.index = endpoint (!k.negative) := by
   rcases k with ⟨i, neg⟩
   cases neg

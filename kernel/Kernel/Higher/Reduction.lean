@@ -1,6 +1,5 @@
 import Kernel.Higher.GlueOps
 import Kernel.Higher.Signature
-import Kernel.Higher.Systems
 
 /-! Oriented computation rules. Both conversion and evaluation must
 produce evidence of forward computation on their original inputs. -/
@@ -106,6 +105,7 @@ inductive FieldsOn (W : World) : Nat → List (Dim × Term) → Term → Prop wh
       FieldsOn W k ((r,t) :: rest) (.cons r (.line fs) w)
 end
 
+mutual
 /-- Compare head reducts by the same constructor. A discarded
 annotation or endpoint can never stand in for a proof of typing. -/
 inductive Conv (W : World) : Term → Term → Prop where
@@ -131,22 +131,40 @@ inductive Conv (W : World) : Term → Term → Prop where
   | atp {p q r x y u v} : Conv W p q → Conv W x u → Conv W y v →
       Conv W (.atp p r x y) (.atp q r u v)
   | coe {a b r x y} : Conv W a b → Conv W x y → Conv W (.coe a r x) (.coe b r y)
-  | hfill {a b w t x y r} : Conv W a b → Conv W w t → Conv W x y →
+  | hfill {a b w t x y r} : Conv W a b → SameSystem W w t → Conv W x y →
       Conv W (.hfill a w x r) (.hfill b t y r)
-  | glue {a b w t} : Conv W a b → Conv W w t → Conv W (.glue a w) (.glue b t)
-  | pack {a b w t x y} : Conv W a b → Conv W w t → Conv W x y → Conv W (.pack a w x) (.pack b t y)
+  | glue {a b w t} : Conv W a b → SameSystem W w t → Conv W (.glue a w) (.glue b t)
+  | pack {a b w t x y} : Conv W a b → SameSystem W w.refine t.refine → Conv W x y →
+      Conv W (.pack a w x) (.pack b t y)
   | unglue {a b x y} : Conv W a b → Conv W x y → Conv W (.unglue a x) (.unglue b y)
   | elim {i a b w t x y} : Conv W a b → Conv W w t → Conv W x y →
       Conv W (.elim i a w x) (.elim i b t y)
   | cons {r x y w t} : Conv W x y → Conv W w t → Conv W (.cons r x w) (.cons r y t)
-  | empty {r : Dim} {x y w t} : r.faces = [] → Conv W w t → Conv W (.cons r x w) (.cons r y t)
-  | skipLeft {r x w t} : r = Dim.zero → Conv W w t → Conv W (.cons r x w) t
-  | skipRight {r x w t} : r = Dim.zero → Conv W t w → Conv W t (.cons r x w)
   | pairEtaL {a b t} : Conv W a (.fst t) → Conv W b (.snd t) → Conv W (.pair a b) t
   | pairEtaR {t a b} : Conv W (.fst t) a → Conv W (.snd t) b → Conv W t (.pair a b)
   | funEtaL {b t} : Conv W b (.app t.wk (.var 0)) → Conv W (.lam b) t
   | funEtaR {t b} : Conv W (.app t.wk (.var 0)) b → Conv W t (.lam b)
   | pathEtaL {b p t x y} : Red W b (.atp p (Dim.var 0) x y) → Conv W p t.dwk → Conv W (.line b) t
   | pathEtaR {b p t x y} : Red W b (.atp p (Dim.var 0) x y) → Conv W t.dwk p → Conv W t (.line b)
+
+/-- Compare sections on the whole of each intersection, including
+any dimension bound by a wall. -/
+inductive Agrees (W : World) : Dim → Term → Term → Prop where
+  | nil {r u} : Agrees W r u .nil
+  | cons {r : Dim} {u : Term} {s v t} : (∀ f ∈ (r.meet s).faces,
+      Conv W (u.dsub (Face.subst f)) (v.dsub (Face.subst f))) →
+      Agrees W r u t → Agrees W r u (.cons s v t)
+
+/-- Every left arm agrees with every right arm on their intersection. -/
+inductive Overlaps (W : World) : Term → Term → Prop where
+  | nil {t} : Overlaps W .nil t
+  | cons {r x w t} : Agrees W r x t → Overlaps W w t → Overlaps W (.cons r x w) t
+
+/-- Systems must have the same interval extent. The presentation of
+their partial elements may differ by refinement or permutation. -/
+inductive SameSystem (W : World) : Term → Term → Prop where
+  | refl {w} : SameSystem W w w
+  | faces {w t : Term} : w.extent = t.extent → Overlaps W w t → SameSystem W w t
+end
 
 end Jihoo.Higher

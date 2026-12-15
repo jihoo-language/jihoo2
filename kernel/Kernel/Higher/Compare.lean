@@ -39,6 +39,33 @@ def Term.kind : Term → String
 
 abbrev Compare (W : World) := (x y : Term) → Result (Evidence (Conv W x y))
 
+def context {α : Type} (label : String) (x : Result α) : Result α :=
+  x.mapError fun s => label ++ " / " ++ s
+
+def agree {W : World} (go : Compare W) (r : Dim) (x : Term) :
+    (w : Term) → Result (Evidence (Agrees W r x w))
+  | .nil => .ok ⟨(),.nil⟩
+  | .cons s y w => do
+    let a ← context "incompatible walls" <| allOf (P := fun f =>
+        Conv W (x.dsub (Face.subst f)) (y.dsub (Face.subst f)))
+      (fun f => go (x.dsub (Face.subst f)) (y.dsub (Face.subst f))) (r.meet s).faces
+    return ⟨(), .cons a.property (← agree go r x w).property⟩
+  | _ => throw "expected a system"
+
+private def overlaps {W : World} (go : Compare W) :
+    (w t : Term) → Result (Evidence (Overlaps W w t))
+  | .nil, _ => .ok ⟨(),.nil⟩
+  | .cons r x w, t => do
+    let h ← agree go r x t
+    return ⟨(),.cons h.property (← overlaps go w t).property⟩
+  | _, _ => throw "expected a system"
+
+private def sameSystem {W : World} (go : Compare W) (w t : Term) :
+    Result (Evidence (SameSystem W w t)) := do
+  if h : w = t then return ⟨(), h ▸ SameSystem.refl⟩
+  if e : w.extent = t.extent then return ⟨(), .faces e (← overlaps go w t).property⟩
+  throw "different system extents"
+
 private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
   | .univ l, .univ m =>
     if h : l.Same m then proved (.level h) else throw "universe levels differ"
@@ -76,29 +103,21 @@ private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
     else throw "different transport extents"
   | .hfill a w x r, .hfill b t y s => do
     if h : r = s then
-      proved (h ▸ Conv.hfill (← go a b).property (← go w t).property (← go x y).property)
+      proved (h ▸ Conv.hfill (← go a b).property
+        (← sameSystem go w t).property (← go x y).property)
     else throw "different filling coordinates"
-  | .glue a w, .glue b t => do proved (.glue (← go a b).property (← go w t).property)
+  | .glue a w, .glue b t => do proved (.glue (← go a b).property (← sameSystem go w t).property)
   | .pack a w x, .pack b t y => do
-    proved (.pack (← go a b).property (← go w t).property (← go x y).property)
+    proved (.pack (← go a b).property (← sameSystem go w.refine t.refine).property
+      (← go x y).property)
   | .unglue a x, .unglue b y => do proved (.unglue (← go a b).property (← go x y).property)
   | .elim i a w x, .elim j b t y => do
     if h : i = j then
       proved (h ▸ Conv.elim (← go a b).property (← go w t).property (← go x y).property)
     else throw "different elimination types"
   | .cons r x w, .cons s y t => do
-    if e : r = Dim.zero then return ⟨(), .skipLeft e (← go w (.cons s y t)).property⟩
-    if e : s = Dim.zero then return ⟨(), .skipRight e (← go (.cons r x w) t).property⟩
-    if h : r = s then
-      if e : r.faces = [] then return ⟨(), h ▸ Conv.empty e (← go w t).property⟩
-      proved (h ▸ Conv.cons (← go x y).property (← go w t).property)
-    else throw "different faces"
-  | .cons r _ w, t => do
-    if e : r = Dim.zero then proved (.skipLeft e (← go w t).property)
-    else throw "extra face"
-  | t, .cons r _ w => do
-    if e : r = Dim.zero then proved (.skipRight e (← go t w).property)
-    else throw "missing face"
+    if h : r = s then proved (h ▸ Conv.cons (← go x y).property (← go w t).property)
+    else throw "different argument guards"
   | .pair a b, t => do
     proved (.pairEtaL (← go a (.fst t)).property (← go b (.snd t)).property)
   | t, .pair a b => do

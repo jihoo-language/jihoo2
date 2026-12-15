@@ -1,15 +1,10 @@
 import Kernel.Higher.KanOps
+import Kernel.Higher.Systems
 
 /-! Glue and compositions of universes have the same box geometry.
 A Glue wall supplies an equivalence to the base. A universe wall
 supplies a line of types, with transport backwards as its map. -/
 namespace Jihoo.Higher.Term
-
-/-- The arms are ordered only for evaluation. The checker compares
-every pair of overlapping arms before using a system. -/
-def active? : Term → Option Term
-  | .cons r t w => if r = Dim.one then some t else w.active?
-  | _ => none
 
 private abbrev i := Dim.var 0
 private abbrev j := Dim.var 1

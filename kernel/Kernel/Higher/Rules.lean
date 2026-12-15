@@ -12,14 +12,6 @@ def ConstantOn (W : World) (a : Term) (r : Dim) :=
   ∀ f ∈ r.faces, Conv W (a.dsub (Dim.up (Face.subst f)))
     ((a.dinst Dim.zero).dsub (Face.subst f)).dwk
 
-/-- Compare sections on the whole of each intersection, including
-any dimension bound by a wall. -/
-inductive Agrees (W : World) (r : Dim) (u : Term) : Term → Prop where
-  | nil : Agrees W r u .nil
-  | cons {s v t} : (∀ f ∈ (r.meet s).faces,
-      Conv W (u.dsub (Face.subst f)) (v.dsub (Face.subst f))) →
-      Agrees W r u t → Agrees W r u (.cons s v t)
-
 /-- An eliminator's method must compute to the previously checked
 method on each face of its cell. Outer dimensions stay in scope. -/
 def Respects (W : World) (c : Cell) (prior : Term) (b : Term) :=
@@ -98,10 +90,11 @@ inductive Checks (W : World) : Ctx → Term → Term → Prop where
       Checks W Γ y (b.inst x) → Checks W Γ (.pair x y) t
   | line {Γ : Ctx} {a x y t b} : Red W t (.path a x y) → Checks W Γ.dim b a →
       Conv W (b.dinst Dim.zero) x → Conv W (b.dinst Dim.one) y → Checks W Γ (.line b) t
-  | pack {Γ a w t u x} : Red W t (.glue a w) → Checks W Γ x a → Parts W Γ x w.refine u →
+  | pack {Γ a w t u x} : Red W t (.glue a w) → Checks W Γ x a →
+      w.refine.extent = u.extent → Parts W Γ x w u →
       Checks W Γ (.pack (.glue a w) u x) t
   | packU {Γ a w l t u x} : Red W t (.hfill (.univ l) w a Dim.one) → Checks W Γ x a →
-      Parts W Γ x w.refine u → Checks W Γ (.pack (.hfill (.univ l) w a Dim.one) u x) t
+      w.refine.extent = u.extent → Parts W Γ x w u → Checks W Γ (.pack (.hfill (.univ l) w a Dim.one) u x) t
 
 /-- Each inhabited guard has a single face. An inconsistent clause
 still contributes to the interval extent. Its body is inaccessible
@@ -124,12 +117,14 @@ inductive Patches (W : World) : Ctx → Level → Term → Term → Prop where
       Agrees W r (.pair b e) w → Patches W Γ l a w →
       Patches W Γ l a (.cons r (.pair b e) w)
 
+/-- Check each partial element in the patch selected by its own
+face. The pack rules separately enforce exact coverage of the type. -/
 inductive Parts (W : World) : Ctx → Term → Term → Term → Prop where
-  | nil {Γ x} : Parts W Γ x .nil .nil
-  | cons {Γ : Ctx} {x : Term} {r : Dim} {f} {p y w t : Term} : r.faces = [f] →
-      Checks W (Γ.restrict f) y (p.dsub (Face.subst f)).sideType →
-      Conv W ((p.dsub (Face.subst f)).toBase y) (x.dsub (Face.subst f)) →
-      Agrees W r y t → Parts W Γ x w t → Parts W Γ x (.cons r p w) (.cons r y t)
+  | nil {Γ x w} : Parts W Γ x w .nil
+  | cons {Γ : Ctx} {x : Term} {r : Dim} {f} {p y w t : Term} : r.width ≤ Γ.dims →
+      r.faces = [f] → (w.dsub (Face.subst f)).active? = some p →
+      Checks W (Γ.restrict f) y p.sideType → Conv W (p.toBase y) (x.dsub (Face.subst f)) →
+      Agrees W r y t → Parts W Γ x w t → Parts W Γ x w (.cons r y t)
 
 /-- Check the actual values of a dependent telescope from left to right. -/
 inductive Arguments (W : World) : Ctx → List Term → List Term → Term → Prop where

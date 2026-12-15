@@ -6,9 +6,6 @@ are raw terms, results contain checked terms with their derivations.
 No system is reduced to its active branch while being checked. -/
 namespace Jihoo.Higher
 
-def context {α : Type} (label : String) (x : Result α) : Result α :=
-  x.mapError fun s => label ++ " / " ++ s
-
 def coordinate (Γ : Ctx) (r : Dim) : Result (Evidence (r.width ≤ Γ.dims)) :=
   if h : r.width ≤ Γ.dims then .ok ⟨(),h⟩ else .error "unbound dimension"
 
@@ -18,16 +15,6 @@ def constant {W : World} (go : Compare W) (a : Term) (r : Dim) :
     allOf (fun f => go (a.dsub (Dim.up (Face.subst f)))
       ((a.dinst Dim.zero).dsub (Face.subst f)).dwk) r.faces
 
-private def agree {W : World} (go : Compare W) (r : Dim) (x : Term) :
-    (w : Term) → Result (Evidence (Agrees W r x w))
-  | .nil => .ok ⟨(),.nil⟩
-  | .cons s y w => do
-    let a ← context "incompatible walls" <| allOf (P := fun f =>
-        Conv W (x.dsub (Face.subst f)) (y.dsub (Face.subst f)))
-      (fun f => go (x.dsub (Face.subst f)) (y.dsub (Face.subst f))) (r.meet s).faces
-    return ⟨(), .cons a.property (← agree go r x w).property⟩
-  | _ => throw "expected a system"
-
 private def scopedGuards (Γ : Ctx) : Term → Result Unit
   | .nil => pure ()
   | .cons r _ w => do
@@ -35,9 +22,9 @@ private def scopedGuards (Γ : Ctx) : Term → Result Unit
     scopedGuards Γ w
   | _ => throw "expected a list of walls"
 
-def splitWalls (Γ : Ctx) (w : Term) (values := false) : Result Term := do
+def splitWalls (Γ : Ctx) (w : Term) : Result Term := do
   scopedGuards Γ w
-  return if values then w.refine else w.expand
+  return w.expand
 
 abbrev Check (W : World) :=
   (Γ : Ctx) → Term → (a : Term) → Result { t // Checks W Γ t a }
@@ -82,22 +69,31 @@ def checkPatches {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (l : 
     | _ => throw "expected one face per patch"
   | _ => throw "expected a Glue system"
 
-def checkParts {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (x : Term) :
-    (w : Term) → Term → Result { u // Parts W Γ x w u }
-  | .nil, .nil => .ok ⟨.nil, .nil⟩
-  | .cons r p tail, .cons s y rest => do
-    unless r = s do throw "glue faces must match their patches in order"
+private def checkValues {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (x w : Term) :
+    Term → Result { u // Parts W Γ x w u }
+  | .nil => .ok ⟨.nil, .nil⟩
+  | .cons r y rest => do
+    let hr ← coordinate Γ r
     match h : r.faces with
     | [f] =>
       let σ := Face.subst f
-      let ⟨v, hv⟩ ← check (Γ.restrict f) (y.dsub σ) (p.dsub σ).sideType
-      let eq ← context "glued value disagrees with base" <|
-        go ((p.dsub σ).toBase v) (x.dsub σ)
-      let ⟨t, ht⟩ ← checkParts check go Γ x tail rest
-      let hvw ← agree go r v t
-      return ⟨_,.cons h hv eq.property hvw.property ht⟩
+      match e : (w.dsub σ).active? with
+      | some p =>
+        let ⟨v, hv⟩ ← check (Γ.restrict f) (y.dsub σ) p.sideType
+        let eq ← context "glued value disagrees with base" <| go (p.toBase v) (x.dsub σ)
+        let ⟨t, ht⟩ ← checkValues check go Γ x w rest
+        let hvw ← agree go r v t
+        return ⟨_,.cons hr.property h e hv eq.property hvw.property ht⟩
+      | none => throw "glue faces extend beyond their patches"
     | _ => throw "expected one face per glue value"
-  | _, _ => throw "glue needs one value per patch"
+  | _ => throw "expected a system of values"
+
+def checkParts {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (x w raw : Term) :
+    Result { u // w.refine.extent = u.extent ∧ Parts W Γ x w u } := do
+  scopedGuards Γ raw
+  let ⟨u,h⟩ ← checkValues check go Γ x w raw.refine
+  if e : w.refine.extent = u.extent then return ⟨u,e,h⟩
+  throw "glue faces do not cover their patches"
 
 def checkArguments {W : World} (check : Check W) (Γ : Ctx) :
     (vs as : List Term) → Term → Result { xs // Arguments W Γ vs as xs }

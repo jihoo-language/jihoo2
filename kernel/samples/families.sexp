@@ -136,6 +136,22 @@
               (glue off (i off))))
   (line j i off))
 
+-- A system may be reordered or subdivided. Values still have to agree
+-- on the whole of every common face, including the filling coordinate.
+(same (Path (U 0) Bit Bit)
+  (line i (at sector (join i (rev i))))
+  (line i (Glue Bit ((rev i) Bit unitBit) (i Bit unitBit) (i Bit unitBit))))
+(same loops ((@ compose 0) Circle base base base p p)
+  (line i (hcomp Circle k ((i (loop k)) ((rev i) base)) (loop i))))
+(same (PathP i (at sector (join i (rev i))) off off)
+  (line i (glue off ((join i (rev i)) off)))
+  (line i (ann (Glue Bit ((rev i) Bit unitBit) (i Bit unitBit))
+               (glue off ((rev i) off) (i off)))))
+(check (PathP i (Glue Bit ((rev i) Bit unitBit) (i Bit unitBit)) off off)
+  (line i (glue off (i off) ((rev i) off))))
+(check (PathP i (hcomp (U 0) k (((rev i) Bit) (i Bit) (i Bit)) Bit) on on)
+  (line i (glue on ((join i (rev i)) on))))
+
 -- Render inaccessible walls without inventing a body.
 (eval (Path (U 0) (Glue Bit) (Glue Bit))
   (line i (Glue Bit ((meet i (rev i))))))
