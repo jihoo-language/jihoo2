@@ -257,6 +257,23 @@ private def operations : Gate → Nat
   | .and a b | .or a b | .xor a b => operations a + operations b + 1
   | _ => 0
 
+-- The inner substitution pass sees applications exposed by an outer
+-- beta step. Every link in this chain collapses in the same traversal.
+private def nestedNegations := (512 : Nat).repeat (fun x => app flip x) yes
+#guard nestedNegations.fuse == yes
+#guard nestedNegations.erase.fuse == yes.erase
+#guard (check (equal nestedNegations yes) (reflexivity yes)).isOk
+#guard !(check (equal nestedNegations no) (reflexivity yes)).isOk
+#guard (execute bit nestedNegations).toOption == some yes.erase
+
+-- Reduction must also handle open binders, projections and newly
+-- exposed interval applications, including dimension weakening.
+#guard (app (lam (line bit) (dlam (dapp (var 0) j))) (dlam (dapp (var 0) i))).fuse ==
+    dlam (dapp (var 0) j)
+#guard (app (lam (line bit) (dlam (var 0))) (dapp (var 0) i)).fuse ==
+    dlam (dapp (var 0) j)
+#guard (app (lam packageType (snd (var 0))) package).fuse == univ 0
+
 -- All three-input functions, including the constants and projections.
 #guard (List.range 256).all fun n =>
   match Word.compile (fromTable n) with
@@ -292,6 +309,7 @@ run_cmd do
                ``Jihoo.HasType.dsub, ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
                ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,
                ``Jihoo.Model.fundamental, ``Jihoo.HasType.normalizes,
+               ``Jihoo.Tm.contract_steps, ``Jihoo.Tm.fuse_steps, ``Jihoo.Run.embed_fuse,
                ``Jihoo.normalize, ``Jihoo.normalForm_unique, ``Jihoo.consistency,
                ``Jihoo.reject_false, ``Jihoo.Examples.flip_no, ``Jihoo.Examples.transitive,
                ``Jihoo.Examples.reverse_section, ``Jihoo.Examples.sample_at] do

@@ -23,7 +23,7 @@ def checkPathIn (wf : WellFormed Γ) (a x y p : Tm) :
     let v := normalize p (h.normalizes wf)
     let side := fun (i : Bool) (expected : Tm) =>
       let r := Dim.endpoint i
-      (matchesIn wf (a.dinst r) (v.dapp r) expected).mapError (PathError.endpoint i)
+      (matchesIn wf (a.dinst r) (v.dapp r) expected (.dapp h)).mapError (PathError.endpoint i)
     (side false x).andThen fun _ => side true y
   checked.adapt ⟨fun h => ⟨h.1, h.2.1, h.2.2⟩, fun h => ⟨h.line, h.left, h.right⟩⟩
 

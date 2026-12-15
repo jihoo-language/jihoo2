@@ -34,11 +34,16 @@ inductive Mismatch where
   | different (expected actual : Tm)
   deriving DecidableEq, Repr
 
-def matchesIn (wf : WellFormed Γ) (a : Tm) (v : NormalForm t) (expected : Tm) :
-    Verdict Mismatch (Matches Γ a t expected) :=
-  ((verifyIn wf a expected).mapError Mismatch.invalid).andThen fun hx =>
-    let x := normalize expected (hx.normalizes wf)
-    if e : v.val = x.val then .ok ⟨_, v.property.1, e.symm ▸ x.property.1⟩
-    else .error (.different x.val v.val) (fun c => e (normalForm_unique v x c))
+def matchesIn (wf : WellFormed Γ) (a : Tm) (v : NormalForm t) (expected : Tm)
+    (ht : HasType Γ t a) : Verdict Mismatch (Matches Γ a t expected) :=
+  -- Preservation already types the exact normal form. All other
+  -- proposed terms still need a check before conversion.
+  if e : v.val = expected then
+    .ok ⟨e ▸ ht.preserveSteps wf v.property.1, e ▸ v.property.1.conv⟩
+  else
+    ((verifyIn wf a expected).mapError Mismatch.invalid).andThen fun hx =>
+      let x := normalize expected (hx.normalizes wf)
+      if e : v.val = x.val then .ok ⟨_, v.property.1, e.symm ▸ x.property.1⟩
+      else .error (.different x.val v.val) (fun c => e (normalForm_unique v x c))
 
 end Jihoo

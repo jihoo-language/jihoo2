@@ -16,3 +16,7 @@ name = "Tests"
 
 [[lean_lib]]
 name = "Examples"
+
+[[lean_exe]]
+name = "measure"
+root = "Measure"

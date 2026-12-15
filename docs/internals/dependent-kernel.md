@@ -123,6 +123,10 @@ path. The family `A` binds dimension zero. The checker verifies `p : line A`,
 by conversion. It normalizes the line once and specializes it at each
 end. An error identifies either the line or the failing endpoint.
 `checkPathIn` accepts an open context with a proof of well-formedness.
+When a proposed endpoint is literally the computed normal form,
+preservation supplies its type. A different term is independently
+type checked before comparing normal forms. The same rule applies
+to cube boundaries.
 
 The example `sweep` takes a coordinate `i` and returns the function
 `λ p. p i`. The theorem `sweep_path` constructs its path by abstracting
@@ -288,9 +292,14 @@ of the proof.
 - [Confluence](../../kernel/Kernel/Reduction.lean) and
   [normalization](../../kernel/Kernel/Model.lean). Every well-typed term
   in a well-formed context has a normal form. The
-  [normalizer](../../kernel/Kernel/Normalize.lean) repeatedly contracts
-  the redexes present at the start of each pass. This strategy terminates
-  and yields a unique normal form. The proof gives no time or memory bound.
+  [normalizer](../../kernel/Kernel/Normalize.lean) first tries a
+  [single traversal](../../kernel/Kernel/Contract.lean) that reduces
+  applications and projections exposed by substitution. `Tm.fuse_steps`
+  proves this traversal uses only the specified reductions. The erased
+  evaluator performs the corresponding traversal on runtime terms.
+  If work remains, each subsequent pass contracts the redexes present
+  at its start. This strategy terminates and yields a unique normal form.
+  The proof gives no time or memory bound.
 - [Consistency](../../kernel/Kernel/Properties.lean). For every level
   `i`, no closed term inhabits `Π (A : U i). A`. The
   [public interface](../../kernel/Kernel.lean) proves that the checker
@@ -302,6 +311,21 @@ do not cover a source parser, native machine code, Jihoo ownership or
 slice bounds. The core has no first-class path type with prescribed
 endpoints, general transport, univalence, inductive declarations or
 recursion. Extending the rules requires extending the proofs as well.
+
+## Measure proof checking
+
+Run `lake exe measure` in `kernel/` for the
+[native checker timings](../../kernel/Measure.lean). The executable
+builds the input terms before starting the clock and checks every result.
+It reports the median of seven batches, in nanoseconds per query.
+It includes a transitivity proof, a path, a square, path composition,
+word specialization and increasingly long chains of negations.
+
+The proof for an even-length chain uses reflexivity. The checker has to
+compute the expression in the goal to accept it. The corresponding
+execution query checks the same expression at the Boolean type and
+evaluates its erasure. These measurements exclude building the Lean
+project and replaying the proofs of the checker itself.
 
 ## Recheck the proofs
 

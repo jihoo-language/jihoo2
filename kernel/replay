@@ -22,6 +22,7 @@ lake env leanexport Examples -- \
     Jihoo.Examples.select_same_code \
     Jihoo.evaluate_dsub Jihoo.HasType.dsub \
     Jihoo.HasType.normalizes Jihoo.HasType.unique Jihoo.HasType.preserve \
+    Jihoo.Tm.fuse_steps Jihoo.Run.embed_fuse \
     Jihoo.normalForm_unique Jihoo.Steps.confluent \
     Jihoo.Examples.wrong_end_rejected Jihoo.Examples.reverse_section Jihoo.Examples.sample_at \
     Jihoo.Examples.flip_no Jihoo.Examples.transitive > "$proofs"

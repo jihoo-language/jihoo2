@@ -1,4 +1,5 @@
 import Kernel.Model
+import Kernel.Contract
 
 namespace Jihoo
 open Tm
@@ -43,14 +44,22 @@ private local instance : WellFoundedRelation { t // Normalizes t } where
   rel := InvImage Tm.Develops Subtype.val
   wf := ⟨fun t => InvImage.accessible Subtype.val t.property.terminates⟩
 
-def normalize (t : Tm) (h : Normalizes t) : NormalForm t :=
+private def finish (t : Tm) (h : Normalizes t) : NormalForm t :=
   if d : t.normal then ⟨t, .refl _, d⟩
   else
     have p := (Par.refl t).triangle
-    let v := normalize t.dev (h.conv p.steps.conv)
+    let v := finish t.dev (h.conv p.steps.conv)
     ⟨v.val, .step p v.property.1, v.property.2⟩
 termination_by (⟨t, h⟩ : { u // Normalizes u })
 decreasing_by exact ⟨d, rfl⟩
+
+/-- Try substitution with immediate contraction before the complete
+    development loop. Both reductions preserve the same normal form. -/
+def normalize (t : Tm) (h : Normalizes t) : NormalForm t :=
+  if done : t.normal then ⟨t, .refl _, done⟩
+  else
+    let v := finish t.fuse (h.conv t.fuse_steps.conv)
+    ⟨v.val, t.fuse_steps.trans v.property.1, v.property.2⟩
 
 theorem normalForm_unique (a : NormalForm t) (b : NormalForm u) (eq : Conv t u) :
     a.val = b.val :=

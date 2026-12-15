@@ -70,6 +70,50 @@ theorem embed_dev : r.dev.embed = r.embed.dev := by
     cases p <;> simp [dev, embed, Tm.dev] at ih ⊢ <;> simp_all
   | _ => simp [dev, embed, Tm.dev, *]
 
+private def contract (put : Run → Run → Run) (σ : Nat → Run) : Run → Run
+  | .var i => σ i
+  | .unit => .unit
+  | .lam t => .lam (contract put (up σ) t)
+  | .app f x =>
+    match contract put σ f with
+    | .lam b => put b (contract put σ x)
+    | g => .app g (contract put σ x)
+  | .pair x y => .pair (contract put σ x) (contract put σ y)
+  | .fst p => match contract put σ p with
+    | .pair x _ => x
+    | t => .fst t
+  | .snd p => match contract put σ p with
+    | .pair _ y => y
+    | t => .snd t
+
+private theorem embed_contract {op : Run → Run → Run} {put : Tm → Tm → Tm}
+    (h : ∀ b x, (op b x).embed = put b.embed x.embed) (σ : Nat → Run) :
+    (r.contract op σ).embed = r.embed.contract put (embed ∘ σ) := by
+  have e (s : Nat → Run) : embed ∘ up s = Tm.up (embed ∘ s) := by
+    funext i; cases i <;> simp [up, Tm.up, Tm.wk, embed, embed_rename]
+  induction r generalizing σ with
+  | app f x i j =>
+    rw [embed, Tm.contract, ← i σ, ← j σ, contract]
+    cases f.contract op σ <;> first | rfl | exact h _ _
+  | fst p i | snd p i =>
+    rw [embed, Tm.contract, ← i σ, contract]
+    cases p.contract op σ <;> rfl
+  | _ => simp [embed, Tm.contract, contract, *] <;> rfl
+
+private def inst (b x : Run) := b.subst (single x)
+
+def fuse (r : Run) := r.contract (fun b x => b.contract inst (single x)) var
+
+theorem embed_fuse : r.fuse.embed = r.embed.fuse := by
+  have e (x : Run) : embed ∘ single x = Tm.single x.embed := by
+    funext i; cases i <;> rfl
+  have beta (b x : Run) : (b.inst x).embed = b.embed.inst x.embed := by
+    rw [inst, embed_subst, e, Tm.inst]
+  have step (b x : Run) :
+      (b.contract inst (single x)).embed = b.embed.contract Tm.inst (Tm.single x.embed) := by
+    rw [embed_contract _ beta, e]
+  exact embed_contract r step var
+
 theorem embed_normal : r.embed.normal = r.normal := by
   induction r with
   | app f x ih ix =>
@@ -88,13 +132,20 @@ private local instance : WellFoundedRelation { r : Run // Normalizes r.embed } w
   rel := InvImage Tm.Develops (fun v => v.val.embed)
   wf := ⟨fun v => InvImage.accessible _ v.property.terminates⟩
 
-def eval (r : Run) (hn : Normalizes r.embed) : { v // r.Produces v } :=
+private def finish (r : Run) (hn : Normalizes r.embed) : { v // r.Produces v } :=
   if h : r.normal then ⟨r, .refl _, h⟩
   else
     have step : Par r.embed r.dev.embed := by rw [embed_dev]; exact (Par.refl _).triangle
-    let v := eval r.dev (hn.conv step.steps.conv)
+    let v := finish r.dev (hn.conv step.steps.conv)
     ⟨v.val, .step step v.property.1, v.property.2⟩
 termination_by (⟨r, hn⟩ : { a : Run // Normalizes a.embed })
 decreasing_by exact ⟨by rw [embed_normal]; exact h, embed_dev _⟩
+
+def eval (r : Run) (hn : Normalizes r.embed) : { v // r.Produces v } :=
+  if done : r.normal then ⟨r, .refl _, done⟩
+  else
+    have p : Steps r.embed r.fuse.embed := by rw [embed_fuse]; exact Tm.fuse_steps _
+    let v := finish r.fuse (hn.conv p.conv)
+    ⟨v.val, p.trans v.property.1, v.property.2⟩
 
 end Jihoo.Run

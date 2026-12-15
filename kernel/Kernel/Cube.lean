@@ -62,11 +62,11 @@ inductive CubeError where
   | side (index : Nat) (face : Face) (why : Mismatch)
   deriving Repr, DecidableEq
 
-def checkSide (wf : WellFormed Γ) (a : Tm) (v : NormalForm t) (s : Side) :
+def checkSide (wf : WellFormed Γ) (a : Tm) (v : NormalForm t) (ht : HasType Γ t a) (s : Side) :
     Verdict (Face × Mismatch) (s.Agrees Γ a t) :=
   let test := fun c : Face =>
     let θ := Face.subst c
-    (matchesIn (wf.dsub θ) (a.dsub θ) (v.dsub θ) (s.value.dsub θ)).mapError (c, ·)
+    (matchesIn (wf.dsub θ) (a.dsub θ) (v.dsub θ) (s.value.dsub θ) (ht.dsub θ)).mapError (c, ·)
   (Verdict.all test s.condition.faces).adapt on_cover
 
 /-- Check the whole interior before inspecting the specified faces.
@@ -75,7 +75,7 @@ def checkCubeIn (wf : WellFormed Γ) (a t : Tm) (sides : List Side) :
     Verdict CubeError (Fills Γ a t sides) :=
   ((verifyIn wf a t).mapError CubeError.interior).andThen fun ht =>
     let v := normalize t (ht.normalizes wf)
-    (Verdict.each (checkSide wf a v) sides).mapError fun (i, c, e) => .side i c e
+    (Verdict.each (checkSide wf a v ht) sides).mapError fun (i, c, e) => .side i c e
 
 def checkCube := checkCubeIn .nil
 
