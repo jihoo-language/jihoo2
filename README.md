@@ -127,7 +127,7 @@ C and UEFI builds use a COFF toolchain. See the
 | path | what |
 |------|------|
 | `compiler` | parser, type checker, MIR, borrow checker, compiler service, tinyasm and direct WebAssembly backends |
-| `kernel` | [Standalone dependent type checker](docs/internals/dependent-kernel.md) and its proofs in Lean |
+| `kernel` | [Standalone dependent type checker](docs/internals/dependent-kernel.md), [higher inductive types](docs/internals/higher.md) and proofs in Lean |
 | `extras/llvm` | optional LLVM IR writer, C API and clang drivers |
 | `dev`, `scripts/*.jh` | offline seed launcher, local build and test selection |
 | `lib/std` | the standard library, in jihoo |
@@ -193,6 +193,15 @@ builds have no dependency on Lean. The [groupoid model](docs/internals/kan.md)
 also supports transport, path composition and univalence for sets.
 Use [path files](docs/internals/path-files.md) to check reversible paths
 and generate ordinary Jihoo functions for three arrays of words.
+
+The [higher checker](docs/internals/higher.md) supports dependent paths,
+Glue, transport and higher inductive declarations. It checks a proof of
+univalence at arbitrary universe levels, including for types with
+nontrivial higher paths. Try `./kernel/higher kernel/samples/circle.sexp`.
+The examples include [the fundamental group of the circle](kernel/samples/winding.sexp),
+pushouts, set quotients and a
+[universe loop specialized to Jihoo code](docs/internals/higher.md#generating-jihoo-code).
+Cubical Agda can independently replay the examples.
 
 [Certified slice extents](docs/language/extents.md) use shape guards and
 unsigned coordinate cuts to check `extent_at` and `extent_slice` at compile

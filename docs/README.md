@@ -70,6 +70,7 @@ same on GitHub.
 - [Design: closures that own what they capture](internals/move-closures.md)
 - [Standalone dependent type checker](internals/dependent-kernel.md)
 - [Transport and composition in the groupoid model](internals/kan.md)
+- [Univalence and higher inductive types](internals/higher.md)
 - [Running a path file](internals/path-files.md)
 - [Self-hosting](internals/self-hosting.md)
 - [Testing](internals/testing.md)

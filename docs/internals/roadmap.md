@@ -809,9 +809,12 @@ pointer without `(*p)`.
 ## Deferred features
 
 - **Program-level dependent types.** The [standalone checker](dependent-kernel.md)
-  has its own terms and typing rules. Using its results in programs would
-  require a specification of the translation and of which computations
-  survive compilation.
+  has its own terms and typing rules. The [higher fragment](higher.md)
+  checks univalence, parameterized higher inductive types and quotients.
+  It can specialize closed universe loops on triples of bits to word
+  operations. The extended rules still need a general normalization
+  and consistency proof. Broader use in Jihoo programs requires a
+  specification of which computations survive compilation.
 - **Generic derives**: inferred derived bounds on generic types and
   user-written derives, when concrete library users need them.
 - **Dynamic dispatch extensions**: traits with parameters, methods returning

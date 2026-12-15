@@ -122,8 +122,9 @@ the Jihoo source and other results go to standard error.
 The [proofs](kan.md#checking-raw-path-expressions) cover checking the
 parsed expressions and evaluating the bitwise circuits. The text reader,
 printer, Jihoo compiler and native execution are outside that proof.
-The benchmark checks this sample against the embedded path and a C
-implementation.
+The benchmark also generates the same source by
+[transport around a circle](higher.md#generating-jihoo-code). It checks
+both paths against the embedded program and the compiled loops against C.
 
 ## Syntax
 

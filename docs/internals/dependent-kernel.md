@@ -172,6 +172,8 @@ These results apply to the present reduction and typing rules. General
 transport needs more structure. In the [groupoid model](kan.md), every
 family carries an action on paths. Transport in that extension can
 change a Boolean even along a loop with identical endpoints.
+The [higher checker](higher.md) gives fibrant types their own syntax
+with dependent paths, Glue and a computational univalence proof.
 
 ## Cube boundaries
 
@@ -402,7 +404,8 @@ do not cover a source parser, native machine code, Jihoo ownership or
 slice bounds. The core has no first-class path type with prescribed
 endpoints, general transport, univalence, inductive declarations or
 recursion. [The Kan operations](kan.md) use a separate typed interface
-in the same library. They do not add constructors to `Tm`.
+in the same library. The [higher judgments](higher.md#validation-and-scope)
+also have their own proof obligations. Both leave `Tm` unchanged.
 
 ## Measure proof checking
 

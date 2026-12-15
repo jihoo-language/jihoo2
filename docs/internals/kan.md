@@ -433,5 +433,11 @@ this extension. The syntax and conversion rules of the original
 core terms. Erasing every universe path in this model would give the
 wrong answer for the negation loop.
 
+For paths with higher structure, see the separate
+[higher checker](higher.md). Its univalence theorem works directly
+with path types and contractible fibers. The
+[circle and sphere example](../../kernel/samples/circle.sexp)
+uses a loop of equivalences with a nonconstant action.
+
 Run `./kernel/replay` from the checkout root to recheck the model and
 the examples with Lean and Nanoda.
