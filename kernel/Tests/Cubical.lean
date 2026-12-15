@@ -28,7 +28,7 @@ private def quotient := include_str "../samples/quotient.sexp"
   "ok","ok","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output pushout == some ["ok","ok","base","ok","ok","ok","base"]
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
-#guard output fields == some ["ok","ok","base","ok","ok"]
+#guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
 #guard [circle,surfaces,glue,families,pushout,truncation,fields,quotient].all fun src =>
   match (run src).bind Agda.replay with
@@ -131,6 +131,8 @@ private def overlapping := "
   (lam t (ind ((@ Trunc 0) Bit) (w Bit) t
     (inc x x) (squash x y u v i u))))" "path at one"
 #guard rejects (fields.replace "(sheet a b i j (loop j))" "(sheet a b i j (loop i))") "path at"
+#guard rejects (fields ++ "(same C (hcomp C i () start) start)") "cannot convert"
+#guard rejects (fields ++ "(same Nat (add two two) two)") "different constructors"
 #guard rejects (truncation ++ "(same ((@ Trunc 0) Bit) u v)") "cannot convert"
 #guard rejects (pushout ++ "(same (Path susp north south) (meridian on) (meridian off))")
   "cannot convert"

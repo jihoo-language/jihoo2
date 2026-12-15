@@ -35,8 +35,7 @@ def Term.snoc : Term → Term → Term
 faces, or make it impossible. Refine the expected walls before
 matching the values of a box against them. -/
 def Term.refine : Term → Term
-  | .cons r x w => r.faces.foldr (fun f t =>
-      .cons (f.foldr (fun k s => (Dim.atom k).meet s) Dim.one) x t) w.refine
+  | .cons r x w => r.faces.foldr (fun f t => .cons (guardOf f) x t) w.refine
   | _ => .nil
 
 mutual

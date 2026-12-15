@@ -78,3 +78,30 @@
     ((@ corner 0 0) Bit constLoops off (line k off))))
 (same Bit ((@ label 0 0) Bit constLoops carried) on)
 (same (Path Bit on on) ((@ evidence 0 0) Bit constLoops carried) (line i on))
+
+-- Homogeneous composition with a dependent field.
+(hit (Box l m) ((A (U l)) (B (-> A (U m))))
+  (box ((a A) (b (B a)))))
+(def B (U 0) ((@ Box 0 0) Bit constLoops))
+(def packed B ((@ box 0 0) Bit constLoops off (line i off)))
+(same B (hcomp B i () packed) packed)
+(same (Path B packed packed)
+  (line j (hcomp B i ((j packed)) packed)) (line j packed))
+
+-- The common outer constructor alone does not freeze its fields.
+(def C (U 0) ((@ Box 0 0) Circle (lam z Circle)))
+(def start C ((@ box 0 0) Circle (lam z Circle) base base))
+(def end C ((@ box 0 0) Circle (lam z Circle)
+  (hcomp Circle i () base) (hcomp Circle i () base)))
+(same C (hcomp C i () start) end)
+(same (Path C end start)
+  (line j (hcomp C i ((j ((@ box 0 0) Circle (lam z Circle) (loop i) base))) start))
+  (line j ((@ box 0 0) Circle (lam z Circle)
+    (hcomp Circle i ((j (loop i))) base) (hcomp Circle i ((j base)) base))))
+
+(hit Nat () (zero ()) (suc ((n self))))
+(def two Nat (suc (suc zero)))
+(def add (-> Nat Nat Nat) (lam x y (ind Nat (z Nat) x
+  (zero y) (suc n ih (suc ih)))))
+(same Nat (add two two) (suc (suc two)))
+(same Nat (hcomp Nat i () two) two)

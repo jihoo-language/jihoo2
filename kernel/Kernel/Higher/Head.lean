@@ -29,6 +29,16 @@ private def stationary {W : World} (ev : (t : Term) → Result (Reduced W t)) (i
     if e : u = .cell i v then return ⟨(),e ▸ h⟩
     else throw "nonconstant wall") w.sides
 
+private def fieldsOn {W : World} (ev : (t : Term) → Result (Reduced W t)) (k : Nat) :
+    (walls : List (Dim × Term)) → Result { v // FieldsOn W k walls v }
+  | [] => .ok ⟨_,.nil⟩
+  | (_,t) :: rest => do
+    let ⟨.intro _ j _ [],h⟩ ← ev t | throw "neutral side"
+    if e : j = k then
+      let next ← fieldsOn ev k rest
+      return ⟨_, .cons (e ▸ h) next.property⟩
+    throw "different side constructor"
+
 private def keep {W : World} (u : Term) : Result (Reduced W u) := .ok ⟨u,.refl⟩
 
 private def onward {W : World} {u v : Term} (h : Red W u v)
@@ -97,6 +107,18 @@ def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
       | ⟨.pi ..,h⟩ => return ⟨_,(Red.hfill h).trans .fillPi⟩
       | ⟨.sigma ..,h⟩ => return ⟨_,(Red.hfill h).trans .fillSigma⟩
       | ⟨.path ..,h⟩ => return ⟨_,(Red.hfill h).trans .fillPath⟩
+      | ⟨.family i _ _,h⟩ =>
+        match z : W.signatures[i]? with
+        | some s =>
+          if flat : ∀ c ∈ s.constructors, c.arity = 0 then
+            if let ⟨.intro _ k _ [],hx⟩ ← head W n x then
+              match e : s.constructors[k]? with
+              | some _ =>
+                if let .ok sides := fieldsOn (head W n) k w.sections then
+                  return ⟨_, (Red.hfill h).trans (.ordinary z flat e hx sides.property)⟩
+              | none => pure ()
+        | none => pure ()
+        return ⟨_,.hfill h⟩
       | ⟨.hit i,h⟩ =>
         match k : W.shapes[i]? with
         | some S =>

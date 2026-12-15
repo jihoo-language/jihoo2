@@ -6,11 +6,16 @@ produce evidence of forward computation on their original inputs. -/
 namespace Jihoo.Higher
 namespace Term
 
+def guardOf (f : Face) := f.foldr (fun k s => (Dim.atom k).meet s) Dim.one
+
 /-- Read a tube only where each wall is defined. -/
-def sides : Term → List Term
+def sections : Term → List (Dim × Term)
   | .cons r (.line t) w =>
-    (r.faces.map fun f => t.dsub (Dim.up (Face.subst f))) ++ w.sides
+    (r.faces.map fun f =>
+      (guardOf f, t.dsub (Dim.up (Face.subst f)))) ++ w.sections
   | _ => []
+
+def sides (w : Term) := w.sections.map Prod.snd
 
 def applyLine? : Term → Dim → Option Term
   | .line t, r => some (t.dinst r)
@@ -34,6 +39,7 @@ def across? (a x : Term) : Option Term :=
 
 end Term
 
+mutual
 /-- Directed weak head reductions. In particular there is no general
 rule deleting transport in a syntactically constant family. -/
 inductive Red (W : World) : Term → Term → Prop where
@@ -71,6 +77,10 @@ inductive Red (W : World) : Term → Term → Prop where
   | discrete {i} {S : Shape} {p} {w : Term} {x r} : W.shapes[i]? = some S → (∀ c ∈ S, c.arity = 0) →
       Red W x (.cell i p) → (∀ t ∈ w.sides, Red W t (.cell i p)) →
       Red W (.hfill (.hit i) w x r) (.cell i p)
+  | ordinary {i s us ps k c a x xs} {w : Term} {v r} : W.signatures[i]? = some s →
+      (∀ u ∈ s.constructors, u.arity = 0) → s.constructors[k]? = some c →
+      Red W x (.intro a k xs []) → FieldsOn W k w.sections v →
+      Red W (.hfill (.family i us ps) w x r) (Term.fillFields c (.family i us ps) k v xs r)
   | hfill {a b w x r} : Red W a b → Red W (.hfill a w x r) (.hfill b w x r)
   | fillPi {a b w x r} : Red W (.hfill (.pi a b) w x r) (Term.fillPi b w x r)
   | fillSigma {a b w x r} : Red W (.hfill (.sigma a b) w x r) (Term.fillSigma a b w x r)
@@ -95,6 +105,14 @@ inductive Red (W : World) : Term → Term → Prop where
   | elimFill {i S a methods w x r} : W.shapes[i]? = some S → S.any (fun c => c.arity > 0) →
       Red W (.elim i a methods (.hfill (.hit i) w x r)) (Term.elimFill i a methods w x r)
   | method {i a w p b} : w.method? p = some b → Red W (.elim i a w (.cell i p)) b
+
+/-- Project the fields only on the faces where a side is defined.
+Using a constructor from just the cap would miss varying walls. -/
+inductive FieldsOn (W : World) : Nat → List (Dim × Term) → Term → Prop where
+  | nil {k} : FieldsOn W k [] .nil
+  | cons {k t d fs rest w r} : Red W t (.intro d k fs []) → FieldsOn W k rest w →
+      FieldsOn W k ((r,t) :: rest) (.cons r (.line fs) w)
+end
 
 /-- Compare head reducts by the same constructor. A discarded
 annotation or endpoint can never stand in for a proof of typing. -/

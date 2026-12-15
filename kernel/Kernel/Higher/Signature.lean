@@ -242,6 +242,21 @@ def moveData? (W : World) (d : Term) (φ : Dim) (x : Term) : Option Term := do
     return .hfill (d.dinst .one) sides (.coe d φ u) .one
   | _ => none
 
+/-- When every wall and the cap expose the same point constructor,
+compose its field telescope. A later field lives over the *fillers*
+of the preceding fields, not just over their endpoints. -/
+def fillFields (c : Constructor) (d : Term) (k : Nat) (w xs : Term) (r : Dim) : Term := Id.run do
+  let mut paths := []
+  let mut result := []
+  for (a,j) in (c.domains d).zipIdx do
+    let family := a.dwk.openSlots paths []
+    let ws := w.mapWalls (fun args => (args.get? j).getD .nil)
+    let x := (xs.get? j).getD .nil
+    let p := fill (family.dsub (Dim.up Dim.shift)) ws.dwk x.dwk (.var 0)
+    paths := paths ++ [p]
+    result := fill family ws x r :: result
+  return .intro d k (.args result.reverse) []
+
 def indFill (d m cases w x : Term) : Term :=
   let path := hfill d.dwk w.dwk x.dwk (.var 0)
   let side := w.mapWalls (fun u => .ind d.dwk m.dwk cases.dwk u)
