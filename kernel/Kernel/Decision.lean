@@ -138,20 +138,29 @@ theorem infer_complete (h : HasType Γ t a) (wf : WellFormed Γ) :
     cases b <;> cases eq
     rfl
 
-theorem check_complete (h : HasType [] t a) : (check a t).isOk := by
-  obtain ⟨_, ha⟩ := h.valid .nil
-  unfold check
-  apply bind_ok (infer_complete ha .nil)
+theorem checkIn_complete (wf : WellFormed Γ) (h : HasType Γ t a) : (checkIn wf a t).isOk := by
+  obtain ⟨_, ha⟩ := h.valid wf
+  unfold checkIn
+  apply bind_ok (infer_complete ha wf)
   intro x
   apply bind_ok (level_ok ha)
   rintro ⟨_, _⟩
-  apply bind_ok (infer_complete h .nil)
+  apply bind_ok (infer_complete h wf)
   rintro ⟨_, ht⟩
   have c := ht.unique h
   dsimp only
   split
   · rfl
   · rename_i no; exact (no c (Subsingleton.elim _ _)).elim
+
+theorem checkIn_iff (wf : WellFormed Γ) (goal candidate : Tm) :
+    (checkIn wf goal candidate).isOk ↔ HasType Γ candidate goal := by
+  refine ⟨?_, checkIn_complete wf⟩
+  cases checkIn wf goal candidate with
+  | error => exact fun h => by cases h
+  | ok r => exact fun _ => r.property.2
+
+theorem check_complete (h : HasType [] t a) : (check a t).isOk := checkIn_complete .nil h
 
 theorem check_iff (goal candidate : Tm) :
     (check goal candidate).isOk ↔ HasType [] candidate goal :=

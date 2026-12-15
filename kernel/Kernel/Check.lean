@@ -130,15 +130,17 @@ def infer (Γ : Ctx) (wf : WellFormed Γ) (t : Tm) : Result (Inferred Γ t) :=
     let ⟨.line a, hp⟩ := headType wf (← infer Γ wf p) | throw .expectedLine
     return ⟨a.dinst r, .dapp hp.1⟩
 
-/-- Check the caller's closed goal independently of the candidate.
-    A success certifies both judgments about those exact inputs. -/
-def check (goal candidate : Tm) :
-    Result { i // HasType [] goal (.univ i) ∧ HasType [] candidate goal } := do
-  let ⟨i, hg⟩ ← level .nil (← infer [] .nil goal)
-  let ⟨_, ht⟩ ← infer [] .nil candidate
-  let isTrue eq := convertible (ht.typeNormalizes .nil) (hg.normalizes .nil)
+/-- Verify the goal independently of the candidate. The caller must
+    supply evidence for any assumptions already in the context. -/
+def checkIn {Γ : Ctx} (wf : WellFormed Γ) (goal candidate : Tm) :
+    Result { i // HasType Γ goal (.univ i) ∧ HasType Γ candidate goal } := do
+  let ⟨i, hg⟩ ← level wf (← infer Γ wf goal)
+  let ⟨_, ht⟩ ← infer Γ wf candidate
+  let isTrue eq := convertible (ht.typeNormalizes wf) (hg.normalizes wf)
     | throw .mismatch
   return ⟨i, hg, ht.conv eq hg⟩
+
+def check := checkIn .nil
 
 theorem check_sound {goal candidate} (h : (check goal candidate).isOk) :
     (∃ i, HasType [] goal (.univ i)) ∧ HasType [] candidate goal := by

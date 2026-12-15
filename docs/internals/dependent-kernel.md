@@ -19,11 +19,15 @@ open Jihoo Jihoo.Tm Jihoo.Examples
 #eval (evaluate bit (app flip no)).map (fun r => decide (r.val = yes))
 #eval (check transitivity compose).isOk
 #eval (check (equal (app flip no) no) (reflexivity yes)).isOk
+#eval (checkPath sampleType (sample Dim.zero) (sample Dim.one) sweep).isOk
+#eval (checkPath sampleType (sample Dim.zero) (sample Dim.zero) sweep).isOk
 EOF_LEAN
 ```
 
 ```text
 Except.ok true
+true
+false
 true
 false
 ```
@@ -33,12 +37,15 @@ that chooses one of its two inputs. Swapping the inputs implements
 negation. The first line checks the type of `flip no`, normalizes it and
 compares the result with `yes`.
 
-The other two lines use Leibniz equality. Given a predicate and evidence
+The next two lines use Leibniz equality. Given a predicate and evidence
 that it holds on the left, a proof must supply evidence on the right.
 Composing two such proofs gives transitivity. Reflexivity proves
 `flip no = yes` by computation. Changing the right endpoint to `no`
 makes the same candidate fail. The computation and the proof use only
 the rules below.
+
+The last two lines check a [path between functions](#paths). Changing
+the requested right endpoint changes the verdict.
 
 ## What the checker decides
 
@@ -97,6 +104,27 @@ The theorem `evaluate_dsub` proves that specializing a successful
 evaluation gives the same normal form as evaluating the specialized
 input. This applies to faces, diagonals and arbitrary interval expressions.
 
+## Paths
+
+[`checkPath A x y p`](../../kernel/Kernel/Path.lean) checks a dependent
+path. The family `A` binds dimension zero. The checker verifies `p : line A`,
+`x : A[0]` and `y : A[1]`, then compares `p 0` with `x` and `p 1` with `y`
+by conversion. It normalizes the line once and specializes it at each
+end. An error identifies either the line or the failing endpoint.
+`checkPathIn` accepts an open context with a proof of well-formedness.
+
+The example `sweep` takes a coordinate `i` and returns the function
+`λ p. p i`. The theorem `sweep_path` constructs its path by abstracting
+the input line `p`. The two functions at its ends have distinct normal
+forms. The theorem `wrong_end_rejected` shows that requiring the left
+function at both ends fails.
+
+`HasPath` is a judgment in Lean over terms of the core. A `line` may
+appear inside a function type. Its endpoint constraints are checked
+separately. The proofs include reflexivity, reversal, dependent
+congruence and function extensionality for explicit lambda endpoints.
+There is no eta rule for arbitrary functions.
+
 ## Guarantees and scope
 
 - [Soundness and completeness](../../kernel/Kernel/Decision.lean).
@@ -119,9 +147,9 @@ input. This applies to faces, diagonals and arbitrary interval expressions.
 
 The statements concern Lean definitions on explicit term trees. They
 do not cover a source parser, native machine code, Jihoo ownership or
-slice bounds. The core has no path types, univalence, general inductive
-declarations or recursion. Extending the rules requires extending the
-proofs as well.
+slice bounds. The core has no first-class path type with prescribed
+endpoints, general transport, univalence, inductive declarations or
+recursion. Extending the rules requires extending the proofs as well.
 
 ## Recheck the proofs
 

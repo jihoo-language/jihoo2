@@ -115,12 +115,49 @@ example : sweep.dimensions = 0 := by cbv
 example : (sample j).dimensions = 2 := by cbv
 end
 
+section
+open Jihoo.Examples
+
+private def start := sample Dim.zero
+private def finish := sample Dim.one
+#guard (checkPath sampleType start finish sweep).isOk
+#guard (checkPath sampleType finish start (sweep.reparam i.rev)).isOk
+#guard (checkPath sampleType start start sweep).problem ==
+    some (.endpoint true (.different start finish))
+#guard (checkPath sampleType finish finish sweep).problem ==
+    some (.endpoint false (.different finish start))
+#guard (checkPath sampleType start finish (var 0)).problem ==
+    some (.line (.unbound 0))
+-- This endpoint reduces to start but its argument has the wrong universe.
+#guard (checkPath sampleType (app (lam (univ 1) start) (univ 1)) finish sweep).problem ==
+    some (.endpoint false (.invalid .mismatch))
+-- Distinct interiors can have the same endpoints.
+#guard (checkPath sampleType start start (sweep.reparam (i.meet i.rev))).isOk
+#guard (checkPath sampleType start start start.constant).isOk
+#guard (checkPath sampleType start finish start.constant).isOk == false
+
+-- Open the context of reverse_section. A : I → U₂ and p : (i : I) → A i.
+private def ctx := [sectionOf (var 0), types]
+private theorem ctxOk : WellFormed ctx := by
+  have h : HasType [] types (univ 3) := (check_iff _ _).mp (by cbv)
+  have wf : WellFormed [types] := .cons .nil h
+  exact wf.cons ((checkIn_iff wf (univ 2) _).mp (by cbv))
+
+#guard (checkPathIn ctxOk (dapp (var 1) i) (dapp (var 0) Dim.zero)
+    (dapp (var 0) Dim.one) (var 0)).isOk
+#guard (checkPathIn ctxOk (dapp (var 1) i) (dapp (var 0) Dim.one)
+    (dapp (var 0) Dim.one) (var 0)).problem == some (.endpoint false (.invalid .mismatch))
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
   for name in [``Jihoo.Dim.ext, ``Jihoo.Dim.subst_subst, ``Jihoo.Dim.interior,
                ``Jihoo.Dim.eval_meet, ``Jihoo.Dim.eval_join, ``Jihoo.Dim.eval_rev,
                ``Jihoo.check, ``Jihoo.check_sound, ``Jihoo.check_iff,
+               ``Jihoo.checkPath_iff, ``Jihoo.HasPath.dsub, ``Jihoo.HasPath.reverse,
+               ``Jihoo.HasPath.refl, ``Jihoo.HasPath.funExt, ``Jihoo.HasPath.ap,
+               ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,
                ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.evaluate_dsub, ``Jihoo.progress,
                ``Jihoo.HasType.dsub, ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
                ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,

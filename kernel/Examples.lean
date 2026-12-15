@@ -71,4 +71,27 @@ theorem sample_at (r : Dim) :
   rw [simplified] at step
   exact evaluate_eq.mpr ⟨.dapp h, step.steps, rfl⟩
 
+-- Pointwise, the given line supplies the path between the endpoint
+-- evaluations. Abstracting over the input yields the line of functions.
+theorem sweep_path :
+    HasPath [] sampleType (sample Dim.zero) (sample Dim.one) sweep := by
+  have ht : HasType [] (line bit) (.univ 1) := by
+    exact (check_iff _ _).mp (by cbv)
+  have point : HasType [line bit] (var 0) (line bit) := .var (.here (a := line bit))
+  have h : HasPath [line bit] bit (dapp (var 0) Dim.zero) (dapp (var 0) Dim.one) (var 0) :=
+    ⟨point, ⟨.dapp point, .refl _⟩, ⟨.dapp point, .refl _⟩⟩
+  exact HasPath.funExt ht h
+
+theorem distinct_ends : ¬ Conv (sample Dim.zero) (sample Dim.one) := by
+  intro h
+  have e := h.normal rfl rfl
+  cases e
+
+theorem wrong_end_rejected :
+    (checkPath sampleType (sample Dim.zero) (sample Dim.zero) sweep).isOk = false := by
+  apply Bool.eq_false_iff.mpr
+  intro ok
+  have h := (checkPath_iff _ _ _ _).mp ok
+  exact distinct_ends (h.right.2.symm.trans sweep_path.right.2)
+
 end Jihoo.Examples
