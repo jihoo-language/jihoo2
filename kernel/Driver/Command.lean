@@ -44,8 +44,11 @@ private def step (s : State) (cmd : Form) : Except String State := do
   | .group [.atom "fill",a,.group ws,.group stage,x] =>
     let walls ← Form.walls s.names ws
     let dims := (← stage.mapM Form.dim).toArray
-    let r ← (Walls.run (← a.domain) walls (fun i => dims[i]?.getD (Dim.var i))
-      (← x.term) s.paths).mapError wallError
+    let stage := fun i => dims[i]?.getD (Dim.var i)
+    let input ← x.term
+    let r ← match a.domain with
+      | .ok d => (Walls.run d walls stage input s.paths).mapError wallError
+      | .error _ => (Walls.runOpen (← a.term) walls stage input s.paths).mapError wallError
     return s.report (value r)
   | .group [.atom "emit",raw] =>
     if s.output.code.isSome then throw "duplicate emit command"

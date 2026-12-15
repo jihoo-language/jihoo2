@@ -53,14 +53,18 @@ no : bit
 | `(check p x y)` | Check both endpoints and conversion of the output to `y`. |
 | `(same p q)` | Infer the endpoints and prove agreement on a symbolic input. |
 | `(square D E p q)` | Check that both paths from `D` to `E` act alike on every input. |
-| `(fill D ((r p) ...) (s ...) x)` | Check the walls, then compute the missing face at the given coordinates. |
+| `(fill A ((r p) ...) (s ...) x)` | Check the walls, then compute the missing face at the given coordinates. |
 | `(emit p)` | Generate both directions of a loop on triples of bits. |
 
 A named definition is checked once. Its result and inverse can be
 [reused](kan.md#sharing-named-paths) by later commands. Definitions
 cannot refer to themselves or to a name declared later in the file.
 
-Each wall starts at `D` and applies wherever its guard `r` equals one.
+Each wall starts at `A` and applies wherever its guard `r` equals one.
+If `A` is written as a finite domain, the checker uses the complete
+comparison on overlaps. Other core types use symbolic comparison.
+An inconclusive comparison rejects the file and reports the overlap
+where a proof is missing. Wall numbers in the file start at one.
 The coordinates `s` replace dimensions starting at zero. Unspecified
 dimensions stay free. All overlaps must agree even if the supplied
 coordinates are elsewhere. For example, the following command fails

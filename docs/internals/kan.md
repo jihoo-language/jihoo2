@@ -346,6 +346,15 @@ on every element of the source. A conflict reports both zero-based
 indices, a face witnessing the intersection and either the two types
 or a distinguishing input with its two results.
 
+For a source without an enumeration, `Tube.symbolic` checks the
+same unordered pairs. On each nonempty overlap, `Panel.Converts`
+requires equal targets and convertible actions at the symbolic input.
+`Tube.compatible` proves that this stronger check suffices to build
+the box. `Walls.runOpen_eq` specifies the type and result of the
+[corresponding file command](path-files.md#transport-and-filling).
+An inconclusive proof reports the indices and the face without
+claiming to have found a distinguishing input.
+
 `Tube.assemble` returns a system that supplies a `Box` and its filling.
 `Tube.run` checks the input and returns the target type together with
 a typed normal value. Restricting the guards first is equivalent to

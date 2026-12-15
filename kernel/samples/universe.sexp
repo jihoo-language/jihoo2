@@ -32,3 +32,11 @@
       (lam (univ 2) (app (var 1) (var 0))))
     (lam (pi (univ 2) (pi (var 0) (var 1))) (var 0))))
 (run applyAgain (lam (univ 2) (lam (var 0) (var 0))))
+
+-- Two ways to specify the same action on an overlap.
+(fill (prod (univ 2) bit)
+  (((i 0) exchange) ((i 1) (swap (univ 2) bit)))
+  (1 1) (pair (univ 1) yes bit))
+(fill (sigma (univ 2) (var 0))
+  ((1 repack) ((i 0) (refl (sigma (univ 2) (var 0)))))
+  (1) (pair (univ 1) (univ 0) (var 0)))

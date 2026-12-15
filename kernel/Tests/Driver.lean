@@ -20,7 +20,9 @@ private def roundTrip (t : Tm) :=
   "ok", "ok", "(pair yes (univ 1) (univ 2)) : (sigma bit (univ 2))",
   "(pair (univ 1) no bit) : (sigma (univ 2) bit)", "ok", "(dlam (univ 1)) : (line (univ 2))",
   "(pair (univ 1) (univ 0) (var 0)) : (sigma (univ 2) (var 0))",
-  "(lam (univ 2) (lam (var 0) (var 0))) : (pi (univ 2) (pi (var 0) (var 1)))"]
+  "(lam (univ 2) (lam (var 0) (var 0))) : (pi (univ 2) (pi (var 0) (var 1)))",
+  "(pair yes (univ 1) (univ 2)) : (sigma bit (univ 2))",
+  "(pair (univ 1) (univ 0) (var 0)) : (sigma (univ 2) (var 0))"]
 #guard messages "(same (iso bit bit flip flip) (ua bit bit flip flip))" == some #["ok"]
 
 #guard messages (include_str "../samples/wide.sexp") == some #["ok","ok"]
@@ -77,6 +79,17 @@ private def roundTrip (t : Tm) :=
 #guard rejects "(fill bit (((i 0) (refl bit)) ((i 1) (ua bit bit flip flip))) (0 0) yes)"
   "walls 1 and 2 conflict on (meet (i 0) (i 1))"
 #guard rejects "(fill bit ((0 (refl (line bit)))) () no)" "wall 1 failed"
+#guard rejects "(fill yes () () no)" "invalid source type"
+#guard rejects "(fill (univ 2) () () yes)" "invalid input"
+#guard rejects "(fill (prod (univ 2) bit)
+    (((i 0) (toggle (univ 2) (lam (univ 2) yes))) ((i 1) (refl (prod (univ 2) bit))))
+    (0 0) (pair (univ 1) yes bit))" "could not prove that walls 1 and 2 agree"
+#guard rejects "(fill (prod (univ 2) bit)
+    (((i 0) (swap (univ 2) bit)) ((i 1) (refl (prod (univ 2) bit))))
+    (0 0) (pair (univ 1) yes bit))" "different targets"
+#guard messages "(fill (prod (univ 2) bit)
+    (((i 0) (swap (univ 2) bit)) ((rev (i 0)) (refl (prod (univ 2) bit))))
+    (0) (pair (univ 1) yes bit))" == some #["(pair (univ 1) yes bit) : (sigma (univ 2) bit)"]
 #guard rejects "(emit (refl bit))" "expected source"
 #guard rejects "(emit (refl (prod bit (prod bit bit)))) (run missing no)" "form 2 failed"
 

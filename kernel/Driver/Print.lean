@@ -79,12 +79,15 @@ def issue : Issue → String
   | .inconclusive => "could not prove equality by conversion"
 
 def wallError : WallError → String
+  | .type e => s!"invalid source type ({failure e})"
   | .panel i e => s!"wall {i + 1} failed ({issue e})"
   | .overlap c =>
-    let reason := match c.reason with
-      | .target x y => s!"different targets {render x} and {render y}"
-      | .action d => difference d
-    s!"walls {c.first + 1} and {c.second + 1} conflict on {renderFace c.witness} ({reason})"
+    let walls := s!"walls {c.first + 1} and {c.second + 1}"
+    let face := renderFace c.witness
+    match c.reason with
+    | .target x y => s!"{walls} conflict on {face} (different targets {render x} and {render y})"
+    | .action d => s!"{walls} conflict on {face} ({difference d})"
+    | .inconclusive => s!"could not prove that {walls} agree on {face} by conversion"
   | .input e => s!"invalid input ({failure e})"
 
 end Jihoo.Driver

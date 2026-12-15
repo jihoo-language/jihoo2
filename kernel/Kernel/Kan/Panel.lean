@@ -1,4 +1,4 @@
-import Kernel.Kan.Route
+import Kernel.Kan.Symbolic
 
 /-! A wall over a constant cap is specified by a face and a checked
     route. Use the canonical ray for its action, so homotopic routes
@@ -15,6 +15,7 @@ structure Panel (a : Code) where
 inductive Disagreement where
   | target (first second : Tm)
   | action (diff : Route.Difference)
+  | inconclusive
   deriving Repr, DecidableEq
 
 structure Conflict where
@@ -103,6 +104,40 @@ def checkPair (xs : Enumeration a) : Verdict (Face × Disagreement) (s.Agrees t)
   | [] => .ok ((s.agrees_iff t).mpr (.inl h))
   | c :: _ =>
     ((s.compare t xs).mapError (c, ·)).adapt (by rw [s.agrees_iff t,h]; simp)
+
+/-- Open conversion is a sufficient condition for agreeing on a
+    nonempty intersection. It also works for infinite source types. -/
+def Converts (u : Probe a) :=
+  (s.guard.meet t.guard).faces = [] ∨
+    (s.target = t.target ∧ u.Same s.route.lower.term t.route.lower.term)
+
+theorem agrees_of_converts (u : Probe a) (h : s.Converts t u) : s.Agrees t := by
+  rw [agrees_iff]
+  rcases h with free | ⟨eq,same⟩
+  · exact .inl free
+  right
+  obtain ⟨φ,b,p⟩ := s
+  obtain ⟨ψ,c,q⟩ := t
+  change b = c at eq
+  cases eq
+  exact (same_tip p q).mpr (Route.same_sound u p q same)
+
+private def compareOpen (u : Probe a) :
+    Verdict Disagreement (s.target = t.target ∧ u.Same s.route.lower.term t.route.lower.term) :=
+  if h : s.target = t.target then by
+    obtain ⟨φ,b,p⟩ := s
+    obtain ⟨ψ,c,q⟩ := t
+    change b = c at h
+    cases h
+    exact match Route.same u p q with
+    | .isTrue v => .ok ⟨rfl,v⟩
+    | .isFalse n => .error .inconclusive (fun h => n h.2)
+  else .error (.target s.target.ty t.target.ty) (fun v => h v.1)
+
+def checkOpen (u : Probe a) : Verdict (Face × Disagreement) (s.Converts t u) :=
+  match h : (s.guard.meet t.guard).faces with
+  | [] => .ok (.inl h)
+  | c :: _ => ((s.compareOpen t u).mapError (c, ·)).adapt (by rw [Converts,h]; simp)
 
 end Panel
 end Jihoo.Kan

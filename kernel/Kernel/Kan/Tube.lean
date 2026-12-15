@@ -37,18 +37,24 @@ private theorem cons :
     · exact (first s ms θ ht hs).symm
     · exact rest s ms t mt θ hs ht
 
-private def checkFrom (xs : Enumeration a) (i : Nat) :
-    (ps : List (Panel a)) → Verdict Conflict (Compatible (ps.map Panel.wall))
-  | [] => .ok (by intro _ _ m; cases m)
+private theorem pairwise_iff : ps.Pairwise Panel.Agrees ↔ Compatible (ps.map Panel.wall) := by
+  induction ps with
+  | nil => exact ⟨fun _ _ _ m => (by cases m),fun _ => .nil⟩
+  | cons p ps ih => rw [List.pairwise_cons,cons,ih]
+
+private def checkFrom {R : Panel a → Panel a → Prop}
+    (pair : ∀ p q, Verdict (Face × Disagreement) (R p q)) (i : Nat) :
+    (ps : List (Panel a)) → Verdict Conflict (ps.Pairwise R)
+  | [] => .ok .nil
   | p :: ps =>
-    let first := (Verdict.each (fun t => p.checkPair t xs) ps).mapError
+    let first := (Verdict.each (pair p) ps).mapError
       fun (j,c,e) => Conflict.mk i (i+j+1) c e
-    (first.andThen fun _ => checkFrom xs (i+1) ps).adapt cons.symm
+    (first.andThen fun _ => checkFrom pair (i+1) ps).adapt List.pairwise_cons.symm
 
 /-- Check each unordered pair once. Failure carries the panel indices,
     a substitution witnessing the overlap and the reason for rejection. -/
 def check (xs : Enumeration a) (ps : List (Panel a)) :=
-  checkFrom xs 0 ps
+  (checkFrom (R := Panel.Agrees) (fun p q => p.checkPair q xs) 0 ps).adapt pairwise_iff
 
 theorem check_iff (xs : Enumeration a) (ps : List (Panel a)) :
     (check xs ps).isOk ↔ Compatible (ps.map Panel.wall) := Verdict.correct _
@@ -82,6 +88,31 @@ theorem assemble_eq (xs : Enumeration a) (ps : List (Panel a)) (t : Tube a) :
     constructor
     · intro e; cases e
     · intro e; change qs = ps at e; cases e; exact (n h).elim
+
+def Converts (u : Probe a) (ps : List (Panel a)) :=
+  ps.Pairwise (fun p q => p.Converts q u)
+
+theorem compatible (u : Probe a) (h : Converts u ps) : Compatible (ps.map Panel.wall) :=
+  pairwise_iff.mp (h.imp fun {_ _} v => Panel.agrees_of_converts _ _ _ v)
+
+def checkOpen (u : Probe a) (ps : List (Panel a)) : Verdict Conflict (Converts u ps) :=
+  checkFrom (R := fun p q => p.Converts q u) (fun p q => p.checkOpen q u) 0 ps
+
+def symbolic (u : Probe a) (ps : List (Panel a)) : Except Conflict (Tube a) :=
+  match checkOpen u ps with
+  | .ok h => .ok ⟨ps,compatible u h⟩
+  | .error e _ => .error e
+
+theorem symbolic_eq (u : Probe a) (ps : List (Panel a)) (t : Tube a) :
+    symbolic u ps = .ok t ↔ t.panels = ps ∧ Converts u ps := by
+  unfold symbolic
+  obtain ⟨qs,h⟩ := t
+  cases checkOpen u ps with
+  | ok v =>
+    constructor
+    · intro e; cases e; exact ⟨rfl,v⟩
+    · rintro ⟨e,_⟩; change qs = ps at e; cases e; rfl
+  | error _ n => exact ⟨fun e => (by cases e),fun v => (n v.2).elim⟩
 
 variable (t : Tube a)
 

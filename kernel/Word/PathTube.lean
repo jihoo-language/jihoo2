@@ -7,6 +7,7 @@ open Kan
 abbrev Walls := List (Dim × Expr)
 
 inductive WallError where
+  | type (why : Failure)
   | panel (index : Nat) (why : Issue)
   | overlap (conflict : Conflict)
   | input (why : Failure)
@@ -98,6 +99,40 @@ theorem run_eq (d : Domain) (ws : Walls) (θ : Stage) (input ty value : Tm) (env
   constructor
   · rintro ⟨t,h,_,⟨x,k,rfl⟩,out⟩; exact ⟨t,h,x,k,out⟩
   · rintro ⟨t,h,x,k,out⟩; exact ⟨t,h,_,⟨x,k,rfl⟩,out⟩
+
+/-- Assemble over a checked type without constructing an enumeration.
+    The stronger overlap condition is visible in the specification. -/
+def assembleOpen (a : Code) (ws : Walls) (env : Scope := #[]) :
+    Except WallError (Tube a) := do
+  let ps ← collect env a 0 ws
+  (Tube.symbolic (probe a) ps).mapError WallError.overlap
+
+theorem assembleOpen_eq (a : Code) (ws : Walls) (t : Tube a) (env : Scope := #[]) :
+    assembleOpen a ws env = .ok t ↔
+      Describes ws t.panels env ∧ Tube.Converts (probe a) t.panels := by
+  simp only [assembleOpen,bind_ok,collect_eq,mapped_ok,Tube.symbolic_eq]
+  constructor
+  · rintro ⟨_,h,rfl,c⟩; exact ⟨h,c⟩
+  · rintro ⟨h,c⟩; exact ⟨_,h,rfl,c⟩
+
+def runOpen (source : Tm) (ws : Walls) (θ : Stage) (input : Tm) (env : Scope := #[]) :
+    Except WallError (Tm × Tm) := do
+  let a ← (Code.ofType source).mapError WallError.type
+  let t ← assembleOpen a ws env
+  let r ← (t.run θ input).mapError WallError.input
+  return (r.1.ty,r.2.val)
+
+theorem runOpen_eq (source : Tm) (ws : Walls) (θ : Stage) (input ty value : Tm)
+    (env : Scope := #[]) :
+    runOpen source ws θ input env = .ok (ty,value) ↔
+      ∃ a, Names source a ∧ ∃ t : Tube a,
+        Describes ws t.panels env ∧ Tube.Converts (probe a) t.panels ∧
+        ∃ x : a.Elem, (HasType [] input a.ty ∧ Conv input x.val) ∧
+          (ty,value) = ((t.result x θ).1.ty,(t.result x θ).2.val) := by
+  simp only [runOpen,bind_ok,mapped_ok,Code.ofType_eq,assembleOpen_eq,Tube.run_eq,pure_ok,Names]
+  constructor
+  · rintro ⟨a,h,t,⟨d,c⟩,_,⟨x,k,rfl⟩,out⟩; exact ⟨a,h,t,d,c,x,k,out⟩
+  · rintro ⟨a,h,t,d,c,x,k,out⟩; exact ⟨a,h,t,⟨d,c⟩,_,⟨x,k,rfl⟩,out⟩
 
 end Walls
 end Jihoo.Proof
