@@ -1,15 +1,9 @@
-import Kernel.Higher.KanOps
+import Kernel.Higher.GlueOps
 
 /-! Oriented computation rules. Both conversion and evaluation must
 produce evidence of forward computation on their original inputs. -/
 namespace Jihoo.Higher
 namespace Term
-
-/-- The arms are ordered only for evaluation. The checker compares
-every pair of overlapping arms before using a system. -/
-def active? : Term → Option Term
-  | .cons r t w => if r = Dim.one then some t else w.active?
-  | _ => none
 
 /-- Read a tube only where each wall is defined. -/
 def sides : Term → List Term
@@ -64,6 +58,7 @@ inductive Red (W : World) : Term → Term → Prop where
   | coeSigma {a b r x} : Red W (.coe (.sigma a b) r x) (Term.coeSigma a b r x)
   | coePath {a x y r p} : Red W (.coe (.path a x y) r p) (Term.coePath a x y r p)
   | cross {a x y} : a.across? x = some y → Red W (.coe a Dim.zero x) y
+  | liftFace {a ψ x y} : Term.liftFace? a ψ x = some y → Red W (.coe a ψ x) y
   | fill {a w x r} : Red W (.fill a w x r) (Term.fillAt a w x r)
   | shorten {a w x r} : Red W (.hfill a w x r) (.hfill a (Term.cut w x r) x .one)
   | cap {a w x} : Red W (.hfill a w x Dim.zero) x
@@ -77,11 +72,11 @@ inductive Red (W : World) : Term → Term → Prop where
   | fillSigma {a b w x r} : Red W (.hfill (.sigma a b) w x r) (Term.fillSigma a b w x r)
   | fillPath {a x y w p r} : Red W (.hfill (.path a x y) w p r) (Term.fillPath a x y w p r)
   | glue {a w t e} : w.active? = some (.pair t e) → Red W (.glue a w) t
-  | pack {w x t} : w.active? = some t → Red W (.pack w x) t
+  | pack {a w x t} : w.active? = some t → Red W (.pack a w x) t
   | unpack {a x y} : Red W x y → Red W (.unglue a x) (.unglue a y)
-  | unglue {a w x} : Red W (.unglue a (.pack w x)) x
-  | onFace {a w t e x} : w.active? = some (.pair t e) →
-      Red W (.unglue (.glue a w) x) (.app (.fst e) x)
+  | unglue {a b w x} : Red W (.unglue a (.pack b w x)) x
+  | onFace {a x y} : Term.faceMap? a x = some y → Red W (.unglue a x) y
+  | project {a x y} : Term.project? x = some y → Red W (.unglue a x) y
   | cell {i S p q} : W.shapes[i]? = some S → Shape.Steps S p q → Red W (.cell i p) (.cell i q)
   | elim {i a w x y} : Red W x y → Red W (.elim i a w x) (.elim i a w y)
   | elimFill {i S a methods w x r} : W.shapes[i]? = some S → S.any (fun c => c.arity > 0) →
@@ -110,7 +105,7 @@ inductive Conv (W : World) : Term → Term → Prop where
   | hfill {a b w t x y r} : Conv W a b → Conv W w t → Conv W x y →
       Conv W (.hfill a w x r) (.hfill b t y r)
   | glue {a b w t} : Conv W a b → Conv W w t → Conv W (.glue a w) (.glue b t)
-  | pack {w t x y} : Conv W w t → Conv W x y → Conv W (.pack w x) (.pack t y)
+  | pack {a b w t x y} : Conv W a b → Conv W w t → Conv W x y → Conv W (.pack a w x) (.pack b t y)
   | unglue {a b x y} : Conv W a b → Conv W x y → Conv W (.unglue a x) (.unglue b y)
   | elim {i a b w t x y} : Conv W a b → Conv W w t → Conv W x y →
       Conv W (.elim i a w x) (.elim i b t y)

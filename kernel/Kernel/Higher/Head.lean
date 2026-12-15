@@ -74,7 +74,9 @@ def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
         match z : b.across? x with
         | some _ => return ← onward (e ▸ ((Red.coe h).trans (.cross z))) (head W n)
         | none => pure ()
-      return ⟨_,.coe h⟩
+      match z : b.liftFace? r x with
+      | some _ => onward ((Red.coe h).trans (.liftFace z)) (head W n)
+      | none => return ⟨_,.coe h⟩
   | n+1, .fill .. => onward .fill (head W n)
   | n+1, .hfill a w x r => do
     if h : r = Dim.zero then return ← onward (h ▸ Red.cap) (head W n)
@@ -104,20 +106,20 @@ def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
     match h : w.active? with
     | some (.pair _ _) => onward (.glue h) (head W n)
     | _ => keep _
-  | n+1, .pack w _ =>
+  | n+1, .pack _ w _ =>
     match h : w.active? with
     | some _ => onward (.pack h) (head W n)
     | none => keep _
   | n+1, .unglue a x => do
-    match ha : a with
-    | .glue _ w =>
-      match h : w.active? with
-      | some (.pair _ _) => return ← onward (ha ▸ Red.onFace h) (head W n)
-      | _ => pure ()
-    | _ => pure ()
+    match t : a.faceMap? x with
+    | some _ => return ← onward (.onFace t) (head W n)
+    | none => pure ()
     match ← head W n x with
-    | ⟨.pack _ _, h⟩ => onward ((Red.unpack h).trans .unglue) (head W n)
-    | ⟨_, h⟩ => return ⟨_,.unpack h⟩
+    | ⟨.pack _ _ _, h⟩ => onward ((Red.unpack h).trans .unglue) (head W n)
+    | ⟨y, h⟩ =>
+      match t : y.project? with
+      | some _ => onward ((Red.unpack h).trans (.project t)) (head W n)
+      | none => return ⟨_,.unpack h⟩
   | _+1, .cell i p =>
     match h : W.shapes[i]? with
     | some S => .ok ⟨_,.cell h (Shape.reduces S p)⟩

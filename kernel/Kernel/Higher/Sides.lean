@@ -28,18 +28,16 @@ private def agree {W : World} (go : Compare W) (r : Dim) (x : Term) :
     return ⟨(), .cons a.property (← agree go r x w).property⟩
   | _ => throw "expected a system"
 
-private def guardOf (f : Face) :=
-  f.foldr (fun k r => (Dim.atom k).meet r) Dim.one
-
-/-- Split disjunctions before checking their sections. If specializing
-an enclosing face makes an arm impossible, the arm disappears. -/
-def splitWalls (Γ : Ctx) : Term → Result Term
-  | .nil => .ok .nil
-  | .cons r x w => do
+private def scopedGuards (Γ : Ctx) : Term → Result Unit
+  | .nil => pure ()
+  | .cons r _ w => do
     let _ ← coordinate Γ r
-    let tail ← splitWalls Γ w
-    return r.faces.foldr (fun f t => .cons (guardOf f) x t) tail
+    scopedGuards Γ w
   | _ => throw "expected a list of walls"
+
+def splitWalls (Γ : Ctx) (w : Term) : Result Term := do
+  scopedGuards Γ w
+  return w.refine
 
 abbrev Check (W : World) :=
   (Γ : Ctx) → Term → (a : Term) → Result { t // Checks W Γ t a }
@@ -81,14 +79,14 @@ def checkPatches {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (l : 
 def checkParts {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (x : Term) :
     (w : Term) → Term → Result { u // Parts W Γ x w u }
   | .nil, .nil => .ok ⟨.nil, .nil⟩
-  | .cons r (.pair a e) tail, .cons s y rest => do
+  | .cons r p tail, .cons s y rest => do
     unless r = s do throw "glue faces must match their patches in order"
     match h : r.faces with
     | [f] =>
       let σ := Face.subst f
-      let ⟨v, hv⟩ ← check (Γ.restrict f) (y.dsub σ) (a.dsub σ)
+      let ⟨v, hv⟩ ← check (Γ.restrict f) (y.dsub σ) (p.dsub σ).sideType
       let eq ← context "glued value disagrees with base" <|
-        go (.app (.fst (e.dsub σ)) v) (x.dsub σ)
+        go ((p.dsub σ).toBase v) (x.dsub σ)
       let ⟨t, ht⟩ ← checkParts check go Γ x tail rest
       let hvw ← agree go r v t
       return ⟨_,.cons h hv eq.property hvw.property ht⟩

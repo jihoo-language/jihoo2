@@ -160,3 +160,19 @@
   (pi (A (U l)) (B (U l))
     (IsEquiv (Path (U l) A B) (Equiv A B) ((@ pathToEquiv l) A B)))
   (lam A B (snd ((@ univalence l) A B))))
+
+-- A composite of paths in a universe is itself a computed type.
+(def (compose l)
+  (pi (A (U l)) (x A) (y A) (z A)
+      (p (Path A x y)) (q (Path A y z)) (Path A x z))
+  (lam A x y z p q (line i
+    (hcomp A k (((rev i) x) (i (at q k))) (at p i)))))
+
+-- Transport over a composite computes up to the residual transport
+-- in the starting type. Varying that extent gives the path.
+(def (transportCompose l)
+  (pi (A (U l)) (B (U l)) (C (U l))
+      (p (Path (U l) A B)) (q (Path (U l) B C)) (x A)
+    (Path C (transport ((@ compose (+ l 1)) (U l) A B C p q) x)
+            (transport q (transport p x))))
+  (lam A B C p q x (line i (transport q (transport p (transp j A i x))))))

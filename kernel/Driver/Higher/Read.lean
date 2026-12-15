@@ -137,7 +137,7 @@ private def read (go : Reader) (s : Scope) : Form → Result Term
     let arms ← system items fun
       | .group [φ,t] => do return (← s.coord φ,← go s t)
       | _ => throw "expected (guard partial-value)"
-    return .pack arms (← go s b)
+    return .pack .nil arms (← go s b)
   | .group [.atom "unglue",a,x] => Term.unglue <$> go s a <*> go s x
   | .group (.atom "elim" :: .atom name :: .group [z,a] :: x :: items) => do
     let some (.type i) := s.names.lookup name | throw s!"expected a data type, got '{name}'"

@@ -14,7 +14,7 @@ open import Agda.Primitive.Cubical
 open import Agda.Builtin.Sigma
 open import Agda.Builtin.Cubical.Path
 open import Agda.Builtin.Cubical.Sub using (inS)
-open import Agda.Builtin.Cubical.HCompU using (module Helpers)
+open import Agda.Builtin.Cubical.HCompU using (module Helpers; prim^glueU; prim^unglueU)
 open import Agda.Builtin.Cubical.Glue using
   (primGlue; prim^glue; prim^unglue; _≃_; equiv-proof)
 
@@ -26,6 +26,15 @@ asEquiv : ∀ {l} (A B : Set l) →
   Σ (A → B) (λ f → (y : B) → Helpers.isContr (Helpers.fiber f y)) → A ≃ B
 fst (asEquiv A B e) = fst e
 equiv-proof (snd (asEquiv A B e)) = snd e
+
+-- Our patches and base have the same universe even on a partial face.
+glueType : ∀ {l} (A : Set l) {φ : I} (T : Partial φ (Set l)) →
+  PartialP φ (λ o → T o ≃ A) → Set l
+glueType {l} A {φ} = primGlue {l} {l} A {φ}
+
+project : ∀ {l} {A : Set l} {φ : I} {T : Partial φ (Set l)}
+  {e : PartialP φ (λ o → T o ≃ A)} → glueType A T e → A
+project {l} {A} {φ} {T} {e} = prim^unglue {l} {l} {A} {φ} {T} {e}
 "#
 
 private def call (f : String) (args : List String) : String :=
@@ -87,8 +96,8 @@ private def arms (b : Binders) (w : List (Dim × Term)) (print : Term → Result
       if f.isEmpty then return lambda "_" v
       let eqs := f.map fun k =>
         b.coord k.index ++ if k.negative then " = i0" else " = i1"
-      items := ("(" ++ String.intercalate " " eqs ++ ") → " ++ v) :: items
-  if items.isEmpty then return "isOneEmpty"
+      items := ("(" ++ String.intercalate ") (" eqs ++ ") → " ++ v) :: items
+  if items.isEmpty then return "(λ ())"
   return "(λ { " ++ String.intercalate " ; " items.reverse ++ " })"
 
 private abbrev Render := Binders → Term → Result String
@@ -104,6 +113,20 @@ private def patches (go : Render) (b : Binders) (a w : Term) :
     | .pair t e => do return call "asEquiv" [← go b t,base,← go b e]
     | _ => throw "invalid equivalence"
   return (base,domain b ws,types,maps)
+
+private def boxArgs (go : Render) (b : Binders) : Term → Result (Bool × List String)
+  | .glue a w => do
+    let (base,r,ts,es) ← patches go b a w
+    return (false, [hidden "A" base, hidden "φ" r, hidden "T" ts, hidden "e" es])
+  | .hfill (.univ l) w a r => do
+    unless r = Dim.one do throw "expected a full universe composition"
+    let ws ← system w
+    let sides ← arms b ws fun
+      | .line t => go b.next t
+      | _ => throw "invalid universe wall"
+    return (true, [hidden "la" (lvl l), hidden "φ" (domain b ws),
+      hidden "T" (lambda b.dim sides), hidden "A" (call "inS" [← go b a])])
+  | _ => throw "expected a Glue type or universe composition"
 
 private def node (go : Render) (b : Binders) : Term → Result String
   | .var i => pure (slot "x" (b.vars - 1 - i))
@@ -138,13 +161,14 @@ private def node (go : Render) (b : Binders) : Term → Result String
       lambda b.dim sides, call "inS" [← go b x],dim b r]
   | .glue a w => do
     let (base,r,ts,es) ← patches go b a w
-    return call "primGlue" [base,hidden "φ" r,ts,es]
-  | .pack w x => do
-    let ws ← system w
-    return call "prim^glue" [hidden "φ" (domain b ws),← arms b ws (go b),← go b x]
-  | .unglue (.glue a w) x => do
-    let (base,r,ts,es) ← patches go b a w
-    return call "prim^unglue" [hidden "A" base,hidden "φ" r,hidden "T" ts,hidden "e" es,← go b x]
+    return call "glueType" [base,hidden "φ" r,ts,es]
+  | .pack q w x => do
+    let (isU,args) ← boxArgs go b q
+    let parts ← arms b (← system w) (go b)
+    return call (if isU then "prim^glueU" else "prim^glue") (args ++ [parts,← go b x])
+  | .unglue q x => do
+    let (isU,args) ← boxArgs go b q
+    return call (if isU then "prim^unglueU" else "project") (args ++ [← go b x])
   | .elim i a w x => do
     let cases ← (← system w).mapM fun (_,t) => go b t
     return call (slot "rec" i) ([lambda b.var (← go b.bind a)] ++ cases ++ [← go b x])

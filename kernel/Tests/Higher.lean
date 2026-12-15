@@ -23,6 +23,12 @@ private def badSquare : Shape :=
 #guard sphere.reduce ⟨1,[Dim.var 0,Dim.zero]⟩ == origin
 #guard circle.reduce ⟨1,[(Dim.var 0).meet (Dim.var 0).rev]⟩ ≠ origin
 
+-- An endpoint cover need not include the open direction.
+private def dir := Dim.var 0
+#guard (dir.join dir.rev).throughout == Dim.zero
+#guard ((Dim.var 1).join dir).throughout == dir
+#guard ((Dim.var 1).meet (Dim.var 2).rev).throughout == dir.meet (Dim.var 1).rev
+
 #guard !(Theory.empty.check (.univ 0) (.univ 0)).isOk
 #guard !(Theory.empty.check (.pi (.univ 0) (.var 0)) (.lam (.var 0))).isOk
 #guard !(Theory.empty.check (.univ 1) (.univ 0) {nesting := 0}).isOk

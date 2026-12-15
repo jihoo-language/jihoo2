@@ -115,7 +115,12 @@ private def synthesize (Γ : Ctx) : Term → Result (Inferred W Γ)
     | ⟨.glue b w, _, h⟩ =>
       let v ← p.check Γ x (.glue b w)
       return ⟨_,_,.unglue h v.property⟩
-    | _ => throw "unglue needs an explicit Glue type"
+    | ⟨.hfill (.univ l) w b r, _, h⟩ =>
+      if e : r = Dim.one then
+        let v ← p.check Γ x (.hfill (.univ l) w b Dim.one)
+        return ⟨_,_,.unglueU (e ▸ h) v.property⟩
+      throw "unglue requires a full universe composition"
+    | _ => throw "unglue needs an explicit Glue or universe composition"
   | .elim i a methods x => do
     match h : W.shapes[i]? with
     | none => throw s!"unknown higher inductive type {i}"
@@ -153,13 +158,19 @@ private def against (Γ : Ctx) (u : Term) (t : Term) : Result { v // Checks W Γ
       let right ← context "path at one" (convert W depth (v.val.dinst Dim.one) y)
       return ⟨_,.line h v.property left.property right.property⟩
     | ⟨a,_⟩ => throw s!"interval abstraction expects PathP, found {a.kind}"
-  | .pack u x =>
+  | .pack _ u x =>
     match ← head W depth t with
     | ⟨.glue a w,h⟩ =>
       let v ← context "glue base" (p.check Γ x a)
-      let parts ← checkParts p.check (convert W depth) Γ v.val w (← splitWalls Γ u)
+      let parts ← checkParts p.check (convert W depth) Γ v.val w.refine (← splitWalls Γ u)
       return ⟨_,.pack h v.property parts.property⟩
-    | ⟨a,_⟩ => throw s!"glue expects Glue, found {a.kind}"
+    | ⟨.hfill (.univ _) w a r,h⟩ =>
+      if e : r = Dim.one then
+        let v ← context "glue base" (p.check Γ x a)
+        let parts ← checkParts p.check (convert W depth) Γ v.val w.refine (← splitWalls Γ u)
+        return ⟨_,.packU (e ▸ h) v.property parts.property⟩
+      throw "glue requires a full universe composition"
+    | ⟨a,_⟩ => throw s!"glue expects Glue or a universe composition, found {a.kind}"
   | x =>
     let v ← p.infer Γ x
     let eq ← convert W depth v.type t

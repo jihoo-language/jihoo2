@@ -30,7 +30,7 @@ inductive Term where
   | fill (family walls cap : Term) (coord : Dim)
   | hfill (type walls cap : Term) (coord : Dim)
   | glue (base walls : Term)
-  | pack (parts base : Term)
+  | pack (type parts base : Term)
   | unglue (type arg : Term)
   | elim (index : Nat) (motive methods arg : Term)
   | nil
@@ -63,7 +63,7 @@ def visit (l : Level → Level) (f : Nat → Nat → Nat → Term) (g : Nat → 
   | .fill a w u r => .fill (visit l f g n (m+1) a) (visit l f g n m w) (visit l f g n m u) (r.subst (g m))
   | .hfill a w u r => .hfill (visit l f g n m a) (visit l f g n m w) (visit l f g n m u) (r.subst (g m))
   | .glue a w => .glue (visit l f g n m a) (visit l f g n m w)
-  | .pack w u => .pack (visit l f g n m w) (visit l f g n m u)
+  | .pack a w u => .pack (visit l f g n m a) (visit l f g n m w) (visit l f g n m u)
   | .unglue a u => .unglue (visit l f g n m a) (visit l f g n m u)
   | .elim i a w u => .elim i (visit l f g (n+1) m a) (visit l f g n m w) (visit l f g n m u)
   | .nil => .nil

@@ -20,7 +20,8 @@ private def families := include_str "../samples/families.sexp"
 #guard output surfaces == some ["ok","ok","ok","ok"]
 #guard output glue == some ["ok"]
 #guard output families == some ["ok","ok","off","ok","on","on","Circle","ok",
-  "ok","ok","ok","ok","ok","on","ok","ok"]
+  "ok","ok","ok","ok","ok","on","ok","ok","off","on","on","off",
+  "ok","ok","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard [circle,surfaces,glue,families].all fun src =>
   match (run src).bind Agda.replay with
   | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
@@ -94,5 +95,14 @@ private def overlapping := "
 #guard rejects (circle ++ "(same squares flat generator)") "cannot convert"
 #guard rejects (circle ++ "(same (Path auto trivialAuto trivialAuto) (line j trivialAuto) uaSpin)")
   "cannot convert"
+
+#guard rejects (families ++ "(same Bit (transport turns off) on)") "cannot convert"
+#guard rejects (families ++ "(check (Path Bit off off)
+  (line j (unglue (hcomp (U 0) k ((j (at turn k))) Bit)
+    (glue off (j off)))))") "glued value disagrees"
+#guard rejects (families ++ "(check (PathP i (at sector (join i (rev i))) off off)
+  (line i (glue off (i off))))") "glue faces"
+#guard rejects (families ++ "(eval Bit (unglue (hfill (U 0) k () Bit 0) off))")
+  "full universe composition"
 
 end Jihoo.Tests.Cubical

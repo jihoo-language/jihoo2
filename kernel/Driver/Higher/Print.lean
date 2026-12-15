@@ -79,7 +79,7 @@ private def printTerm : Nat → Env → Term → String
         | (φ,.pair b v) => form [e.dim φ,go b,go v]
         | _ => "?"
       form ("Glue" :: go a :: ws)
-    | .pack w v => form ("glue" :: go v :: (arms w).map fun (φ,u) => form [e.dim φ,go u])
+    | .pack _ w v => form ("glue" :: go v :: (arms w).map fun (φ,u) => form [e.dim φ,go u])
     | .unglue a u => form ["unglue",go a,go u]
     | .elim i a w u =>
       let data := e.data i

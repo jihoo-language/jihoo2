@@ -64,7 +64,8 @@ private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
       proved (h ▸ Conv.hfill (← go a b).property (← go w t).property (← go x y).property)
     else throw "different filling coordinates"
   | .glue a w, .glue b t => do proved (.glue (← go a b).property (← go w t).property)
-  | .pack w x, .pack t y => do proved (.pack (← go w t).property (← go x y).property)
+  | .pack a w x, .pack b t y => do
+    proved (.pack (← go a b).property (← go w t).property (← go x y).property)
   | .unglue a x, .unglue b y => do proved (.unglue (← go a b).property (← go x y).property)
   | .elim i a w x, .elim j b t y => do
     if h : i = j then

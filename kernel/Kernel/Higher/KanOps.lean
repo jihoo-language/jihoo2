@@ -15,13 +15,13 @@ private def replace (b x : Term) :=
     (fun _ => Dim.var) 0 0 b
 
 /-- Take a subinterval with a free coordinate and a fresh binder. -/
-private def segment (a : Term) (r : Dim) :=
+def segment (a : Term) (r : Dim) :=
   a.dsub (Dim.cons r (fun k => Dim.var (k+2)))
 
 def toPoint (a : Term) (φ : Dim) (x : Term) : Term :=
   .coe (segment a (j.meet i)) (φ.wk.join i.rev) x.dwk
 
-private def fromPoint (a : Term) (φ : Dim) (x : Term) : Term :=
+def fromPoint (a : Term) (φ : Dim) (x : Term) : Term :=
   .coe (segment a (j.join i.rev)) (φ.wk.join i) x.dwk
 
 def coePi (a b : Term) (φ : Dim) (f : Term) : Term :=

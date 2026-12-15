@@ -31,6 +31,14 @@ def Term.snoc : Term → Term → Term
   | .cons r u w, t => .cons r u (w.snoc t)
   | _, t => .cons Dim.one t .nil
 
+/-- Substitution may split a previously atomic guard into several
+faces, or make it impossible. Refine the expected walls before
+matching the values of a box against them. -/
+def Term.refine : Term → Term
+  | .cons r x w => r.faces.foldr (fun f t =>
+      .cons (f.foldr (fun k s => (Dim.atom k).meet s) Dim.one) x t) w.refine
+  | _ => .nil
+
 mutual
 /-- Synthesis exposes types only through forward computation. -/
 inductive Synth (W : World) : Ctx → Term → Term → Prop where
@@ -64,6 +72,9 @@ inductive Synth (W : World) : Ctx → Term → Term → Prop where
       Synth W Γ (.glue a w) (.univ l)
   | unglue {Γ a l w x} : Forms W Γ (.glue a w) l → Checks W Γ x (.glue a w) →
       Synth W Γ (.unglue (.glue a w) x) a
+  | unglueU {Γ a l m w x} : Forms W Γ (.hfill (.univ l) w a Dim.one) m →
+      Checks W Γ x (.hfill (.univ l) w a Dim.one) →
+      Synth W Γ (.unglue (.hfill (.univ l) w a Dim.one) x) a
   | elim {Γ : Ctx} {i S a l w x} : W.shapes[i]? = some S →
       Forms W (Γ.bind (.hit i)) a l → Methods W Γ i a S .nil 0 w → Checks W Γ x (.hit i) →
       Synth W Γ (.elim i a w x) (a.inst x)
@@ -82,8 +93,10 @@ inductive Checks (W : World) : Ctx → Term → Term → Prop where
       Checks W Γ y (b.inst x) → Checks W Γ (.pair x y) t
   | line {Γ : Ctx} {a x y t b} : Red W t (.path a x y) → Checks W Γ.dim b a →
       Conv W (b.dinst Dim.zero) x → Conv W (b.dinst Dim.one) y → Checks W Γ (.line b) t
-  | pack {Γ a w t u x} : Red W t (.glue a w) → Checks W Γ x a → Parts W Γ x w u →
-      Checks W Γ (.pack u x) t
+  | pack {Γ a w t u x} : Red W t (.glue a w) → Checks W Γ x a → Parts W Γ x w.refine u →
+      Checks W Γ (.pack (.glue a w) u x) t
+  | packU {Γ a w l t u x} : Red W t (.hfill (.univ l) w a Dim.one) → Checks W Γ x a →
+      Parts W Γ x w.refine u → Checks W Γ (.pack (.hfill (.univ l) w a Dim.one) u x) t
 
 /-- Each stored guard has a single face. The reader can expand a
 disjunction into several clauses. Each body is local to its face. -/
@@ -103,10 +116,10 @@ inductive Patches (W : World) : Ctx → Level → Term → Term → Prop where
 
 inductive Parts (W : World) : Ctx → Term → Term → Term → Prop where
   | nil {Γ x} : Parts W Γ x .nil .nil
-  | cons {Γ : Ctx} {x : Term} {r : Dim} {f} {b e y w t : Term} : r.faces = [f] →
-      Checks W (Γ.restrict f) y (b.dsub (Face.subst f)) →
-      Conv W (.app (.fst (e.dsub (Face.subst f))) y) (x.dsub (Face.subst f)) →
-      Agrees W r y t → Parts W Γ x w t → Parts W Γ x (.cons r (.pair b e) w) (.cons r y t)
+  | cons {Γ : Ctx} {x : Term} {r : Dim} {f} {p y w t : Term} : r.faces = [f] →
+      Checks W (Γ.restrict f) y (p.dsub (Face.subst f)).sideType →
+      Conv W ((p.dsub (Face.subst f)).toBase y) (x.dsub (Face.subst f)) →
+      Agrees W r y t → Parts W Γ x w t → Parts W Γ x (.cons r p w) (.cons r y t)
 
 inductive Methods (W : World) : Ctx → Nat → Term → Shape → Term → Nat → Term → Prop where
   | nil {Γ i a prior k} : Methods W Γ i a [] prior k prior

@@ -518,5 +518,59 @@ def clauses (d : Dim) := d.tree.clauses
 
 theorem eval_iff : d.eval ρ ↔ ∃ c ∈ d.clauses, ∀ k ∈ c, ρ k = true := Tree.read_iff ρ d.valid
 
+/-- Retain the faces which hold with dimension zero still free,
+then drop that dimension. Both polarities of its generator disappear.
+In particular the union of its endpoints does not cover its interior. -/
+def throughout (r : Dim) : Dim :=
+  rebuild false (fun k => match k.index with
+    | 0 => zero
+    | n+1 => atom ⟨n,k.negative⟩) r.tree
+
+private def free (ρ : Env) : Env
+  | ⟨0,_⟩ => false
+  | ⟨n+1,s⟩ => ρ ⟨n,s⟩
+
+private theorem eval_throughout (r : Dim) : r.throughout.eval ρ = r.eval (free ρ) := by
+  unfold throughout
+  rw [eval_rebuild ρ _ _ r.valid]
+  change r.tree.read _ = r.tree.read _
+  congr 1
+  funext k
+  rcases k with ⟨n,b⟩
+  cases n <;> simp [free,zero]
+
+private theorem shift_free : mapEnv shift (free ρ) = ρ := by
+  funext k
+  rcases k with ⟨n,b⟩
+  cases b <;> simp [shift,mapEnv,dual,Literal.flip,free]
+
+private theorem up_free (θ : Nat → Dim) : mapEnv (up θ) (free ρ) = free (mapEnv θ ρ) := by
+  funext k
+  rcases k with ⟨n,b⟩
+  cases n <;> cases b
+  · rfl
+  · rfl
+  · simp [mapEnv,up,free,wk,shift_free]
+  · simp only [mapEnv,up,free,ite_true,wk,eval_subst,← dual_map,shift_free]
+
+theorem throughout_subst (r : Dim) (θ : Nat → Dim) :
+    (r.subst (up θ)).throughout = r.throughout.subst θ := by
+  ext
+  simp only [eval_throughout, eval_subst, up_free]
+
+theorem throughout_iff (r : Dim) (θ : Nat → Dim) :
+    r.throughout.subst θ = one ↔ r.subst (up θ) = one := by
+  rw [← throughout_subst,eq_one_iff,eval_throughout,eq_one_iff]
+  have e : free (fun _ => false) = fun _ => false := by
+    funext k
+    rcases k with ⟨n,b⟩
+    cases n <;> rfl
+  rw [e]
+
+theorem throughout_join (r s : Dim) :
+    (r.join s).throughout = r.throughout.join s.throughout := by
+  ext
+  simp only [eval_throughout,eval_join]
+
 end Dim
 end Jihoo
