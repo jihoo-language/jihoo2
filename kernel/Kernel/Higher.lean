@@ -1,4 +1,5 @@
 import Kernel.Higher.Declaration
+import Kernel.Higher.Descent
 
 /-! A separate, proof-producing checker for fibrant types. Unlike an
 unconstrained core line, a type path in this syntax supports transport. -/

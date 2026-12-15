@@ -74,9 +74,9 @@ end Term
 
 namespace Boundary
 
-private def select (xs : List Term) (js : List Nat) := js.map (fun k => xs.getD k .nil)
+def select (xs : List Term) (js : List Nat) := js.map (fun k => xs.getD k .nil)
 
-private def payload (d : Term) (xs : List Term) (ds : List Dim) (fs : Term) :=
+def payload (d : Term) (xs : List Term) (ds : List Dim) (fs : Term) :=
   (fs.specialize d.universes (d.params ++ xs) ds).items
 
 def value (d : Term) (xs recs : List Term) (ds : List Dim) : Boundary → Term
