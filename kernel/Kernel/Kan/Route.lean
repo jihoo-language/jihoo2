@@ -119,8 +119,8 @@ structure Difference where
   second : Tm
   deriving Repr, DecidableEq
 
-/-- Determine whether there is a square between two checked paths.
-    A disagreement is reported at the first distinguishing input. -/
+/-- Compare on a symbolic input or on all concrete rows. Only a
+    distinguishing input can refute the square. -/
 def compare (q : Route a b) (xs : Enumeration a) :
     Verdict Difference (p.path.Homotopic q.path) :=
   let same := fun x : a.Elem =>
@@ -128,7 +128,10 @@ def compare (q : Route a b) (xs : Enumeration a) :
     let z := q.lower.run x
     if e : y.val = z.val then Verdict.ok (Subtype.ext e : y = z)
     else .error (Difference.mk x.val y.val z.val) (fun h => e (congrArg Subtype.val h))
-  (xs.all same).adapt (p.homotopic_iff q).symm
+  (xs.check same (p.lower.compact q.lower) fun _ =>
+    match xs.probe.compare p.lower q.lower with
+    | .isTrue h => some ⟨xs.probe.same_action _ _ h⟩
+    | .isFalse _ => none).adapt (p.homotopic_iff q).symm
 
 theorem compare_iff (q : Route a b) (xs : Enumeration a) :
     (p.compare q xs).isOk ↔ p.path.Homotopic q.path := Verdict.correct _

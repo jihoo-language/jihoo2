@@ -54,6 +54,27 @@ def pairIso (a b : Code) : Iso (a.prod b).Elem (a.Elem × b.Elem) :=
 
 end Code
 
+/-- Expose both fields of a symbolic pair before running the programs.
+    Plain conversion of an open variable does not include pair eta. -/
+def Probe.prod {a b : Code} (l : Probe a) (r : Probe b) : Probe (a.prod b) where
+  expand t := pair (l.expand (fst t)) (r.expand (snd t)) b.ty
+  typed h := by
+    have z := HasType.snd h
+    rw [b.typed.inst_closed] at z
+    exact .pair (l.typed (.fst h)) (b.typed.inContext _)
+      (by rw [b.typed.inst_closed]; exact r.typed z)
+  inst t u := by
+    change pair ((l.expand (fst t)).inst u) ((r.expand (snd t)).inst u)
+      (b.ty.subst (up (single u))) = _
+    rw [l.inst,r.inst,b.typed.subst_closed]
+    rfl
+  covers z h := by
+    obtain ⟨x,y,rfl⟩ := Code.surj z
+    have hx := l.covers x ((h.map fst Par.fst).trans (Par.first (.refl _)).steps.conv)
+    have hy := r.covers y ((h.map snd Par.snd).trans (Par.second (.refl _)).steps.conv)
+    exact (hx.map (fun t => pair t _ b.ty) (fun g => .pair g (.refl _) (.refl _))).trans
+      (hy.map (fun t => pair x.val t b.ty) (fun g => .pair (.refl _) g (.refl _)))
+
 def Decoder.prod {a b : Code} (d : Decoder a) (e : Decoder b) : Decoder (a.prod b) where
   decode
     | .pair x y => Code.pack <$> d.decode x <*> e.decode y
@@ -65,6 +86,8 @@ def Decoder.prod {a b : Code} (d : Decoder a) (e : Decoder b) : Decoder (a.prod 
 
 def Enumeration.prod {a b : Code} (xs : Enumeration a) (ys : Enumeration b) :
     Enumeration (a.prod b) where
+  probe := xs.probe.prod ys.probe
+  rowHint := xs.rowHint * ys.rowHint
   rows _ :=
     let right := ys.values
     xs.values.flatMap fun x => right.map (Code.pack x)

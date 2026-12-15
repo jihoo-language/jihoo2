@@ -16,6 +16,7 @@ private def roundTrip (t : Tm) :=
   | .ok [f] => f.term.toOption == some t
   | _ => false
 
+#guard messages (include_str "../samples/wide.sexp") == some #["ok","ok"]
 #guard messages (include_str "../samples/transport.sexp") == some #[
   "(line bit) -> bit", "ok", "yes : bit", "ok", "no : bit", "(dlam yes) : (line bit)"]
 #guard ((Driver.run (include_str "../samples/words.sexp")).toOption.bind Output.code) ==
@@ -26,6 +27,8 @@ private def roundTrip (t : Tm) :=
 #guard messages "(run (swap bit bit) (pair yes no bit))" ==
   some #["(pair no yes bit) : (sigma bit bit)"]
 #guard messages "(fill bit (((i 0) (ua bit bit flip flip))) () yes)" == some #["yes : bit"]
+#guard messages "(infer (refl (block 1 (univ 0))))" ==
+  some #["(sigma (univ 0) (univ 0)) -> (sigma (univ 0) (univ 0))"]
 #guard messages "(run (block 1 (ua bit bit flip flip)) (pair no yes bit))" ==
   some #["(pair yes no bit) : (sigma bit bit)"]
 #guard messages "(run (refl (univ 2)) (univ 1))" == some #["(univ 1) : (univ 2)"]

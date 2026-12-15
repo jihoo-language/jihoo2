@@ -52,8 +52,9 @@ def dim : Form → Except String Dim
 def domain : Form → Except String Domain
   | .atom "bit" => pure .bit
   | .group [.atom "prod",a,b] => Domain.prod <$> domain a <*> domain b
+  | .group [.atom "block",.atom n,a] => Domain.block <$> domain a <*> number n
   | .group [.atom "line",a] => Domain.lines <$> domain a
-  | _ => throw "expected a finite domain built from bit, prod and line"
+  | _ => throw "expected a finite domain built from bit, prod, block and line"
 
 def term : Form → Except String Tm
   | .atom "bit" => pure Word.bit
@@ -67,6 +68,8 @@ def term : Form → Except String Tm
   | .group [.atom "app",t,u] => Tm.app <$> term t <*> term u
   | .group [.atom "sigma",a,b] => Tm.sigma <$> term a <*> term b
   | .group [.atom "prod",a,b] => do return .sigma (← term a) (← term b).wk
+  | .group [.atom "block",.atom n,a] => do
+    return (← number n).repeat (fun t => Tm.sigma t t.wk) (← term a)
   | .group [.atom "pair",x,y,b] => Tm.pair <$> term x <*> term y <*> term b
   | .group [.atom "fst",p] => Tm.fst <$> term p
   | .group [.atom "snd",p] => Tm.snd <$> term p

@@ -18,8 +18,9 @@ private inductive Query where
   | square (p q : Word.Loop)
   | endpoints (p : Word.Loop) (x y : Tm)
   | predicate (f : Tm)
-  | identity (d : Proof.Domain) (f : Tm)
+  | involution (d : Proof.Domain) (f : Tm)
   | constant (d : Proof.Domain) (f : Tm)
+  | wideSquare (d : Proof.Domain) (p q : Proof.Expr)
   | shared (defs : List Proof.Expr) (goal : Proof.Expr)
 
 @[noinline] private def run : Query → Bool
@@ -35,11 +36,12 @@ private inductive Query where
   | .square p q => (p.compare q Word.triples).isOk
   | .endpoints p x y => (p.check x y).isOk
   | .predicate f => (Word.checkToggle (Word.bitCode.prod Word.bitCode) f).isOk
-  | .identity d f => (Proof.Expr.ua d d f f).infer.isOk
+  | .involution d f => (Proof.Expr.ua d d f f).infer.isOk
   | .constant d f =>
     match (Proof.Expr.ua d d f f).infer with
     | .error (.equivalence (.left _ _)) => true
     | _ => false
+  | .wideSquare d p q => (p.square q d d).isOk
   | .shared defs goal =>
     match Proof.Scope.load defs with
     | .error _ => false
@@ -89,9 +91,14 @@ def main : IO Unit := do
     (.equivalence { Word.triples with table := .direct } controlled controlled)
   reportTime "controlled flip with full normalization"
     (.equivalence { Word.triples with decoder := none, table := .direct } controlled controlled)
-  let d := (6 : Nat).repeat (fun a => Proof.Domain.prod a a) .bit
+  let d := Proof.Domain.bit.block 6
   let (ones,t) := (6 : Nat).repeat (fun (x,a) => (pair x x a, sigma a a)) (yes,bit)
-  reportTime "64-bit identity verification" (.identity d (lam t (var 0)))
+  reportTime "64-bit identity verification" (.involution d (lam t (var 0)))
+  let half := (Proof.Domain.bit.block 5).code.ty
+  let swap := lam t (pair (snd (var 0)) (fst (var 0)) half)
+  reportTime "64-bit half swap verification" (.involution d swap)
+  let neg := Paths.negate.block 6
+  reportTime "64-bit double negation square" (.wideSquare d (neg.trans neg) (.refl t))
   reportTime "64-bit first counterexample" (.constant d (lam t ones))
   for n in [16,64,512] do
     reportTime s!"check and run 2^{n} shared negations" (.shared (Paths.powers n) (.ref n))

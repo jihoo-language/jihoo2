@@ -26,10 +26,29 @@ def boolDecoder : Decoder bitCode where
     else none
   left x := by rcases bool_cases x with rfl | rfl <;> rfl
 
+-- Present a bit as a function of its two alternatives. For example,
+-- applying flip twice to this open argument recovers its normal form.
+private def expose := Tm.lam bit (.lam (.univ 0) (.lam (.var 0) (.lam (.var 1)
+    (.app (.app (.app (.var 3) (.var 2)) (.var 1)) (.var 0)))))
+
+private def exposeBit : Program bitCode bitCode :=
+  .ofTyped (t := expose) ((check_iff _ _).mp (by cbv))
+
+def bitProbe : Probe bitCode := .ofIdentity exposeBit (by
+  intro x
+  apply exposeBit.run_eq
+  rcases bool_cases x with rfl | rfl
+  · exact (evaluate_eq.mp (show (evaluate bit (.app expose no)).map Subtype.val =
+      .ok no by cbv)).2.1
+  · exact (evaluate_eq.mp (show (evaluate bit (.app expose yes)).map Subtype.val =
+      .ok yes by cbv)).2.1)
+
 def bits : Enumeration bitCode where
   rows _ := [boolVal false, boolVal true]
   covers x := by simpa using bool_cases x
   decoder := some boolDecoder
   table := Table.bool.reindex boolIso.symm
+  rowHint := 2
+  probe := bitProbe
 
 end Jihoo.Word

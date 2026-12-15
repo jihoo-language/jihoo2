@@ -17,6 +17,16 @@ def Domain.code : Domain → Code
   | .prod a b => a.code.prod b.code
   | .lines a => a.code.lines
 
+def Domain.block (d : Domain) : Nat → Domain
+  | 0 => d
+  | n+1 =>
+    let e := d.block n
+    .prod e e
+
+theorem Domain.block_code (d : Domain) (n : Nat) :
+    (d.block n).code = d.code.block n := by
+  induction n <;> simp [block,code,Code.block, *]
+
 def Domain.enumerate : (d : Domain) → Enumeration d.code
   | .bit => Word.bits
   | .prod a b => a.enumerate.prod b.enumerate

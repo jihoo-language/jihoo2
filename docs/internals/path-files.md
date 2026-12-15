@@ -112,6 +112,11 @@ A path is an earlier name or one of the following forms.
 | `(block n p)` | Apply `p` to a balanced product of `2^n` inputs. |
 
 Finite domains `D` and `E` are `bit`, `(prod D E)` and `(line D)`.
+Both domains and types accept `(block n A)` for a balanced product of
+`2^n` copies. Try the [wide example](../../kernel/samples/wide.sexp)
+with `./kernel/route kernel/samples/wide.sexp`. Its two squares use
+[symbolic comparison](kan.md#comparing-programs-on-a-variable).
+
 Exhaustive checks can take exponential time in the number of bits.
 Use structural operations such as `prod`, `toggle` and `block` to reuse
 proofs for larger types.
@@ -126,7 +131,7 @@ under that binder automatically.
 ```text
 term ::= bit | yes | no | flip | (var n) | (univ n)
        | (pi A B) | (lam A t) | (app f x)
-       | (sigma A B) | (prod A B) | (pair x y B) | (fst p) | (snd p)
+       | (sigma A B) | (prod A B) | (block n A) | (pair x y B) | (fst p) | (snd p)
        | (line A) | (dlam t) | (dapp p r)
 dim  ::= 0 | 1 | (i n) | (rev r) | (meet r s) | (join r s)
 ```

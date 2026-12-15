@@ -52,6 +52,7 @@ def Decoder.lines {a : Code} (d : Decoder a) : Decoder a.lines where
     exact congrArg some (Code.bind_unbind p)
 
 def Enumeration.lines {a : Code} (xs : Enumeration a) : Enumeration a.lines where
+  rowHint := xs.rowHint
   rows _ := xs.values.map Code.bind
   all := fun {_ P} verify =>
     (xs.all (P := fun x => P (Code.bind x)) fun x => verify (Code.bind x)).adapt (by

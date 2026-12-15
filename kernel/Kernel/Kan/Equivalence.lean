@@ -1,4 +1,5 @@
 import Kernel.Kan.Decoder
+import Kernel.Kan.Probe
 import Kernel.Kan.Table
 
 /-! Decide inverse laws by conversion on normal elements. A successful
@@ -15,6 +16,8 @@ structure Enumeration (a : Code) where
     (Verdict.all verify (rows ())).adapt ⟨fun h x => h x (covers x), fun h x _ => h x⟩
   decoder : Option (Decoder a) := none
   table : Table a.Elem := .direct
+  probe : Probe a := .input a
+  rowHint : Nat := 0
 
 inductive EquivError where
   | forward (why : Failure)
@@ -29,6 +32,29 @@ namespace Enumeration
 
 /-- Materialize the rows only for clients that explicitly ask for them. -/
 def values (xs : Enumeration a) := xs.rows ()
+
+/-- Ask the visitor for its first input without materializing a list.
+    An empty domain has no such input. -/
+private def first (xs : Enumeration a) : Option a.Elem :=
+  (xs.all (P := fun _ => False) fun x => Verdict.error x id).problem
+
+/-- The table is usually cheaper on small domains. For a wide domain,
+    test a concrete input before trying to prove agreement symbolically.
+    Failure of the symbolic test never refutes the desired property. -/
+def check {ε : Type} {P : a.Elem → Prop} (xs : Enumeration a)
+    (visit : (x : a.Elem) → Verdict ε (P x))
+    (compact : Bool) (prove : Unit → Option (PLift (∀ x, P x))) : Verdict ε (∀ x, P x) :=
+  if xs.rowHint ≤ 256 || !compact then xs.all visit
+  else
+    match xs.first with
+    | none => xs.all visit
+    | some x =>
+      match visit x with
+      | .error err n => .error err (fun h => n (h x))
+      | .ok _ =>
+        match prove () with
+        | some h => .ok h.down
+        | none => xs.all visit
 
 def run (ys : Enumeration b) (p : Program a b) : a.Elem → b.Elem :=
   match ys.decoder with
@@ -89,7 +115,10 @@ def checkRoundTrip (xs : Enumeration a) (err : Tm → Tm → EquivError) :
     let y := q.run (p.run x)
     if e : y.val = x.val then Verdict.ok (Subtype.ext e : y = x)
     else .error (err x.val y.val) (fun h => e (congrArg Subtype.val h))
-  (xs.all verify).adapt (p.round_trip q).symm
+  (xs.check verify (p.compact q) fun _ =>
+    match xs.probe.test p q with
+    | .isTrue h => some ⟨xs.probe.restores p q h⟩
+    | .isFalse _ => none).adapt (p.round_trip q).symm
 
 end Program
 

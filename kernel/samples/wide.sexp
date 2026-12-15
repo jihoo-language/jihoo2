@@ -1,0 +1,12 @@
+-- 64 independent bits. Both squares quantify over all 2^64 inputs.
+(path invert (block 6 (ua bit bit flip flip)))
+(square (block 6 bit) (block 6 bit)
+  (trans invert invert) (refl (block 6 bit)))
+
+-- Check a proposed involution against a structural swap.
+(path exchange
+  (ua (block 6 bit) (block 6 bit)
+    (lam (block 6 bit) (pair (snd (var 0)) (fst (var 0)) (block 5 bit)))
+    (lam (block 6 bit) (pair (snd (var 0)) (fst (var 0)) (block 5 bit)))))
+(square (block 6 bit) (block 6 bit)
+  exchange (swap (block 5 bit) (block 5 bit)))

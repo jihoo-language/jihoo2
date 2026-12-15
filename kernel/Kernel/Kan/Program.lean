@@ -98,11 +98,32 @@ abbrev family := Family.decode Elem
 
 end Code
 
+/-- A cost hint for the optional open conversion pass. A neutral
+    function applied to another application can nest both branches
+    of a conditional in the normal form. Sibling outputs are independent.
+    Stop counting once the hint would disable the shortcut. -/
+private def limit := 8
+
+private def appCost (f x : Tm) (u v : Nat) : Nat :=
+  let extra := match f,x with
+    | .lam ..,_ => 0
+    | _,.app .. => 1
+    | _,_ => 0
+  min (limit + 1) (u + v + extra)
+
+private def weight : Tm → Nat
+  | .app f x => appCost f x (weight f) (weight x)
+  | .pair x y _ => max (weight x) (weight y)
+  | .lam _ x | .fst x | .snd x | .dapp x _ | .dlam x => weight x
+  | _ => 0
+
 structure Program (a b : Code) where
   term : Tm
   typed : HasType [] term (a.arr b)
   run : a.Elem → b.Elem
   runs : ∀ x, Steps (app term x.val) (run x).val
+  form : Thunk (NormalForm term) := ⟨fun _ => normalize term (typed.normalizes .nil)⟩
+  calls : { n : Nat // n = weight term } := ⟨_,rfl⟩
 
 namespace Program
 variable {a b c : Code} (p : Program a b)
@@ -122,11 +143,21 @@ def ofTyped {t : Tm} (h : HasType [] t (a.arr b)) : Program a b :=
   let apply := fun x : a.Elem => show HasType [] (app t x.val) b.ty from by
     have e := h.app x.property.1
     rwa [b.typed.inst_closed] at e
-  ⟨t,h,fun x => b.reduce _ (apply x),fun x => b.reduces (apply x)⟩
+  { term := t, typed := h
+    run := fun x => b.reduce _ (apply x)
+    runs := fun x => b.reduces (apply x) }
 
 theorem run_eq {x : a.Elem} {y : b.Elem} (s : Steps (app p.term x.val) y.val) :
     p.run x = y :=
   Subtype.ext (((p.runs x).confluent s).normal (p.run x).property.2 y.property.2)
+
+private theorem same_cost {n : Nat} (x y : { k : Nat // k = n }) : x = y :=
+  Subtype.ext (x.property.trans y.property.symm)
+
+private theorem same_normal {t : Tm} (x y : Thunk (NormalForm t)) : x = y := by
+  obtain ⟨x⟩ := x
+  obtain ⟨y⟩ := y
+  exact congrArg Thunk.mk (funext fun u => Subtype.ext (normalForm_unique (x u) (y u) (.refl t)))
 
 /-- A program can change its evaluation strategy without changing
     its meaning. Confluence forces the same answer on every input. -/
@@ -134,10 +165,12 @@ theorem run_eq {x : a.Elem} {y : b.Elem} (s : Steps (app p.term x.val) y.val) :
   have eq : p.run = q.run := funext fun x => p.run_eq (by rw [e]; exact q.runs x)
   cases p; cases q
   cases e; cases eq
-  rfl
+  congr 1
+  · apply same_normal
+  · apply same_cost
 
 def withRun (f : a.Elem → b.Elem) (e : ∀ x, f x = p.run x) : Program a b :=
-  ⟨p.term, p.typed, f, fun x => by rw [e]; exact p.runs x⟩
+  ⟨p.term, p.typed, f, (fun x => by rw [e]; exact p.runs x), p.form, p.calls⟩
 
 theorem correct {t : Tm} {x : a.Elem} (e : a.read t = .ok x) :
     b.read (app p.term t) = .ok (p.run x) := by
@@ -170,9 +203,36 @@ theorem trans_step (q : Program b c) (t : Tm) :
   rw [← e]
   exact .beta (.refl _) (.refl _)
 
+/-- A composition can share the normal forms of both subprograms.
+    Keep this work suspended until a symbolic comparison needs it. -/
+def combine {t : Tm} {d : Code} (h : Normalizes t) (f : Tm → Tm → Tm)
+    (map : ∀ {x y u v}, Par x y → Par u v → Par (f x u) (f y v))
+    (q : Program d c) (e : t = f p.term q.term) : Thunk (NormalForm t) :=
+  ⟨fun _ =>
+    let x := p.form.get
+    let y := q.form.get
+    have steps : Steps t (f x.val y.val) := by
+      rw [e]
+      exact (x.property.1.map (fun a => f a _) (fun r => map r (.refl _))).trans
+        (y.property.1.map (f x.val) (fun r => map (.refl _) r))
+    let z := normalize (f x.val y.val) (h.conv steps.conv)
+    ⟨z.val,steps.trans z.property.1,z.property.2⟩⟩
+
+def pairCalls {d : Code} (q : Program a d) :
+    { n : Nat // n = weight (lam a.ty (pair (app p.term (var 0)) (app q.term (var 0)) d.ty)) } :=
+  ⟨max (appCost p.term (var 0) p.calls.val 0) (appCost q.term (var 0) q.calls.val 0),
+    by rw [p.calls.property,q.calls.property]; rfl⟩
+
+def compact {d : Code} (q : Program c d) : Bool := p.calls.val + q.calls.val ≤ limit
+
 def trans (q : Program b c) : Program a c where
   term := p.compose q
+  calls := ⟨appCost q.term (app p.term (var 0)) q.calls.val
+    (appCost p.term (var 0) p.calls.val 0), by rw [p.calls.property,q.calls.property]; rfl⟩
   typed := .lam a.typed (q.under (p.under a.input))
+  form := p.combine ((HasType.lam a.typed (q.under (p.under a.input))).normalizes .nil)
+    (fun f g => lam a.ty (app g (app f (var 0))))
+    (fun u v => .lam (.refl _) (.app v (.app u (.refl _)))) q rfl
   run := q.run ∘ p.run
   runs x := (p.trans_step q x.val).steps.trans
     (((p.runs x).map (app q.term) (fun h => .app (.refl _) h)).trans (q.runs _))

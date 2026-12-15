@@ -38,10 +38,18 @@ def second (a b : Code) : Program (a.prod b) b where
 private def both (p : Program a b) (q : Program a c) :=
   pair (app p.term (var 0)) (app q.term (var 0)) c.ty
 
+private theorem pairTyped (p : Program a b) (q : Program a c) :
+    HasType [] (lam a.ty (p.both q)) (a.arr (b.prod c)) :=
+  .lam a.typed (.pair (p.under a.input) (c.typed.inContext _)
+    (by rw [c.typed.inst_closed]; exact q.under a.input))
+
 def pairWith (p : Program a b) (q : Program a c) : Program a (b.prod c) where
   term := lam a.ty (p.both q)
-  typed := .lam a.typed (.pair (p.under a.input) (c.typed.inContext _)
-    (by rw [c.typed.inst_closed]; exact q.under a.input))
+  typed := p.pairTyped q
+  calls := p.pairCalls q
+  form := p.combine ((p.pairTyped q).normalizes .nil)
+    (fun f g => lam a.ty (pair (app f (var 0)) (app g (var 0)) c.ty))
+    (fun u v => .lam (.refl _) (.pair (.app u (.refl _)) (.app v (.refl _)) (.refl _))) q rfl
   run x := Code.pack (p.run x) (q.run x)
   runs x := by
     refine .step (.beta (.refl _) (.refl _)) ?_

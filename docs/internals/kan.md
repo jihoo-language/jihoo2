@@ -200,6 +200,38 @@ their universe paths.
 gives three word operations that work on any number of bits in parallel.
 The inverse path restores the original words.
 
+## Comparing programs on a variable
+
+A [symbolic input](../../kernel/Kernel/Kan/Probe.lean) is a well-typed
+expression in one variable. Substituting any normal input must give
+back that input by conversion. For a pair, the expression reconstructs
+both fields from projections. For a bit, it presents the variable as
+a function choosing between two alternatives. These expansions use
+the canonical forms of closed values and add no conversion rule to
+the core.
+
+If the two programs have convertible results on this input,
+`Probe.same_action` proves agreement on every normal input.
+`Probe.restores` gives the corresponding rule for an inverse law.
+For example, the [wide examples](../../kernel/samples/wide.sexp)
+check a swap of two halves and a double negation over 64 bits.
+Both would require `2^64` rows by exhaustive testing.
+
+The finite checker uses concrete rows for small tables. On a larger
+domain it tests the first row before attempting symbolic conversion.
+A symbolic mismatch alone cannot refute a claim. When conversion is
+inconclusive the checker still needs a concrete counterexample or
+a complete traversal.
+
+Normalizing an open term can itself be expensive. Compositions and
+pairs share the normal forms of their component functions, computed
+only on demand. A cost estimate counts nested calls to unknown
+functions along each output, since nested conditionals can duplicate
+both branches. The checker skips the optional comparison when the
+estimate is high. These choices affect performance only. Neither a
+row estimate nor a cost estimate is evidence for a positive or
+negative answer.
+
 ## Composing proofs without enumerating the inputs
 
 [Product operations](../../kernel/Kernel/Kan/Parallel.lean) build

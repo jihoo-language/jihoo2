@@ -92,6 +92,11 @@ open Jihoo.Kan Jihoo.Examples Jihoo.Word
 #guard (rotation.map Circuit.compile).toOption == some ⟨.y,.z,.x⟩
 #guard (controlledFlip.map Circuit.compile).toOption == some ⟨.x,.y,.xor .z (.and .x .y)⟩
 
+-- Eta expansion of the symbolic bit exposes both alternatives.
+#guard !(Probe.input bitCode |>.test flipRoute.lower flipRoute.lower).decide
+#guard (bitProbe.test flipRoute.lower flipRoute.lower).decide
+#guard (bitProbe.compare (flipRoute.trans flipRoute).lower (.identity _)).decide
+
 private def checkReversible (p : Loop) : Bool :=
   let g := Circuit.compile p
   let h := Circuit.compile p.reverse
@@ -195,7 +200,7 @@ private def issue {α ε : Type} : Except ε α → Option ε
 
 -- A complete product has far more rows than a test can allocate.
 -- Identity needs none and a constant function fails on the first.
-private def wide : Domain := (6 : Nat).repeat (fun d => .prod d d) .bit
+private def wide := Domain.bit.block 6
 private def wideVal (b : Tm) :=
   ((6 : Nat).repeat (fun (x,t) => (pair x x t, sigma t t)) (b,bit)).1
 private def wideId := lam wide.code.ty (var 0)
@@ -206,6 +211,40 @@ private def wideConst := lam wide.code.ty (wideVal yes)
   some (.equivalence (.left (wideVal no) (wideVal yes)))
 #guard issue ((negate.block 6).square (.refl wide.code.ty) wide wide) ==
   some (.action ⟨wideVal no,wideVal yes,wideVal no⟩)
+
+-- The first row is fixed by both programs, but a later row refutes
+-- equality. An inconclusive symbolic comparison must fall back.
+private def half := Domain.bit.block 3
+private def word16 := half.prod half
+private def exchange := Expr.swap half.code.ty half.code.ty
+#guard match issue (exchange.square (.refl word16.code.ty) word16 word16) with
+  | some (.action d) => d.first != d.second
+  | _ => false
+#guard (exchange.trans exchange).square (.refl word16.code.ty) word16 word16 |>.isOk
+
+-- A conditional can be extensionally trivial on every concrete input
+-- even though its open normal form still contains both branches.
+private def seven := three.prod (Domain.bit.block 2)
+private def nine := (Domain.prod .bit .bit).prod seven
+private def ctrl := Expr.prod (.toggle bit (lam bit (var 0))) (.refl seven.code.ty)
+#guard match (ctrl.trans ctrl).expect nine.code nine.code with
+  | .error _ => false
+  | .ok p =>
+    !(nine.enumerate.probe.compare p.lower (.identity _)).decide &&
+    (p.compare (.refl _) nine.enumerate).isOk
+
+private def repeatPath (p : Expr) (n : Nat) :=
+  p :: (List.range n).map fun j => Expr.trans (.ref j) (.ref j)
+
+-- Avoid expanding the branches of a repeated conditional in an
+-- open term. The concrete action on nine bits remains small.
+#guard match Scope.load (repeatPath ctrl 6) with
+  | .error _ => false
+  | .ok env => ((Expr.ref 6).square (.refl nine.code.ty) nine nine env).isOk
+
+#guard match Scope.load (repeatPath exchange 64) with
+  | .error _ => false
+  | .ok env => ((Expr.ref 64).square (.refl word16.code.ty) word16 word16 env).isOk
 
 #guard (negate.run yes).toOption == some (bit,no)
 #guard (throughAlias.check (app flip no) no).isOk
