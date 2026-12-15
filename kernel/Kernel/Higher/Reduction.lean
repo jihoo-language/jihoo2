@@ -38,7 +38,7 @@ rule deleting transport in a syntactically constant family. -/
 inductive Red (W : World) : Term → Term → Prop where
   | refl {t : Term} : Red W t t
   | trans {u v w : Term} : Red W u v → Red W v w → Red W u w
-  | delta {i d} : W.defs[i]? = some d → Red W (.ref i) d.value
+  | delta {i d us} : W.defs[i]? = some d → Red W (.ref i us) (d.value.levels us)
   | ann {a x} : Red W (.ann a x) x
   | app {u v x} : Red W u v → Red W (.app u x) (.app v x)
   | beta {b x} : Red W (.app (.lam b) x) (b.inst x)
@@ -71,6 +71,7 @@ inductive Red (W : World) : Term → Term → Prop where
 annotation or endpoint can never stand in for a proof of typing. -/
 inductive Conv (W : World) : Term → Term → Prop where
   | refl {x : Term} : Conv W x x
+  | level {l m : Level} : l.Same m → Conv W (.univ l) (.univ m)
   | heads {u v x y} : Red W u x → Red W v y → Conv W x y → Conv W u v
   | pi {a b c d} : Conv W a c → Conv W b d → Conv W (.pi a b) (.pi c d)
   | lam {a b} : Conv W a b → Conv W (.lam a) (.lam b)

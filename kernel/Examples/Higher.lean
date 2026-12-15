@@ -26,8 +26,8 @@ def examples : Result Theory := do
   let T ← Theory.empty.declare circle
   let T ← T.define loops (.line (loopAt (.var 0)))
   let T ← T.define (.arrow (.hit 0) (.hit 0)) (circleMap (loopAt (.var 0)))
-  let T ← T.define (.eq loops (.ref 0) (.ref 0))
-    (.line (.line (.app (.ref 1) (loopAt (.var 0)))))
+  let T ← T.define (.eq loops (.ref 0 []) (.ref 0 []))
+    (.line (.line (.app (.ref 1 []) (loopAt (.var 0)))))
   let T ← T.declare sphere
   let p := Term.cell 1 origin
   let l := Term.line p

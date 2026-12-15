@@ -12,7 +12,7 @@ structure Inferred (W : World) (Γ : Ctx) where
 
 structure Formed (W : World) (Γ : Ctx) where
   term : Term
-  level : Nat
+  level : Level
   proof : Forms W Γ term level
 
 structure Pass (W : World) where
@@ -37,9 +37,9 @@ private def synthesize (Γ : Ctx) : Term → Result (Inferred W Γ)
     match h : Γ.lookup i with
     | some _ => .ok ⟨_,_,.var h⟩
     | none => throw s!"unbound variable {i}"
-  | .ref i =>
+  | .ref i us =>
     match h : W.defs[i]? with
-    | some _ => .ok ⟨_,_,.ref h⟩
+    | some _ => .ok ⟨_,_,.ref (us := us) h⟩
     | none => throw s!"unknown definition {i}"
   | .univ l => .ok ⟨_,_,.univ (l := l)⟩
   | .hit i =>

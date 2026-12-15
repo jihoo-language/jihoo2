@@ -1,4 +1,5 @@
 import Kernel.Higher.Cell
+import Kernel.Higher.Level
 
 /-! Explicit syntax for the fibrant fragment. The ordinary core also
 admits lines without transport. Keeping the two term types distinct
@@ -11,8 +12,8 @@ computes at zero and one. Systems and lists of methods are internal
 syntax. They cannot be inferred as ordinary terms. -/
 inductive Term where
   | var (index : Nat)
-  | ref (index : Nat)
-  | univ (level : Nat)
+  | ref (index : Nat) (levels : List Level)
+  | univ (level : Level)
   | hit (index : Nat)
   | cell (index : Nat) (point : Point)
   | pi (domain codomain : Term)
@@ -41,47 +42,53 @@ namespace Term
 /-- A single traversal records which slots bind terms and which bind
 dimensions. Variable callbacks see both depths. In particular crossing
 a dimension abstraction also weakens any replacement term. -/
-def visit (f : Nat → Nat → Nat → Term) (g : Nat → Nat → Dim) (n m : Nat) : Term → Term
+def visit (l : Level → Level) (f : Nat → Nat → Nat → Term) (g : Nat → Nat → Dim) (n m : Nat) : Term → Term
   | .var i => f n m i
-  | .ref i => .ref i
-  | .univ i => .univ i
+  | .ref i us => .ref i (us.map l)
+  | .univ i => .univ (l i)
   | .hit i => .hit i
   | .cell i p => .cell i (p.subst (g m))
-  | .pi a b => .pi (visit f g n m a) (visit f g (n+1) m b)
-  | .lam b => .lam (visit f g (n+1) m b)
-  | .app u v => .app (visit f g n m u) (visit f g n m v)
-  | .sigma a b => .sigma (visit f g n m a) (visit f g (n+1) m b)
-  | .pair u v => .pair (visit f g n m u) (visit f g n m v)
-  | .fst u => .fst (visit f g n m u)
-  | .snd u => .snd (visit f g n m u)
-  | .path a x y => .path (visit f g n (m+1) a) (visit f g n m x) (visit f g n m y)
-  | .line u => .line (visit f g n (m+1) u)
-  | .atp p r x y => .atp (visit f g n m p) (r.subst (g m)) (visit f g n m x) (visit f g n m y)
-  | .coe a r u => .coe (visit f g n (m+1) a) (r.subst (g m)) (visit f g n m u)
-  | .hfill a w u r => .hfill (visit f g n m a) (visit f g n m w) (visit f g n m u) (r.subst (g m))
-  | .glue a w => .glue (visit f g n m a) (visit f g n m w)
-  | .pack w u => .pack (visit f g n m w) (visit f g n m u)
-  | .unglue a u => .unglue (visit f g n m a) (visit f g n m u)
-  | .elim i a w u => .elim i (visit f g (n+1) m a) (visit f g n m w) (visit f g n m u)
+  | .pi a b => .pi (visit l f g n m a) (visit l f g (n+1) m b)
+  | .lam b => .lam (visit l f g (n+1) m b)
+  | .app u v => .app (visit l f g n m u) (visit l f g n m v)
+  | .sigma a b => .sigma (visit l f g n m a) (visit l f g (n+1) m b)
+  | .pair u v => .pair (visit l f g n m u) (visit l f g n m v)
+  | .fst u => .fst (visit l f g n m u)
+  | .snd u => .snd (visit l f g n m u)
+  | .path a x y => .path (visit l f g n (m+1) a) (visit l f g n m x) (visit l f g n m y)
+  | .line u => .line (visit l f g n (m+1) u)
+  | .atp p r x y => .atp (visit l f g n m p) (r.subst (g m)) (visit l f g n m x) (visit l f g n m y)
+  | .coe a r u => .coe (visit l f g n (m+1) a) (r.subst (g m)) (visit l f g n m u)
+  | .hfill a w u r => .hfill (visit l f g n m a) (visit l f g n m w) (visit l f g n m u) (r.subst (g m))
+  | .glue a w => .glue (visit l f g n m a) (visit l f g n m w)
+  | .pack w u => .pack (visit l f g n m w) (visit l f g n m u)
+  | .unglue a u => .unglue (visit l f g n m a) (visit l f g n m u)
+  | .elim i a w u => .elim i (visit l f g (n+1) m a) (visit l f g n m w) (visit l f g n m u)
   | .nil => .nil
-  | .cons r u w => .cons (r.subst (g m)) (visit f g n m u) (visit f g n m w)
-  | .ann a u => .ann (visit f g n m a) (visit f g n m u)
+  | .cons r u w => .cons (r.subst (g m)) (visit l f g n m u) (visit l f g n m w)
+  | .ann a u => .ann (visit l f g n m a) (visit l f g n m u)
+
+/-- A reference can specialize all the universe parameters of a
+declaration simultaneously. An empty argument list keeps them as is. -/
+def levels (us : List Level) (u : Term) : Term :=
+  if us.isEmpty then u else
+  visit (Level.inst us) (fun _ _ i => var i) (fun _ => Dim.var) 0 0 u
 
 def raise (n m : Nat) (u : Term) :=
   if n == 0 && m == 0 then u
-  else visit (fun a _ i => var (if i < a then i else i+n))
+  else visit id (fun a _ i => var (if i < a then i else i+n))
     (fun b j => Dim.var (if j < b then j else j+m)) 0 0 u
 
 abbrev wk := raise 1 0
 abbrev dwk := raise 0 1
 
 def inst (b x : Term) :=
-  visit (fun n m i =>
+  visit id (fun n m i =>
     if i < n then var i else if i == n then x.raise n m else var (i-1))
     (fun _ => Dim.var) 0 0 b
 
 def dsub (σ : Nat → Dim) (u : Term) :=
-  visit (fun _ _ i => var i) (fun m j =>
+  visit id (fun _ _ i => var i) (fun m j =>
     if j < m then Dim.var j else if m == 0 then σ j
     else (σ (j-m)).subst fun k => Dim.var (k+m)) 0 0 u
 
@@ -105,7 +112,7 @@ def isEquiv (a b f : Term) : Term :=
 def equiv (a b : Term) : Term :=
   .sigma (arrow a b) (isEquiv a.wk b.wk (.var 0))
 
-def patch (l : Nat) (b : Term) : Term := .sigma (.univ l) (equiv (.var 0) b.wk)
+def patch (l : Level) (b : Term) : Term := .sigma (.univ l) (equiv (.var 0) b.wk)
 
 /-- Methods are bound over the dimension arguments of their cells.
 The wrappers are removed simultaneously to avoid traversing a large

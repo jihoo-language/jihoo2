@@ -11,8 +11,8 @@ private def proved {P : Prop} (h : P) : Result (Evidence P) := .ok ⟨(),h⟩
 
 def Term.kind : Term → String
   | .var i => s!"variable {i}"
-  | .ref i => s!"definition {i}"
-  | .univ l => s!"U {l}"
+  | .ref i _ => s!"definition {i}"
+  | .univ l => s!"U {repr l}"
   | .hit i => s!"type {i}"
   | .cell i p => s!"constructor {i}.{p.tag}"
   | .pi .. => "Pi"
@@ -38,6 +38,8 @@ def Term.kind : Term → String
 abbrev Compare (W : World) := (x y : Term) → Result (Evidence (Conv W x y))
 
 private def compareHeads {W : World} (go : Compare W) : Compare W
+  | .univ l, .univ m =>
+    if h : l.Same m then proved (.level h) else throw "universe levels differ"
   | .pi a b, .pi c d => do
     proved (.pi (← go a c).property (← go b d).property)
   | .lam b, .lam d => do proved (.lam (← go b d).property)

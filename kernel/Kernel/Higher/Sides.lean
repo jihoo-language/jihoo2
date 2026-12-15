@@ -74,7 +74,7 @@ def checkTube {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (a x : T
     | _ => throw "expected one face per wall"
   | _ => throw "expected an interval binder on each wall"
 
-def checkPatches {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (l : Nat) (a : Term) :
+def checkPatches {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (l : Level) (a : Term) :
     Term → Result { w // Patches W Γ l a w }
   | .nil => .ok ⟨.nil,.nil⟩
   | .cons r t tail => do

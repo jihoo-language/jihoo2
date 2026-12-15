@@ -16,7 +16,7 @@ private def onward {W : World} {u v : Term} (h : Red W u v)
 
 def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
   | 0, _ => .error "head reduction depth exceeded"
-  | n+1, .ref i =>
+  | n+1, .ref i _ =>
     match h : W.defs[i]? with
     | some _ => onward (.delta h) (head W n)
     | none => keep _

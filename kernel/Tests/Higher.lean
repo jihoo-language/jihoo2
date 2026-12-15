@@ -49,4 +49,23 @@ private def mixed := Term.line (.lam (.var 1))
   .line (.lam (.atp (.var 1) (.var 1) ff tt))
 #guard (Term.line (.cell 0 ⟨1,[Dim.var 1]⟩)).dinst Dim.one == .line (loopAt .one)
 
+private def l := Level.param 0
+private def m := Level.param 1
+#guard (l.join m).succ.Same (m.succ.join l.succ)
+#guard (l.join l.succ).Same l.succ
+#guard !(l.join 2000).Same (m.join 2000)
+#guard !(l.plus 1).Same (l.join 1)
+#guard ((l.join m).inst [1,3]).Same 3
+
+private def identity := Term.pi (.univ l) (.pi (.var 0) (.var 1))
+private def instantiation (u v : Level) : Result Theory := do
+  let T ← Theory.empty.define identity (.lam (.lam (.var 0)))
+  let goal := Term.pi (.univ u) (.pi (.var 0) (.var 1))
+  T.define goal (.ref 0 [v])
+
+#guard (instantiation 7 7).isOk
+#guard (instantiation (l.join m) (m.join l)).isOk
+#guard !(instantiation l m).isOk
+#guard !(instantiation 1 0).isOk
+
 end Jihoo.Tests.Higher

@@ -35,15 +35,15 @@ mutual
 /-- Synthesis exposes types only through forward computation. -/
 inductive Synth (W : World) : Ctx → Term → Term → Prop where
   | var {Γ : Ctx} {i a} : Γ.lookup i = some a → Synth W Γ (.var i) a
-  | ref {Γ i d} : W.defs[i]? = some d → Synth W Γ (.ref i) d.type
-  | univ {Γ l} : Synth W Γ (.univ l) (.univ (l+1))
+  | ref {Γ i d us} : W.defs[i]? = some d → Synth W Γ (.ref i us) (d.type.levels us)
+  | univ {Γ l} : Synth W Γ (.univ l) (.univ l.succ)
   | hit {Γ i S} : W.shapes[i]? = some S → Synth W Γ (.hit i) (.univ 0)
   | cell {Γ : Ctx} {i S p} : W.shapes[i]? = some S → Shape.Fits S Γ.dims p →
       Synth W Γ (.cell i p) (.hit i)
   | pi {Γ a b l m} : Forms W Γ a l → Forms W (Γ.bind a) b m →
-      Synth W Γ (.pi a b) (.univ (max l m))
+      Synth W Γ (.pi a b) (.univ (l.join m))
   | sigma {Γ a b l m} : Forms W Γ a l → Forms W (Γ.bind a) b m →
-      Synth W Γ (.sigma a b) (.univ (max l m))
+      Synth W Γ (.sigma a b) (.univ (l.join m))
   | app {Γ f t a b x} : Synth W Γ f t → Red W t (.pi a b) → Checks W Γ x a →
       Synth W Γ (.app f x) (b.inst x)
   | fst {Γ p t a b} : Synth W Γ p t → Red W t (.sigma a b) → Synth W Γ (.fst p) a
@@ -67,7 +67,7 @@ inductive Synth (W : World) : Ctx → Term → Term → Prop where
       Synth W Γ (.elim i a w x) (a.inst x)
   | ann {Γ a l x} : Forms W Γ a l → Checks W Γ x a → Synth W Γ (.ann a x) a
 
-inductive Forms (W : World) : Ctx → Term → Nat → Prop where
+inductive Forms (W : World) : Ctx → Term → Level → Prop where
   | intro {Γ a t l} : Synth W Γ a t → Red W t (.univ l) → Forms W Γ a l
 
 /-- Checking is used with an already formed goal. In particular the
@@ -92,7 +92,7 @@ inductive Tube (W : World) : Ctx → Term → Term → Term → Prop where
       Conv W (b.dinst Dim.zero) (x.dsub (Face.subst f)) →
       Agrees W r (.line b) w → Tube W Γ a x w → Tube W Γ a x (.cons r (.line b) w)
 
-inductive Patches (W : World) : Ctx → Nat → Term → Term → Prop where
+inductive Patches (W : World) : Ctx → Level → Term → Term → Prop where
   | nil {Γ l a} : Patches W Γ l a .nil
   | cons {Γ : Ctx} {l} {a : Term} {r : Dim} {f b e w} : r.width ≤ Γ.dims → r.faces = [f] →
       Checks W (Γ.restrict f) (.pair b e) (Term.patch l (a.dsub (Face.subst f))) →
