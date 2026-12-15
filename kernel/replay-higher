@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Check independent Agda translations. No Agda library checkout is needed.
+set -euo pipefail
+root=$(cd "$(dirname "$0")" && pwd)
+if ! command -v agda >/dev/null; then
+  echo "replay-higher requires Cubical Agda on PATH" >&2
+  exit 1
+fi
+(cd "$root" && lake -q build higher)
+tmp=$(mktemp -d)
+trap 'rm -f -- "$tmp/Replay.agda" "$tmp/Replay.agdai"; rmdir -- "$tmp"' EXIT
+if [ "$#" -eq 0 ]; then
+  set -- "$root"/samples/{circle,surfaces,glue}.sexp
+fi
+for path in "$@"; do
+  printf 'Replaying %s\n' "$path"
+  "$root/.lake/build/bin/higher" --agda "$path" >"$tmp/Replay.agda"
+  (cd "$tmp" && agda --no-libraries --cubical --safe --warning=error Replay.agda)
+done

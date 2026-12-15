@@ -37,7 +37,7 @@ def Term.kind : Term → String
 
 abbrev Compare (W : World) := (x y : Term) → Result (Evidence (Conv W x y))
 
-private def compareHeads {W : World} (go : Compare W) : Compare W
+private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
   | .univ l, .univ m =>
     if h : l.Same m then proved (.level h) else throw "universe levels differ"
   | .pi a b, .pi c d => do
@@ -88,13 +88,13 @@ private def compareHeads {W : World} (go : Compare W) : Compare W
     proved (.pairEtaR (← go (.fst t) a).property (← go (.snd t) b).property)
   | .lam b, t => do proved (.funEtaL (← go b (.app t.wk (.var 0))).property)
   | t, .lam b => do proved (.funEtaR (← go (.app t.wk (.var 0)) b).property)
-  | .line (.atp p r x y), t => do
-    if h : r = Dim.var 0 then
-      proved (h ▸ Conv.pathEtaL (Conv.atp (← go p t.dwk).property (Conv.refl (x := x)) (Conv.refl (x := y))))
+  | .line b, t => do
+    let ⟨.atp p r _ _,e⟩ ← head W depth b | throw "expected a path application for eta"
+    if h : r = Dim.var 0 then proved (.pathEtaL (h ▸ e) (← go p t.dwk).property)
     else throw "path eta needs the bound dimension"
-  | t, .line (.atp p r x y) => do
-    if h : r = Dim.var 0 then
-      proved (h ▸ Conv.pathEtaR (Conv.atp (← go t.dwk p).property (Conv.refl (x := x)) (Conv.refl (x := y))))
+  | t, .line b => do
+    let ⟨.atp p r _ _,e⟩ ← head W depth b | throw "expected a path application for eta"
+    if h : r = Dim.var 0 then proved (.pathEtaR (h ▸ e) (← go t.dwk p).property)
     else throw "path eta needs the bound dimension"
   | x, y => throw s!"cannot convert {x.kind} to {y.kind}"
 
@@ -105,7 +105,7 @@ def convert (W : World) : Nat → Compare W
     let ⟨a, hx⟩ ← head W (n+1) x
     let ⟨b, hy⟩ ← head W (n+1) y
     if h : a = b then return ⟨(), .heads hx hy (h ▸ Conv.refl)⟩
-    let c ← compareHeads (convert W n) a b
+    let c ← compareHeads (convert W n) (n+1) a b
     return ⟨(), .heads hx hy c.property⟩
 
 end Jihoo.Higher

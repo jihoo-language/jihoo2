@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Leave stdout available for computed values or the replay module.
+set -euo pipefail
+root=$(cd "$(dirname "$0")" && pwd)
+(cd "$root" && lake -q build higher >&2)
+exec "$root/.lake/build/bin/higher" "$@"

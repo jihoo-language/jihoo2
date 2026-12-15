@@ -11,8 +11,14 @@ name = "Kernel"
 [[lean_lib]]
 name = "Word"
 
+[[input_dir]]
+name = "samples"
+path = "samples"
+text = true
+
 [[lean_lib]]
 name = "Tests"
+needs = ["samples"]
 
 [[lean_lib]]
 name = "Examples"
@@ -28,9 +34,22 @@ name = "Audit"
 name = "proofExport"
 root = "ProofExport"
 
+[[input_file]]
+name = "univalence"
+path = "lib/Univalence.sexp"
+text = true
+
+[[lean_lib]]
+name = "HigherLibrary"
+needs = ["univalence"]
+
 [[lean_lib]]
 name = "Driver"
 
 [[lean_exe]]
 name = "route"
 root = "Route"
+
+[[lean_exe]]
+name = "higher"
+root = "Higher"

@@ -2,6 +2,7 @@ import Examples
 import Tests.Kan
 import Tests.Driver
 import Tests.Higher
+import Tests.Cubical
 import Audit
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms

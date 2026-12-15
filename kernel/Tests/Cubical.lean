@@ -1,0 +1,82 @@
+import Driver.Higher.Agda
+import Driver.Higher.Print
+
+namespace Jihoo.Tests.Cubical
+open Driver.Cubical
+
+private def output (s : String) := (run s).toOption.map messages
+
+private def rejects (s part : String) :=
+  match run s with
+  | .error e => e.contains part
+  | .ok _ => false
+
+private def circle := include_str "../samples/circle.sexp"
+private def surfaces := include_str "../samples/surfaces.sexp"
+private def glue := include_str "../samples/glue.sexp"
+
+#guard output circle == some ["on","off","off","ok","ok","ok","ok","ok"]
+#guard output surfaces == some ["ok","ok","ok","ok"]
+#guard output glue == some ["ok"]
+#guard [circle,surfaces,glue].all fun src =>
+  match (run src).bind Agda.replay with
+  | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
+  | .error _ => false
+
+#guard output "(use univalence) (use univalence)
+  (check (Equiv (Path (U 4) (U 3) (U 3)) (Equiv (U 3) (U 3)))
+    ((@ univalence 4) (U 3) (U 3)))" == some ["ok"]
+
+#guard rejects "" "no commands"
+#guard rejects "(def f (U 1) f)" "unknown term"
+#guard rejects "(def (f u) (U u) (U u))" "universe levels differ"
+#guard rejects "(use univalence) (check (U 1) (@ ua 0 0))" "expects 1"
+#guard rejects "(use univalence) (check (U 1) (@ ua u))" "unknown universe level"
+#guard rejects "(data X (p) (bad (i p bad)))" "earlier constructor"
+#guard rejects "(data X (p) (p))" "duplicate constructor"
+#guard rejects "(data X (p) (q)) (data X)" "duplicate declaration"
+#guard rejects "(data X (p) (q) (bad (i p p) (j q p)))" "invalid cell boundary"
+#guard rejects "(data X (p) (c (i p p))) (eval X (c i))" "unknown dimension"
+#guard rejects "(data X (p) (c (i p p))) (eval X c)" "expects 1"
+#guard rejects "(data X (p) (q) (c (i p q)))
+  (def f (-> X X) (lam x (elim X (z X) x (p p) (q q) (c i p))))" "boundary of method"
+#guard rejects "(data X (p) (c (i p p)))
+  (def f (-> X X) (lam x (elim X (z X) x (p p))))" "expects 2"
+
+-- The path's endpoints and all four edges of the square coincide.
+-- The free coordinate and the square's interior still have to agree.
+#guard rejects (circle ++ "(same (Path Circle base base) (line i base) (line i (loop i)))")
+  "cannot convert"
+#guard rejects (surfaces ++ "(same squareType generator (line i j pole))") "cannot convert"
+#guard rejects (surfaces ++ "(same squareType generator (line i j (surf j i)))") "cannot convert"
+#guard rejects (circle ++ "(eval Bit (transp k (cover (loop k)) 1 off))") "must be constant"
+#guard rejects (circle ++ "(check (Path Circle base base)
+  (line i (hcomp Circle k ((i (loop k)) (i base)) base)))") "incompatible walls"
+#guard rejects (circle ++ "(check (Path (U 0) Bit Bit)
+  (line i (Glue Bit (i Bit swap) (i Bit ((@ idEquiv 0) Bit)))))") "incompatible walls"
+#guard rejects (circle ++ "(check (Path (U 0) Bit Bit)
+  (line i (Glue Bit (i Bit flip))))") "Glue equivalence"
+#guard rejects (circle ++ "(check (PathP i (at turn i) off off)
+  (line i (glue off ((rev i) off) (i off))))") "glued value disagrees"
+
+-- Both a and b map definitionally to u. This alone does not let
+-- two partial values disagree in Edge on their common face.
+private def overlapping := "
+(use univalence)
+(data Edge (a) (b) (seg (i a b)))
+(data One (u))
+(def collapse (-> Edge One) (lam x u))
+(def center (-> One Edge) (lam x a))
+(def eta (pi (x Edge) (Path Edge a x))
+  (lam x (elim Edge (z (Path Edge a z)) x
+    (a (line i a)) (b (line i (seg i)))
+    (seg j (line i (seg (meet i j)))))))
+(def eps (pi (y One) (Path One u y))
+  (lam y (elim One (z (Path One u z)) y (u (line i u)))))
+(def e (Equiv Edge One) ((@ isoToEquiv 0 0) Edge One collapse center eta eps))
+(check (PathP i (Glue One ((rev i) One ((@ idEquiv 0) One)) (i Edge e) (i Edge e)) u a)
+  (line i (glue u ((rev i) u) (i a) (i b))))"
+#guard rejects overlapping "incompatible walls"
+#guard output (overlapping.replace "(i b)" "(i a)") == some ["ok"]
+
+end Jihoo.Tests.Cubical

@@ -100,7 +100,7 @@ inductive Conv (W : World) : Term → Term → Prop where
   | pairEtaR {t a b} : Conv W (.fst t) a → Conv W (.snd t) b → Conv W t (.pair a b)
   | funEtaL {b t} : Conv W b (.app t.wk (.var 0)) → Conv W (.lam b) t
   | funEtaR {t b} : Conv W (.app t.wk (.var 0)) b → Conv W t (.lam b)
-  | pathEtaL {b t x y} : Conv W b (.atp t.dwk (Dim.var 0) x y) → Conv W (.line b) t
-  | pathEtaR {t b x y} : Conv W (.atp t.dwk (Dim.var 0) x y) b → Conv W t (.line b)
+  | pathEtaL {b p t x y} : Red W b (.atp p (Dim.var 0) x y) → Conv W p t.dwk → Conv W (.line b) t
+  | pathEtaR {b p t x y} : Red W b (.atp p (Dim.var 0) x y) → Conv W t.dwk p → Conv W t (.line b)
 
 end Jihoo.Higher
