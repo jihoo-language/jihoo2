@@ -5,4 +5,6 @@ import Kernel.Kan.Lines
 import Kernel.Kan.Block
 import Kernel.Kan.Product
 import Kernel.Kan.Route
+import Kernel.Kan.Symbolic
+import Kernel.Kan.Eta
 import Kernel.Kan.Tube

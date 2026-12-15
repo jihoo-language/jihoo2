@@ -13,6 +13,7 @@ inductive Issue where
   | input (why : Failure)
   | endpoint (why : Route.Error)
   | action (why : Route.Difference)
+  | inconclusive
   deriving Repr, DecidableEq
 
 def accept {ε : Type} {P : Prop} : Verdict ε P → Except ε Unit
@@ -86,6 +87,36 @@ theorem square_iff (q : Expr) (a b : Domain) (env : Scope := #[]) : e.square q a
     ∃ p : Route a.code b.code, Derives e (.ofRoute p) env ∧
       ∃ r : Route a.code b.code, Derives q (.ofRoute r) env ∧ p.path.Homotopic r.path := by
   simp only [square,bind_ok,mapped_ok,expect_eq,accept_ok]
+
+private def compareOpen {a b : Code} (p q : Route a b) : Except Issue Unit :=
+  match Route.same (probe a) p q with
+  | .isTrue _ => .ok ()
+  | .isFalse _ => .error .inconclusive
+
+private theorem compareOpen_ok {a b : Code} (p q : Route a b) :
+    compareOpen p q = .ok () ↔ (probe a).Same p.lower.term q.lower.term := by
+  unfold compareOpen
+  cases Route.same (probe a) p q with
+  | isTrue h => exact ⟨fun _ => h,fun _ => rfl⟩
+  | isFalse n => exact ⟨fun h => (by cases h),fun h => (n h).elim⟩
+
+/-- Prove a square by conversion at the inferred source. Unlike
+    square, this command requires no finite enumeration. -/
+def same (q : Expr) (env : Scope := #[]) : Except Issue Unit := do
+  let c ← (e.infer env).mapError Issue.path
+  let r ← q.expect c.source c.target env
+  compareOpen c.route r
+
+theorem same_iff (q : Expr) (env : Scope := #[]) : e.same q env = .ok () ↔
+    ∃ c, Derives e c env ∧ ∃ r : Route c.source c.target, Derives q (.ofRoute r) env ∧
+      (probe c.source).Same c.route.lower.term r.lower.term := by
+  simp only [same,bind_ok,mapped_ok,infer_eq,expect_eq,compareOpen_ok]
+
+theorem same_sound {q : Expr} {env : Scope} (h : e.same q env = .ok ()) :
+    ∃ a b, ∃ p : Route a b, Derives e (.ofRoute p) env ∧
+      ∃ r : Route a b, Derives q (.ofRoute r) env ∧ p.path.Homotopic r.path := by
+  obtain ⟨⟨a,b,p⟩,hp,q,hq,v⟩ := (e.same_iff _ _).mp h
+  exact ⟨a,b,p,hp,q,hq,Route.same_sound (probe a) p q v⟩
 
 def compile (env : Scope := #[]) : Except Issue Word.Circuit := do
   let p ← e.expect Word.tripleCode Word.tripleCode env

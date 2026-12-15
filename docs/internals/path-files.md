@@ -51,6 +51,7 @@ no : bit
 | `(infer p)` | Print its normalized source and target types. |
 | `(run p x)` | Transport the input, printing the result and its type. |
 | `(check p x y)` | Check both endpoints and conversion of the output to `y`. |
+| `(same p q)` | Infer the endpoints and prove agreement on a symbolic input. |
 | `(square D E p q)` | Check that both paths from `D` to `E` act alike on every input. |
 | `(fill D ((r p) ...) (s ...) x)` | Check the walls, then compute the missing face at the given coordinates. |
 | `(emit p)` | Generate both directions of a loop on triples of bits. |
@@ -68,6 +69,28 @@ on the face where dimensions zero and one are both one.
 ```sh
 echo '(fill bit (((i 0) (refl bit)) ((i 1) (ua bit bit flip flip))) (0 0) yes)' | ./kernel/route
 ```
+
+## Checking types without enumerating them
+
+Use `iso` with arbitrary core types when you can show that both round
+trips reduce to the input. The following file exchanges a type and
+a bit, reconstructs a line at a fresh dimension, repacks a dependent
+pair and applies a dependent function to its argument.
+
+```sh
+./kernel/route kernel/samples/universe.sexp
+```
+
+In [the example](../../kernel/samples/universe.sexp), `exchange` has
+source `(prod (univ 2) bit)` and target `(prod bit (univ 2))`. The
+command `(same exchange (swap (univ 2) bit))` proves that the proposed
+program acts just like the built-in swap. No list of types is needed.
+
+`iso` and `same` check a sufficient condition by conversion. A failed
+conversion means that this particular proof did not work. For a
+finite domain, use `ua` and `square` to ask for a complete decision.
+For example, applying a conditional toggle twice can leave symbolic
+branches that disappear on every concrete input.
 
 ## Generating native code
 
@@ -102,6 +125,7 @@ A path is an earlier name or one of the following forms.
 | Path | Meaning |
 | --- | --- |
 | `(refl A)` | Identity at type `A`. |
+| `(iso A B f g)` | Check both inverse laws by conversion between arbitrary types. |
 | `(ua D E f g)` | Use proposed inverse functions between finite domains. |
 | `(toggle A f)` | Keep the first component of type `A` and flip the second bit when `f` returns `yes`. |
 | `(swap A B)` | Exchange two components. |

@@ -32,10 +32,33 @@ def Domain.enumerate : (d : Domain) → Enumeration d.code
   | .prod a b => a.enumerate.prod b.enumerate
   | .lines a => a.enumerate.lines
 
+private def base (t : Tm) : Option (Σ a, Probe a) := do
+  let a ← (Code.ofType t).toOption
+  return ⟨a, Probe.eta a⟩
+
+/-- Recurse into both components when the second type is closed.
+    With a dependent family, expose the two projections together. -/
+private def decompose : Tm → Option (Σ a, Probe a)
+  | .sigma x y =>
+    (do
+      let ⟨a,l⟩ ← decompose x
+      let ⟨b,r⟩ ← decompose y
+      return ⟨a.prod b,l.prod r⟩) <|> base (.sigma x y)
+  | .line t => do
+    let ⟨a,s⟩ ← decompose t
+    return ⟨a.lines,s.lines⟩
+  | t => if t = Word.bit then some ⟨Word.bitCode,Word.bitProbe⟩ else base t
+
+def probe (a : Code) : Probe a :=
+  match decompose a.ty with
+  | some ⟨b,s⟩ => if h : b = a then h ▸ s else Probe.eta a
+  | none => Probe.eta a
+
 inductive Expr where
   | ref (index : Nat)
   | refl (a : Tm)
   | ua (a b : Domain) (forward backward : Tm)
+  | iso (a b forward backward : Tm)
   | toggle (a f : Tm)
   | swap (a b : Tm)
   | assoc (a b c : Tm)
@@ -78,6 +101,8 @@ def Derives (e : Expr) (r : Checked) (env : Scope := #[]) : Prop :=
   | .ref index => env[index]? = some r
   | .refl t => ∃ a, Names t a ∧ r = .ofRoute (.refl a)
   | .ua a b f g => ∃ h : IsEquiv a.code b.code f g, r = .ofRoute (.ua (.ofProof h))
+  | .iso t u f g => ∃ a, Names t a ∧ ∃ b, Names u b ∧
+      ∃ h : ByConversion (probe a) (probe b) f g, r = .ofRoute (.ua h.equiv)
   | .toggle t f =>
     ∃ a, Names t a ∧ ∃ h : HasType [] f (a.arr Word.bitCode),
       r = .ofRoute (Word.togglePath (.ofTyped h))

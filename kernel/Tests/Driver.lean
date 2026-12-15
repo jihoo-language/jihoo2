@@ -16,6 +16,13 @@ private def roundTrip (t : Tm) :=
   | .ok [f] => f.term.toOption == some t
   | _ => false
 
+#guard messages (include_str "../samples/universe.sexp") == some #[
+  "ok", "ok", "(pair yes (univ 1) (univ 2)) : (sigma bit (univ 2))",
+  "(pair (univ 1) no bit) : (sigma (univ 2) bit)", "ok", "(dlam (univ 1)) : (line (univ 2))",
+  "(pair (univ 1) (univ 0) (var 0)) : (sigma (univ 2) (var 0))",
+  "(lam (univ 2) (lam (var 0) (var 0))) : (pi (univ 2) (pi (var 0) (var 1)))"]
+#guard messages "(same (iso bit bit flip flip) (ua bit bit flip flip))" == some #["ok"]
+
 #guard messages (include_str "../samples/wide.sexp") == some #["ok","ok"]
 #guard messages (include_str "../samples/transport.sexp") == some #[
   "(line bit) -> bit", "ok", "yes : bit", "ok", "no : bit", "(dlam yes) : (line bit)"]
@@ -56,6 +63,16 @@ private def roundTrip (t : Tm) :=
 #guard rejects "(path p (ua bit bit flip (lam bit (var 0))))" "maps no to yes"
 #guard rejects "(check (ua bit bit flip flip) yes yes)" "expected output yes, got no"
 #guard rejects "(infer (trans (refl bit) (refl (line bit))))" "cannot compose"
+#guard rejects "(infer (iso bit bit no flip))" "forward function failed"
+#guard rejects "(infer (iso bit bit flip (var 0)))" "backward function failed"
+#guard rejects "(infer (iso bit bit flip (lam bit (var 0))))" "backward after forward"
+#guard rejects "(infer (iso bit (prod bit bit)
+  (lam bit (pair (var 0) (var 0) bit)) (lam (prod bit bit) (fst (var 0)))))" "forward after backward"
+#guard rejects "(same (refl (line bit)) (refl bit))" "expected source"
+#guard rejects "(path e (toggle bit (lam bit (var 0))))
+  (same (trans e e) (refl (prod bit bit)))" "could not prove equality by conversion"
+#guard messages "(path e (toggle bit (lam bit (var 0))))
+  (square (prod bit bit) (prod bit bit) (trans e e) (refl (prod bit bit)))" == some #["ok"]
 #guard rejects "(square bit bit (refl bit) (ua bit bit flip flip))" "disagree on no"
 #guard rejects "(fill bit (((i 0) (refl bit)) ((i 1) (ua bit bit flip flip))) (0 0) yes)"
   "walls 1 and 2 conflict on (meet (i 0) (i 1))"

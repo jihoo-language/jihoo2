@@ -89,6 +89,8 @@ def path (env : Paths) : Form → Except String Expr
   | .group [.atom "refl",a] => Expr.refl <$> term a
   | .group [.atom "ua",a,b,f,g] =>
     Expr.ua <$> domain a <*> domain b <*> term f <*> term g
+  | .group [.atom "iso",a,b,f,g] =>
+    Expr.iso <$> term a <*> term b <*> term f <*> term g
   | .group [.atom "toggle",a,f] => Expr.toggle <$> term a <*> term f
   | .group [.atom "swap",a,b] => Expr.swap <$> term a <*> term b
   | .group [.atom "assoc",a,b,c] => Expr.assoc <$> term a <*> term b <*> term c

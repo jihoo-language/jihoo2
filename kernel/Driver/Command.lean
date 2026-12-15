@@ -35,6 +35,9 @@ private def step (s : State) (cmd : Form) : Except String State := do
   | .group [.atom "check",raw,x,y] =>
     ((← path raw).check (← x.term) (← y.term) s.paths).mapError issue
     return s.report "ok"
+  | .group [.atom "same",p,q] =>
+    ((← path p).same (← path q) s.paths).mapError issue
+    return s.report "ok"
   | .group [.atom "square",a,b,p,q] =>
     ((← path p).square (← path q) (← a.domain) (← b.domain) s.paths).mapError issue
     return s.report "ok"
@@ -48,7 +51,7 @@ private def step (s : State) (cmd : Form) : Except String State := do
     if s.output.code.isSome then throw "duplicate emit command"
     let p ← ((← path raw).expect Word.tripleCode Word.tripleCode s.paths).mapError issue
     return { s with output.code := some (emitPair p) }
-  | _ => throw "expected path, infer, run, check, square, fill or emit with its arguments"
+  | _ => throw "expected path, infer, run, check, same, square, fill or emit with its arguments"
 
 /-- Delay all output until every command has been checked. -/
 def run (text : String) : Except String Output := do

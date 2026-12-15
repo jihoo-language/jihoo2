@@ -232,6 +232,24 @@ estimate is high. These choices affect performance only. Neither a
 row estimate nor a cost estimate is evidence for a positive or
 negative answer.
 
+### Equivalences on arbitrary core types
+
+[Explicit proofs by conversion](../../kernel/Kernel/Kan/Symbolic.lean)
+require no enumeration. `ByConversion.sound` proves both inverse laws on
+all typed inputs. `Expr.same_sound` gives a square from equality of the
+two symbolic actions. The converse can fail. A conditional expression
+on a free variable can be stuck even when its two branches compute
+the same result on closed inputs.
+
+The [dependent expansions](../../kernel/Kernel/Kan/Eta.lean) use a
+function's domain and a pair's family from its checked normal type.
+For a dependent pair, reconstructing both projections together keeps
+the second component at the type selected by the first. For a line,
+the checker reads the body at a fresh dimension and binds it again.
+Checking only the two endpoints would not justify this step. See
+[proofs on universes](path-files.md#checking-types-without-enumerating-them)
+for a runnable example.
+
 ## Composing proofs without enumerating the inputs
 
 [Product operations](../../kernel/Kernel/Kan/Parallel.lean) build
@@ -269,8 +287,9 @@ domain descriptions built from `bit`, `prod` and `lines`. The
 [examples](../../kernel/Examples/PathExpr.lean) use only this syntax.
 
 * `refl`, `swap` and `assoc` accept raw type terms. `toggle` takes a
-  raw type and a predicate on it. Only `ua` needs finite descriptions
-  and a pair of proposed inverse programs.
+  raw type and a predicate on it. `iso` checks inverse programs by
+  conversion on arbitrary types. `ua` takes finite domains and can
+  continue with a complete comparison when conversion is inconclusive.
 * `trans` checks that the normalized middle types coincide.
   `reverse`, `prod` and `block` reuse the component proofs.
 * [`Expr.infer`](../../kernel/Word/PathCheck.lean) returns the two

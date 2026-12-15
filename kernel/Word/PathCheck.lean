@@ -11,6 +11,7 @@ inductive Error where
   | unknown (index : Nat)
   | type (position : Nat) (why : Failure)
   | equivalence (why : EquivError)
+  | symbolic (why : SymbolicError)
   | predicate (why : Failure)
   | middle (firstTarget secondSource : Tm)
   | inside (part : Part) (why : Error)
@@ -72,6 +73,11 @@ def infer (e : Expr) (env : Scope := #[]) : Except Error Checked :=
   | .ua a b f g => do
     let p ← (Route.verify a.enumerate b.enumerate f g).mapError Error.equivalence
     return .ofRoute p
+  | .iso t u f g => do
+    let a ← resolve 0 t
+    let b ← resolve 1 u
+    let p ← (Route.symbolic (probe a) (probe b) f g).mapError Error.symbolic
+    return .ofRoute p
   | .toggle t f => do
     let a ← resolve 0 t
     let p ← (Word.checkToggle a f).mapError Error.predicate
@@ -112,7 +118,7 @@ theorem infer_eq (e : Expr) (r : Checked) (env : Scope := #[]) :
     e.infer env = .ok r ↔ Derives e r env := by
   induction e generalizing r <;>
     simp only [infer, bind_ok, mapped_ok, lookup_ok, resolve_ok, pure_ok, join_ok,
-      Route.verify_eq, Word.checkToggle_eq, Derives, wrap, *]
+      Route.verify_eq, Route.symbolic_eq, Word.checkToggle_eq, Derives, wrap, *]
 
 theorem infer_iff (e : Expr) (env : Scope := #[]) :
     (e.infer env).isOk ↔ ∃ r, Derives e r env := by

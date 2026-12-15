@@ -57,6 +57,10 @@ def pathError : Proof.Error → String
   | .unknown i => s!"unknown path index {i}"
   | .type i e => s!"type argument {i + 1} failed ({failure e})"
   | .equivalence e => inverse e
+  | .symbolic (.forward e) => s!"forward function failed ({failure e})"
+  | .symbolic (.backward e) => s!"backward function failed ({failure e})"
+  | .symbolic .left => "could not prove backward after forward by conversion"
+  | .symbolic .right => "could not prove forward after backward by conversion"
   | .predicate e => s!"invalid toggle predicate ({failure e})"
   | .middle t s => s!"cannot compose paths at {render t} and {render s}"
   | .inside part e => s!"in {position part} operand, {pathError e}"
@@ -72,6 +76,7 @@ def issue : Issue → String
   | .endpoint (.output (.invalid e)) => s!"invalid output ({failure e})"
   | .endpoint (.output (.different x y)) => s!"expected output {render x}, got {render y}"
   | .action d => difference d
+  | .inconclusive => "could not prove equality by conversion"
 
 def wallError : WallError → String
   | .panel i e => s!"wall {i + 1} failed ({issue e})"
