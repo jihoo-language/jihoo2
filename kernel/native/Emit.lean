@@ -32,13 +32,15 @@ private def emitLoop (name : String) (g : Gate) : IO Unit := do
   IO.println "        }\n    }\n}\n"
 
 private def emitTables : IO Unit := do
-  IO.println "#[no_alloc]\n#[no_panic]"
-  IO.println "export fn jihoo_tables(dst: *u64, x: u64, y: u64, z: u64) {"
-  IO.println "    unsafe {"
   for n in [:256] do
-    let g ← gate (fromTable n)
-    IO.println ("        *(dst + " ++ toString n ++ ") = " ++ expression g)
-  IO.println "    }\n}"
+    emitLoop ("table_" ++ toString n) (← gate (fromTable n))
+  IO.println "#[no_alloc]\n#[no_panic]"
+  IO.println "export fn jihoo_table(k: i64, dst: *u64, a: *u64, b: *u64, c: *u64, n: i64) {"
+  IO.println "    match k {"
+  for n in [:256] do
+    let id := toString n
+    IO.println ("        " ++ id ++ " => jihoo_table_" ++ id ++ "(dst, a, b, c, n)")
+  IO.println "        _ => {}\n    }\n}"
 
 def main (args : List String) : IO Unit := do
   unless args.isEmpty || args == ["--tables"] do

@@ -1,7 +1,6 @@
 // Check the emitted objects against a bit-by-bit oracle, then time
 // calls across the same C ABI. Generation and checking are untimed.
 #define _POSIX_C_SOURCE 200809L
-#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +10,8 @@
 typedef void loop(uint64_t *, const uint64_t *, const uint64_t *, const uint64_t *, int64_t);
 extern loop jihoo_select, jihoo_majority, jihoo_parity;
 extern loop c_select, c_majority, c_parity;
-extern void jihoo_tables(uint64_t *, uint64_t, uint64_t, uint64_t);
+extern void jihoo_table(int64_t, uint64_t *, const uint64_t *, const uint64_t *,
+                        const uint64_t *, int64_t);
 
 static const struct {
     const char *name;
@@ -45,20 +45,31 @@ static uint64_t oracle(unsigned table, uint64_t x, uint64_t y, uint64_t z) {
     return out;
 }
 
+// Include both scalar and packed iterations, with guard words.
 static void check_tables(void) {
-    uint64_t tables[258];
-    for (int i = 0; i < 128; ++i) {
-        for (int j = 0; j < 258; ++j) tables[j] = sentinel;
-        jihoo_tables(tables+1, a[i], b[i], c[i]);
-        if (tables[0] != sentinel || tables[257] != sentinel) {
-            fprintf(stderr, "bad table guard word at input %d\n", i);
-            exit(1);
+    enum { count = 128, margin = 8 };
+    uint64_t out[count+2*margin], want[count+2*margin];
+    const int lengths[] = {0, 1, 2, 3, 4, count-1, count};
+    for (unsigned t = 0; t < 256; ++t) {
+        for (size_t j = 0; j < sizeof lengths / sizeof *lengths; ++j) {
+            int n = lengths[j];
+            for (int i = 0; i < count+2*margin; ++i) out[i] = want[i] = sentinel;
+            for (int i = 0; i < n; ++i) want[i+1] = oracle(t, a[i], b[i], c[i]);
+            jihoo_table(t, out+1, a, b, c, n);
+            if (memcmp(out, want, sizeof out)) {
+                fprintf(stderr, "table %02x failed for length %d\n", t, n);
+                exit(1);
+            }
         }
-        for (unsigned t = 0; t < 256; ++t) {
-            uint64_t want = oracle(t, a[i], b[i], c[i]);
-            if (tables[t+1] != want) {
-                fprintf(stderr, "table %02x, input %d: got %016" PRIx64 ", expected %016" PRIx64 "\n",
-                        t, i, tables[t+1], want);
+        // A store can feed the next iteration. Check both directions.
+        for (int offset = -margin; offset <= margin; ++offset) {
+            memcpy(out, a, sizeof out);
+            memcpy(want, a, sizeof want);
+            for (int i = 0; i < count; ++i)
+                want[i+margin+offset] = oracle(t, want[i+margin], b[i], c[i]);
+            jihoo_table(t, out+margin+offset, out+margin, b, c, count);
+            if (memcmp(out, want, sizeof out)) {
+                fprintf(stderr, "table %02x failed at offset %d\n", t, offset);
                 exit(1);
             }
         }
@@ -79,23 +90,6 @@ static void check_loop(size_t k) {
                 fprintf(stderr, "%s %s failed for length %d\n", pass ? "C" : "Jihoo", cases[k].name, n);
                 exit(1);
             }
-        }
-    }
-}
-
-// A store can feed the very next iteration. In-place operation and
-// partial overlaps must have the same order as the scalar loop.
-static void check_aliases(size_t k) {
-    enum { count = 35 };
-    for (int offset = -3; offset <= 3; ++offset) {
-        uint64_t x[count+6], want[count+6];
-        for (int i = 0; i < count+6; ++i) x[i] = want[i] = a[i];
-        for (int i = 0; i < count; ++i)
-            want[i+3+offset] = oracle(cases[k].table, want[i+3], b[i], c[i]);
-        cases[k].generated(x+3+offset, x+3, b, c, count);
-        if (memcmp(x, want, sizeof x)) {
-            fprintf(stderr, "%s failed on overlapping arrays at offset %d\n", cases[k].name, offset);
-            exit(1);
         }
     }
 }
@@ -158,9 +152,8 @@ int main(int argc, char **argv) {
     check_tables();
     for (size_t k = 0; k < sizeof cases / sizeof *cases; ++k) {
         check_loop(k);
-        check_aliases(k);
         if (!check_only) benchmark(k);
     }
-    puts("Passed 256 tables on 128 u64 triples and 3 array loops on 14 lengths and 7 overlaps.");
+    puts("Passed 256 truth tables on 128 u64 triples and 17 overlaps, plus 3 loops on 14 lengths.");
     return 0;
 }
