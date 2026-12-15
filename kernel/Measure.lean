@@ -20,6 +20,7 @@ private inductive Query where
   | predicate (f : Tm)
   | identity (d : Proof.Domain) (f : Tm)
   | constant (d : Proof.Domain) (f : Tm)
+  | shared (defs : List Proof.Expr) (goal : Proof.Expr)
 
 @[noinline] private def run : Query → Bool
   | .proof a t => (check a t).isOk
@@ -39,6 +40,10 @@ private inductive Query where
     match (Proof.Expr.ua d d f f).infer with
     | .error (.equivalence (.left _ _)) => true
     | _ => false
+  | .shared defs goal =>
+    match Proof.Scope.load defs with
+    | .error _ => false
+    | .ok env => (goal.check yes yes env).isOk
 
 private def elapsed (q : Query) (n : Nat) : IO Nat := do
   let start ← IO.monoNanosNow
@@ -88,6 +93,8 @@ def main : IO Unit := do
   let (ones,t) := (6 : Nat).repeat (fun (x,a) => (pair x x a, sigma a a)) (yes,bit)
   reportTime "64-bit identity verification" (.identity d (lam t (var 0)))
   reportTime "64-bit first counterexample" (.constant d (lam t ones))
+  for n in [16,64,512] do
+    reportTime s!"check and run 2^{n} shared negations" (.shared (Paths.powers n) (.ref n))
   let .ok p := reversible | throw (IO.userError "reversible example failed to verify")
   reportTime "compile three outputs" (.circuit p)
   let x := Word.Triple.encode ⟨false,true,true⟩

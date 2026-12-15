@@ -49,57 +49,57 @@ theorem Checked.expect_ok {c : Checked} {a b : Code} {p : Route a b} :
 namespace Expr
 variable (e : Expr)
 
-def expect (a b : Code) : Except Issue (Route a b) := do
-  let c ← e.infer.mapError Issue.path
+def expect (a b : Code) (env : Scope := #[]) : Except Issue (Route a b) := do
+  let c ← (e.infer env).mapError Issue.path
   c.expect a b
 
-theorem expect_eq {a b : Code} {p : Route a b} :
-    e.expect a b = .ok p ↔ Derives e (.ofRoute p) := by
+theorem expect_eq {a b : Code} {p : Route a b} (env : Scope := #[]) :
+    e.expect a b env = .ok p ↔ Derives e (.ofRoute p) env := by
   simp only [expect,bind_ok,mapped_ok,infer_eq,Checked.expect_ok,exists_eq_right]
 
-def run (t : Tm) : Except Issue (Tm × Tm) := do
-  let c ← e.infer.mapError Issue.path
+def run (t : Tm) (env : Scope := #[]) : Except Issue (Tm × Tm) := do
+  let c ← (e.infer env).mapError Issue.path
   let y ← (c.route.run t).mapError Issue.input
   return (c.target.ty,y.val)
 
-theorem run_eq (t a u : Tm) : e.run t = .ok (a,u) ↔
-    ∃ c, Derives e c ∧ ∃ y : c.target.Elem, c.route.Connects t y.val ∧
+theorem run_eq (t a u : Tm) (env : Scope := #[]) : e.run t env = .ok (a,u) ↔
+    ∃ c, Derives e c env ∧ ∃ y : c.target.Elem, c.route.Connects t y.val ∧
       (a,u) = (c.target.ty,y.val) := by
   simp only [run,bind_ok,mapped_ok,pure_ok,infer_eq,Route.run_connects]
 
-def check (t u : Tm) : Except Issue Unit := do
-  let c ← e.infer.mapError Issue.path
+def check (t u : Tm) (env : Scope := #[]) : Except Issue Unit := do
+  let c ← (e.infer env).mapError Issue.path
   (accept (c.route.check t u)).mapError Issue.endpoint
 
-theorem check_iff (t u : Tm) : e.check t u = .ok () ↔
-    ∃ c, Derives e c ∧ c.route.Connects t u := by
+theorem check_iff (t u : Tm) (env : Scope := #[]) : e.check t u env = .ok () ↔
+    ∃ c, Derives e c env ∧ c.route.Connects t u := by
   simp only [check,bind_ok,mapped_ok,infer_eq,accept_ok]
 
 /-- The two expressions may use different inverse proofs or different
     decompositions. Compare the induced actions on the source domain. -/
-def square (q : Expr) (a b : Domain) : Except Issue Unit := do
-  let p ← e.expect a.code b.code
-  let r ← q.expect a.code b.code
+def square (q : Expr) (a b : Domain) (env : Scope := #[]) : Except Issue Unit := do
+  let p ← e.expect a.code b.code env
+  let r ← q.expect a.code b.code env
   (accept (p.compare r a.enumerate)).mapError Issue.action
 
-theorem square_iff (q : Expr) (a b : Domain) : e.square q a b = .ok () ↔
-    ∃ p : Route a.code b.code, Derives e (.ofRoute p) ∧
-      ∃ r : Route a.code b.code, Derives q (.ofRoute r) ∧ p.path.Homotopic r.path := by
+theorem square_iff (q : Expr) (a b : Domain) (env : Scope := #[]) : e.square q a b env = .ok () ↔
+    ∃ p : Route a.code b.code, Derives e (.ofRoute p) env ∧
+      ∃ r : Route a.code b.code, Derives q (.ofRoute r) env ∧ p.path.Homotopic r.path := by
   simp only [square,bind_ok,mapped_ok,expect_eq,accept_ok]
 
-def compile : Except Issue Word.Circuit := do
-  let p ← e.expect Word.tripleCode Word.tripleCode
+def compile (env : Scope := #[]) : Except Issue Word.Circuit := do
+  let p ← e.expect Word.tripleCode Word.tripleCode env
   return Word.Circuit.compile p
 
-theorem compile_eq (g : Word.Circuit) : e.compile = .ok g ↔
-    ∃ p : Word.Loop, Derives e (.ofRoute p) ∧ g = Word.Circuit.compile p := by
+theorem compile_eq (g : Word.Circuit) (env : Scope := #[]) : e.compile env = .ok g ↔
+    ∃ p : Word.Loop, Derives e (.ofRoute p) env ∧ g = Word.Circuit.compile p := by
   simp only [compile,bind_ok,expect_eq,pure_ok]
 
-theorem compile_correct {g : Word.Circuit} (ok : e.compile = .ok g) :
-    ∃ p : Word.Loop, Derives e (.ofRoute p) ∧ ∀ v : Word.Triple (BitVec 64),
+theorem compile_correct {env : Scope} {g : Word.Circuit} (ok : e.compile env = .ok g) :
+    ∃ p : Word.Loop, Derives e (.ofRoute p) env ∧ ∀ v : Word.Triple (BitVec 64),
       Code.family.transport (p.block 6).path (Word.Circuit.block 6 v) =
         Word.Circuit.block 6 (Word.Circuit.words g v) := by
-  obtain ⟨p,h,rfl⟩ := (e.compile_eq g).mp ok
+  obtain ⟨p,h,rfl⟩ := (e.compile_eq g env).mp ok
   exact ⟨p,h,Word.Circuit.transport64 p⟩
 
 end Expr

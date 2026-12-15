@@ -30,4 +30,8 @@ def byTable : Expr :=
 def alias := app (lam (univ 1) (var 0)) bit
 def throughAlias : Expr := (.refl alias : Expr).trans negate
 
+-- The final path in this list applies negation 2^n times.
+def powers (n : Nat) : List Expr :=
+  negate :: (List.range n).map fun j => .trans (.ref j) (.ref j)
+
 end Jihoo.Examples.Paths

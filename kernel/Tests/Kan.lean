@@ -180,6 +180,19 @@ private def issue {α ε : Type} : Except ε α → Option ε
   | .ok _ => none
   | .error e => some e
 
+#guard issue (Expr.ref 0).infer == some (.unknown 0)
+#guard issue (Scope.define #[] (Expr.reverse (.ref 8))) == some (.inside .body (.unknown 8))
+#guard (Expr.trans (.ref 1) (.ref 0)).expand #[negate,sample i] == (sample i).trans negate
+
+-- Running the expanded term would call negation 2^64 times.
+#guard match Scope.load (powers 64) with
+  | .error _ => false
+  | .ok env =>
+    ((Expr.ref 64).check yes yes env).isOk &&
+      ((Expr.ref 64).reverse.run no env).toOption == some (bit,no) &&
+      ((Expr.ref 64).square (.refl bit) .bit .bit env).isOk &&
+      issue ((Expr.ref 65).infer env) == some (.unknown 65)
+
 -- A complete product has far more rows than a test can allocate.
 -- Identity needs none and a constant function fails on the first.
 private def wide : Domain := (6 : Nat).repeat (fun d => .prod d d) .bit

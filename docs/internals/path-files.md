@@ -55,6 +55,10 @@ no : bit
 | `(fill D ((r p) ...) (s ...) x)` | Check the walls, then compute the missing face at the given coordinates. |
 | `(emit p)` | Generate both directions of a loop on triples of bits. |
 
+A named definition is checked once. Its result and inverse can be
+[reused](kan.md#sharing-named-paths) by later commands. Definitions
+cannot refer to themselves or to a name declared later in the file.
+
 Each wall starts at `D` and applies wherever its guard `r` equals one.
 The coordinates `s` replace dimensions starting at zero. Unspecified
 dimensions stay free. All overlaps must agree even if the supplied

@@ -30,6 +30,12 @@ private def roundTrip (t : Tm) :=
   some #["(pair yes no bit) : (sigma bit bit)"]
 #guard messages "(run (refl (univ 2)) (univ 1))" == some #["(univ 1) : (univ 2)"]
 
+#guard messages "(path id (refl (univ 2))) (run (reverse id) (univ 1))" ==
+  some #["(univ 1) : (univ 2)"]
+#guard rejects "(path id (refl (univ 2))) (run (reverse id) (univ 0))" "type mismatch"
+#guard messages "(path swap2 (swap bit bit)) (path twice (trans swap2 swap2))
+  (square (prod bit bit) (prod bit bit) twice (refl (prod bit bit)))" == some #["ok"]
+
 #guard roundTrip Word.flip
 #guard roundTrip Examples.bothSet
 #guard roundTrip (Tm.pair (.fst (.var 0)) (.snd (.var 0)) (.sigma Word.bit Word.bit))
@@ -40,6 +46,7 @@ private def roundTrip (t : Tm) :=
 #guard rejects "(infer p" "missing ')'"
 #guard rejects "(infer p))" "unexpected ')'"
 #guard rejects "(infer (block -1 (refl bit)))" "natural number"
+#guard rejects "(path p (trans p p))" "unknown path 'p'"
 #guard rejects "(path p missing)" "unknown path"
 #guard rejects "(path p (refl bit)) (path p (refl bit))" "form 2 failed (duplicate path"
 #guard rejects "(path p (refl (var 4)))" "unbound variable 4"

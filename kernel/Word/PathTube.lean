@@ -33,64 +33,65 @@ private theorem attach_eq {φ : Dim} {c : Checked} {s : Panel a} :
   · rintro ⟨rfl,rfl⟩
     simp [attach,Checked.ofRoute,Panel.onFace]
 
-private def panel (a : Code) (φ : Dim) (e : Expr) : Except Issue (Panel a) := do
-  let c ← e.infer.mapError Issue.path
+private def panel (env : Scope) (a : Code) (φ : Dim) (e : Expr) : Except Issue (Panel a) := do
+  let c ← (e.infer env).mapError Issue.path
   attach a φ c
 
-private theorem panel_eq {φ : Dim} {e : Expr} {s : Panel a} :
-    panel a φ e = .ok s ↔ s.guard = φ ∧ Derives e (.ofRoute s.route) := by
+private theorem panel_eq {env : Scope} {φ : Dim} {e : Expr} {s : Panel a} :
+    panel env a φ e = .ok s ↔ s.guard = φ ∧ Derives e (.ofRoute s.route) env := by
   simp only [panel,bind_ok,mapped_ok,Expr.infer_eq,attach_eq]
   constructor
   · rintro ⟨_,h,hg,rfl⟩; exact ⟨hg,h⟩
   · rintro ⟨hg,h⟩; exact ⟨_,h,hg,rfl⟩
 
-def Describes : Walls → List (Panel a) → Prop
-  | [], ps => ps = []
-  | (φ,e) :: ws, ps => ∃ s : Panel a, (s.guard = φ ∧ Derives e (.ofRoute s.route)) ∧
-      ∃ rest, Describes ws rest ∧ ps = s :: rest
+def Describes (ws : Walls) (ps : List (Panel a)) (env : Scope := #[]) : Prop :=
+  match ws with
+  | [] => ps = []
+  | (φ,e) :: ws => ∃ s : Panel a, (s.guard = φ ∧ Derives e (.ofRoute s.route) env) ∧
+      ∃ rest, Describes ws rest env ∧ ps = s :: rest
 
-private def collect (a : Code) (i : Nat) : Walls → Except WallError (List (Panel a))
+private def collect (env : Scope) (a : Code) (i : Nat) : Walls → Except WallError (List (Panel a))
   | [] => pure []
   | (φ,p) :: ws => do
-    let s ← (panel a φ p).mapError (.panel i)
-    let rest ← collect a (i+1) ws
+    let s ← (panel env a φ p).mapError (.panel i)
+    let rest ← collect env a (i+1) ws
     return s :: rest
 
-private theorem collect_eq (ws : Walls) (i : Nat) (ps : List (Panel a)) :
-    collect a i ws = .ok ps ↔ Describes ws ps := by
+private theorem collect_eq (env : Scope) (ws : Walls) (i : Nat) (ps : List (Panel a)) :
+    collect env a i ws = .ok ps ↔ Describes ws ps env := by
   induction ws generalizing i ps with
   | nil => exact pure_ok
   | cons w ws ih =>
     cases w
     simp only [collect,bind_ok,mapped_ok,pure_ok,panel_eq,ih,Describes]
 
-def infer (d : Domain) (ws : Walls) : Except WallError (Tube d.code) := do
-  let ps ← collect d.code 0 ws
+def infer (d : Domain) (ws : Walls) (env : Scope := #[]) : Except WallError (Tube d.code) := do
+  let ps ← collect env d.code 0 ws
   (Tube.assemble d.enumerate ps).mapError WallError.overlap
 
-theorem infer_eq (d : Domain) (ws : Walls) (t : Tube d.code) :
-    infer d ws = .ok t ↔ Describes ws t.panels := by
+theorem infer_eq (d : Domain) (ws : Walls) (t : Tube d.code) (env : Scope := #[]) :
+    infer d ws env = .ok t ↔ Describes ws t.panels env := by
   simp only [infer,bind_ok,collect_eq,mapped_ok,Tube.assemble_eq,exists_eq_right']
 
-theorem infer_iff (d : Domain) (ws : Walls) :
-    (infer d ws).isOk ↔ ∃ ps : List (Panel d.code),
-      Describes ws ps ∧ Compatible (ps.map Panel.wall) := by
+theorem infer_iff (d : Domain) (ws : Walls) (env : Scope := #[]) :
+    (infer d ws env).isOk ↔ ∃ ps : List (Panel d.code),
+      Describes ws ps env ∧ Compatible (ps.map Panel.wall) := by
   rw [success]
   constructor
   · rintro ⟨t,e⟩
-    exact ⟨t.panels,(infer_eq d ws t).mp e,t.valid⟩
+    exact ⟨t.panels,(infer_eq d ws t env).mp e,t.valid⟩
   · rintro ⟨ps,h,ok⟩
-    exact ⟨⟨ps,ok⟩,(infer_eq _ _ _).mpr h⟩
+    exact ⟨⟨ps,ok⟩,(infer_eq _ _ _ env).mpr h⟩
 
-def run (d : Domain) (ws : Walls) (θ : Stage) (input : Tm) :
+def run (d : Domain) (ws : Walls) (θ : Stage) (input : Tm) (env : Scope := #[]) :
     Except WallError (Tm × Tm) := do
-  let t ← infer d ws
+  let t ← infer d ws env
   let r ← (t.run θ input).mapError WallError.input
   return (r.1.ty,r.2.val)
 
-theorem run_eq (d : Domain) (ws : Walls) (θ : Stage) (input ty value : Tm) :
-    run d ws θ input = .ok (ty,value) ↔
-      ∃ t : Tube d.code, Describes ws t.panels ∧
+theorem run_eq (d : Domain) (ws : Walls) (θ : Stage) (input ty value : Tm) (env : Scope := #[]) :
+    run d ws θ input env = .ok (ty,value) ↔
+      ∃ t : Tube d.code, Describes ws t.panels env ∧
       ∃ x : d.code.Elem, (HasType [] input d.code.ty ∧ Conv input x.val) ∧
         (ty,value) = ((t.result x θ).1.ty,(t.result x θ).2.val) := by
   simp only [run,bind_ok,infer_eq,mapped_ok,Tube.run_eq,pure_ok]

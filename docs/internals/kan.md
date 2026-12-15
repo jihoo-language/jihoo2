@@ -256,6 +256,29 @@ domain descriptions built from `bit`, `prod` and `lines`. The
   agreement on overlaps. `Walls.run` computes a missing face at a
   supplied substitution.
 
+## Sharing named paths
+
+An expression can refer to the index of an earlier definition.
+[`Scope.define`](../../kernel/Word/PathShare.lean) checks the expression
+and appends the result to an array. An out-of-range index fails.
+`Scope.Realizes.expand` proves that lookup and rechecking an expanded
+expression give the same result, including errors. `Scope.load_correct`
+establishes this invariant for a sequence of checked definitions.
+Expansion is used in the specification only.
+
+A definition can also share results when it runs. The checker recognizes
+finite domains from normalized types and checks that the reconstructed
+code is equal to the original. Tables for both directions are delayed
+until use. Unrecognized types use the original function. The theorem
+`Checked.share_eq` proves that this preserves the entire checked path.
+
+For a stress test, `Examples.Paths.powers n` starts with negation and
+composes each new path from two references to the last. The expanded
+program has `2^n` applications. There are only two possible inputs at
+each of the `n + 1` definitions. Run `lake exe measure` from `kernel/` to
+time checking and executing these definitions, the identity on 64 bits
+and a failed inverse with a counterexample on the first row.
+
 ## Checking guarded walls
 
 A [panel](../../kernel/Kernel/Kan/Panel.lean) contains a guard, a

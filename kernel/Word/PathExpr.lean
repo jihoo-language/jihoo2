@@ -23,6 +23,7 @@ def Domain.enumerate : (d : Domain) → Enumeration d.code
   | .lines a => a.enumerate.lines
 
 inductive Expr where
+  | ref (index : Nat)
   | refl (a : Tm)
   | ua (a b : Domain) (forward backward : Tm)
   | toggle (a f : Tm)
@@ -55,24 +56,28 @@ def block (n : Nat) (p : Checked) := ofRoute (p.route.block n)
 
 end Checked
 
+abbrev Scope := Array Checked
+
 def Names (t : Tm) (a : Code) := HasType [] t (.univ a.level) ∧ Conv t a.ty
 
 /-- A declarative specification of the permissible derivations.
     In particular the middle types of a composite must coincide after
     normalization. Each finite equivalence must restore all typed terms. -/
-def Derives : Expr → Checked → Prop
-  | .refl t, r => ∃ a, Names t a ∧ r = .ofRoute (.refl a)
-  | .ua a b f g, r => ∃ h : IsEquiv a.code b.code f g, r = .ofRoute (.ua (.ofProof h))
-  | .toggle t f, r =>
+def Derives (e : Expr) (r : Checked) (env : Scope := #[]) : Prop :=
+  match e with
+  | .ref index => env[index]? = some r
+  | .refl t => ∃ a, Names t a ∧ r = .ofRoute (.refl a)
+  | .ua a b f g => ∃ h : IsEquiv a.code b.code f g, r = .ofRoute (.ua (.ofProof h))
+  | .toggle t f =>
     ∃ a, Names t a ∧ ∃ h : HasType [] f (a.arr Word.bitCode),
       r = .ofRoute (Word.togglePath (.ofTyped h))
-  | .swap t u, r => ∃ a, Names t a ∧ ∃ b, Names u b ∧ r = .ofRoute (.swap a b)
-  | .assoc t u v, r => ∃ a, Names t a ∧ ∃ b, Names u b ∧ ∃ c, Names v c ∧
+  | .swap t u => ∃ a, Names t a ∧ ∃ b, Names u b ∧ r = .ofRoute (.swap a b)
+  | .assoc t u v => ∃ a, Names t a ∧ ∃ b, Names u b ∧ ∃ c, Names v c ∧
       r = .ofRoute (.assoc a b c)
-  | .reverse p, r => ∃ x, Derives p x ∧ r = x.reverse
-  | .prod p q, r => ∃ x, Derives p x ∧ ∃ y, Derives q y ∧ r = x.prod y
-  | .trans p q, r =>
-    ∃ x, Derives p x ∧ ∃ y, Derives q y ∧ ∃ h : x.target = y.source, r = x.trans y h
-  | .block n p, r => ∃ x, Derives p x ∧ r = x.block n
+  | .reverse p => ∃ x, Derives p x env ∧ r = x.reverse
+  | .prod p q => ∃ x, Derives p x env ∧ ∃ y, Derives q y env ∧ r = x.prod y
+  | .trans p q =>
+    ∃ x, Derives p x env ∧ ∃ y, Derives q y env ∧ ∃ h : x.target = y.source, r = x.trans y h
+  | .block n p => ∃ x, Derives p x env ∧ r = x.block n
 
 end Jihoo.Proof

@@ -1,4 +1,5 @@
 import Word
+import Std.Data.HashMap.Basic
 
 /-! The standalone driver reads data, never Lean code. The syntax
     produced here still goes through the verified path checker. -/
@@ -75,12 +76,12 @@ def term : Form → Except String Tm
   | .atom s => throw s!"unknown term '{s}'"
   | _ => throw "malformed core term"
 
-abbrev Paths := List (String × Expr)
+abbrev Paths := Std.HashMap String Nat
 
 def path (env : Paths) : Form → Except String Expr
   | .atom name =>
-    match env.lookup name with
-    | some p => pure p
+    match env[name]? with
+    | some i => pure (.ref i)
     | none => throw s!"unknown path '{name}'"
   | .group [.atom "refl",a] => Expr.refl <$> term a
   | .group [.atom "ua",a,b,f,g] =>

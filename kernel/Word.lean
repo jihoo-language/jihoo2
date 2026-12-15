@@ -1,6 +1,7 @@
 import Word.Block
 import Word.Toggle
 import Word.PathTube
+import Word.PathShare
 
 /-! A verified specialization pass from a closed, three-argument Boolean
     function to a bitwise expression. Only checking and the eight calls to

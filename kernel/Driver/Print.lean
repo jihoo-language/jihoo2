@@ -54,6 +54,7 @@ private def position : Part → String
   | .body => "body"
 
 def pathError : Proof.Error → String
+  | .unknown i => s!"unknown path index {i}"
   | .type i e => s!"type argument {i + 1} failed ({failure e})"
   | .equivalence e => inverse e
   | .predicate e => s!"invalid toggle predicate ({failure e})"
