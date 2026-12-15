@@ -69,6 +69,20 @@ theorem assemble_iff (xs : Enumeration a) (ps : List (Panel a)) :
   unfold assemble
   cases check xs ps <;> rfl
 
+theorem assemble_eq (xs : Enumeration a) (ps : List (Panel a)) (t : Tube a) :
+    assemble xs ps = .ok t ↔ t.panels = ps := by
+  unfold assemble
+  obtain ⟨qs,h⟩ := t
+  cases check xs ps with
+  | ok =>
+    constructor
+    · intro e; cases e; rfl
+    · intro e; change qs = ps at e; cases e; rfl
+  | error _ n =>
+    constructor
+    · intro e; cases e
+    · intro e; change qs = ps at e; cases e; exact (n h).elim
+
 variable (t : Tube a)
 
 def box : Box (cap a) := ⟨t.panels.map Panel.wall,t.valid⟩

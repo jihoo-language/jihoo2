@@ -27,6 +27,9 @@ open Jihoo Jihoo.Kan Jihoo.Examples
 #eval (Tube.check Word.bits [.onFace (Dim.var 0) flipRoute,
   .onFace (Dim.var 1) (.refl _)]).isOk
 #eval (bitTube.run (Dim.single Dim.one) yes).toOption.map fun r => r.2.val == Tm.dlam yes
+#eval (Paths.throughAlias.check yes no).isOk
+#eval (Paths.forward.square Paths.byTable Paths.three Paths.three).isOk
+#eval Paths.forward.compile.toOption.map fun g => g.z.mask.toNat
 EOF_LEAN
 ```
 
@@ -44,6 +47,9 @@ true
 true
 false
 some true
+true
+true
+some 120
 ```
 
 ## Where the computation comes from
@@ -213,6 +219,33 @@ that the three bitwise expressions implement transport on the product
 of 64 triples. `Circuit.run_packed` proves the converse direction from
 any typed block. Neither theorem assumes the block came from a test
 vector.
+
+## Checking raw path expressions
+
+[Path expressions](../../kernel/Word/PathExpr.lean) need no embedded
+Lean proofs. The inputs are raw core terms, dimensions, and finite
+domain descriptions built from `bit`, `prod` and `lines`. The
+[examples](../../kernel/Examples/PathExpr.lean) use only this syntax.
+
+* `refl`, `swap` and `assoc` accept raw type terms. `toggle` takes a
+  raw type and a predicate on it. Only `ua` needs finite descriptions
+  and a pair of proposed inverse programs.
+* `trans` checks that the normalized middle types coincide.
+  `reverse`, `prod` and `block` reuse the component proofs.
+* [`Expr.infer`](../../kernel/Word/PathCheck.lean) returns the two
+  normalized types and a checked route. `infer_eq` proves equivalence
+  with the declarative rules `Derives`. Failures identify the position
+  within the expression, including a mismatch of intermediate types.
+* [`Expr.run`](../../kernel/Word/PathRun.lean) checks a raw input and
+  returns the destination type and value. `Expr.check` verifies a
+  proposed pair of endpoints. `Expr.square` compares paths between two
+  specified finite domains. `Expr.compile` specializes loops on triples,
+  with `compile_correct` relating a successful result to transport on
+  three 64-bit words.
+* [`Walls.infer`](../../kernel/Word/PathTube.lean) checks a list of
+  guards and expressions against a common finite source, including
+  agreement on overlaps. `Walls.run` computes a missing face at a
+  supplied substitution.
 
 ## Checking guarded walls
 

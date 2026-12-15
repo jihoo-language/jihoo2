@@ -2,6 +2,7 @@ import Word
 import Examples.Kan
 import Examples.Routes
 import Examples.Reversible
+import Examples.PathExpr
 
 /-! Objects built from the core alone. Each declaration below is ordinary
     Lean data. Only the explicit calls to the checker certify these terms. -/

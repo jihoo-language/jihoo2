@@ -65,4 +65,21 @@ theorem checkToggle_iff (a : Code) (f : Tm) :
   | error => rfl
   | ok h => cases h; rfl
 
+theorem checkToggle_eq {a : Code} {f : Tm} {p : Route (a.prod bitCode) (a.prod bitCode)} :
+    checkToggle a f = .ok p ↔
+      ∃ h : HasType [] f (a.arr bitCode), p = togglePath (.ofTyped h) := by
+  unfold checkToggle
+  cases e : check (a.arr bitCode) f with
+  | error =>
+    constructor
+    · intro eq; cases eq
+    · rintro ⟨h,_⟩
+      have ok := check_complete h
+      rw [e] at ok; contradiction
+  | ok v =>
+    obtain ⟨_,_,h⟩ := v
+    constructor
+    · intro eq; cases eq; exact ⟨h,rfl⟩
+    · rintro ⟨_,rfl⟩; rfl
+
 end Jihoo.Word

@@ -1,0 +1,213 @@
+import Examples
+
+namespace Jihoo.Tests
+open Tm
+
+private def i := Dim.var 0
+private def j := Dim.var 1
+private def k := Dim.var 1000000
+
+section
+open Jihoo.Kan Jihoo.Examples
+
+-- Transport through the universe may compute on a Boolean.
+#guard !(Family.elements.transport notPath true : Bool)
+#guard (Family.elements.transport notPath false : Bool)
+#guard (Family.elements.transport (notPath.trans notPath) true : Bool)
+#guard Option.isSome (Family.elements.transport optionPath true)
+#guard Option.isNone (Family.elements.transport changeType true)
+#guard Option.isSome (Family.elements.transport changeType false)
+#guard (Family.elements.transport changeType.reverse none : Bool)
+#guard !(Family.elements.transport changeType.reverse (some ()) : Bool)
+#guard !(liftedTrue.sectionAlong.val Dim.one : Bool)
+
+-- Test constancy throughout the restricted line. A condition can
+-- contain a disjunction, a contradictory pair, or a free coordinate.
+#guard Guard.fixed i i.rev
+#guard Guard.fixed (i.join j) (i.rev.meet j.rev)
+#guard !(Guard.fixed (i.join j) i.rev)
+#guard Guard.fixed (i.meet i.rev) Dim.one
+#guard !(Guard.fixed Dim.one (i.meet i.rev))
+#guard Guard.fixed Dim.zero k
+#guard !(Guard.fixed i (k.meet k.rev))
+
+example : twoWalls.hfill.reindex (fun x => (x,Dim.zero)) = base := twoWalls.bottom
+example : (twoWalls.reindex (restrict (Dim.single j))).hcomp =
+    twoWalls.hcomp.reindex (restrict (Dim.single j)) := twoWalls.hcomp_reindex _
+example : Path.Homotopic (changeType.trans changeType.reverse) (Path.refl Space.sets Bool) :=
+  changeType.cancel
+end
+
+section
+open Jihoo.Kan Jihoo.Examples Jihoo.Word
+
+private def bitId := lam bit (var 0)
+private def slowBits : Enumeration bitCode := { bits with decoder := none, table := .direct }
+
+#guard (Code.ofType Examples.Paths.alias).toOption == some bitCode
+#guard !(Code.ofType no).isOk
+#guard !(execute bit (app flipRoute.lower.term (var 0))).isOk
+#guard (Route.verify bits bits flip flip).isOk
+#guard (Route.verify bits bits bitId bitId).isOk
+#guard (flipRoute.run (app flip no)).toOption == some (boolVal false)
+#guard !(flipRoute.run (var 0)).isOk
+#guard (Route.verify slowBits slowBits flip flip).isOk
+#guard (checkEquiv bits bits flip bitId).problem == some (.left no yes)
+#guard (checkEquiv slowBits bits flip bitId).problem == some (.left no yes)
+#guard (checkEquiv bits bits (lam bit no) (lam bit no)).problem == some (.left yes no)
+#guard (checkEquiv bits bits (var 0) bitId).problem == some (.forward (.unbound 0))
+#guard (checkEquiv bits bits bitId no).problem == some (.backward .mismatch)
+
+-- Duplicating a bit and projecting the first copy works in only one
+-- direction. The witness for the other direction has unequal fields.
+private def diag := lam bit (pair (var 0) (var 0) bit)
+private def firstBit := lam (sigma bit bit) (fst (var 0))
+#guard (checkEquiv bits (bits.prod bits) diag firstBit).problem ==
+    some (.right (pair no yes bit) (pair no no bit))
+
+#guard (flipRoute.check no yes).isOk
+#guard (flipRoute.check (app flip no) (app flip yes)).isOk
+#guard (flipRoute.check yes yes).problem == some (.output (.different yes no))
+#guard (flipRoute.check (var 0) no).problem == some (.input (.unbound 0))
+#guard (flipRoute.check yes (app (lam bit no) (univ 0))).problem ==
+    some (.output (.invalid .mismatch))
+#guard (flipRoute.compare (.refl _) bits).problem == some ⟨no,yes,no⟩
+#guard ((flipRoute.trans flipRoute).compare (.refl _) bits).isOk
+#guard (Route.verify bits.lines bits (sample i) (lam bit (dlam (var 0)))).isOk
+#guard (Route.verify slowBits.lines bits (sample j) (lam bit (dlam (var 0)))).isOk
+#guard ((sampleRoute i).compare (sampleRoute j) bits.lines).isOk
+#guard ((sampleRoute i).check (dlam (app flip yes)) no).isOk
+#guard ((sampleRoute i).reverse.check no (dlam no)).isOk
+#guard (((sampleRoute i).trans flipRoute).check (dlam yes) no).isOk
+#guard (execute bit (app ((sampleRoute i).trans flipRoute).lower.term (dlam no))).toOption ==
+    some yes.erase
+
+end
+
+section
+open Jihoo.Kan Jihoo.Examples Jihoo.Word
+
+#guard triples.values.length == 8
+#guard !(Route.verify triples triples rotate rotate).isOk
+#guard (rotation.map Circuit.compile).toOption == some ⟨.y,.z,.x⟩
+#guard (controlledFlip.map Circuit.compile).toOption == some ⟨.x,.y,.xor .z (.and .x .y)⟩
+
+private def checkReversible (p : Loop) : Bool :=
+  let g := Circuit.compile p
+  let h := Circuit.compile p.reverse
+  let input : Triple (BitVec 8) := ⟨0xf0#8,0xcc#8,0xaa#8⟩
+  let output := Circuit.words g input
+  let slow : Loop := .ua (.ofProof p.code.certified)
+  output == ⟨0xcc#8,0xaa#8,0x78#8⟩ && Circuit.words h output == input &&
+    Circuit.compile (p.trans p.reverse) == ⟨.x,.y,.z⟩ &&
+    ((p.trans p.reverse).compare (.refl _) triples).isOk &&
+    (p.compare slow triples).isOk &&
+    triples.values.all fun x =>
+      let t := app (lam tripleCode.ty (var 0)) x.val
+      let y := slow.lower.run x
+      (p.run t).toOption == some y && (p.check t y.val).isOk &&
+        (p.reverse.run y.val).toOption == some x
+
+#guard (reversible.map checkReversible).toOption == some true
+
+-- The compositional proofs and the enumeration checks independently
+-- certify programs with the same action. Recheck the lowered functions.
+#guard match byControls, controlledFlip, rotation with
+  | .ok p, .ok q, .ok r =>
+    (p.compare q triples).isOk && (rotationByPairs.compare r triples).isOk &&
+    Circuit.compile p == Circuit.compile q &&
+    (check (tripleCode.arr tripleCode) p.lower.term).isOk &&
+    (check (tripleCode.arr tripleCode) p.reverse.lower.term).isOk &&
+    (check (tripleCode.arr tripleCode) rotationByPairs.lower.term).isOk
+  | _, _, _ => false
+#guard !(checkToggle bitCode (var 0)).isOk
+#guard !(checkToggle (bitCode.prod bitCode) (lam bit yes)).isOk
+#guard (retainType.check (pair (pair yes (univ 0) (univ 1)) no bit)
+    (pair (pair yes (univ 0) (univ 1)) yes bit)).isOk
+
+private def blockTest (n : Nat) (v : Triple (BitVec (2^n))) (p : Loop) : Bool :=
+  let input := Circuit.block n v
+  let output := (p.block n).lower.run input
+  Circuit.unpack n output == Circuit.words (Circuit.compile p) v &&
+    (p.block n).reverse.lower.run output == input
+
+#guard (reversible.map (blockTest 0 ⟨1#1,0#1,1#1⟩)).toOption == some true
+#guard (reversible.map (blockTest 6
+    ⟨0xd0208010a0800041#64,0x33cccc3300004411#64,0x99eea88abbcc695a#64⟩)).toOption == some true
+
+-- At width zero the inverse still holds, without a positivity premise.
+example (p : Loop) (v : Triple (BitVec 0)) :
+    Circuit.words (Circuit.compile p.reverse) (Circuit.words (Circuit.compile p) v) = v :=
+  Circuit.left p v
+
+end
+
+section
+open Jihoo.Kan Jihoo.Examples Jihoo.Word
+
+-- Overlaps require both the same target and the same transport.
+-- Disjoint guards can give the top face different types.
+#guard (Tube.assemble bits bitPanels).isOk
+#guard (Tube.assemble bits bitPanels.reverse).isOk
+#guard (Tube.check bits []).isOk
+#guard (Tube.check bits [.onFace i flipRoute, .onFace (i.meet i.rev) (.refl _)]).isOk
+#guard (Tube.check bits [.onFace Dim.one (flipRoute.trans flipRoute),
+    .onFace (i.join j) (.refl _)]).isOk
+#guard (Tube.check bits.lines [.onFace Dim.one (sampleRoute Dim.zero),
+    .onFace (i.join j) (sampleRoute Dim.one)]).isOk
+#guard (Tube.check bits [.onFace i flipRoute, .onFace j (.refl _)]).problem ==
+    some ⟨0,1,[⟨0,false⟩,⟨1,false⟩],.action ⟨no,yes,no⟩⟩
+#guard (Tube.check bits [.onFace Dim.zero (.refl _), .onFace i flipRoute,
+    .onFace i.rev flipRoute, .onFace i (sampleRoute k).reverse]).problem ==
+    some ⟨1,3,[⟨0,false⟩],.target bit (line bit)⟩
+
+private def top (t : Tube bitCode) (θ : Stage) (v : Tm) :=
+  (t.run θ v).toOption.map fun r => (r.1.ty,r.2.val)
+
+#guard top bitTube Dim.var yes == some (bit,yes)
+#guard top bitTube (Dim.single Dim.zero) yes == some (bit,no)
+#guard top bitTube (Dim.single Dim.one) (app flip yes) == some (line bit,dlam no)
+#guard top (bitTube.restrictTo (Dim.single j.rev)) (fun _ => Dim.one) yes == some (bit,no)
+#guard top bitTube (Dim.single Dim.one) (var 0) == none
+#guard top bitTube (Dim.single (k.meet k.rev)) yes == some (bit,yes)
+
+end
+
+section
+open Jihoo.Proof Jihoo.Word Jihoo.Examples.Paths
+
+private def issue {α ε : Type} : Except ε α → Option ε
+  | .ok _ => none
+  | .error e => some e
+
+#guard (negate.run yes).toOption == some (bit,no)
+#guard (throughAlias.check (app flip no) no).isOk
+#guard ((negate.trans negate).square (.refl bit) .bit .bit).isOk
+#guard issue (negate.square (.refl bit) .bit .bit) == some (.action ⟨no,yes,no⟩)
+#guard ((negate.prod (sample i)).run (pair no (dlam yes) (line bit))).toOption ==
+    some (sigma bit bit,pair yes yes bit)
+#guard issue ((negate.trans (sample i)).infer) == some (.middle bit (line bit))
+#guard issue ((negate.trans (.refl (var 1))).reverse.infer) ==
+    some (.inside .body (.inside .right (.type 0 (.unbound 1))))
+#guard issue ((Expr.ua .bit .bit flip bitId).infer) == some (.equivalence (.left no yes))
+#guard issue ((Expr.toggle bit no).infer) == some (.predicate .mismatch)
+#guard issue (negate.check no no) == some (.endpoint (.output (.different no yes)))
+#guard issue (negate.run (var 0)) == some (.input (.unbound 0))
+#guard issue (negate.compile) == some (.source tripleCode.ty bit)
+#guard issue ((sample i).expect bitCode.lines tripleCode) == some (.target tripleCode.ty bit)
+#guard (forward.square byTable three three).isOk
+#guard ((forward.trans backward).square (.refl tripleCode.ty) three three).isOk
+#guard (forward.block 6).infer.isOk
+#guard forward.compile.toOption == some ⟨.y,.z,.xor .x (.and .y .z)⟩
+#guard backward.compile.toOption == some ⟨.xor .z (.and .x .y),.x,.y⟩
+
+#guard (Walls.run .bit sides (Dim.single Dim.zero) yes).toOption == some (bit,no)
+#guard (Walls.run .bit sides (Dim.single Dim.one) yes).toOption == some (line bit,dlam yes)
+#guard (Walls.run .bit sides Dim.var yes).toOption == some (bit,yes)
+#guard issue (Walls.infer .bit [(i,negate),(j,sample i)]) ==
+    some (.panel 1 (.source bit (line bit)))
+#guard issue (Walls.infer .bit [(i,negate),(j,.refl bit)]) ==
+    some (.overlap ⟨0,1,[⟨0,false⟩,⟨1,false⟩],.action ⟨no,yes,no⟩⟩)
+
+end
+end Jihoo.Tests
