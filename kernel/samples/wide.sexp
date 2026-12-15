@@ -8,6 +8,12 @@
 (square (block 5 (prod bit bit)) (block 5 (prod bit bit))
   (trans toggles toggles) (refl (block 5 (prod bit bit))))
 
+-- Another predicate computes the same control through an extra call.
+-- Compare the output fields independently, splitting only their own controls.
+(path other (block 5 (toggle bit (lam bit (app (lam bit (var 0)) (var 0))))))
+(square (block 5 (prod bit bit)) (block 5 (prod bit bit))
+  (trans toggles other) (refl (block 5 (prod bit bit))))
+
 -- Check a proposed involution against a structural swap.
 (path exchange
   (ua (block 6 bit) (block 6 bit)

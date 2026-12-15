@@ -270,6 +270,49 @@ private def pairs64 := (Domain.prod .bit .bit).block 5
     p.lower.term == (Kan.Program.identity pairs64.code).term &&
     (p.compare (.refl _) pairs64.enumerate).isOk
 
+-- Two implementations of the control are syntactically different.
+-- Global open conversion gets stuck. Splitting the control in each
+-- output field suffices without enumerating all 2^64 inputs.
+private def others := Expr.block 5 (.toggle bit (lam bit (app bitId (var 0))))
+
+#guard match (toggles.trans others).expect pairs64.code pairs64.code with
+  | .error _ => false
+  | .ok p =>
+    let xs := pairs64.enumerate
+    match xs.probe.compareFinite xs.splitter p.lower (.identity _) with
+    | .proved _ => true
+    | .pending _ => false
+
+-- Splitting the bound body of a line preserves dimension scope.
+private def lineControl (r : Dim) :=
+  Expr.toggle (line bit) (lam (line bit) (dapp (var 0) r))
+private def linePair := (Domain.lines .bit).prod .bit
+
+#guard match ((lineControl i).trans (lineControl j)).expect linePair.code linePair.code with
+  | .error _ => false
+  | .ok p =>
+    let xs := linePair.enumerate
+    match xs.probe.compareFinite xs.splitter p.lower (.identity _) with
+    | .proved _ => true
+    | .pending _ => false
+
+-- The first disagreement would only be visited after 2^65 rows.
+-- A proposed witness must be checked by actually running the programs.
+private def atFront := Expr.prod (.toggle bit (lam bit (var 0))) (.refl wide.code.ty)
+private def front := (Domain.prod .bit .bit).prod wide
+private def witness (x : Tm) := pair (pair yes x bit) (wideVal no) wide.code.ty
+
+#guard issue (atFront.square (.refl front.code.ty) front front) ==
+  some (.action ⟨witness no, witness yes, witness no⟩)
+
+#guard match atFront.expect front.code front.code with
+  | .error _ => false
+  | .ok p =>
+    let f := p.lower.term
+    let id := lam front.code.ty (var 0)
+    (Expr.ua front front f f).infer.isOk &&
+    issue (Expr.ua front front f id).infer == some (.equivalence (.left (witness no) (witness yes)))
+
 private def repeatPath (p : Expr) (n : Nat) :=
   p :: (List.range n).map fun j => Expr.trans (.ref j) (.ref j)
 

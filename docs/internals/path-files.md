@@ -145,8 +145,9 @@ A path is an earlier name or one of the following forms.
 Finite domains `D` and `E` are `bit`, `(prod D E)` and `(line D)`.
 Both domains and types accept `(block n A)` for a balanced product of
 `2^n` copies. Try the [wide example](../../kernel/samples/wide.sexp)
-with `./kernel/route kernel/samples/wide.sexp`. Its three squares use
-inverse cancellation and [symbolic comparison](kan.md#comparing-programs-on-a-variable).
+with `./kernel/route kernel/samples/wide.sexp`. Its four squares use
+inverse cancellation, [symbolic comparison](kan.md#comparing-programs-on-a-variable)
+and [case analysis on individual bits](kan.md#splitting-input-bits).
 
 Exhaustive checks can take exponential time in the number of bits.
 Use structural operations such as `prod`, `toggle` and `block` to reuse

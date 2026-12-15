@@ -1,5 +1,5 @@
 import Kernel.Kan.Decoder
-import Kernel.Kan.Probe
+import Kernel.Kan.Cases
 import Kernel.Kan.Table
 
 /-! Decide inverse laws by conversion on normal elements. A successful
@@ -17,6 +17,7 @@ structure Enumeration (a : Code) where
   decoder : Option (Decoder a) := none
   table : Table a.Elem := .direct
   probe : Probe a := .input a
+  splitter : Option (Splitter a) := none
   rowHint : Nat := 0
 
 inductive EquivError where
@@ -43,7 +44,7 @@ private def first (xs : Enumeration a) : Option a.Elem :=
     Failure of the symbolic test never refutes the desired property. -/
 def check {ε : Type} {P : a.Elem → Prop} (xs : Enumeration a)
     (visit : (x : a.Elem) → Verdict ε (P x))
-    (compact : Bool) (prove : Unit → Option (PLift (∀ x, P x))) : Verdict ε (∀ x, P x) :=
+    (compact : Bool) (prove : Unit → Attempt (∀ x, P x)) : Verdict ε (∀ x, P x) :=
   if xs.rowHint ≤ 256 || !compact then xs.all visit
   else
     match xs.first with
@@ -53,8 +54,17 @@ def check {ε : Type} {P : a.Elem → Prop} (xs : Enumeration a)
       | .error err n => .error err (fun h => n (h x))
       | .ok _ =>
         match prove () with
-        | some h => .ok h.down
-        | none => xs.all visit
+        | .proved h => .ok h
+        | .pending ks =>
+          -- The branch suggests a possible counterexample. Only a
+          -- concrete run on that input can establish a failure.
+          match xs.splitter, ks with
+          | some s, _ :: _ =>
+            let z := s.sample fun k => (ks.lookup k).getD false
+            match visit z with
+            | .error err n => .error err (fun h => n (h z))
+            | .ok _ => xs.all visit
+          | _, _ => xs.all visit
 
 def run (ys : Enumeration b) (p : Program a b) : a.Elem → b.Elem :=
   match ys.decoder with
@@ -116,9 +126,7 @@ def checkRoundTrip (xs : Enumeration a) (err : Tm → Tm → EquivError) :
     if e : y.val = x.val then Verdict.ok (Subtype.ext e : y = x)
     else .error (err x.val y.val) (fun h => e (congrArg Subtype.val h))
   (xs.check verify (p.compact q) fun _ =>
-    match xs.probe.test p q with
-    | .isTrue h => some ⟨xs.probe.restores p q h⟩
-    | .isFalse _ => none).adapt (p.round_trip q).symm
+    xs.probe.testFinite xs.splitter p q).adapt (p.round_trip q).symm
 
 end Program
 

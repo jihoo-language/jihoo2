@@ -238,9 +238,7 @@ square would require `2^64` rows by exhaustive testing.
 
 The finite checker uses concrete rows for small tables. On a larger
 domain it tests the first row before attempting symbolic conversion.
-A symbolic mismatch alone cannot refute a claim. When conversion is
-inconclusive the checker still needs a concrete counterexample or
-a complete traversal.
+A symbolic mismatch alone cannot refute a claim.
 
 Normalizing an open term can itself be expensive. Compositions and
 pairs share the normal forms of their component functions, computed
@@ -250,6 +248,25 @@ both branches. The checker skips the optional comparison when the
 estimate is high. These choices affect performance only. Neither a
 row estimate nor a cost estimate is evidence for a positive or
 negative answer.
+
+### Splitting input bits
+
+Two implementations of a control predicate can have different syntax.
+Even when they produce the same bit, applying both toggles can leave a
+conditional in the open normal form. The [case checker](../../kernel/Kernel/Kan/Cases.lean)
+compares output fields independently. For each differing field it looks
+for an input projection at the head of a conditional and tries both
+values of that bit. This can prove 32 independent conditional identities
+with two cases each, without examining combinations of all the controls.
+
+`Splitter.covers` requires that at least one branch reconstructs each
+possible input by conversion. Products refine one field while keeping
+the other open. Lines split the body at a fresh dimension. A successful
+check therefore proves agreement on every input. The search tries at
+most four nested splits per output. If a branch remains open, its
+choices suggest a concrete input. Only a failed run on that input
+refutes the claim. If the input passes, complete enumeration remains
+available. Both inverse checking and square checking use this procedure.
 
 ### Equivalences on arbitrary core types
 

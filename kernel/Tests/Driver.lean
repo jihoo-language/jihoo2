@@ -25,7 +25,7 @@ private def roundTrip (t : Tm) :=
   "(pair (univ 1) (univ 0) (var 0)) : (sigma (univ 2) (var 0))"]
 #guard messages "(same (iso bit bit flip flip) (ua bit bit flip flip))" == some #["ok"]
 
-#guard messages (include_str "../samples/wide.sexp") == some #["ok","ok","ok"]
+#guard messages (include_str "../samples/wide.sexp") == some #["ok","ok","ok","ok"]
 #guard messages (include_str "../samples/transport.sexp") == some #[
   "(line bit) -> bit", "ok", "yes : bit", "ok", "no : bit", "(dlam yes) : (line bit)"]
 #guard ((Driver.run (include_str "../samples/words.sexp")).toOption.bind Output.code) ==

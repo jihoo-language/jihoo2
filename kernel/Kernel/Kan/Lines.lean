@@ -42,26 +42,42 @@ def lineIso (a : Code) : Iso a.Elem a.lines.Elem :=
 
 end Code
 
+private def bodyAt (t : Tm) := dapp t.dwk (Dim.var 0)
+
+private theorem bind_inst {f : Tm → Tm} (inst : ∀ t u, (f t).inst u = f (t.inst u)) (t u : Tm) :
+    (dlam (f (bodyAt t))).inst u = dlam (f (bodyAt (t.inst u))) := by
+  have e : dwk ∘ single u = single u.dwk := by funext i; cases i <;> rfl
+  rw [Tm.inst, Tm.subst, e, ← Tm.inst, inst]
+  rw [bodyAt,bodyAt,dwk,dsub_inst]
+  rfl
+
+private theorem bodyAt_conv {a : Code} {t : Tm} {x : a.Elem} (h : Conv t (Code.bind x).val) :
+    Conv (bodyAt t) x.val := by
+  have c := (h.dsub Dim.shift).map (dapp · (Dim.var 0)) Par.dapp
+  have idim : Dim.cons (Dim.var 0) Dim.shift = Dim.var := by funext k; cases k <;> rfl
+  apply c.trans
+  change Conv (dapp (dlam x.val).dwk (Dim.var 0)) _
+  apply (Par.dbeta (.refl _)).steps.conv.trans
+  rw [dinst,dsub_dsub,Dim.up_cons,idim,dsub_id]
+
 /-- Expose the body at a fresh dimension. In general, sampling the
     two endpoints would lose information about a section. -/
 def Probe.lines {a : Code} (s : Probe a) : Probe a.lines where
-  expand t := dlam (s.expand (dapp t.dwk (Dim.var 0)))
+  expand t := dlam (s.expand (bodyAt t))
   typed h := .dlam (s.typed (HasType.generic h))
-  inst t u := by
-    have e : dwk ∘ single u = single u.dwk := by funext i; cases i <;> rfl
-    rw [Tm.inst, Tm.subst, e, ← Tm.inst, s.inst]
-    rw [dwk, dsub_inst]
-    rfl
+  inst := bind_inst s.inst
   covers p h := by
-    obtain ⟨t,eq⟩ : ∃ x, p = Code.bind (a := a) x :=
-      ⟨_, (Code.bind_unbind p).symm⟩
-    subst p
-    have c := (h.dsub Dim.shift).map (dapp · (Dim.var 0)) Par.dapp
-    have beta : Conv (dapp (dlam t.val).dwk (Dim.var 0)) t.val := by
-      have idim : Dim.cons (Dim.var 0) Dim.shift = Dim.var := by funext k; cases k <;> rfl
-      apply (Par.dbeta (.refl _)).steps.conv.trans
-      rw [dinst,dsub_dsub,Dim.up_cons,idim,dsub_id]
-    exact (s.covers t (c.trans beta)).map dlam Par.dlam
+    rw [← Code.bind_unbind p] at h ⊢
+    exact (s.covers _ (bodyAt_conv h)).map dlam Par.dlam
+
+def Splitter.lines {a : Code} (s : Splitter a) : Splitter a.lines where
+  set k b t := dlam (s.set k b (bodyAt t))
+  inst k b := bind_inst (s.inst k b)
+  covers k p := by
+    rw [← Code.bind_unbind p]
+    obtain ⟨b,c⟩ := s.covers k (Code.unbind p)
+    exact ⟨b,fun t h => (c (bodyAt t) (bodyAt_conv h)).map dlam Par.dlam⟩
+  sample f := Code.bind (s.sample f)
 
 def Decoder.lines {a : Code} (d : Decoder a) : Decoder a.lines where
   decode r := Code.bind <$> d.decode r
@@ -75,6 +91,7 @@ def Decoder.lines {a : Code} (d : Decoder a) : Decoder a.lines where
 def Enumeration.lines {a : Code} (xs : Enumeration a) : Enumeration a.lines where
   rowHint := xs.rowHint
   probe := xs.probe.lines
+  splitter := xs.splitter.map Splitter.lines
   rows _ := xs.values.map Code.bind
   all := fun {_ P} verify =>
     (xs.all (P := fun x => P (Code.bind x)) fun x => verify (Code.bind x)).adapt (by

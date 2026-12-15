@@ -43,6 +43,14 @@ def bitProbe : Probe bitCode := .ofIdentity exposeBit (by
   · exact (evaluate_eq.mp (show (evaluate bit (.app expose yes)).map Subtype.val =
       .ok yes by cbv)).2.1)
 
+private def bitSplit : Splitter bitCode where
+  set _ b _ := (boolVal b).val
+  inst _ b _ u := (boolVal b).property.1.inst_closed u
+  covers _ x := ⟨boolIso.invFun x,fun _ _ => by
+    change Conv (boolIso.toFun _).val x.val
+    rw [boolIso.right]⟩
+  sample f := boolVal (f [])
+
 def bits : Enumeration bitCode where
   rows _ := [boolVal false, boolVal true]
   covers x := by simpa using bool_cases x
@@ -50,5 +58,6 @@ def bits : Enumeration bitCode where
   table := Table.bool.reindex boolIso.symm
   rowHint := 2
   probe := bitProbe
+  splitter := some bitSplit
 
 end Jihoo.Word

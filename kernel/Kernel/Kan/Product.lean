@@ -54,6 +54,11 @@ def pairIso (a b : Code) : Iso (a.prod b).Elem (a.Elem × b.Elem) :=
 
 end Code
 
+private theorem pair_conv {a b : Code} {u v : Tm} {x : a.Elem} {y : b.Elem}
+    (hx : Conv u x.val) (hy : Conv v y.val) : Conv (pair u v b.ty) (Code.pack x y).val :=
+  (hx.map (fun t => pair t v b.ty) (fun g => .pair g (.refl _) (.refl _))).trans
+    (hy.map (fun t => pair x.val t b.ty) (fun g => .pair (.refl _) g (.refl _)))
+
 /-- Expose both fields of a symbolic pair before running the programs.
     Plain conversion of an open variable does not include pair eta. -/
 def Probe.prod {a b : Code} (l : Probe a) (r : Probe b) : Probe (a.prod b) where
@@ -72,8 +77,36 @@ def Probe.prod {a b : Code} (l : Probe a) (r : Probe b) : Probe (a.prod b) where
     obtain ⟨x,y,rfl⟩ := Code.surj z
     have hx := l.covers x ((h.map fst Par.fst).trans (Par.first (.refl _)).steps.conv)
     have hy := r.covers y ((h.map snd Par.snd).trans (Par.second (.refl _)).steps.conv)
-    exact (hx.map (fun t => pair t _ b.ty) (fun g => .pair g (.refl _) (.refl _))).trans
-      (hy.map (fun t => pair x.val t b.ty) (fun g => .pair (.refl _) g (.refl _)))
+    exact pair_conv (x := x) (y := y) hx hy
+
+/-- Refine one projection and leave the other open. -/
+def Splitter.prod {a b : Code} (l : Splitter a) (r : Splitter b) : Splitter (a.prod b) where
+  set
+    | [], _, t => t
+    | false :: k, d, t => pair (l.set k d (fst t)) (snd t) b.ty
+    | true :: k, d, t => pair (fst t) (r.set k d (snd t)) b.ty
+  inst k d t u := by
+    rcases k with _ | ⟨_|_,k⟩
+    · rfl
+    · change pair ((l.set k d (fst t)).inst u) _ (b.ty.subst (up (single u))) = _
+      rw [l.inst,b.typed.subst_closed]
+      rfl
+    · change pair _ ((r.set k d (snd t)).inst u) (b.ty.subst (up (single u))) = _
+      rw [r.inst,b.typed.subst_closed]
+      rfl
+  covers k z := by
+    obtain ⟨x,y,rfl⟩ := Code.surj z
+    rcases k with _ | ⟨_|_,k⟩
+    · exact ⟨false,fun _ h => h⟩
+    · obtain ⟨d,c⟩ := l.covers k x
+      refine ⟨d,fun t h => pair_conv (x := x) (y := y) (c (fst t) ?_) ?_⟩
+      · exact (h.map fst Par.fst).trans (Par.first (.refl _)).steps.conv
+      · exact (h.map snd Par.snd).trans (Par.second (.refl _)).steps.conv
+    · obtain ⟨d,c⟩ := r.covers k y
+      refine ⟨d,fun t h => pair_conv (x := x) (y := y) ?_ (c (snd t) ?_)⟩
+      · exact (h.map fst Par.fst).trans (Par.first (.refl _)).steps.conv
+      · exact (h.map snd Par.snd).trans (Par.second (.refl _)).steps.conv
+  sample f := Code.pack (l.sample (fun k => f (false :: k))) (r.sample (fun k => f (true :: k)))
 
 def Decoder.prod {a b : Code} (d : Decoder a) (e : Decoder b) : Decoder (a.prod b) where
   decode
@@ -87,6 +120,7 @@ def Decoder.prod {a b : Code} (d : Decoder a) (e : Decoder b) : Decoder (a.prod 
 def Enumeration.prod {a b : Code} (xs : Enumeration a) (ys : Enumeration b) :
     Enumeration (a.prod b) where
   probe := xs.probe.prod ys.probe
+  splitter := Splitter.prod <$> xs.splitter <*> ys.splitter
   rowHint := xs.rowHint * ys.rowHint
   rows _ :=
     let right := ys.values

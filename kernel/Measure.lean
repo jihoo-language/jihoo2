@@ -21,6 +21,7 @@ private inductive Query where
   | involution (d : Proof.Domain) (f : Tm)
   | constant (d : Proof.Domain) (f : Tm)
   | wideSquare (d : Proof.Domain) (p q : Proof.Expr)
+  | different (d : Proof.Domain) (p q : Proof.Expr)
   | shared (defs : List Proof.Expr) (goal : Proof.Expr)
   | cancel (defs : List Proof.Expr) (goal : Proof.Expr)
 
@@ -43,6 +44,10 @@ private inductive Query where
     | .error (.equivalence (.left _ _)) => true
     | _ => false
   | .wideSquare d p q => (p.square q d d).isOk
+  | .different d p q =>
+    match p.square q d d with
+    | .error (.action _) => true
+    | _ => false
   | .shared defs goal =>
     match Proof.Scope.load defs with
     | .error _ => false
@@ -108,6 +113,12 @@ def main : IO Unit := do
   let ctrl := Proof.Expr.block 5 (.toggle bit (lam bit (var 0)))
   reportTime "64-bit double toggle square"
     (.wideSquare pairs (ctrl.trans ctrl) (.refl pairs.code.ty))
+  let other := Proof.Expr.block 5 (.toggle bit (lam bit (app (lam bit (var 0)) (var 0))))
+  reportTime "64-bit square by cases"
+    (.wideSquare pairs (ctrl.trans other) (.refl pairs.code.ty))
+  let front := (Proof.Domain.prod .bit .bit).prod d
+  let action := Proof.Expr.prod (.toggle bit (lam bit (var 0))) (.refl d.code.ty)
+  reportTime "66-bit late counterexample" (.different front action (.refl front.code.ty))
   reportTime "64-bit first counterexample" (.constant d (lam t ones))
   for n in [16,64,512] do
     reportTime s!"check and run 2^{n} shared negations" (.shared (Paths.powers n) (.ref n))
