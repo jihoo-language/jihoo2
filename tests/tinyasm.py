@@ -382,9 +382,15 @@ def release_optimizations(compile, directory):
             raw = run(["objdump", "-d", "--disassemble=combine", executable]).stdout
             checked = run(["objdump", "-d", "--disassemble=mixed", executable]).stdout
             invert = run(["objdump", "-d", "--disassemble=invert", executable]).stdout
+            cycle = run(["objdump", "-d", "--disassemble=cycle_bits", executable]).stdout
+            moves = run(["objdump", "-d", "--disassemble=cycle_words", executable]).stdout
+            dependent = run(["objdump", "-d", "--disassemble=read_back", executable]).stdout
             assert all(op in raw for op in (b"pand ", b"por ", b"pxor ")), case
             assert b"pxor " in checked and b"addpd " in checked, case
             assert b"pxor " in invert and b"pand " in invert, case
+            assert b"pxor " in cycle and b"pand " in cycle, case
+            assert b"vmovupd " in moves and b"movdqu " in moves, case
+            assert b"<read_back>:" in dependent and b"pxor " not in dependent, case
 
     # A short input must still raise the original bounds error, whether
     # the invalid read is in a packed group or in the scalar tail.

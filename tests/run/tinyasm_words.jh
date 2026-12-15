@@ -33,7 +33,80 @@ export fn mixed(n: i64) -> u64 {
     sum
 }
 
+// Each old input is also an output. The first two stores need y
+// and z even though the last expression also consumes them.
+export fn cycle_bits(a: *u64, b: *u64, c: *u64, start: i64, end: i64) {
+    for i in start..end {
+        unsafe {
+            let x = *(a + i)
+            let y = *(b + i)
+            let z = *(c + i)
+            *(a + i) = y
+            *(b + i) = z
+            *(c + i) = x ^ (y & z)
+        }
+    }
+}
+
+// A permutation of four streams is also eligible for wide moves.
+export fn cycle_words(a: *u64, b: *u64, c: *u64, d: *u64, n: i64) {
+    for i in 0..n {
+        unsafe {
+            let x = *(a + i)
+            let y = *(b + i)
+            let z = *(c + i)
+            let w = *(d + i)
+            *(a + i) = w
+            *(b + i) = x
+            *(c + i) = y
+            *(d + i) = z
+        }
+    }
+}
+
+// With identical pointers a later load must see the updated value.
+export fn read_back(a: *u64, b: *u64, n: i64) {
+    for i in 0..n {
+        unsafe {
+            let x = *(a + i)
+            *(a + i) = !x
+            *(b + i) = *(b + i) ^ x
+        }
+    }
+}
+
+fn multiple_stores() {
+    var x: [u64; 23] = [13; 23]
+    var y: [u64; 23] = [7; 23]
+    var z: [u64; 23] = [6; 23]
+    let a = &x[0]
+    let b = &y[0]
+    let c = &z[0]
+    var w: [u64; 23] = [2; 23]
+    let d = &w[0]
+    cycle_words(a, b, c, d, 23)
+    for i in 0..23 {
+        assert(x[i] == 2 && y[i] == 13 && z[i] == 7 && w[i] == 6, "wide permutation")
+    }
+    cycle_words(d, c, b, a, 23)
+    cycle_bits(a, b, c, 1, 22)
+    for i in 1..22 {
+        assert(x[i] == 7 && y[i] == 6 && z[i] == 11, "in-place cycle")
+    }
+    assert(x[0] == 13 && y[0] == 7 && z[0] == 6, "leading guard")
+    assert(x[22] == 13 && y[22] == 7 && z[22] == 6, "trailing guard")
+    cycle_bits(a, b, a, 0, 22)
+    assert(x[1] == 1 && y[1] == 7, "equal streams")
+
+    // The second store supplies the next iteration's first load.
+    unsafe { cycle_bits(a, a + 1, c, 0, 22) }
+    assert(x[22] == 11 && z[21] == 2, "shifted streams")
+    read_back(b, b, 21)
+    for i in 0..21 { assert(y[i] == !(0 as u64), "load after store") }
+}
+
 fn main() {
+    multiple_stores()
     var x: [u64; 21] = [0; 21]
     var y: [u64; 21] = [0; 21]
     var out: [u64; 21] = [7; 21]

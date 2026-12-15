@@ -145,13 +145,17 @@ enum Node {
     Binary(Packed, i64, i64)
 }
 
+struct Store {
+    address: i64
+    value: i64
+}
+
 pub struct Plan {
     iv: u32
     end: u32
     addresses: Vec(Access)
     nodes: Vec(Node)
-    output: i64
-    value: i64
+    stores: Vec(Store)
     indices: Map(u32, Index)
     references: Map(u32, u32)
     pointers: Map(u32, i64)
@@ -171,12 +175,28 @@ fn local(o: mir.Operand) -> Option(u32) {
 
 impl Plan {
     fn access(inout self, dst: mir.Place, buffer: u32, index: Index, raw: bool) -> Option(()) {
-        if self.addresses.len() == 4 || !dst.proj.is_empty() || !self.temps.insert(dst.local) {
-            return None
+        if !dst.proj.is_empty() || !self.temps.insert(dst.local) { return None }
+        // Raw accesses all use exactly the induction index. Reuse the
+        // same pointer register for reading and writing that stream.
+        if raw {
+            for i, other in self.addresses {
+                if other.raw && other.buffer == buffer {
+                    self.pointers.insert(dst.local, i)
+                    return Some(())
+                }
+            }
         }
+        if self.addresses.len() == POINTERS.len { return None }
         self.pointers.insert(dst.local, self.addresses.len())
         self.addresses.push(Access { buffer: buffer, index: index, raw: raw })
         Some(())
+    }
+
+    fn writes(self, address: i64) -> bool {
+        for store in self.stores {
+            if store.address == address { return true }
+        }
+        false
     }
 
     fn index(inout self, o: mir.Operand) -> Option(Index) {
@@ -211,6 +231,9 @@ impl Plan {
             Const(Int(v, t)) if t == types.U64 => self.constant(v as u64)
             Copy(q) | Move(q) => {
                 if q == mir.Place.deref(q.local) {
+                    // All loads precede the stores in each packed group.
+                    // A later load could depend on a store in the same iteration.
+                    if !self.stores.is_empty() { return None }
                     let access = self.pointers.get(q.local)?.clone()
                     return self.node(Node.Read(access))
                 }
@@ -226,8 +249,11 @@ impl Plan {
         if !dst.proj.is_empty() {
             let Use(o) = v else { return None }
             if dst != mir.Place.deref(id) { return None }
-            self.output = self.pointers.get(id)?
-            self.value = self.number(o)?
+            if self.stores.len() == POINTERS.len { return None }
+            let address = self.pointers.get(id)?.clone()
+            if !self.addresses[address].index.varies(self.iv) { return None }
+            let value = self.number(o)?
+            self.stores.push(Store { address: address, value: value })
             return Some(())
         }
         if !self.temps.insert(id) { return None }
@@ -308,7 +334,7 @@ pub fn plan(p: mir.Program, body: mir.Body, ts: types.Types, head: u32) -> Optio
     if iv == end { return None }
     var result = Plan {
         iv: iv, end: end, addresses: Vec(Access).new(), nodes: Vec(Node).new(),
-        output: -1, value: -1, indices: Map(u32, Index).new(), references: Map(u32, u32).new(),
+        stores: Vec(Store).new(), indices: Map(u32, Index).new(), references: Map(u32, u32).new(),
         pointers: Map(u32, i64).new(), values: Map(u32, i64).new(),
         inputs: Set(u32).new(), temps: Set(u32).new()
     }
@@ -318,7 +344,7 @@ pub fn plan(p: mir.Program, body: mir.Body, ts: types.Types, head: u32) -> Optio
     var next = entry
     loop {
         let b = body.blocks[next as i64]
-        if result.output >= 0 {
+        if !result.stores.is_empty() {
             let Goto(back) = b.term else { return None }
             let step = assignments(b)
             if back != head || step.len() != 1 { return None }
@@ -333,7 +359,6 @@ pub fn plan(p: mir.Program, body: mir.Body, ts: types.Types, head: u32) -> Optio
                 Assign(dst, Offset(pointer, count), _) => {
                     // A plain word pointer has no length field. Accept only
                     // its direct unit-stride access at the induction index.
-                    if result.output >= 0 { return None }
                     let buffer = local(pointer)?
                     let Ptr(element) = ts.kind(body.locals[buffer as i64].ty) else { return None }
                     if element != types.U64 { return None }
@@ -342,7 +367,8 @@ pub fn plan(p: mir.Program, body: mir.Body, ts: types.Types, head: u32) -> Optio
                     result.access(dst, buffer, idx, true)?
                 }
                 Assign(dst, v, _) => {
-                    if result.output >= 0 { return None }
+                    if !result.stores.is_empty() && dst.proj.is_empty() &&
+                        body.locals[dst.local as i64].ty != types.U64 { return None }
                     result.assign(dst, v, body.locals[dst.local as i64].ty)?
                 }
                 StorageLive(_) | StorageDead(_) | Nop => {}
@@ -350,9 +376,9 @@ pub fn plan(p: mir.Program, body: mir.Body, ts: types.Types, head: u32) -> Optio
             }
         }
         match b.term {
-            Goto(latch) if result.output >= 0 => next = latch
+            Goto(latch) if !result.stores.is_empty() => next = latch
             Call(Fn(id), args, dst, target, _) => {
-                if result.output >= 0 || args.len() != 2 || !indexer(p.fns[id as i64]) {
+                if !result.stores.is_empty() || args.len() != 2 || !indexer(p.fns[id as i64]) {
                     return None
                 }
                 let buffer = result.references.get(local(args[0])?)?.clone()
@@ -372,9 +398,9 @@ pub fn plan(p: mir.Program, body: mir.Body, ts: types.Types, head: u32) -> Optio
     }
     for access in result.addresses {
         if result.temps.contains(access.buffer) { return None }
+        if result.stores.len() > 1 && !access.raw { return None }
     }
-    if !result.addresses[result.output].index.varies(iv) ||
-        !private_locals(body, blocks, result.temps) { return None }
+    if !private_locals(body, blocks, result.temps) { return None }
     Some(result)
 }
 
@@ -436,7 +462,9 @@ fn wide_group(inout a: assembler.Assembler, q: Plan, disp: i32) {
             _ => {}
         }
     }
-    a.add_instruction(Ins.Store256(lanes(q.output, disp), LANES[q.value]))
+    for store in q.stores {
+        a.add_instruction(Ins.Store256(lanes(store.address, disp), LANES[store.value]))
+    }
 }
 
 fn emit_wide(inout a: assembler.Assembler, q: Plan, offset: i32, label: str, finish: str) {
@@ -479,9 +507,11 @@ fn emit_wide(inout a: assembler.Assembler, q: Plan, offset: i32, label: str, fin
 
 // SSE2 overwrites one input. A varying load or intermediate can give
 // up its register at its last read. Loop invariants, the induction
-// vector and the value still needed by the store must survive.
+// vector and all values needed by stores must survive.
 fn last_read(q: Plan, id: i64, at: i64) -> bool {
-    if id == q.value { return false }
+    for store in q.stores {
+        if id == store.value { return false }
+    }
     match q.nodes[id] {
         Read(j) if q.addresses[j].index.varies(q.iv) => {}
         Binary(_, _, _) => {}
@@ -505,7 +535,6 @@ pub fn emit(
     let label = prefix + "_packed_" + head.to_string().as_str()
     let tail = label.as_str() + "_fallback"
     let iv = stack(offsets[q.iv as i64])
-    let output = Arg.Reg(POINTERS[q.output])
 
     // Require four iterations and exactly representable induction values.
     a.add_instruction(Ins.Mov(N, stack(offsets[q.end as i64])))
@@ -570,20 +599,24 @@ pub fn emit(
         a.add_instruction(Ins.Cmp(A, Arg.Reg(Reg.RSP)))
         a.add_instruction(Ins.JccLabel(Cond.Above, tail.clone()))
         a.add_instruction(Ins.Label(above))
-        if i == q.output { continue }
-        // Overlap is safe only for identical unit-stride streams. Translating
-        // the signed distance by the byte length gives one unsigned test.
-        let clear = label.as_str() + "_disjoint_" + i.to_string().as_str()
-        a.add_instruction(Ins.Mov(A, base))
-        a.add_instruction(Ins.Sub(A, output))
-        if access.index.varies(q.iv) {
-            a.add_instruction(Ins.JccLabel(Cond.Equal, clear.clone()))
+        // Check each pair with a writer once. Equal unit-stride
+        // streams preserve lane order, including repeated stores.
+        for j in 0..i {
+            if !q.writes(i) && !q.writes(j) { continue }
+            let clear = label.as_str() + "_disjoint_" + i.to_string().as_str() + "_" +
+                j.to_string().as_str()
+            a.add_instruction(Ins.Mov(A, base))
+            a.add_instruction(Ins.Sub(A, Arg.Reg(POINTERS[j])))
+            if access.index.varies(q.iv) && q.addresses[j].index.varies(q.iv) {
+                a.add_instruction(Ins.JccLabel(Cond.Equal, clear.clone()))
+            }
+            // |distance| < bytes, translated into one unsigned comparison.
+            a.add_instruction(Ins.Add(A, BYTES))
+            a.add_instruction(Ins.Sub(A, Arg.Imm32(1)))
+            a.add_instruction(Ins.Cmp(A, TWICE))
+            a.add_instruction(Ins.JccLabel(Cond.Below, tail.clone()))
+            a.add_instruction(Ins.Label(clear))
         }
-        a.add_instruction(Ins.Add(A, BYTES))
-        a.add_instruction(Ins.Sub(A, Arg.Imm32(1)))
-        a.add_instruction(Ins.Cmp(A, TWICE))
-        a.add_instruction(Ins.JccLabel(Cond.Below, tail.clone()))
-        a.add_instruction(Ins.Label(clear))
     }
 
     var counter = false
@@ -646,7 +679,9 @@ pub fn emit(
                 _ => {}
             }
         }
-        a.add_instruction(Ins.Store128(lanes(q.output, disp), regs[q.value]))
+        for store in q.stores {
+            a.add_instruction(Ins.Store128(lanes(store.address, disp), regs[store.value]))
+        }
         if counter {
             for i, node in q.nodes {
                 let Convert(id) = node else { continue }

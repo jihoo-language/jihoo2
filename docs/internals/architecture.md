@@ -64,8 +64,12 @@ requires total arithmetic because it can evaluate intermediate indices
 the recursive version would skip. Counted stores, byte sums, affine
 floating-point loops and bitwise operations on `u64` have guarded x86-64
 paths. The word loops support checked vector indexing and unit-stride
-raw pointers. Equal input and output streams can run in place. Partial
-overlaps, unsupported ranges and tails retain the original scalar loop.
+raw pointers. A raw loop can write up to four results when all loads
+precede the stores and the loop uses at most four pointer streams.
+The emitter keeps every result live and preserves store order. For
+each pair of streams with at least one writer it checks for disjoint
+ranges or identical unit-stride addresses. Shifted overlaps, loads
+after stores, unsupported ranges and tails use the scalar loop.
 Packed operations use SSE2.
 For eligible four-lane double operations the function checks CPUID and
 XCR0 once before selecting AVX. Floating-point multiplication and addition
