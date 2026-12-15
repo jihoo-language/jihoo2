@@ -16,7 +16,7 @@ private def surfaces := include_str "../samples/surfaces.sexp"
 private def glue := include_str "../samples/glue.sexp"
 private def families := include_str "../samples/families.sexp"
 
-#guard output circle == some ["on","off","off","ok","ok","ok","ok","ok"]
+#guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
 #guard output surfaces == some ["ok","ok","ok","ok"]
 #guard output glue == some ["ok"]
 #guard output families == some ["ok","ok","off","ok","on","on","Circle","ok",
@@ -87,5 +87,12 @@ private def overlapping := "
   ((1 (transp j (at turn (meet i j)) (rev i) on))) off))") "disagrees with cap"
 #guard rejects (circle ++ "(same Circle (hcomp Circle i () base) base)") "cannot convert"
 #guard output "(data X (a) (b)) (eval X (hcomp X i () a))" == some ["a"]
+
+-- Erasing the loop in the family of equivalences destroys the
+-- transport used to detect the nonconstant surface.
+#guard rejects (circle.replace "(at (rotate x) j)" "x") "cannot convert"
+#guard rejects (circle ++ "(same squares flat generator)") "cannot convert"
+#guard rejects (circle ++ "(same (Path auto trivialAuto trivialAuto) (line j trivialAuto) uaSpin)")
+  "cannot convert"
 
 end Jihoo.Tests.Cubical

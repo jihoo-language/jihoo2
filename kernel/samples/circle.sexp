@@ -27,8 +27,7 @@
 (eval Bit (transport back on))
 (same Bit (transport back (transport turn off)) off)
 
--- An actual dependent eliminator into the cover would need a point
--- fixed by the flip. Its pullback along two turns has trivial action.
+-- The inverse law for a change of type is itself a higher path.
 (check (Path (Path (U 0) Bit Bit)
          ((@ ua 0) Bit Bit ((@ pathToEquiv 0) Bit Bit turn)) turn)
        ((@ uaEta 0) Bit Bit turn))
@@ -69,3 +68,70 @@
 (same (Path Circle base base)
   (line i (transport mirror (loop i)))
   (line i (loop (rev i))))
+
+-- The generating loop extends to a loop at every point of Circle.
+-- A box with cap loop (i ∨ j) gives the commuting square at loop i.
+(def rotate (pi (x Circle) (Path Circle x x))
+  (lam x (elim Circle (z (Path Circle z z)) x
+    (base (line j (loop j)))
+    (loop i (line j
+      (hcomp Circle k
+        (((rev i) (loop j)) (i (loop (meet j k)))
+         ((rev j) (loop i)) (j (loop (meet i k))))
+        (loop (join i j))))))))
+
+(def self (Equiv Circle Circle) ((@ idEquiv 0) Circle))
+(def spin (Path (Equiv Circle Circle) self self)
+  ((@ equivPath 0 0) Circle Circle self self
+    (line j (lam x (at (rotate x) j)))))
+
+-- This is a loop of paths in the universe. Recover the original loop
+-- of Circle by observing transport at the base point.
+(def auto (U 1) (Path (U 0) Circle Circle))
+(def trivialAuto auto ((@ ua 0) Circle Circle self))
+(def uaSpin (Path auto trivialAuto trivialAuto)
+  (line j ((@ ua 0) Circle Circle (at spin j))))
+(same (Path Circle base base)
+  (line j (transport (at uaSpin j) base))
+  (line j (loop j)))
+(def uaSpinNontrivial
+  (-> (Path (Path auto trivialAuto trivialAuto) (line j trivialAuto) uaSpin) Empty)
+  (lam h
+    (nontrivial (line k j (transport (at h k j) base)))))
+
+-- Glue along four faces. The two j faces make the endpoint loops in
+-- the universe judgmentally constant.
+(data Sphere (pole) (surface (j pole pole) (i pole pole)))
+(def bundle (-> Sphere (U 0))
+  (lam x (elim Sphere (z (U 0)) x
+    (pole Circle)
+    (surface j i
+      (Glue Circle ((rev i) Circle (at spin j)) (i Circle self)
+                   ((rev j) Circle self) (j Circle self))))))
+
+(def trivial (Path Sphere pole pole) (line i pole))
+(def squares (U 0) (Path (Path Sphere pole pole) trivial trivial))
+(def generator squares (line j i (surface j i)))
+(def flat squares (line j trivial))
+(def loops (U 0) (Path Circle base base))
+
+-- Turn a based square into a loop by lifting its rows to the bundle.
+(def observe (-> squares loops)
+  (lam p (line j (transp i (bundle (at p j i)) 0 base))))
+(same loops (observe flat) (line j base))
+
+-- The explicit lift has endpoints base and loop j. Transporting the
+-- rest of each row relates the canonical lift to this one.
+(def observed (Path loops (observe generator) (line j (loop j)))
+  (line k j
+    (transp i (bundle (surface j (join k i))) k
+      (ann (bundle (surface j k))
+        (glue (loop j) ((rev k) base) (k (loop j)) ((rev j) base) (j base))))))
+
+-- If the surface contracted, so would the generating circle loop.
+(def surfaceNontrivial (-> (Path squares flat generator) Empty)
+  (lam h (nontrivial
+    (line k
+      (hcomp loops t
+        (((rev k) (line j base)) (k (at observed t)))
+        (observe (at h k)))))))
