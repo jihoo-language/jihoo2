@@ -49,13 +49,13 @@ private def command (s : Session) (f : Form) : Higher.Result Session := do
     let (d,ps) ← readSignature s.names key params ctors
     let T ← context d.label.name (s.theory.signature d.label.levels.length ps
       (d.constructors.map Prod.snd))
-    let names := { s.names with families := s.names.families.push d }
-    return { s.log (.signature s.names.families.size) with theory := T, names }
+    let e := Event.signature s.names.families.size
+    return ⟨T,s.names.addFamily d,s.events.push e,s.libraries,s.code⟩
   | .group (.atom "data" :: tag :: ctors) =>
     let d ← readData s.names tag ctors
     let T ← context d.name (s.theory.declare d.shape)
-    let names := { s.names with types := s.names.types.push d }
-    return { s.log (.data s.names.types.size) with theory := T, names }
+    let e := Event.data s.names.types.size
+    return ⟨T,s.names.addType d,s.events.push e,s.libraries,s.code⟩
   | .group [.atom "def",key,ty,value] =>
     let l ← label key
     s.names.fresh l.name
@@ -64,8 +64,8 @@ private def command (s : Session) (f : Form) : Higher.Result Session := do
       let a ← resolve ty
       let t ← resolve value
       s.theory.define a t
-    let names := { s.names with defs := s.names.defs.push l }
-    return { s.log (.decl s.names.defs.size) with theory := T, names }
+    let e := Event.decl s.names.defs.size
+    return ⟨T,s.names.addDef l,s.events.push e,s.libraries,s.code⟩
   | .group [.atom "emit",.atom name,q] => specialize s name (← read q)
   | .group [.atom "check",ty,value] =>
     let t ← s.theory.check (← read ty) (← read value)

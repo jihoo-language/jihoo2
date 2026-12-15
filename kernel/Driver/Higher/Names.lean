@@ -1,3 +1,4 @@
+import Std.Data.TreeMap.Basic
 import Driver.Form
 import Kernel.Higher
 
@@ -40,11 +41,6 @@ structure Family where
   arity : Nat
   constructors : List (String × Constructor)
 
-structure Names where
-  families : Array Family := #[]
-  defs : Array Label := #[]
-  types : Array Data := #[]
-
 inductive Global where
   | defn (idx n : Nat)
   | type (idx : Nat)
@@ -52,18 +48,35 @@ inductive Global where
   | family (idx : Nat)
   | intro (idx tag : Nat)
 
-def Names.lookup (ns : Names) (name : String) : Option Global := Id.run do
-  for d in ns.defs, i in [0:ns.defs.size] do
-    if name == d.name then return some (.defn i d.levels.length)
-  for d in ns.types, i in [0:ns.types.size] do
-    if name == d.name then return some (.type i)
-    for (s,n) in d.cells, k in [0:d.cells.length] do
-      if name == s then return some (.ctor i k n)
-  for d in ns.families, i in [0:ns.families.size] do
-    if name == d.label.name then return some (.family i)
-    for (s,_) in d.constructors, k in [0:d.constructors.length] do
-      if name == s then return some (.intro i k)
-  return none
+/-- Arrays keep stable indices for printing. An ordered map avoids
+scanning all previous declarations for each identifier. -/
+structure Names where
+  families : Array Family := #[]
+  defs : Array Label := #[]
+  types : Array Data := #[]
+  globals : Std.TreeMap String Global := {}
+
+def Names.lookup (ns : Names) (name : String) : Option Global := ns.globals[name]?
+
+def Names.addDef (ns : Names) (d : Label) : Names :=
+  let i := ns.defs.size
+  { ns with
+    defs := ns.defs.push d
+    globals := ns.globals.insert d.name (.defn i d.levels.length) }
+
+def Names.addType (ns : Names) (d : Data) : Names := Id.run do
+  let i := ns.types.size
+  let mut g := ns.globals.insert d.name (.type i)
+  for (name,n) in d.cells, k in [0:d.cells.length] do
+    g := g.insert name (.ctor i k n)
+  return { ns with types := ns.types.push d, globals := g }
+
+def Names.addFamily (ns : Names) (d : Family) : Names := Id.run do
+  let i := ns.families.size
+  let mut g := ns.globals.insert d.label.name (.family i)
+  for (name,_) in d.constructors, k in [0:d.constructors.length] do
+    g := g.insert name (.intro i k)
+  return { ns with families := ns.families.push d, globals := g }
 
 def Names.fresh (ns : Names) (s : String) : Result Unit := do
   if (ns.lookup s).isSome then throw s!"duplicate declaration '{s}'"

@@ -1,11 +1,15 @@
 import Examples
+import Driver.Higher.Recheck
 
-/-! Time native calls with the terms already built. No parser, Lake
-    invocation or Lean elaboration is inside the timed region. -/
+/-! Time native calls on terms built in advance. The optional higher
+mode also measures checking from source strings. File IO, Lake and
+Lean elaboration are outside both timed regions. -/
 
 open Jihoo Jihoo.Tm Jihoo.Examples
 
 private inductive Query where
+  | cubical (s : Driver.Cubical.Session)
+  | source (text : String)
   | proof (a t : Tm)
   | path (a x y p : Tm)
   | cube (a t : Tm) (sides : List Side)
@@ -26,6 +30,8 @@ private inductive Query where
   | cancel (defs : List Proof.Expr) (goal : Proof.Expr)
 
 @[noinline] private def run : Query → Bool
+  | .cubical s => s.recheck.isOk
+  | .source text => (Driver.Cubical.run text).isOk
   | .proof a t => (check a t).isOk
   | .path a x y p => (checkPath a x y p).isOk
   | .cube a t sides => (checkCube a t sides).isOk
@@ -83,7 +89,27 @@ private def higher := pi arrow arrow
 private def twice := lam arrow (lam bit (app (var 1) (app (var 1) (var 0))))
 private def tower (n : Nat) := lam arrow (n.repeat (app twice) (var 0))
 
-def main : IO Unit := do
+private def timeHigher (label src : String) : IO Unit := do
+  let s ← match Driver.Cubical.run src with
+    | .ok s => pure s
+    | .error e => throw (IO.userError s!"{label} / {e}")
+  if let .error e := s.recheck then throw (IO.userError s!"{label} / {e}")
+  IO.println s!"{label} ({s.events.size} events)"
+  reportTime "  checked from terms" (.cubical s)
+  reportTime "  checked from source" (.source src)
+
+private def higherTimes (paths : List String) : IO Unit := do
+  if paths.isEmpty then
+    timeHigher "univalence" "(use univalence)"
+    timeHigher "universal properties" "(use universal)"
+    let lines := (List.range 1000).map fun i => s!"(def d{i} Bit on)\n"
+    timeHigher "1000 point definitions" ("(data Bit (off) (on))\n" ++ String.join lines)
+  let inputs := if paths.isEmpty then ["samples/circle.sexp","samples/winding.sexp"] else paths
+  for path in inputs do timeHigher path (← IO.FS.readFile path)
+
+def main (args : List String) : IO Unit := do
+  if let "higher" :: paths := args then return ← higherTimes paths
+  unless args.isEmpty do throw (IO.userError "usage: measure [higher [FILE ...]]")
   reportTime "transitivity" (.proof transitivity compose)
   reportTime "path" (.path sampleType (sample Dim.zero) (sample Dim.one) sweep)
   reportTime "square" (.cube sampleType tile edges)

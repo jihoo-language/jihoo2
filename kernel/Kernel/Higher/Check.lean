@@ -209,8 +209,10 @@ private def against (Γ : Ctx) (u : Term) (t : Term) : Result { v // Checks W Γ
 def build (W : World) (depth : Nat) : Nat → Pass W
   | 0 => ⟨fun _ _ => throw "term depth exceeded", fun _ _ _ => throw "term depth exceeded"⟩
   | n+1 =>
-    let prev := build W depth n
-    ⟨prev.synthesize depth, prev.against depth⟩
+    -- Descend only as far as the term requires. Building the next
+    -- pass at the call site lets the environment stay exclusive.
+    ⟨fun Γ t => (build W depth n).synthesize depth Γ t,
+      fun Γ t a => (build W depth n).against depth Γ t a⟩
 
 end Pass
 

@@ -1,5 +1,6 @@
 import Driver.Higher.Agda
 import Driver.Higher.Print
+import Driver.Higher.Recheck
 
 namespace Jihoo.Tests.Cubical
 open Driver.Cubical
@@ -37,8 +38,19 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
 #guard [circle,winding,surfaces,glue,families,pushout,truncation,fields,quotient,specialization].all fun src =>
-  match (run src).bind Agda.replay with
-  | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
+  match run src with
+  | .ok s => s.recheck.isOk && (Agda.replay s).toOption.any (fun text =>
+      text.contains "--cubical --safe" && !text.contains "postulate")
+  | .error _ => false
+
+-- Rechecking starts with an empty world. Swapping the declarations
+-- or falsifying an observed result must invalidate the transcript.
+#guard match run "(data A (p) (q)) (def a A p) (eval A a)" with
+  | .ok s =>
+    let early := { s with events := #[.decl 0,.data 0] }
+    let bad := { s with events := #[.data 0,.decl 0,
+      .eval (.hit 0) (.ref 0 []) (.cell 0 ⟨1,[]⟩)] }
+    s.recheck.isOk && !early.recheck.isOk && !bad.recheck.isOk
   | .error _ => false
 
 #guard output "(use univalence) (use univalence)
