@@ -94,4 +94,30 @@ theorem wrong_end_rejected :
   have h := (checkPath_iff _ _ _ _).mp ok
   exact distinct_ends (h.right.2.symm.trans sweep_path.right.2)
 
+def horizontal := Dim.var 0
+def vertical := Dim.var 1
+def tile := sample (horizontal.meet vertical)
+
+def edges := square (sample Dim.zero) (sample vertical) (sample Dim.zero) (sample horizontal)
+
+-- This change agrees at all four corners but breaks the left edge.
+def bentEdge := sample (vertical.meet vertical.rev)
+def bent := square bentEdge (sample vertical) (sample Dim.zero) (sample horizontal)
+
+private theorem sample_subst (r : Dim) (θ : Nat → Dim) :
+    (sample r).dsub θ = sample (r.subst θ) := by simp [sample, bit, dsub]
+
+theorem bent_rejected : (checkCube sampleType tile bent).isOk = false := by
+  apply Bool.eq_false_iff.mpr
+  intro ok
+  have fill := (checkCube_iff _ _ _).mp ok
+  let θ := Dim.single Dim.zero
+  have left := fill.2 ⟨horizontal.rev, bentEdge⟩ (by simp [bent, square, horizontal]) θ
+    (by simp [horizontal, Dim.zero, Dim.one, θ, Dim.single, Dim.cons])
+  have eq : (tile.dsub θ) = (bentEdge.dsub θ) :=
+    left.2.normal (by rw [normal_dsub]; rfl) (by rw [normal_dsub]; rfl)
+  simp only [tile, bentEdge, sample_subst, Dim.subst_meet, Dim.subst_rev, horizontal, vertical,
+    Dim.subst_var, θ, Dim.single, Dim.cons, Dim.zero_meet] at eq
+  exact (Dim.interior 0).1 (Tm.dapp.inj (Tm.lam.inj eq).2).2.symm
+
 end Jihoo.Examples

@@ -49,6 +49,13 @@ def all {α : Type} {R : α → Prop} (verify : (x : α) → Verdict ε (R x)) :
   | x :: xs =>
     ((verify x).andThen fun _ => all verify xs).adapt (by simp)
 
+def each {α : Type} {R : α → Prop} (verify : (x : α) → Verdict ε (R x)) :
+    (xs : List α) → Verdict (Nat × ε) (∀ x ∈ xs, R x)
+  | [] => .ok (by simp)
+  | x :: xs =>
+    (((verify x).mapError (0, ·)).andThen fun _ =>
+      (each verify xs).mapError fun (i, e) => (i+1, e)).adapt (by simp)
+
 end Verdict
 
 def verifyIn {Γ : Ctx} (wf : WellFormed Γ) (a t : Tm) : Verdict Failure (HasType Γ t a) :=

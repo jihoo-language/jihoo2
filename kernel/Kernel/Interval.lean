@@ -442,5 +442,81 @@ theorem meet_join (p : Dim) : d.meet (e.join p) = (d.meet e).join (d.meet p) := 
   ext
   simp [Bool.and_or_distrib_left]
 
+
+private theorem Tree.monotoneRead {t : Tree} {n : Nat} (v : Tree.Valid n t)
+    {ρ τ : Env} (h : ∀ k, ρ k → τ k) : t.read ρ → t.read τ := by
+  induction v with
+  | leaf => exact id
+  | @node _ k _ _ _ _ _ _ mono l r =>
+    simp only [Tree.read]
+    by_cases hi : ρ k
+    · simp only [hi, h k hi, ↓reduceIte]; exact r
+    · simp only [hi, Bool.false_eq_true, ↓reduceIte]
+      split
+      · exact fun x => mono τ (l x)
+      · exact l
+
+theorem eq_one_iff : d = one ↔ d.eval (fun _ => false) := by
+  constructor
+  · rintro rfl; rfl
+  · intro h
+    exact ext fun _ => Tree.monotoneRead d.valid (fun _ p => by cases p) h
+
+theorem eq_zero_iff : d = zero ↔ d.eval (fun _ => true) = false := by
+  constructor
+  · rintro rfl; rfl
+  · intro h
+    apply ext
+    intro η
+    exact Bool.eq_false_iff.mpr fun e =>
+      Bool.eq_false_iff.mp h (Tree.monotoneRead d.valid (fun _ _ => rfl) e)
+
+
+-- Extract a disjunction of conjunctions. A high clause that already
+-- forces the low branch contributes no new assignments.
+private def Tree.clauses : Tree → List (List Literal)
+  | .leaf true => [[]]
+  | .leaf false => []
+  | .node k l h =>
+    l.clauses ++ (h.clauses.filter fun c => !l.read (fun j => c.contains j)).map (k :: ·)
+
+private theorem Tree.read_iff {t : Tree} {n : Nat} (v : Tree.Valid n t) :
+    t.read ρ ↔ ∃ c ∈ t.clauses, ∀ k ∈ c, ρ k = true := by
+  induction v with
+  | @leaf _ b => cases b <;> simp [Tree.read, Tree.clauses]
+  | @node _ k l h _ lo _ _ mono il ih =>
+    constructor
+    · intro hr
+      by_cases left : l.read ρ
+      · obtain ⟨c, mem, force⟩ := il.mp left
+        exact ⟨c, List.mem_append_left _ mem, force⟩
+      have high : ρ k := by
+        by_cases hk : ρ k
+        · exact hk
+        · simp [Tree.read, hk, left] at hr
+      have right : h.read ρ := by simpa [Tree.read, high] using hr
+      obtain ⟨c, mem, force⟩ := ih.mp right
+      have keep : l.read (fun j => c.contains j) = false := by
+        apply Bool.eq_false_iff.mpr
+        intro e
+        have yes := Tree.monotoneRead lo (τ := ρ) (fun j hj => force j (by simpa using hj)) e
+        exact left yes
+      refine ⟨k :: c, List.mem_append_right _ (List.mem_map.mpr
+        ⟨c, List.mem_filter.mpr ⟨mem, by rw [keep]; rfl⟩, rfl⟩), ?_⟩
+      simpa using And.intro high force
+    · rintro ⟨c, mem, force⟩
+      rcases List.mem_append.mp mem with old | new
+      · have left := il.mpr ⟨c, old, force⟩
+        simp [Tree.read, left, mono ρ left]
+      obtain ⟨d, m, rfl⟩ := List.mem_map.mp new
+      have high := force k (by simp)
+      have right := ih.mpr ⟨d, (List.mem_filter.mp m).1,
+        fun j h => force j (List.mem_cons_of_mem _ h)⟩
+      simp [Tree.read, high, right]
+
+def clauses (d : Dim) := d.tree.clauses
+
+theorem eval_iff : d.eval ρ ↔ ∃ c ∈ d.clauses, ∀ k ∈ c, ρ k = true := Tree.read_iff ρ d.valid
+
 end Dim
 end Jihoo

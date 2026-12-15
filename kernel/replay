@@ -9,6 +9,8 @@ trap 'rm -- "$proofs"' EXIT
 lake env leanexport Examples -- \
     Jihoo.Dim.ext Jihoo.Dim.subst_subst Jihoo.Dim.interior Jihoo.Dim.meet_join \
     Jihoo.check_iff Jihoo.evaluate_iff Jihoo.reject_false Jihoo.no_self_universe \
+    Jihoo.checkCube_iff Jihoo.Fills.dsub Jihoo.Fills.compatible Jihoo.HasPath.connection \
+    Jihoo.Examples.bent_rejected \
     Jihoo.checkPath_iff Jihoo.HasPath.dsub Jihoo.HasPath.refl Jihoo.HasPath.reverse \
     Jihoo.HasPath.ap Jihoo.Examples.sweep_path Jihoo.Examples.distinct_ends \
     Jihoo.evaluate_dsub Jihoo.HasType.dsub \

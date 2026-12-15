@@ -25,6 +25,10 @@ def NormalForm.dapp (v : NormalForm t) (r : Dim) : NormalForm (.dapp t r) :=
     would let a discarded ill-typed argument pass unnoticed. -/
 def Matches (Γ : Ctx) (a t expected : Tm) := HasType Γ expected a ∧ Conv t expected
 
+theorem Matches.dsub (h : Matches Γ a t u) (θ : Nat → Dim) :
+    Matches (Γ.map (Tm.dsub θ)) (a.dsub θ) (t.dsub θ) (u.dsub θ) :=
+  ⟨h.1.dsub θ, h.2.dsub θ⟩
+
 inductive Mismatch where
   | invalid (error : Failure)
   | different (expected actual : Tm)

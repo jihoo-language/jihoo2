@@ -21,11 +21,15 @@ open Jihoo Jihoo.Tm Jihoo.Examples
 #eval (check (equal (app flip no) no) (reflexivity yes)).isOk
 #eval (checkPath sampleType (sample Dim.zero) (sample Dim.one) sweep).isOk
 #eval (checkPath sampleType (sample Dim.zero) (sample Dim.zero) sweep).isOk
+#eval (checkCube sampleType tile edges).isOk
+#eval (checkCube sampleType tile bent).isOk
 EOF_LEAN
 ```
 
 ```text
 Except.ok true
+true
+false
 true
 false
 true
@@ -44,8 +48,9 @@ Composing two such proofs gives transitivity. Reflexivity proves
 makes the same candidate fail. The computation and the proof use only
 the rules below.
 
-The last two lines check a [path between functions](#paths). Changing
-the requested right endpoint changes the verdict.
+The next pair checks a [path between functions](#paths). Changing the
+requested right endpoint changes the verdict. The last pair checks
+[a square](#cube-boundaries) with two different left edges.
 
 ## What the checker decides
 
@@ -124,6 +129,34 @@ appear inside a function type. Its endpoint constraints are checked
 separately. The proofs include reflexivity, reversal, dependent
 congruence and function extensionality for explicit lambda endpoints.
 There is no eta rule for arbitrary functions.
+
+## Cube boundaries
+
+[`checkCube A t sides`](../../kernel/Kernel/Cube.lean) checks a proposed
+filling `t : A` in any number of dimensions. A side gives a condition
+`r` and a required value. For every dimension substitution making
+`r = 1`, that value must be well typed and convertible to the restriction
+of `t`. A failed side reports its zero-based index, the coordinates that
+were fixed and the mismatch.
+
+[The face solver](../../kernel/Kernel/Face.lean) computes a finite list
+of coordinate restrictions. Each one satisfies the condition, and every
+solution factors through one of them. Unspecified coordinates remain
+variables. For example, `i ∨ ~i = 1` gives two faces. The impossible
+condition `i ∧ ~i = 1` requires no values. The checker always verifies
+the interior.
+
+In `tile`, a function samples its argument at `i ∧ j`. The helper
+`square` lists the left, right, bottom and top edges, in that order.
+The expected sampling coordinates are `0`, `j`, `0` and `i`. The
+`bent` example changes the left edge to `j ∧ ~j`. It agrees at every
+corner. The theorem `bent_rejected` proves that checking the full edge
+catches the error.
+
+`HasPath.connection` constructs this shape for any dependent path.
+`Fills.compatible` proves agreement of accepted sides on their entire
+intersection. The checker takes the filling as input. It does not infer
+a missing side of an arbitrary open box.
 
 ## Guarantees and scope
 

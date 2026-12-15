@@ -35,10 +35,6 @@ theorem checkPath_iff (a x y p : Tm) :
 theorem HasPath.atDim (h : HasPath Γ a x y p) (r : Dim) :
     HasType Γ (.dapp p r) (a.dinst r) := .dapp h.line
 
-theorem Matches.dsub (h : Matches Γ a p x) (θ : Nat → Dim) :
-    Matches (Γ.map (Tm.dsub θ)) (a.dsub θ) (p.dsub θ) (x.dsub θ) :=
-  ⟨h.1.dsub θ, h.2.dsub θ⟩
-
 theorem HasPath.dsub (h : HasPath Γ a x y p) (θ : Nat → Dim) :
     HasPath (Γ.map (Tm.dsub θ)) (a.dsub (Dim.up θ)) (x.dsub θ) (y.dsub θ) (p.dsub θ) := by
   refine ⟨h.line.dsub θ, ?_, ?_⟩

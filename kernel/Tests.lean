@@ -149,12 +149,44 @@ private theorem ctxOk : WellFormed ctx := by
     (dapp (var 0) Dim.one) (var 0)).problem == some (.endpoint false (.invalid .mismatch))
 end
 
+section
+open Jihoo.Examples
+-- The two corner restrictions of the bent edge agree with the boundary.
+example : bentEdge.dsub (Dim.cons i (Dim.single Dim.zero)) = sample Dim.zero := by cbv
+example : bentEdge.dsub (Dim.cons i (Dim.single Dim.one)) = sample Dim.zero := by cbv
+#guard (checkCube sampleType tile edges).isOk
+#guard (checkCube sampleType tile bent).problem ==
+  some (.side 0 [⟨0, true⟩] (.different bentEdge (sample Dim.zero)))
+#guard !(checkCube sampleType tile (square start (sample j) start (sample j))).isOk
+#guard (checkCube sampleType tile [⟨i.rev.join j.rev, start⟩]).isOk
+#guard (checkCube sampleType tile [⟨i.meet j, finish⟩]).isOk
+#guard !(checkCube sampleType tile [⟨i.join j, finish⟩]).isOk
+#guard !(checkCube sampleType tile [⟨i.meet j, var 0⟩]).isOk
+-- An impossible condition asks for no values. The interior is always checked.
+#guard (i.meet i.rev).faces.isEmpty
+#guard (i.join i.rev).faces.length == 2
+#guard (checkCube sampleType tile [⟨i.meet i.rev, var 0⟩]).isOk
+#guard (checkCube sampleType (var 0) [⟨i.meet i.rev, start⟩]).problem ==
+    some (.interior (.unbound 0))
+-- No vertices are singled out by a total face.
+#guard Dim.one.faces == [[]]
+#guard (checkCube sampleType tile [⟨Dim.one, sample (j.meet i)⟩]).isOk
+#guard !(checkCube sampleType tile [⟨Dim.one, start⟩]).isOk
+-- A three-dimensional example. The remaining coordinates stay generic.
+#guard (checkCube sampleType (sample ((i.meet j).join k))
+  [⟨i.rev, sample k⟩, ⟨j.rev, sample k⟩, ⟨k.rev, tile⟩, ⟨k, finish⟩,
+   ⟨i, sample (j.join k)⟩, ⟨j, sample (i.join k)⟩]).isOk
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
   for name in [``Jihoo.Dim.ext, ``Jihoo.Dim.subst_subst, ``Jihoo.Dim.interior,
                ``Jihoo.Dim.eval_meet, ``Jihoo.Dim.eval_join, ``Jihoo.Dim.eval_rev,
                ``Jihoo.check, ``Jihoo.check_sound, ``Jihoo.check_iff,
+               ``Jihoo.Dim.covers, ``Jihoo.Dim.restrict_face, ``Jihoo.checkCube_iff,
+               ``Jihoo.HasPath.connection, ``Jihoo.Fills.dsub, ``Jihoo.Fills.compatible,
+               ``Jihoo.Examples.bent_rejected,
                ``Jihoo.checkPath_iff, ``Jihoo.HasPath.dsub, ``Jihoo.HasPath.reverse,
                ``Jihoo.HasPath.refl, ``Jihoo.HasPath.funExt, ``Jihoo.HasPath.ap,
                ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,
