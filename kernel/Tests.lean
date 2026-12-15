@@ -1,0 +1,86 @@
+import Examples
+import Lean.Elab.Command
+import Lean.Util.CollectAxioms
+
+open Jihoo Jihoo.Tm
+
+private def verdict (goal candidate : Tm) :=
+  (check goal candidate).map Subtype.val
+
+private def result (goal candidate : Tm) :=
+  (evaluate goal candidate).map Subtype.val
+
+-- For every A in U₂ and x in A, return x.
+private def idType := pi (univ 2) (pi (var 0) (var 1))
+private def identity := lam (univ 2) (lam (var 0) (var 0))
+
+example : verdict idType identity = .ok 3 := by cbv
+example : HasType [] identity idType := (check_sound (by decide)).2
+example : result (univ 1) (app (app identity (univ 1)) (univ 0)) = .ok (univ 0) := by cbv
+
+-- The second field has the type stored in the first.
+private def packageType := sigma (univ 2) (var 0)
+private def package := pair (univ 1) (univ 0) (var 0)
+private def unpack := lam packageType (snd (var 0))
+
+example : verdict packageType package = .ok 3 := by cbv
+example : verdict (pi packageType (fst (var 0))) unpack = .ok 3 := by cbv
+example : result (univ 1) (app unpack package) = .ok (univ 0) := by cbv
+example : result (univ 2) (fst package) = .ok (univ 1) := by cbv
+example : verdict (univ 1) (snd package) = .ok 2 := by cbv
+
+-- The free variable in the argument stays free under a new binder.
+example : (lam (var 0) (var 1)).inst (var 0) = lam (var 0) (var 1) := by cbv
+example : (pair (var 0) (var 1) (var 1)).inst (var 2) =
+    pair (var 2) (var 0) (var 3) := by cbv
+
+-- Expose computed heads in function, pair and universe positions.
+private def aliasOf (i : Nat) (a : Tm) := app (lam (univ i) (var 0)) a
+example : verdict (pi (aliasOf 3 idType) (pi (univ 1) (univ 1)))
+    (lam (aliasOf 3 idType) (app (var 0) (univ 1))) = .ok 3 := by cbv
+example : verdict (pi (aliasOf 3 packageType) (univ 2))
+    (lam (aliasOf 3 packageType) (fst (var 0))) = .ok 3 := by cbv
+example : verdict (pi (aliasOf 2 (univ 1)) (univ 1))
+    (lam (aliasOf 2 (univ 1)) (var 0)) = .ok 2 := by cbv
+example : verdict (pi (univ 2) (aliasOf 2 (var 0)))
+    (lam (univ 2) (univ 0)) = .error .mismatch := by cbv
+
+-- Check both inputs, including annotations and discarded components.
+example : verdict (univ 0) (univ 0) = .error .mismatch := by cbv
+example : verdict (univ 2) (univ 0) = .error .mismatch := by cbv
+example : verdict (var 0) (var 0) = .error (.unbound 0) := by cbv
+example : verdict identity identity = .error .expectedType := by cbv
+example : verdict idType (lam (univ 2) (lam (var 0) (var 2))) =
+    .error (.unbound 2) := by cbv
+example : verdict idType (lam (univ 2) (lam (var 0) (var 1))) = .error .mismatch := by cbv
+example : verdict (univ 1) (app (univ 0) (univ 0)) = .error .expectedFunction := by cbv
+example : verdict (univ 1) (snd identity) = .error .expectedPair := by cbv
+example : verdict (univ 1) (app (lam (univ 1) (univ 0)) (univ 1)) = .error .mismatch := by cbv
+example : result (univ 1) (fst (pair (univ 0) (univ 0) (var 0))) = .error .mismatch := by cbv
+example : verdict packageType (pair (univ 1) (univ 0) (var 1)) = .error (.unbound 1) := by cbv
+
+-- An untyped self-application has no normal form. Inference must
+-- reject it before any attempt to normalize a goal or a candidate.
+private def selfApply := lam (univ 0) (app (var 0) (var 0))
+private def loopTerm := app selfApply selfApply
+example : verdict loopTerm (univ 0) = .error .expectedFunction := by cbv
+example : result (univ 1) loopTerm = .error .expectedFunction := by cbv
+
+-- Normalize under a binder and check that the annotation is reduced too.
+example : result (pi (univ 1) (univ 1))
+    (lam (aliasOf 2 (univ 1)) (app (lam (univ 1) (var 0)) (var 0))) =
+    .ok (lam (univ 1) (var 0)) := by cbv
+
+-- Audit the transitive dependencies of the executable and its metatheory.
+open Lean in
+run_cmd do
+  for name in [``Jihoo.check, ``Jihoo.check_sound, ``Jihoo.check_iff,
+               ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.progress,
+               ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
+               ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,
+               ``Jihoo.Model.fundamental, ``Jihoo.HasType.normalizes,
+               ``Jihoo.normalize, ``Jihoo.normalForm_unique, ``Jihoo.consistency,
+               ``Jihoo.reject_false, ``Jihoo.Examples.flip_no, ``Jihoo.Examples.transitive] do
+    for ax in ← collectAxioms name do
+      unless ax == ``propext || ax == ``Quot.sound do
+        throwError m!"{name} depends on unexpected axiom {ax}"

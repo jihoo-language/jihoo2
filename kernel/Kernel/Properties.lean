@@ -1,0 +1,164 @@
+import Kernel.Model
+
+namespace Jihoo
+open Tm
+
+variable {Γ : Ctx} {a b t : Tm} {i j : Nat}
+
+theorem Lookup.unique (h : Lookup Γ i a) (k : Lookup Γ i b) : a = b := by
+  induction h generalizing b with
+  | here => cases k; rfl
+  | there _ ih => cases k with | there l => rw [ih l]
+
+/-- Remove a final chain of conversions before comparing two derivations. -/
+def Premises (Γ : Ctx) (t u : Tm) : Prop :=
+  match t with
+  | .var k => Lookup Γ k u
+  | .univ l => u = .univ (l+1)
+  | .pi a b | .sigma a b =>
+    ∃ i j, HasType Γ a (.univ i) ∧ HasType (a :: Γ) b (.univ j) ∧ u = .univ (max i j)
+  | .lam a body => ∃ i b, HasType Γ a (.univ i) ∧ HasType (a :: Γ) body b ∧ u = .pi a b
+  | .app f x => ∃ a b, HasType Γ f (.pi a b) ∧ HasType Γ x a ∧ u = b.inst x
+  | .pair x y b =>
+    ∃ i a, HasType Γ x a ∧ HasType (a :: Γ) b (.univ i) ∧ HasType Γ y (b.inst x) ∧ u = .sigma a b
+  | .fst p => ∃ a b, HasType Γ p (.sigma a b) ∧ u = a
+  | .snd p => ∃ a b, HasType Γ p (.sigma a b) ∧ u = b.inst (.fst p)
+
+theorem premises (h : HasType Γ t a) : ∃ u, Premises Γ t u ∧ Conv u a := by
+  induction h with
+  | conv _ c _ ih _ =>
+    obtain ⟨_, v, r⟩ := ih
+    exact ⟨_, v, r.trans c⟩
+  | var l => exact ⟨_, l, .refl _⟩
+  | univ => exact ⟨_, rfl, .refl _⟩
+  | pi ha hb | sigma ha hb => exact ⟨_, ⟨_, _, ha, hb, rfl⟩, .refl _⟩
+  | lam ha ht | app ha ht => exact ⟨_, ⟨_, _, ha, ht, rfl⟩, .refl _⟩
+  | pair hx hb hy => exact ⟨_, ⟨_, _, hx, hb, hy, rfl⟩, .refl _⟩
+  | fst hf | snd hf => exact ⟨_, ⟨_, _, hf, rfl⟩, .refl _⟩
+
+/-- Any two types of the same explicit term agree up to conversion. -/
+theorem HasType.unique (h : HasType Γ t a) (k : HasType Γ t b) : Conv a b := by
+  induction h generalizing b with
+  | conv _ c _ ih _ => exact c.symm.trans (ih k)
+  | var l =>
+    obtain ⟨_, l', eq⟩ := premises k
+    rw [l.unique l']
+    exact eq
+  | univ =>
+    obtain ⟨_, rfl, eq⟩ := premises k
+    exact eq
+  | pi _ _ ia ib | sigma _ _ ia ib =>
+    obtain ⟨_, ⟨_, _, ha, hb, rfl⟩, eq⟩ := premises k
+    rw [(ia ha).univ_inv, (ib hb).univ_inv]
+    exact eq
+  | lam _ _ _ it =>
+    obtain ⟨_, ⟨_, _, _, ht, rfl⟩, eq⟩ := premises k
+    exact (Conv.pi (.refl _) (it ht)).trans eq
+  | app _ _ ifn _ =>
+    obtain ⟨_, ⟨_, _, hf, _, rfl⟩, eq⟩ := premises k
+    exact ((ifn hf).pi_inv.2.inst (.refl _)).trans eq
+  | pair _ _ _ ix _ _ =>
+    obtain ⟨_, ⟨_, _, hx, _, _, rfl⟩, eq⟩ := premises k
+    exact (Conv.sigma (ix hx) (.refl _)).trans eq
+  | fst _ ip =>
+    obtain ⟨_, ⟨_, _, hp, rfl⟩, eq⟩ := premises k
+    exact (ip hp).sigma_inv.1.trans eq
+  | snd _ ip =>
+    obtain ⟨_, ⟨_, _, hp, rfl⟩, eq⟩ := premises k
+    exact ((ip hp).sigma_inv.2.inst (.refl _)).trans eq
+
+theorem no_self_universe (Γ : Ctx) (i : Nat) : ¬ HasType Γ (.univ i) (.univ i) := by
+  intro h
+  exact Nat.succ_ne_self i ((HasType.univ i).unique h).univ_inv
+
+/-- Weak-head values. Closures and pair components may contain redexes. -/
+inductive Value : Tm → Prop where
+  | univ (l : Nat) : Value (.univ l)
+  | pi (a b : Tm) : Value (.pi a b)
+  | sigma (a b : Tm) : Value (.sigma a b)
+  | lam (a t : Tm) : Value (.lam a t)
+  | pair (x y b : Tm) : Value (.pair x y b)
+
+/-- If the only parameters are types, a weak-head form cannot be a
+    stuck elimination. A variable in this context has a universe type. -/
+private def Canonical (t a : Tm) : Prop :=
+  match t with
+  | .lam .. => ∃ x y, Conv (.pi x y) a
+  | .pair .. => ∃ x y, Conv (.sigma x y) a
+  | .app .. | .fst .. | .snd .. => False
+  | _ => ∃ l, Conv (.univ l) a
+
+private theorem functionValue (h : Canonical t (.pi a b)) : t.head = .lam := by
+  cases t <;> simp only [Canonical] at h <;> try contradiction
+  case lam => rfl
+  case pair => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
+  all_goals obtain ⟨_, c⟩ := h; cases c.head rfl rfl
+
+private theorem pairValue (h : Canonical t (.sigma a b)) : t.head = .pair := by
+  cases t <;> simp only [Canonical] at h <;> try contradiction
+  case pair => rfl
+  case lam => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
+  all_goals obtain ⟨_, c⟩ := h; cases c.head rfl rfl
+
+private theorem canonical (types : ∀ {i b}, Lookup Γ i b → ∃ j, b = .univ j)
+    (typed : HasType Γ t a) (halt : headStep t = none) : Canonical t a := by
+  induction t generalizing a with
+  | var =>
+    obtain ⟨_, p, e⟩ := premises typed
+    obtain ⟨_, rfl⟩ := types p
+    exact ⟨_, e⟩
+  | univ =>
+    obtain ⟨_, rfl, e⟩ := premises typed
+    exact ⟨_, e⟩
+  | pi | sigma =>
+    obtain ⟨_, ⟨_, _, _, _, rfl⟩, e⟩ := premises typed
+    exact ⟨_, e⟩
+  | lam =>
+    obtain ⟨_, ⟨_, _, _, _, rfl⟩, e⟩ := premises typed
+    exact ⟨_, _, e⟩
+  | pair =>
+    obtain ⟨_, ⟨_, _, _, _, _, rfl⟩, e⟩ := premises typed
+    exact ⟨_, _, e⟩
+  | app f x ih _ =>
+    obtain ⟨_, ⟨_, _, hf, _, _⟩, _⟩ := premises typed
+    obtain ⟨done, no⟩ := app_halt.mp halt
+    exact (no (functionValue (ih hf done))).elim
+  | fst p ih =>
+    obtain ⟨_, ⟨_, _, hp, _⟩, _⟩ := premises typed
+    obtain ⟨done, no⟩ := fst_halt.mp halt
+    exact (no (pairValue (ih hp done))).elim
+  | snd p ih =>
+    obtain ⟨_, ⟨_, _, hp, _⟩, _⟩ := premises typed
+    obtain ⟨done, no⟩ := snd_halt.mp halt
+    exact (no (pairValue (ih hp done))).elim
+
+theorem progress (typed : HasType [] t a) (halt : headStep t = none) : Value t := by
+  have h := canonical (by intro i b l; cases l) typed halt
+  cases t <;> try constructor
+  case var =>
+    obtain ⟨_, p, _⟩ := premises typed
+    simp only [Premises] at p
+    cases p
+  all_goals exact h.elim
+
+/-- A hypothetical inhabitant applied to the only variable A : Uᵢ
+    would yield a normal form of type A in this one-entry context.
+    Each possible head has a different type. -/
+theorem consistency (i : Nat) (t : Tm) : ¬ HasType [] t (.pi (.univ i) (.var 0)) := by
+  intro h
+  have term : HasType [.univ i] (.app t.wk (.var 0)) (.var 0) :=
+    .app (a := .univ i) (b := .var 0) h.weaken (.var .here)
+  have wf : WellFormed [.univ i] := .cons .nil (.univ i)
+  obtain ⟨u, p, done⟩ := term.normalizes wf
+  have types : ∀ {k b}, Lookup [.univ i] k b → ∃ j, b = .univ j := by
+    intro k b l
+    cases l with
+    | here => exact ⟨i, rfl⟩
+    | there v => cases v
+  have c := canonical types (term.preserveSteps wf p) (Tm.normal_halt done)
+  cases u <;> simp only [Canonical] at c <;> try contradiction
+  case lam => obtain ⟨_, _, r⟩ := c; cases r.head rfl rfl
+  case pair => obtain ⟨_, _, r⟩ := c; cases r.head rfl rfl
+  all_goals obtain ⟨_, r⟩ := c; cases r.head rfl rfl
+
+end Jihoo

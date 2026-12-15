@@ -127,6 +127,7 @@ C and UEFI builds use a COFF toolchain. See the
 | path | what |
 |------|------|
 | `compiler` | parser, type checker, MIR, borrow checker, compiler service, tinyasm and direct WebAssembly backends |
+| `kernel` | [Standalone dependent type checker](docs/internals/dependent-kernel.md) and its proofs in Lean |
 | `extras/llvm` | optional LLVM IR writer, C API and clang drivers |
 | `dev`, `scripts/*.jh` | offline seed launcher, local build and test selection |
 | `lib/std` | the standard library, in jihoo |
@@ -183,6 +184,10 @@ The optional LLVM driver can also reuse objects with `JIHOO_CACHE_DIR`.
 Integer [range loops](docs/language/data.md#loops) now accept `lo..=hi`
 to include both ends, even when `hi` is the type's maximum. `inline for`
 and reversible functions accept this spelling too.
+
+The [standalone kernel](docs/internals/dependent-kernel.md) checks
+dependent functions and pairs in a separate Lean project. It has no
+effect on Jihoo programs or the compiler build.
 
 [Certified slice extents](docs/language/extents.md) use shape guards and
 unsigned coordinate cuts to check `extent_at` and `extent_slice` at compile

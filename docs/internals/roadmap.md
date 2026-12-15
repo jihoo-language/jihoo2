@@ -808,8 +808,10 @@ pointer without `(*p)`.
 
 ## Deferred features
 
-- **Program-level dependent types** and proofs for that language continue
-  in jihoo.
+- **Program-level dependent types.** The [standalone checker](dependent-kernel.md)
+  has its own terms and typing rules. Using its results in programs would
+  require a specification of the translation and of which computations
+  survive compilation.
 - **Generic derives**: inferred derived bounds on generic types and
   user-written derives, when concrete library users need them.
 - **Dynamic dispatch extensions**: traits with parameters, methods returning

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+lake build
+proofs=$(mktemp .lake/build/replay.XXXXXX)
+trap 'rm -- "$proofs"' EXIT
+
+lake env leanexport Examples -- \
+    Jihoo.check_iff Jihoo.evaluate_iff Jihoo.reject_false Jihoo.no_self_universe \
+    Jihoo.HasType.normalizes Jihoo.HasType.unique Jihoo.HasType.preserve \
+    Jihoo.normalForm_unique Jihoo.Steps.confluent \
+    Jihoo.Examples.flip_no Jihoo.Examples.transitive > "$proofs"
+lake env leanchecker --from-export "$proofs"
+lake env nanoda_bin nanoda.json < "$proofs"

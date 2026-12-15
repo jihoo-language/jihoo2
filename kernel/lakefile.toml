@@ -1,0 +1,15 @@
+name = "jihoo-kernel"
+defaultTargets = ["Kernel", "Examples", "Tests"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Kernel"
+
+[[lean_lib]]
+name = "Tests"
+
+[[lean_lib]]
+name = "Examples"

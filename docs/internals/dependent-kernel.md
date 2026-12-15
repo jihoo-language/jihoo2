@@ -1,0 +1,102 @@
+# Standalone dependent type checker
+
+The [kernel](../../kernel/) checks an explicit term against a separate
+goal. It is a Lean library with its own build. The Jihoo compiler, standard
+library and playground have no dependency on it. Ordinary Jihoo builds
+and tests work offline with the bundled seed.
+
+## Try a proof
+
+Use Lake with the [pinned Lean toolchain](../../kernel/lean-toolchain).
+There are no external Lean packages. From the checkout root, run
+
+```sh
+cd kernel
+lake build
+lake env lean --stdin <<'EOF_LEAN'
+import Examples
+open Jihoo Jihoo.Tm Jihoo.Examples
+#eval (evaluate bit (app flip no)).map (fun r => decide (r.val = yes))
+#eval (check transitivity compose).isOk
+#eval (check (equal (app flip no) no) (reflexivity yes)).isOk
+EOF_LEAN
+```
+
+```text
+Except.ok true
+true
+false
+```
+
+The [examples](../../kernel/Examples.lean) encode a Boolean as a function
+that chooses one of its two inputs. Swapping the inputs implements
+negation. The first line checks the type of `flip no`, normalizes it and
+compares the result with `yes`.
+
+The other two lines use Leibniz equality. Given a predicate and evidence
+that it holds on the left, a proof must supply evidence on the right.
+Composing two such proofs gives transitivity. Reflexivity proves
+`flip no = yes` by computation. Changing the right endpoint to `no`
+makes the same candidate fail. The computation and the proof use only
+the rules below.
+
+## What the checker decides
+
+[Rules.lean](../../kernel/Kernel/Rules.lean) contains the specification.
+Variables count outward from zero. The body of a function and the
+codomain of a dependent function or pair bind a variable. A pair
+`pair x y B` includes the family `B` in which index zero stands for the
+first component. If `x` has type `A`, the checker verifies that `B` is
+a type under `A` and checks `y` at `B[x]`. The second projection of
+`p : Σ (x : A). B` has type `B[fst p]`.
+
+Universes are predicative with exact levels. `U i` has type `U (i+1)`.
+Products and sums take the maximum of their two levels. Conversion
+means reducing to a common term by beta reduction and pair projection.
+The rules include reduction under binders and in type annotations.
+
+The [implementation](../../kernel/Kernel/Check.lean) starts in the empty
+context. It checks that the goal is a type before comparing it with the
+type inferred for the candidate. Success carries a derivation for the
+original inputs and reports the universe level of the goal. In particular,
+submitting a malformed goal cannot make a malformed proof acceptable.
+
+## Guarantees and scope
+
+- [Soundness and completeness](../../kernel/Kernel/Decision.lean).
+  `check_iff` proves that `(check goal term).isOk` holds exactly when
+  `HasType [] term goal` is derivable.
+- [Substitution](../../kernel/Kernel/Typing.lean) and
+  [preservation](../../kernel/Kernel/Preservation.lean). Substitution
+  respects typing, and reduction keeps the original type.
+- [Confluence](../../kernel/Kernel/Reduction.lean) and
+  [normalization](../../kernel/Kernel/Model.lean). Every well-typed term
+  in a well-formed context has a normal form. The
+  [normalizer](../../kernel/Kernel/Normalize.lean) repeatedly contracts
+  the redexes present at the start of each pass. This strategy terminates
+  and yields a unique normal form. The proof gives no time or memory bound.
+- [Consistency](../../kernel/Kernel/Properties.lean). For every level
+  `i`, no closed term inhabits `Π (A : U i). A`. The
+  [public interface](../../kernel/Kernel.lean) proves that the checker
+  rejects every candidate at this goal and that evaluation succeeds
+  exactly on well-typed inputs.
+
+The statements concern Lean definitions on explicit term trees. They
+do not cover a source parser, native machine code, Jihoo ownership or
+slice bounds. The core has no path types, univalence, general inductive
+declarations or recursion. Extending the rules requires extending the
+proofs as well.
+
+## Recheck the proofs
+
+`lake build` also checks [regressions and axiom dependencies](../../kernel/Tests.lean).
+The audit permits only `propext` and `Quot.sound` in the selected
+declarations. To replay the examples and their imports in a fresh Lean
+environment, run `lake env leanchecker --fresh Examples` from `kernel/`.
+
+For an independent check, run [`./replay`](../../kernel/replay) from
+`kernel/`. It builds the project, exports the main theorems, examples
+and their dependencies, then passes the same export to Lean and Nanoda.
+[Nanoda's configuration](../../kernel/nanoda.json) enforces the same
+axiom list. Both checkers ship with the pinned toolchain. The script
+removes the temporary export on exit.

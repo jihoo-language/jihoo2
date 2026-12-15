@@ -56,6 +56,13 @@ against small matrix dimensions and invalid shape constraints. Use
 `./dev test tests/run/extents.jh tests/run/extents_mir.jh` to check
 the library and generated code.
 
+### Standalone type checker
+
+For changes in `kernel/`, run `./kernel/replay` to build the
+[dependent type checker](dependent-kernel.md#recheck-the-proofs), run its
+tests and recheck its proofs. This uses a separate Lean toolchain.
+The Jihoo test runner has no dependency on it.
+
 ### CPU budget
 
 Commands hold a per-checkout lock. By default the launcher uses one CPU
