@@ -144,8 +144,19 @@ inductive Conv (W : World) : Term → Term → Prop where
   | pairEtaR {t a b} : Conv W (.fst t) a → Conv W (.snd t) b → Conv W t (.pair a b)
   | funEtaL {b t} : Conv W b (.app t.wk (.var 0)) → Conv W (.lam b) t
   | funEtaR {t b} : Conv W (.app t.wk (.var 0)) b → Conv W t (.lam b)
-  | pathEtaL {b p t x y} : Red W b (.atp p (Dim.var 0) x y) → Conv W p t.dwk → Conv W (.line b) t
-  | pathEtaR {b p t x y} : Red W b (.atp p (Dim.var 0) x y) → Conv W t.dwk p → Conv W t (.line b)
+  | pathEtaL {b p t x y} : Contract W b (.atp p (Dim.var 0) x y) → Conv W p t.dwk → Conv W (.line b) t
+  | pathEtaR {b p t x y} : Contract W b (.atp p (Dim.var 0) x y) → Conv W t.dwk p → Conv W t (.line b)
+
+/-- To recognize path eta under other eta expansions, expose a
+neutral application already present in the body. Keep its endpoints
+and require exact weakening under every binder that is removed. -/
+inductive Contract (W : World) : Term → Term → Prop where
+  | head {b t} : Red W b t → Contract W b t
+  | pair {b a c t} : Red W b (.pair a c) → Contract W a (.fst t) →
+      Conv W c (.snd t) → Contract W b t
+  | lam {b a t} : Red W b (.lam a) → Contract W a (.app t.wk (.var 0)) → Contract W b t
+  | line {b a p x y} : Red W b (.line a) → Contract W a (.atp p.dwk (Dim.var 0) x y) →
+      Contract W b p
 
 /-- Compare sections on the whole of each intersection, including
 any dimension bound by a wall. -/

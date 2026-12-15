@@ -68,6 +68,31 @@ private def sameSystem {W : World} (go : Compare W) (w t : Term) :
   if e : w.extent = t.extent then return ⟨(), .faces e (← overlaps go w t).property⟩
   throw "different system extents"
 
+/-- Follow the first projection through a pair and verify its sibling
+independently. To go under a lambda or a path, check that the application
+uses the fresh variable and that its head is independent of it. -/
+private def contract {W : World} (go : Compare W) :
+    Nat → (b : Term) → Result { t // Contract W b t }
+  | 0,_ => throw "eta contraction depth exceeded"
+  | n+1,b => do
+    match ← head W (n+1) b with
+    | ⟨.pair a c,h⟩ =>
+      let ⟨.fst t,e⟩ ← contract go n a | throw "expected a first projection for eta"
+      return ⟨t,.pair h e (← go c (.snd t)).property⟩
+    | ⟨.lam a,h⟩ =>
+      let ⟨.app f (.var 0),e⟩ ← contract go n a | throw "expected the bound argument for eta"
+      let t := f.inst .nil
+      if eq : f = t.wk then return ⟨t,.lam h (eq ▸ e)⟩
+      throw "function eta would capture a variable"
+    | ⟨.line a,h⟩ =>
+      let ⟨.atp p r _ _,e⟩ ← contract go n a | throw "expected a path application for eta"
+      let t := p.dinst Dim.zero
+      if dim : r = Dim.var 0 then
+        if eq : p = t.dwk then return ⟨t,.line h (eq ▸ dim ▸ e)⟩
+        throw "path eta would capture a dimension"
+      throw "path eta needs the bound dimension"
+    | ⟨_,h⟩ => return ⟨_,.head h⟩
+
 private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
   | .univ l, .univ m =>
     if h : l.Same m then proved (.level h) else throw "universe levels differ"
@@ -127,11 +152,11 @@ private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
   | .lam b, t => do proved (.funEtaL (← go b (.app t.wk (.var 0))).property)
   | t, .lam b => do proved (.funEtaR (← go (.app t.wk (.var 0)) b).property)
   | .line b, t => do
-    let ⟨.atp p r _ _,e⟩ ← head W depth b | throw "expected a path application for eta"
+    let ⟨.atp p r _ _,e⟩ ← contract go depth b | throw "expected a path application for eta"
     if h : r = Dim.var 0 then proved (.pathEtaL (h ▸ e) (← go p t.dwk).property)
     else throw "path eta needs the bound dimension"
   | t, .line b => do
-    let ⟨.atp p r _ _,e⟩ ← head W depth b | throw "expected a path application for eta"
+    let ⟨.atp p r _ _,e⟩ ← contract go depth b | throw "expected a path application for eta"
     if h : r = Dim.var 0 then proved (.pathEtaR (h ▸ e) (← go t.dwk p).property)
     else throw "path eta needs the bound dimension"
   | x, y => throw s!"cannot convert {x.kind} to {y.kind}"

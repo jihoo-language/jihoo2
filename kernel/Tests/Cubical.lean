@@ -80,6 +80,45 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard rejects "(data X (p) (c (i p p)))
   (def f (-> X X) (lam x (elim X (z X) x (p p))))" "expects 2"
 
+-- Recognize path eta through dependent functions, paths and pairs.
+-- The second projection must still agree, and no binder may escape.
+private def nestedEta := "
+(data C (pt) (loop (i pt pt)))
+(def A (U 0) (sigma (x C) C))
+(def z A (pair pt pt))
+(def T (U 0) (-> C (Path A z z)))
+(def start T (lam x (line i z)))
+(def R (U 0) (Path T start start))
+(def expand (-> R R)
+  (lam p (line i (lam x (line j (pair
+    (fst (at ((at p i) x) j))
+    (snd (at ((at p i) x) j))))))))
+(same (-> R R) expand (lam p p))
+(same (-> R R) (lam p p) expand)"
+#guard output nestedEta == some ["ok","ok"]
+#guard rejects (nestedEta.replace "(snd (at ((at p i) x) j))"
+  "(snd (at ((at p (rev i)) x) j))") "different path coordinates"
+#guard rejects (nestedEta.replace "(snd (at ((at p i) x) j))"
+  "(snd (at ((at p i) x) (rev j)))") "different path coordinates"
+#guard rejects (nestedEta.replace "(snd (at ((at p i) x) j))"
+  "(snd (at ((at p i) pt) j))") "cannot convert"
+#guard rejects "
+(data C (pt) (loop (i pt pt)))
+(def T (U 0) (-> C C))
+(def z T (lam x pt))
+(def R (U 0) (Path T z z))
+(same (-> (-> C R) R)
+  (lam p (line i (lam x ((at (p x) i) x))))
+  (lam p (p pt)))" "function eta would capture a variable"
+#guard rejects "
+(data C (pt) (loop (i pt pt)))
+(def T (U 0) (Path C pt pt))
+(def z T (line x pt))
+(def R (U 0) (Path T z z))
+(same (pi (x R) (p (Path R x x)) R)
+  (lam x p (line i j (at p j i j)))
+  (lam x p x))" "path eta would capture a dimension"
+
 -- The path's endpoints and all four edges of the square coincide.
 -- The free coordinate and the square's interior still have to agree.
 #guard rejects (circle ++ "(same (Path Circle base base) (line i base) (line i (loop i)))")
