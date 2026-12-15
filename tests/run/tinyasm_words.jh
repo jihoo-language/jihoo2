@@ -64,6 +64,44 @@ export fn cycle_words(a: *u64, b: *u64, c: *u64, d: *u64, n: i64) {
     }
 }
 
+// Exercise the first feature check and the cached decision in one call.
+export fn update_words(a: *u64, b: *u64, n: i64) {
+    for i in 0..n {
+        unsafe {
+            let x = *(a + i)
+            let y = *(b + i)
+            *(a + i) = x | 256
+            *(b + i) = y ^ !x
+        }
+    }
+    for i in 0..n {
+        unsafe {
+            let x = *(a + i)
+            let y = *(b + i)
+            *(a + i) = x ^ y
+            *(b + i) = x & y
+        }
+    }
+}
+
+fn long_loops() {
+    var x: [u64; 279] = [0; 279]
+    var y: [u64; 279] = [0; 279]
+    for i in 0..279 {
+        x[i] = i as u64
+        y[i] = i as u64 * 13
+    }
+    update_words(&x[1], &y[1], 277)
+    for i in 1..278 {
+        let a = i as u64 | 256
+        let b = i as u64 * 13 ^ !(i as u64)
+        assert(x[i] == (a ^ b) && y[i] == (a & b), "two long loops")
+    }
+    assert(x[0] == 0 && y[0] == 0, "leading guard")
+    assert(x[278] == 278 && y[278] == 278 * 13, "trailing guard")
+    assert(mixed(277) == 277 * 271, "wide doubles and narrow words")
+}
+
 // With identical pointers a later load must see the updated value.
 export fn read_back(a: *u64, b: *u64, n: i64) {
     for i in 0..n {
@@ -107,6 +145,7 @@ fn multiple_stores() {
 
 fn main() {
     multiple_stores()
+    long_loops()
     var x: [u64; 21] = [0; 21]
     var y: [u64; 21] = [0; 21]
     var out: [u64; 21] = [7; 21]

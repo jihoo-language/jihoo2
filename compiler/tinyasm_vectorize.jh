@@ -420,16 +420,29 @@ fn broadcast(inout a: assembler.Assembler, r: Xmm) {
     a.add_instruction(Ins.Packed(Packed.UnpackLowDoubles, r, r))
 }
 
-// Check CPU and OS support once after argument capture. XGETBV is legal
-// only when CPUID reports OSXSAVE. XCR0 must enable both XMM and YMM state.
-pub fn detect_avx(inout a: assembler.Assembler, offset: i32, prefix: str) {
+// One slot per invocation. Defer the serializing feature check until
+// a long, non-overlapping loop reaches the AVX path.
+pub fn init_avx(inout a: assembler.Assembler, offset: i32) {
+    a.add_instruction(Ins.Mov(A, Arg.Imm32(-1)))
+    a.add_instruction(Ins.Mov(stack(offset), A))
+}
+
+// CPUID overwrites RCX (the trip count), RDX (the lane index) and RBX.
+// The two range scratch registers are dead after the overlap checks.
+fn detect_avx(inout a: assembler.Assembler, offset: i32, prefix: str) {
+    let known = prefix + "_known"
     let done = prefix + "_features"
+    a.add_instruction(Ins.Mov(A, stack(offset)))
+    a.add_instruction(Ins.Cmp(A, Arg.Imm32(-1)))
+    a.add_instruction(Ins.JccLabel(Cond.NotEqual, known.clone()))
+    a.add_instruction(Ins.Mov(TWICE, N))
     let saved = Arg.Reg(Reg.RBX)
     a.add_instruction(Ins.Mov(BYTES, saved))
     a.add_instruction(Ins.Mov(A, Arg.Imm32(1)))
     a.add_instruction(Ins.Cpuid)
     a.add_instruction(Ins.Mov(saved, BYTES))
     a.add_instruction(Ins.Xor(A, A))
+    // Require AVX and OSXSAVE before XGETBV, then both XMM and YMM state.
     a.add_instruction(Ins.And(N, Arg.Imm32(0x18000000)))
     a.add_instruction(Ins.Cmp(N, Arg.Imm32(0x18000000)))
     a.add_instruction(Ins.JccLabel(Cond.NotEqual, done.clone()))
@@ -438,13 +451,16 @@ pub fn detect_avx(inout a: assembler.Assembler, offset: i32, prefix: str) {
     a.add_instruction(Ins.And(A, Arg.Imm32(6)))
     a.add_instruction(Ins.Label(done))
     a.add_instruction(Ins.Mov(stack(offset), A))
+    a.add_instruction(Ins.Mov(N, TWICE))
+    a.add_instruction(Ins.Xor(D, D))
+    a.add_instruction(Ins.Label(known))
 }
 
 pub fn wide(q: Plan) -> bool {
     for node in q.nodes {
         match node {
             Convert(i) if i == q.iv => return false
-            Binary(AndBits | OrBits | XorBits, _, _) => return false
+            Binary(AndBits | OrBits | XorBits, _, _) if q.stores.len() == 1 => return false
             _ => {}
         }
     }
@@ -459,6 +475,11 @@ fn wide_group(inout a: assembler.Assembler, q: Plan, disp: i32) {
                 a.add_instruction(Ins.Load256(r, lanes(j, disp)))
             Binary(AddDoubles, x, y) => a.add_instruction(Ins.Add256(r, LANES[x], LANES[y]))
             Binary(MulDoubles, x, y) => a.add_instruction(Ins.Mul256(r, LANES[x], LANES[y]))
+            // VANDPD, VORPD and VXORPD operate on all 256 bits without
+            // interpreting the values as doubles. They only require AVX.
+            Binary(AndBits, x, y) => a.add_instruction(Ins.And256(r, LANES[x], LANES[y]))
+            Binary(OrBits, x, y) => a.add_instruction(Ins.Or256(r, LANES[x], LANES[y]))
+            Binary(XorBits, x, y) => a.add_instruction(Ins.Xor256(r, LANES[x], LANES[y]))
             _ => {}
         }
     }
@@ -470,7 +491,10 @@ fn wide_group(inout a: assembler.Assembler, q: Plan, disp: i32) {
 fn emit_wide(inout a: assembler.Assembler, q: Plan, offset: i32, label: str, finish: str) {
     let narrow = label + "_sse"
     let again = label + "_avx"
-    a.add_instruction(Ins.Mov(A, stack(offset)))
+    // Keep short loops on SSE2 without probing CPU features.
+    a.add_instruction(Ins.Cmp(N, Arg.Imm32(256)))
+    a.add_instruction(Ins.JccLabel(Cond.Below, narrow.clone()))
+    detect_avx(&a, offset, label)
     a.add_instruction(Ins.Cmp(A, Arg.Imm32(6)))
     a.add_instruction(Ins.JccLabel(Cond.NotEqual, narrow.clone()))
     for i, node in q.nodes {

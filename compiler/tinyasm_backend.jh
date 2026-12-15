@@ -1555,7 +1555,7 @@ impl Code {
         }
         self.sanitize_entry(body, frame)
         self.debug_location(f.span)
-        if avx != 0 { vectorize.detect_avx(&self.asm, avx, prefix.as_str()) }
+        if avx != 0 { vectorize.init_avx(&self.asm, avx) }
         let order = block_order(body, self.optimize_body())
         for ordinal, block_id in order {
             let block = body.blocks[block_id as i64]

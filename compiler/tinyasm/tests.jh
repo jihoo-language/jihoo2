@@ -24,6 +24,9 @@ fn native_backend_instruction_encodings() {
     let y = XmmRegister.XMM10
     let z = XmmRegister.XMM11
     check_bytes(Instruction.Add256(x, y, z), [0xC4, 0x41, 0x2D, 0x58, 0xCB])
+    check_bytes(Instruction.And256(x, y, z), [0xC4, 0x41, 0x2D, 0x54, 0xCB])
+    check_bytes(Instruction.Or256(x, y, z), [0xC4, 0x41, 0x2D, 0x56, 0xCB])
+    check_bytes(Instruction.Xor256(x, y, z), [0xC4, 0x41, 0x2D, 0x57, 0xCB])
     check_bytes(Instruction.Duplicate128(x), [0xC4, 0x43, 0x35, 0x18, 0xC9, 1])
     check_bytes(Instruction.Packed(encoder.PackedOp.SadBytes, x, y),
         [0x66, 0x45, 0x0F, 0xF6, 0xCA])

@@ -79,7 +79,10 @@ static void check_tables(void) {
     }
 }
 
-static const int lengths[] = {0, 1, 2, 3, 7, 8, 15, 16, 17, 63, 64, 65, words-1, words};
+static const int lengths[] = {
+    0, 1, 2, 3, 7, 8, 15, 16, 17, 63, 64, 65,
+    255, 256, 257, 259, 260, 271, 272, 273, words-1, words
+};
 
 static void check_loop(size_t k) {
     for (size_t j = 0; j < sizeof lengths / sizeof *lengths; ++j) {
@@ -148,31 +151,33 @@ static void check_routes(void) {
 // With overlap the scalar store order determines the next input.
 // Compare with the handwritten loops, including cases where only two
 // of the streams overlap. The third can be any of the three arrays.
-enum { overlap_count = 65, padding = 8, separate = overlap_count+2*padding };
+enum { max_overlap = 277, padding = 8 };
 
-static void check_layout(int x, int y, int z) {
-    uint64_t got[2*separate], want[2*separate];
+static void check_layout(int n, int x, int y, int z) {
+    uint64_t got[2*(max_overlap+2*padding)], want[2*(max_overlap+2*padding)];
     transform *generated[2] = {jihoo_forward, jihoo_backward};
     transform *reference[2] = {c_forward, c_backward};
     for (int dir = 0; dir < 2; ++dir) {
         memcpy(got, a, sizeof got);
         memcpy(want, a, sizeof want);
-        generated[dir](got+x, got+y, got+z, overlap_count);
-        reference[dir](want+x, want+y, want+z, overlap_count);
+        generated[dir](got+x, got+y, got+z, n);
+        reference[dir](want+x, want+y, want+z, n);
         if (memcmp(got, want, sizeof got)) {
-            fprintf(stderr, "direction %d failed at offsets %d, %d, %d\n", dir, x, y, z);
+            fprintf(stderr, "direction %d failed at length %d and offsets %d, %d, %d\n",
+                    dir, n, x, y, z);
             exit(1);
         }
     }
 }
 
-static void check_route_overlaps(void) {
+static void check_route_overlaps(int n) {
+    int separate = n+2*padding;
     for (int j = 0; j <= 2*padding; ++j) {
         for (int k = 0; k <= 2*padding; ++k)
-            check_layout(padding, j, k);
-        check_layout(separate, padding, j);
-        check_layout(j, separate, padding);
-        check_layout(padding, j, separate);
+            check_layout(n, padding, j, k);
+        check_layout(n, separate, padding, j);
+        check_layout(n, j, separate, padding);
+        check_layout(n, padding, j, separate);
     }
 }
 
@@ -263,7 +268,8 @@ int main(int argc, char **argv) {
         if (!check_only) benchmark(k);
     }
     check_routes();
-    check_route_overlaps();
+    check_route_overlaps(65);
+    check_route_overlaps(max_overlap);
     if (!check_only) benchmark_routes();
     printf("Passed 256 truth tables on 128 u64 triples and 17 overlaps, "
            "plus %zu loops and reversible transforms on %zu lengths with overlap checks.\n",

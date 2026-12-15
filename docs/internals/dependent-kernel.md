@@ -347,7 +347,9 @@ an independent bit-by-bit oracle, plus the loop results for short and
 odd lengths, full arrays, in-place updates and partial overlaps.
 The reversible case checks each direction independently and then both
 round trips on separate arrays. It also compares 340 overlapping layouts
-in each direction with C, where stores can affect later inputs.
+in each direction with C at both 65 and 277 words, where stores can affect
+later inputs. The lengths include the switch to AVX at 256 iterations
+on supported x86-64 hosts and both packed and scalar remainders.
 
 Each timing is the median of 11 measurements of 512 calls on the same
 4,096-word arrays, alternating the order of Jihoo and

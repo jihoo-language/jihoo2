@@ -31,7 +31,7 @@ def main():
     version = subprocess.check_output([*cc, "--version"], text=True).splitlines()[0]
     env = {**os.environ, "JIHOO_PATH": str(ROOT / "lib"), "JIHOO_BACKEND": "tinyasm"}
     env.pop("JIHOO_CACHE_DIR", None)
-    print(f"{platform.machine()}   {version}   {opt}", flush=True)
+    print(f"{platform.machine()}   {version}   {shlex.join([*cc, opt])}", flush=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "out", prefix="word-") as directory:
         work = Path(directory)
         program = work / "words.jh"

@@ -70,11 +70,14 @@ The emitter keeps every result live and preserves store order. For
 each pair of streams with at least one writer it checks for disjoint
 ranges or identical unit-stride addresses. Shifted overlaps, loads
 after stores, unsupported ranges and tails use the scalar loop.
-Packed operations use SSE2.
-For eligible four-lane double operations the function checks CPUID and
-XCR0 once before selecting AVX. Floating-point multiplication and addition
-remain separate. The loop passes are disabled for debug and sanitizer
-builds, and general-registers-only builds skip SIMD.
+Packed operations use SSE2 by default. Copies, eligible double operations
+and bitwise loops with multiple outputs can use AVX for at least 256
+iterations. Shorter loops skip the feature check. The first eligible
+loop that passes the range checks tests CPUID and XCR0, then caches the
+decision for the rest of the call. The AVX logical instructions operate
+on all 256 bits and require no AVX2 support. Floating-point multiplication
+and addition remain separate. The loop passes are disabled for debug
+and sanitizer builds, and general-registers-only builds skip SIMD.
 
 `compiler/tinyasm/` contains the jihoo port of tinyasm, including its
 encoder, assembler, ELF and COFF writers, x86-64 Linux JIT, demo, and tests.

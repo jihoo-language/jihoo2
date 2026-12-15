@@ -141,6 +141,9 @@ pub enum Instruction {
     Duplicate128(XmmRegister)
     Add256(XmmRegister, XmmRegister, XmmRegister)
     Mul256(XmmRegister, XmmRegister, XmmRegister)
+    And256(XmmRegister, XmmRegister, XmmRegister)
+    Or256(XmmRegister, XmmRegister, XmmRegister)
+    Xor256(XmmRegister, XmmRegister, XmmRegister)
     Packed(PackedOp, XmmRegister, XmmRegister)
     Mov(Operand, Operand)
     LoadInt(u8, bool, Register, MemoryAddr)
@@ -660,8 +663,15 @@ pub fn encode_into(inout bytes: Vec(u8), instruction: Instruction) -> Result((),
             bytes.push(1)
             Ok(())
         }
-        Add256(dst, x, y) | Mul256(dst, x, y) => {
-            let opcode: u8 = match instruction { Add256(_, _, _) => 0x58, _ => 0x59 }
+        Add256(dst, x, y) | Mul256(dst, x, y) |
+            And256(dst, x, y) | Or256(dst, x, y) | Xor256(dst, x, y) => {
+            let opcode: u8 = match instruction {
+                Add256(_, _, _) => 0x58
+                Mul256(_, _, _) => 0x59
+                And256(_, _, _) => 0x54
+                Or256(_, _, _) => 0x56
+                _ => 0x57
+            }
             vex(&bytes, 1, opcode, dst, x, register_rm(dst.code(), y.code(), y.extended()))
             Ok(())
         }
