@@ -148,17 +148,20 @@ structure Defn where
   type : Term
   value : Term
 
-/-- A boundary can return a recursive input or an earlier constructor.
+/-- A boundary can return a recursive input, a point on a recursive
+path or an earlier constructor.
 Its ordinary arguments can depend on parameters, ordinary fields and
 coordinates. Its recursive arguments can only select recursive inputs. -/
 inductive Boundary where
   | input (index : Nat)
+  | link (index left right : Nat) (coord : Dim)
   | node (tag : Nat) (fields : Term) (inputs : List Nat) (dims : List Dim)
   deriving Repr, DecidableEq
 
 structure Constructor where
   fields : List Term
-  recursive : Nat
+  points : Nat
+  links : List (Nat × Nat)
   faces : List (Boundary × Boundary)
   deriving Repr, DecidableEq
 

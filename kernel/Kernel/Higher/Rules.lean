@@ -164,19 +164,21 @@ inductive Telescope (W : World) : Ctx → List Term → Level → Prop where
       Telescope W Γ (a :: as) (l.join m)
 
 inductive End (W : World) (Γ : Ctx) (params : List Term) (n : Nat)
-    (prior : List Constructor) : Boundary → Prop where
-  | input {j} : j < n → End W Γ params n prior (.input j)
+    (links : List (Nat × Nat)) (prior : List Constructor) : Boundary → Prop where
+  | input {j} : j < n → End W Γ params n links prior (.input j)
+  | link {k a b} {r : Dim} : links[k]? = some (a,b) → r.width ≤ Γ.dims →
+      End W Γ params n links prior (.link (n+k) a b r)
   | node {k c xs} {js : List Nat} {ds : List Dim} : prior[k]? = some c →
-      Arguments W Γ params c.fields xs → js.length = c.recursive → (∀ j ∈ js, j < n) →
+      Arguments W Γ params c.fields xs → c.Fits n links js →
       ds.length = c.arity → (∀ r ∈ ds, r.width ≤ Γ.dims) →
-      End W Γ params n prior (.node k xs js ds)
+      End W Γ params n links prior (.node k xs js ds)
 
 inductive Constructors (W : World) (Γ : Ctx) : List Constructor → List Constructor → Level → Prop where
   | nil {prior} : Constructors W Γ prior [] 0
-  | cons {c : Constructor} {prior cs} {l m : Level} : Telescope W Γ c.fields l →
+  | cons {c : Constructor} {prior cs} {l m : Level} : Telescope W Γ c.fields l → c.ValidLinks →
       (∀ pair ∈ c.faces,
         let valid := End W ((Γ.bindAll c.fields).extend c.arity)
-          (Term.vars Γ.vars.length c.fields.length) c.recursive prior
+          (Term.vars Γ.vars.length c.fields.length) c.points c.links prior
         valid pair.1 ∧ valid pair.2) →
       Constructors W Γ (prior ++ [c]) cs m → Constructors W Γ prior (c :: cs) (l.join m)
 

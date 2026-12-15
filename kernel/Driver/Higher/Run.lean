@@ -61,10 +61,12 @@ private def command (s : Session) (f : Form) : Result Session := do
 def loadLibrary (s : Session) (name : String) : Result Session := do
   let univalence := ("univalence", librarySource)
   let hits := ("hits", hitSource)
+  let sets := ("sets", setSource)
   let modules ← match name with
     | "univalence" => pure [univalence]
     | "hits" => pure [hits]
-    | "universal" => pure [univalence,hits,("universal",universalSource)]
+    | "sets" => pure [sets]
+    | "universal" => pure [univalence,hits,sets,("universal",universalSource)]
     | _ => throw s!"unknown library '{name}'"
   let mut state := s
   for (key,src) in modules do

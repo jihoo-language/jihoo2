@@ -18,6 +18,7 @@ private def families := include_str "../samples/families.sexp"
 private def pushout := include_str "../samples/pushout.sexp"
 private def truncation := include_str "../samples/truncation.sexp"
 private def fields := include_str "../samples/fields.sexp"
+private def quotient := include_str "../samples/quotient.sexp"
 
 #guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
 #guard output surfaces == some ["ok","ok","ok","ok"]
@@ -28,7 +29,8 @@ private def fields := include_str "../samples/fields.sexp"
 #guard output pushout == some ["ok","ok","base","ok","ok","ok","base"]
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok"]
-#guard [circle,surfaces,glue,families,pushout,truncation,fields].all fun src =>
+#guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
+#guard [circle,surfaces,glue,families,pushout,truncation,fields,quotient].all fun src =>
   match (run src).bind Agda.replay with
   | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
   | .error _ => false
@@ -137,5 +139,26 @@ private def overlapping := "
     (-> ((@ Trunc (max u v)) A) ((@ Trunc (max v u)) A)))
     (lam A x x))" == some []
 #guard rejects "(use hit)" "unknown library"
+
+private def chain := "(hit Chain ()
+  (pt ())
+  (bridge ((x self) (y self) (p (Path self x y))) (i x y))
+  (square ((x self) (y self) (p (Path self x y)))
+    (i (bridge x y p j) (at p j)) (j x y)))"
+#guard output chain == some []
+#guard rejects (chain.replace "(bridge x y p j)" "(bridge y x p j)") "invalid recursive inputs"
+#guard rejects (chain.replace "(at p j)" "(at p (rev j))") "incompatible constructor boundaries"
+#guard rejects (chain.replace "(at p j)" "(at x j)") "must be a recursive path"
+#guard rejects (chain.replace "(Path self x y)" "(Path self x w)") "must be a recursive point"
+#guard rejects "(hit X () (c ((x self) (p (Path self x x)) (y self))))" "points must precede"
+#guard rejects (quotient ++ "(same (Path S star star) arc plain)") "cannot convert"
+#guard rejects (quotient ++ "(same Bit (read (pick on)) off)") "cannot convert"
+#guard rejects (quotient ++ "(check ((@ SetTrunc 0) Bit)
+  ((@ unique 0) Bit ((@ embed 0) Bit off) ((@ embed 0) Bit on)
+    (line i ((@ embed 0) Bit off)) (line i ((@ embed 0) Bit off)) 0 1))") "path at one"
+#guard rejects (quotient ++ "(check Q
+  ((@ rel 0 0) Pair byFirst (pair off on) (pair on off) (line i off) 0))") "path at one"
+#guard rejects (quotient ++ "(check (Path (Path S star star) arc plain) (line i arc))")
+  "path at one"
 
 end Jihoo.Tests.Cubical

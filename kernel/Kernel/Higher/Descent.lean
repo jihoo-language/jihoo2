@@ -24,10 +24,10 @@ private theorem checkedFace {W : World} {Γ : Ctx} {prior cs : List Constructor}
     (h : Constructors W Γ prior cs l) {k : Nat} {c : Constructor} {v : Dim × Boundary}
     (look : cs[k]? = some c) (hv : v ∈ c.walls) :
     End W ((Γ.bindAll c.fields).extend c.arity) (Term.vars Γ.vars.length c.fields.length)
-      c.recursive (prior ++ cs.take k) v.2 := by
+      c.points c.links (prior ++ cs.take k) v.2 := by
   induction h generalizing k with
   | nil => simp at look
-  | @cons d before tail _ _ _ ends _ ih =>
+  | @cons d before tail _ _ _ _ ends _ ih =>
     cases k with
     | zero =>
       simp only [List.getElem?_cons_zero] at look
@@ -151,7 +151,8 @@ private theorem faceLt {W : World} (valid : W.Valid) {i k : Nat} {us : List Leve
   generalize v.2 = edge at good ⊢
   cases good with
   | input _ => exact under (selected _ _)
-  | @node j a fs js rs h fields _ _ _ _ =>
+  | link _ _ => exact under (Nat.zero_le _)
+  | @node j a fs js rs h fields _ _ _ =>
     rw [List.getElem?_take] at h
     split at h
     · rename_i lt
@@ -171,14 +172,20 @@ an inductive method obtains a recursive result. -/
 inductive Step (W : World) : Term → Term → Prop where
   | boundary {d k xs rs y} : Term.boundary? W d k xs rs = some y → Step W y (.intro d k xs rs)
   | input {d k c} {xs : Term} {rs y} : Term.constructor? W d k = some c →
-      y ∈ xs.items.drop c.fields.length → Step W y (.intro d k xs rs)
+      y ∈ (xs.items.drop c.fields.length).take c.points → Step W y (.intro d k xs rs)
+  | link {d k c} {xs : Term} {rs j a b} : Term.constructor? W d k = some c →
+      c.links[j]? = some (a,b) →
+      Step W (c.linkAt xs j a b) (.intro d k xs rs)
 
 private theorem decreases {W : World} (valid : W.Valid) {x y : Term} (h : Step W y x) :
     Lt (rank W y) (rank W x) := by
   cases h with
   | input eq sub =>
     rw [rank.eq_1,eq]
-    exact under (member sub)
+    exact under (member (List.mem_of_mem_take sub))
+  | link _ _ =>
+    rw [rank.eq_1]
+    exact under (Nat.zero_le _)
   | @boundary d k xs ds y eq =>
     cases d <;> try contradiction
     simp only [Term.boundary?,Term.constructor?,Constructor.atFace?,Option.bind_eq_bind,

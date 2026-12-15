@@ -18,30 +18,37 @@ def fields : (Γ : Ctx) → List Term → Result (Fields W Γ)
     let ts ← fields (Γ.bind t.term) as
     return ⟨_,_,.cons t.proof ts.proof⟩
 
-private def boundary (Γ : Ctx) (ps : List Term) (n : Nat) (prior : List Constructor) :
-    Boundary → Result { b // End W Γ ps n prior b }
+private def boundary (Γ : Ctx) (ps : List Term) (n : Nat) (links : List (Nat × Nat))
+    (prior : List Constructor) :
+    Boundary → Result { b // End W Γ ps n links prior b }
   | .input j => do
     if h : j < n then return ⟨_,.input h⟩
     throw "unbound recursive input"
+  | .link j a b r => do
+    if n ≤ j then
+      if e : links[j-n]? = some (a,b) then
+        let ok ← coordinate Γ r
+        return ⟨_,.link e ok.property⟩
+    throw "invalid recursive path"
   | .node k xs js ds => do
     match h : prior[k]? with
     | none => throw "a boundary must use an earlier constructor"
     | some c =>
       let v ← checkArguments p.check Γ ps c.fields xs
       let dims ← checkCoords Γ c.arity ds
-      if count : js.length = c.recursive then
-        if ok : ∀ j ∈ js, j < n then
-          return ⟨_,.node h v.property count ok dims.property.1 dims.property.2⟩
+      if ok : c.Fits n links js then
+        return ⟨_,.node h v.property ok dims.property.1 dims.property.2⟩
       throw "invalid recursive inputs in boundary"
 
-private def ends (Γ : Ctx) (ps : List Term) (n : Nat) (prior : List Constructor) :
+private def ends (Γ : Ctx) (ps : List Term) (n : Nat) (links : List (Nat × Nat))
+    (prior : List Constructor) :
     (raw : List (Boundary × Boundary)) → Result { bs : List (Boundary × Boundary) //
-      bs.length = raw.length ∧ (∀ pair ∈ bs, End W Γ ps n prior pair.1 ∧ End W Γ ps n prior pair.2) }
+      bs.length = raw.length ∧ (∀ pair ∈ bs, End W Γ ps n links prior pair.1 ∧ End W Γ ps n links prior pair.2) }
   | [] => .ok ⟨[],by simp⟩
   | (lo,hi) :: tail => do
-    let l ← p.boundary Γ ps n prior lo
-    let h ← p.boundary Γ ps n prior hi
-    let bs ← ends Γ ps n prior tail
+    let l ← p.boundary Γ ps n links prior lo
+    let h ← p.boundary Γ ps n links prior hi
+    let bs ← ends Γ ps n links prior tail
     return ⟨(l.val,h.val) :: bs.val,by simp [bs.property.1],by
       intro pair mem
       rcases List.mem_cons.mp mem with eq | later
@@ -61,12 +68,14 @@ def constructors (Γ : Ctx) : (prior : List Constructor) → List Constructor �
     let xs ← context s!"fields of constructor {prior.length}" (p.fields depth Γ c.fields)
     let localCtx := (Γ.bindAll xs.domains).extend c.arity
     let ps := Term.vars Γ.vars.length xs.domains.length
+    let valid ← if h : c.ValidLinks then pure (⟨(),h⟩ : Evidence c.ValidLinks)
+      else throw "recursive path endpoints must be earlier recursive points"
     let bs ← context s!"boundary of constructor {prior.length}" <|
-      p.ends localCtx ps c.recursive prior c.faces
-    let decl : Constructor := ⟨xs.domains,c.recursive,bs.val⟩
+      p.ends localCtx ps c.points c.links prior c.faces
+    let decl : Constructor := ⟨xs.domains,c.points,c.links,bs.val⟩
     let next ← constructors Γ (prior ++ [decl]) cs
     have len : bs.val.length = c.arity := bs.property.1
-    return ⟨_,_,.cons (c := decl) xs.proof (by
+    return ⟨_,_,.cons (c := decl) xs.proof valid.property (by
       change ∀ pair ∈ bs.val, _
       simp only [decl,Constructor.arity, len]
       exact bs.property.2) next.proof⟩

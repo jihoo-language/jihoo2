@@ -268,8 +268,12 @@ private def signature (i : Nat) (s : Signature) : Result String := do
     params := params ++ [arg scope.var (← term 1024 scope mt)]
     let xs := (List.range c.count).map (slot "y")
     let ds := (List.range c.arity).map (slot "r")
-    let ih := (xs.drop c.fields.length).map (fun x => call indName (prefixArgs ++ [x]))
-    let clause := lhs ++ " " ++ call name (xs ++ ds) ++ " = " ++ call scope.var (xs ++ ih ++ ds)
+    let inputs := xs.drop c.fields.length
+    let pointIH := (inputs.take c.points).map (fun x => call indName (prefixArgs ++ [x]))
+    let pathIH := (inputs.drop c.points).map fun p =>
+      lambda "j" (call indName (prefixArgs ++ [call p ["j"]]))
+    let clause := lhs ++ " " ++ call name (xs ++ ds) ++ " = " ++
+      call scope.var (xs ++ pointIH ++ pathIH ++ ds)
     eqs := eqs ++ [clause]
   if eqs.isEmpty then eqs := [lhs ++ " ()"]
   let sig := indName ++ " : ∀ {out} " ++ String.intercalate " " params ++

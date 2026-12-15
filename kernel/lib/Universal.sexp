@@ -45,3 +45,50 @@
             (inr y (line k (h ((@ inr a b c) A B C f g y))))
             (push z i (line k (h ((@ push a b c) A B C f g z i))))) j))))
         (lam k (line j k)))))))))
+
+-- Precomposition with embed is an equivalence into every set.
+(def (setUniversal l m)
+  (pi (A (U l)) (B (U m)) (set ((@ IsSet m) B))
+    (Equiv (-> ((@ SetTrunc l) A) B) (-> A B)))
+  (lam A B set
+    (with (S) ((@ SetTrunc l) A)
+    (with (restrict) (ann (-> (-> S B) A B)
+      (lam f a (f ((@ embed l) A a))))
+    (with (extend) ((@ recSet l m) A B set)
+      ((@ isoToEquiv (max l m) (max l m))
+        (-> S B) (-> A B) restrict extend
+        (lam f (line i (lam z
+          (at ((@ indSetProp l m) A
+            (lam w (Path B (extend (restrict f) w) (f w)))
+            (lam w (set (extend (restrict f) w) (f w)))
+            (lam a (line j (f ((@ embed l) A a)))) z) i))))
+        (lam g (line i g))))))))
+
+-- Functions from the set quotient are classified by maps together
+-- with proofs that they respect the given relation.
+(def (Invariant l m n)
+  (pi (A (U l)) (R (-> A A (U m))) (B (U n)) (U (max (max l m) n)))
+  (lam A R B
+    (sigma (f (-> A B))
+      (pi (x A) (y A) (r (R x y)) (Path B (f x) (f y))))))
+
+(def (quotUniversal l m n)
+  (pi (A (U l)) (R (-> A A (U m))) (B (U n)) (set ((@ IsSet n) B))
+    (Equiv (-> ((@ SetQuot l m) A R) B) ((@ Invariant l m n) A R B)))
+  (lam A R B set
+    (with (Q) ((@ SetQuot l m) A R)
+    (with (M) ((@ Invariant l m n) A R B)
+    (with (restrict) (ann (-> (-> Q B) M)
+      (lam f (pair
+        (lam a (f ((@ class l m) A R a)))
+        (lam x y r (line i (f ((@ rel l m) A R x y r i)))))))
+    (with (extend) (ann (-> M Q B)
+      (lam k ((@ recQuot l m n) A R B set (fst k) (snd k))))
+      ((@ isoToEquiv (max (max l m) n) (max (max l m) n))
+        (-> Q B) M restrict extend
+        (lam f (line i (lam z
+          (at ((@ indQuotProp l m n) A R
+            (lam w (Path B (extend (restrict f) w) (f w)))
+            (lam w (set (extend (restrict f) w) (f w)))
+            (lam a (line j (f ((@ class l m) A R a)))) z) i))))
+        (lam k (line j k)))))))))

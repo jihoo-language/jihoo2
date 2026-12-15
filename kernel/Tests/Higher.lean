@@ -74,4 +74,14 @@ private def instantiation (u v : Level) : Result Theory := do
 #guard !(instantiation l m).isOk
 #guard !(instantiation 1 0).isOk
 
+-- Direct callers bypassing the reader still cannot forge a recursive
+-- path or substitute a negative occurrence for an ordinary field.
+private def noPoint : Constructor := ⟨[],0,[(0,0)],[]⟩
+private def forged : Constructor :=
+  ⟨[],1,[(0,0)],[(.link 1 0 1 .zero,.input 0)]⟩
+private def hidden : Constructor := ⟨[.arrow (.family 0 [] .nil) (.univ 0)],0,[],[]⟩
+#guard !(Theory.empty.signature 0 [] [noPoint]).isOk
+#guard !(Theory.empty.signature 0 [] [forged]).isOk
+#guard !(Theory.empty.signature 0 [] [hidden]).isOk
+
 end Jihoo.Tests.Higher

@@ -79,8 +79,12 @@ def select (xs : List Term) (js : List Nat) := js.map (fun k => xs.getD k .nil)
 def payload (d : Term) (xs : List Term) (ds : List Dim) (fs : Term) :=
   (fs.specialize d.universes (d.params ++ xs) ds).items
 
+private def along (rs : List Term) (ds : List Dim) (k a b : Nat) (r : Dim) : Term :=
+  .atp (rs.getD k .nil) (r.subst (Point.env ⟨0,ds⟩)) (rs.getD a .nil) (rs.getD b .nil)
+
 def value (d : Term) (xs recs : List Term) (ds : List Dim) : Boundary → Term
   | .input j => recs.getD j .nil
+  | .link k a b r => along recs ds k a b r
   | .node tag fs js rs =>
     let p := Point.subst (Point.env ⟨0,ds⟩) ⟨tag,rs⟩
     .intro d tag (.args (payload d xs ds fs ++ select recs js)) p.args
@@ -89,6 +93,7 @@ def value (d : Term) (xs recs : List Term) (ds : List Dim) : Boundary → Term
 induction hypotheses. Earlier constructors invoke earlier methods. -/
 def image? (d w : Term) (xs recs ih : List Term) (ds : List Dim) : Boundary → Option Term
   | .input j => ih[j]?
+  | .link k a b r => some (along ih ds k a b r)
   | .node tag fs js rs =>
     let p := Point.subst (Point.env ⟨0,ds⟩) ⟨tag,rs⟩
     w.runMethod? tag (payload d xs ds fs ++ select recs js ++ select ih js) p.args
@@ -104,12 +109,33 @@ def walls (c : Constructor) : List (Dim × Boundary) :=
     let r := Dim.var (c.arity - 1 - k)
     [(r.rev,lo),(r,hi)]
 
+def recursive (c : Constructor) := c.points + c.links.length
 def count (c : Constructor) := c.fields.length + c.recursive
+
+def ValidLinks (c : Constructor) :=
+  ∀ edge ∈ c.links, edge.1 < c.points ∧ edge.2 < c.points
+
+instance (c : Constructor) : Decidable c.ValidLinks := by unfold ValidLinks; infer_instance
+
+/-- An earlier constructor can take recursive paths only between the
+same selected inputs, in the same orientation. -/
+def Fits (c : Constructor) (points : Nat) (links : List (Nat × Nat)) (js : List Nat) :=
+  js.length = c.recursive ∧ (∀ j ∈ js.take c.points, j < points) ∧
+    ∀ edge ∈ c.links.zipIdx,
+      let k := js.getD (c.points + edge.2) 0
+      points ≤ k ∧ links[k-points]? = some (js.getD edge.1.1 0, js.getD edge.1.2 0)
+
+instance (c : Constructor) (n : Nat) (ls : List (Nat × Nat)) (js : List Nat) :
+    Decidable (c.Fits n ls js) := by unfold Fits; infer_instance
 
 def domains (c : Constructor) (d : Term) : List Term :=
   let fs := c.fields.zipIdx.map fun (a,n) =>
     a.specialize d.universes ((d.raise n 0).params ++ Term.vars n)
-  fs ++ (List.range c.recursive).map (fun j => d.raise (c.fields.length+j) 0)
+  let recs := (List.range c.points).map (fun j => d.raise (c.fields.length+j) 0)
+  let lines := c.links.zipIdx.map fun ((a,b),j) =>
+    let n := c.points+j
+    Term.eq (d.raise (c.fields.length+n) 0) (.var (n-1-a)) (.var (n-1-b))
+  fs ++ recs ++ lines
 
 private def applyMotive (m : Term) (n k : Nat) (x : Term) : Term :=
   match (Term.lam m).raise n k with
@@ -117,8 +143,14 @@ private def applyMotive (m : Term) (n k : Nat) (x : Term) : Term :=
   | t => .app t x
 
 def methodDomains (c : Constructor) (d m : Term) : List Term :=
-  c.domains d ++ (List.range c.recursive).map fun j =>
+  let points := (List.range c.points).map fun j =>
     applyMotive m (c.count+j) 0 (.var (c.recursive-1))
+  let lines := c.links.zipIdx.map fun ((a,b),j) =>
+    let n := c.points+j
+    let atI := Term.atp (.var (c.recursive-1)) (.var 0)
+      (.var (c.recursive+n-1-a)) (.var (c.recursive+n-1-b))
+    Term.path (applyMotive m (c.count+n) 1 atI) (.var (n-1-a)) (.var (n-1-b))
+  c.domains d ++ points ++ lines
 
 /-- The dependent method is a telescope followed by a cube. All
 faces are the corresponding earlier methods, with recursive calls
@@ -138,6 +170,11 @@ def methodType? (c : Constructor) (d m w : Term) (k : Nat) : Option Term := do
 
 def value (c : Constructor) (d fs : Term) (rs : List Dim) (b : Boundary) :=
   b.value d (fs.items.take c.fields.length) (fs.items.drop c.fields.length) rs
+
+def linkAt (c : Constructor) (xs : Term) (j a b : Nat) : Term :=
+  let recs := xs.items.drop c.fields.length
+  .atp (recs.getD (c.points+j) .nil).dwk (.var 0)
+    (recs.getD a .nil).dwk (recs.getD b .nil).dwk
 
 def atFace? (c : Constructor) (d fs : Term) (rs : List Dim) : Option Term := do
   let σ := Point.env ⟨0,rs⟩
@@ -160,8 +197,11 @@ def boundary? (W : World) (d : Term) (k : Nat) (xs : Term) (rs : List Dim) : Opt
 def induction? (W : World) (d m w : Term) (k : Nat) (xs : Term) (ds : List Dim) :
     Option Term := do
   let c ← constructor? W d k
-  let ih := (xs.items.drop c.fields.length).map (ind d m w)
-  w.runMethod? k (xs.items ++ ih) ds
+  let recs := xs.items.drop c.fields.length
+  let points := (recs.take c.points).map (ind d m w)
+  let edges := c.links.zipIdx.map fun ((a,b),j) =>
+    line (.ind d.dwk m.dwk w.dwk (c.linkAt xs j a b))
+  w.runMethod? k (xs.items ++ points ++ edges) ds
 
 /-- Transport a field telescope from left to right. Later fields are
 transported over the paths followed by all previous fields. -/

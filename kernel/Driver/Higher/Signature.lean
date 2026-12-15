@@ -9,31 +9,46 @@ private structure Fields where
   scope : Scope
   domains : List Term
   inputs : List String
+  paths : List (String × Nat × Nat)
 
 private def fields (s : Scope) (raw : Form) : Result Fields := do
   let .group entries := raw | throw "expected a field list"
   let mut scope := s
   let mut domains := []
-  let mut inputs := []
+  let mut inputs : List String := []
+  let mut paths : List (String × Nat × Nat) := []
   for entry in entries do
     let .group [v,a] := entry | throw "expected a (field type) pair"
     let x ← identifier v
-    if scope.vars.contains x || inputs.contains x then throw s!"duplicate field '{x}'"
-    if let .atom "self" := a then
-      inputs := x :: inputs
-    else
+    if scope.vars.contains x || inputs.contains x || (paths.map Prod.fst).contains x then
+      throw s!"duplicate field '{x}'"
+    match a with
+    | .atom "self" =>
+      unless paths.isEmpty do throw "recursive points must precede recursive paths"
+      inputs := inputs ++ [x]
+    | .group [.atom "Path",.atom "self",.atom left,.atom right] =>
+      let some i := inputs.idxOf? left | throw s!"'{left}' must be a recursive point"
+      let some j := inputs.idxOf? right | throw s!"'{right}' must be a recursive point"
+      paths := paths ++ [(x,i,j)]
+    | _ =>
       unless inputs.isEmpty do throw "ordinary fields must precede recursive inputs"
       domains := (← term 256 scope a) :: domains
       scope := { scope with vars := x :: scope.vars }
-  return ⟨scope,domains.reverse,inputs.reverse⟩
+  return ⟨scope,domains.reverse,inputs,paths⟩
 
-private def endPoint (s : Scope) (inputs : List String) (prior : List (String × Constructor))
+private def endPoint (s : Scope) (fs : Fields) (prior : List (String × Constructor))
     (f : Form) : Result Boundary := do
   let (name,args) ← match f with
     | .atom x => pure (x,[])
     | .group (.atom x :: args) => pure (x,args)
     | _ => throw "expected a recursive input or an earlier constructor"
-  if let some j := inputs.idxOf? name then
+  let inputs := fs.inputs ++ fs.paths.map Prod.fst
+  if name == "at" then
+    let [.atom p,coord] := args | throw "expected (at recursive-path dimension)"
+    let some k := (fs.paths.map Prod.fst).idxOf? p | throw s!"'{p}' must be a recursive path"
+    let some (_,a,b) := fs.paths[k]? | throw "unknown recursive path"
+    return .link (fs.inputs.length+k) a b (← dim s.dims coord)
+  if let some j := fs.inputs.idxOf? name then
     arity name 0 args.length
     return .input j
   let some k := (prior.map Prod.fst).idxOf? name
@@ -67,9 +82,9 @@ def readSignature (ns : Names) (key params : Form) (ctors : List Form) :
       | _ => throw "expected (dimension zero-face one-face)"
     let dims := (sides.map Prod.fst).reverse
     distinct dims
-    let read := endPoint { xs.scope with dims } xs.inputs cs
+    let read := endPoint { xs.scope with dims } xs cs
     let ends ← sides.mapM fun (_,lo,hi) => do return (← read lo,← read hi)
-    cs := cs ++ [(name,⟨xs.domains,xs.inputs.length,ends⟩)]
+    cs := cs ++ [(name,⟨xs.domains,xs.inputs.length,xs.paths.map Prod.snd,ends⟩)]
   return (⟨l,ps.domains.length,cs⟩,ps.domains)
 
 end Jihoo.Driver.Cubical
