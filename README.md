@@ -16,8 +16,9 @@ lifetime annotations or a garbage collector.
 - **A standard library written in jihoo** (`Vec`, `String`, `Map`, `Box`,
   sorting, files, processes), with or without libc.
 
-Documentation: **<https://jihoo-language.github.io/jihoo2/>**, built from
-[docs/](docs) and [examples/](examples).
+The [documentation](https://jihoo-language.github.io/jihoo2/) is built from
+[docs/](docs) and [examples/](examples). See the [roadmap](docs/internals/roadmap.md#next)
+for the next steps.
 
 ```jihoo
 enum Expr {
@@ -146,7 +147,7 @@ includes Linux downloads for x86_64 and aarch64 with SHA-256 checksums.
 
 jihoo2 continues [jihoo](https://github.com/jihoo-language/jihoo)'s development
 after 0.5.0, with versions starting again at 0.1.0
-([roadmap](docs/internals/roadmap.md#direction)).
+([release history](docs/internals/roadmap.md#completed-milestones)).
 0.2 adds to 0.1 the library ordinary programs reach for first (`Map`
 iteration, `Set`, iterator adapters, `Option` and `Result` combinators,
 string methods, correctly rounded `parse_float`), "did you mean" notes and

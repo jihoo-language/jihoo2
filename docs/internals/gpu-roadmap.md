@@ -11,10 +11,9 @@ that would come next, roughly in order.
 
 The safe job API (`with_job`, `write`, `view`, `[u32]` `dispatch`) passed the
 unit, fail and example suites on a machine without Vulkan. It has not yet
-run on a GPU. Run `scripts/gpu_check.sh` on a discrete or integrated GPU,
-and compare its results and timings with the ones recorded for step 3b of
-the [roadmap](roadmap.md) (AMD RX 9060 XT, 24 qubits in about 9 ms of
-compute).
+run on a GPU. Run `scripts/gpu_check.sh` on a discrete or integrated GPU
+and compare the results with the [original Vulkan run](roadmap.md#7-reversible-and-quantum-compilation)
+on an AMD RX 9060 XT (about 9 ms of compute for 24 qubits).
 
 ## 2. Test in CI without a GPU
 
