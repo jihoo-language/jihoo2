@@ -140,6 +140,10 @@ without an enumeration.
   inverse and composition constructs a function in traversal order.
   `Route.execute_transport` relates the erased result to transport in
   `Code.family`. No path or inverse check is needed at runtime.
+* `p.run t` checks and normalizes the input, then uses the verified
+  action. `Route.run_eq` proves agreement with applying the lowered
+  function. `Route.run_connects` identifies the result with the far
+  endpoint of a dependent path.
 * `p.check t u` decides whether the two terms are typed endpoints of
   a dependent path over `p`. Both must type check, even if a reduction
   would discard a bad argument.
@@ -149,9 +153,21 @@ without an enumeration.
 A [decoder](../../kernel/Kernel/Kan/Decoder.lean) proves that the
 normal value can be recovered from its erasure. This lets the inverse
 checker use the runtime evaluator on decoded types. If both programs
-erase to the identity, injectivity of erasure on the input type proves
-that round trip without enumerating values. Other types can always
-use the full normalizer.
+erase to the identity and both types have decoders, the round trips
+follow from injectivity alone. No program applications are needed.
+
+The [table implementation](../../kernel/Kernel/Kan/Table.lean) stores
+the results of Boolean functions in pairs. Products use nested tables
+and sections reuse the table of their bodies. The checker reuses the
+same table for both directions of an involution. Composition connects
+the verified actions directly. Each action has a proof that the raw
+application reduces to its answer. Confluence proves that changing the
+evaluation strategy preserves the program. The full normalizer is
+available even for types without tables or decoders.
+
+The number of rows still grows exponentially in the number of input
+bits. Tabulation is intended for small finite domains. A proof of the
+inverse laws can bypass enumeration entirely.
 
 In the [examples](../../kernel/Examples/Routes.lean), `flipRoute` maps
 `no` to `yes`. Composing it with itself gives a path homotopic to the

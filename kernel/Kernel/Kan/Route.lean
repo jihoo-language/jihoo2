@@ -29,23 +29,29 @@ def verify (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
 theorem verify_eq (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) (p : Route a b) :
     verify xs ys f g = .ok p ↔
       ∃ h : IsEquiv a b f g, p = ua (.ofProof h) := by
-  unfold verify Equivalence.verify
-  cases checkEquiv xs ys f g with
-  | ok h =>
-    constructor
-    · intro e; cases e; exact ⟨h,rfl⟩
-    · rintro ⟨_,rfl⟩; rfl
-  | error _ n =>
-    constructor
-    · intro e; cases e
-    · rintro ⟨h,_⟩; exact (n h).elim
+  unfold verify
+  constructor
+  · intro e
+    cases k : Equivalence.verify xs ys f g with
+    | error => rw [k] at e; cases e
+    | ok r =>
+      rw [k] at e
+      obtain ⟨h,rfl⟩ := (Equivalence.verify_eq _ _ _ _ _).mp k
+      exact ⟨h,(Except.ok.inj e).symm⟩
+  · rintro ⟨h,rfl⟩
+    rw [(Equivalence.verify_eq xs ys f g _).mpr ⟨h,rfl⟩]
+    rfl
 
 theorem verify_iff (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
     (verify xs ys f g).isOk ↔ IsEquiv a b f g := by
-  unfold verify Equivalence.verify
-  cases checkEquiv xs ys f g with
-  | ok h => exact ⟨fun _ => h, fun _ => rfl⟩
-  | error _ n => exact ⟨fun e => (by cases e), fun h => (n h).elim⟩
+  constructor
+  · intro ok
+    cases e : verify xs ys f g with
+    | error => rw [e] at ok; contradiction
+    | ok p => obtain ⟨h,_⟩ := (verify_eq _ _ _ _ _).mp e; exact h
+  · intro h
+    rw [(verify_eq xs ys f g _).mpr ⟨h,rfl⟩]
+    rfl
 
 variable (p : Route a b)
 
@@ -76,6 +82,24 @@ theorem transport (x : a.Elem) :
 theorem lower_correct {t : Tm} {x : a.Elem} (h : a.read t = .ok x) :
     b.read (app p.lower.term t) = .ok (Code.family.transport p.path x) :=
   (p.lower.correct h).trans (congrArg Except.ok (p.transport _).symm)
+
+/-- Reuse the checked action after normalizing the supplied input. -/
+def run (t : Tm) : Result b.Elem := p.lower.run <$> a.read t
+
+theorem run_eq {t : Tm} {y : b.Elem} :
+    p.run t = .ok y ↔ b.read (app p.lower.term t) = .ok y := by
+  unfold run
+  cases e : a.read t with
+  | ok x =>
+    rw [p.lower_correct e,p.transport]
+    rfl
+  | error =>
+    constructor
+    · intro h; cases h
+    · intro ok
+      have h := (p.lower.apply_iff t).mp ((b.read_eq y).mp ok).1
+      have u := (a.read_eq (a.reduce t h)).mpr ⟨h,(a.reduces h).conv⟩
+      rw [e] at u; contradiction
 
 theorem homotopic_iff (q : Route a b) :
     p.path.Homotopic q.path ↔ ∀ x, p.lower.run x = q.lower.run x := by
@@ -129,6 +153,11 @@ theorem connects_iff (t u : Tm) :
     have v := (b.read_eq _).mp (p.lower_correct e)
     exact ⟨x,_,e,(b.read_eq _).mpr ⟨hu,c.symm.trans v.2⟩,⟨PathP.lift _ _ _⟩⟩
 
+theorem run_connects {t : Tm} {y : b.Elem} :
+    p.run t = .ok y ↔ p.Connects t y.val := by
+  rw [p.run_eq, b.read_eq, p.connects_iff, p.lower.apply_iff]
+  exact ⟨fun h => ⟨h.1,y.property.1,h.2⟩,fun h => ⟨h.1,h.2.2⟩⟩
+
 inductive Error where
   | input (why : Failure)
   | output (why : Mismatch)
@@ -136,9 +165,12 @@ inductive Error where
 
 def check (t u : Tm) : Verdict Error (p.Connects t u) :=
   let v := ((verifyIn .nil a.ty t).mapError Error.input).andThen fun ht =>
-    let h := p.lower.apply_typed ht
-    let n := normalize (app p.lower.term t) (h.normalizes .nil)
-    (matchesIn .nil b.ty n u h).mapError Error.output
+    let x := a.reduce t ht
+    let y := p.lower.run x
+    let n : NormalForm (app p.lower.term t) :=
+      ⟨y.val, ((a.reduces ht).map (app p.lower.term) (fun s => .app (.refl _) s)).trans
+        (p.lower.runs x), y.property.2⟩
+    (matchesIn .nil b.ty n u (p.lower.apply_typed ht)).mapError Error.output
   v.adapt (p.connects_iff t u).symm
 
 theorem check_iff (t u : Tm) : (p.check t u).isOk ↔ p.Connects t u := Verdict.correct _

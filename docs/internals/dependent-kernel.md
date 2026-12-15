@@ -402,9 +402,12 @@ builds the input terms before starting the clock and checks every result.
 It reports the median of seven batches, in nanoseconds per query.
 It includes a transitivity proof, a path, a square, path composition,
 word specialization and increasingly long chains of negations.
-For the reversible examples it times verifying both inverse laws
-with and without a decoder, compiling the three outputs and checking
-a square between a round trip and the identity.
+For the reversible examples it times inverse checks with three
+strategies. The first stores tables, the second decodes each erased
+result on demand, and the third uses full normalization. The timings
+also cover compiling three outputs, checking two endpoints and
+comparing a round trip with the identity. The latter two queries
+use an already verified path, with and without stored results.
 
 The proof for an even-length chain uses reflexivity. The checker has to
 compute the expression in the goal to accept it. The corresponding

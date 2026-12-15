@@ -68,6 +68,7 @@ def Enumeration.prod {a b : Code} (xs : Enumeration a) (ys : Enumeration b) :
     Enumeration (a.prod b) where
   values := xs.values.flatMap fun x => ys.values.map (Code.pack x)
   decoder := Decoder.prod <$> xs.decoder <*> ys.decoder
+  table := (xs.table.prod ys.table).reindex (Code.pairIso a b)
   covers z := by
     obtain ⟨x,y,rfl⟩ := Code.surj z
     exact List.mem_flatMap.mpr ⟨x,xs.covers x,List.mem_map.mpr ⟨y,ys.covers y,rfl⟩⟩

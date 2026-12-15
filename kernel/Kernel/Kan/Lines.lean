@@ -54,31 +54,30 @@ def Decoder.lines {a : Code} (d : Decoder a) : Decoder a.lines where
 def Enumeration.lines {a : Code} (xs : Enumeration a) : Enumeration a.lines where
   values := xs.values.map Code.bind
   decoder := xs.decoder.map Decoder.lines
+  table := xs.table.reindex (Code.lineIso a).symm
   covers p := List.mem_map.mpr ⟨_,xs.covers _,Code.bind_unbind p⟩
 
 variable {a : Code}
 
 /-- For a constant family, extending a value and sampling a section
     both reduce to identity after erasure. -/
-def Program.extend (e : a.ty.dwk = a.ty) : Program a a.lines where
-  term := lam a.ty (dlam (var 0))
-  typed := by
+def Program.extend (e : a.ty.dwk = a.ty) : Program a a.lines :=
+  .ofTyped (t := lam a.ty (dlam (var 0))) (by
     apply HasType.lam a.typed
     apply HasType.dlam
     change HasType [a.ty.dwk] (var 0) a.ty.wk
     rw [e]
-    exact .var .here
+    exact .var .here)
 
-def Program.sample (e : a.ty.dwk = a.ty) (r : Dim) : Program a.lines a where
-  term := lam a.lines.ty (dapp (var 0) r)
-  typed := by
+def Program.sample (e : a.ty.dwk = a.ty) (r : Dim) : Program a.lines a :=
+  .ofTyped (t := lam a.lines.ty (dapp (var 0) r)) (by
     apply HasType.lam a.lines.typed
     have v : HasType [a.lines.ty] (var 0) (line a.ty.wk) := .var .here
     have s := HasType.dapp (r := r) v
     have eq : a.ty.dinst r = a.ty := by
       simpa only [e] using dinst_dwk (t := a.ty) (r := r)
     rw [← rename_dinst, eq] at s
-    exact s
+    exact s)
 
 def Equivalence.sections (d : Decoder a) (e : a.ty.dwk = a.ty) (r : Dim) :
     Equivalence a.lines a :=

@@ -3,7 +3,7 @@ import Word.Value
 namespace Jihoo.Examples
 open Tm Kan Word
 
-def negate : Program bitCode bitCode := ⟨flip, (check_iff _ _).mp (by cbv)⟩
+def negate : Program bitCode bitCode := .ofTyped (t := flip) ((check_iff _ _).mp (by cbv))
 
 theorem negate_run (b : Bool) : negate.run (boolVal b) = boolVal (!b) := by
   have e : (evaluate bit (app flip (lit b))).map Subtype.val = .ok (lit (!b)) := by

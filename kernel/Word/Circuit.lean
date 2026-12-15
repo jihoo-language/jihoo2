@@ -62,23 +62,19 @@ abbrev Circuit := Triple Gate
 
 namespace Circuit
 
-private def tabulate {α : Type} (f : Bool → α) : Bool → α :=
-  let lo := f false
-  let hi := f true
-  fun b => if b then hi else lo
-
-private theorem tabulate_eq {α : Type} (f : Bool → α) : tabulate f = f := by
-  funext b; cases b <;> rfl
-
 private def realize (f : Gate.Truth) := (Gate.synthesize f).val
 
 private theorem realize_eq (f : Gate.Truth) (x y z : Bool) :
     (realize f).bitAt x y z = f x y z := (Gate.synthesize f).property x y z
 
+private def inputs : Table (Triple Bool) :=
+  (Table.bool.prod (Table.bool.prod Table.bool)).reindex
+    ⟨fun t => (t.x,t.y,t.z),fun t => ⟨t.1,t.2.1,t.2.2⟩,fun _ => rfl,fun _ => rfl⟩
+
 private def synthesize (f : Triple Bool → Triple Bool) : Circuit :=
-  let table := tabulate fun x => tabulate fun y => tabulate fun z => f ⟨x,y,z⟩
+  let table := inputs.build f
   let gate := fun (get : Triple Bool → Bool) =>
-    realize fun x y z => get (table x y z)
+    realize fun x y z => get (inputs.read table ⟨x,y,z⟩)
   ⟨gate Triple.x, gate Triple.y, gate Triple.z⟩
 
 def eval (g : Circuit) (v : Triple Bool) : Triple Bool :=
@@ -86,15 +82,14 @@ def eval (g : Circuit) (v : Triple Bool) : Triple Bool :=
 
 private theorem synthesize_eq (f : Triple Bool → Triple Bool) (v : Triple Bool) :
     eval (synthesize f) v = f v := by
-  simp only [eval, synthesize, tabulate_eq, realize_eq]
+  simp only [eval, synthesize, inputs.correct, realize_eq]
 
 def compile (p : Loop) : Circuit :=
-  let run := tripleDecoder.run p.lower
-  synthesize fun v => Triple.decode (run v.encode)
+  synthesize fun v => Triple.decode (p.lower.run v.encode)
 
 theorem correct (p : Loop) (v : Triple Bool) :
     (eval (compile p) v).encode = Code.family.transport p.path v.encode := by
-  simp only [compile, synthesize_eq, Decoder.run_eq, Triple.encode_decode, p.transport]
+  simp only [compile, synthesize_eq, Triple.encode_decode, p.transport]
 
 variable {w : Nat}
 
@@ -118,7 +113,7 @@ theorem same_code (p q : Loop) : compile p = compile q ↔ p.path.Homotopic q.pa
     unfold compile
     apply congrArg synthesize
     funext v
-    simp only [Decoder.run_eq,e]
+    simp only [e]
 
 /-- Fusing a composite into three expressions preserves every bit. -/
 theorem compose (p q : Loop) (v : Triple (BitVec w)) :

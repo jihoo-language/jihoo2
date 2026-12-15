@@ -378,12 +378,15 @@ section
 open Jihoo.Kan Jihoo.Examples Jihoo.Word
 
 private def bitId := lam bit (var 0)
-private def slowBits : Enumeration bitCode := { bits with decoder := none }
+private def slowBits : Enumeration bitCode := { bits with decoder := none, table := .direct }
 
 #guard (Code.ofType (aliasOf 1 bit)).toOption == some bitCode
 #guard !(Code.ofType no).isOk
 #guard !(execute bit (app flipRoute.lower.term (var 0))).isOk
 #guard (Route.verify bits bits flip flip).isOk
+#guard (Route.verify bits bits bitId bitId).isOk
+#guard (flipRoute.run (app flip no)).toOption == some (boolVal false)
+#guard !(flipRoute.run (var 0)).isOk
 #guard (Route.verify slowBits slowBits flip flip).isOk
 #guard (checkEquiv bits bits flip bitId).problem == some (.left no yes)
 #guard (checkEquiv slowBits bits flip bitId).problem == some (.left no yes)
@@ -430,9 +433,16 @@ private def checkReversible (p : Loop) : Bool :=
   let h := Circuit.compile p.reverse
   let input : Triple (BitVec 8) := ⟨0xf0#8,0xcc#8,0xaa#8⟩
   let output := Circuit.words g input
+  let slow : Loop := .ua (.ofProof p.code.certified)
   output == ⟨0xcc#8,0xaa#8,0x78#8⟩ && Circuit.words h output == input &&
     Circuit.compile (p.trans p.reverse) == ⟨.x,.y,.z⟩ &&
-    ((p.trans p.reverse).compare (.refl _) triples).isOk
+    ((p.trans p.reverse).compare (.refl _) triples).isOk &&
+    (p.compare slow triples).isOk &&
+    triples.values.all fun x =>
+      let t := app (lam tripleCode.ty (var 0)) x.val
+      let y := slow.lower.run x
+      (p.run t).toOption == some y && (p.check t y.val).isOk &&
+        (p.reverse.run y.val).toOption == some x
 
 #guard (reversible.map checkReversible).toOption == some true
 

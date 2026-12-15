@@ -30,5 +30,6 @@ def bits : Enumeration bitCode where
   values := [boolVal false, boolVal true]
   covers x := by simpa using bool_cases x
   decoder := some boolDecoder
+  table := Table.bool.reindex boolIso.symm
 
 end Jihoo.Word

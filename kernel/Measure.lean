@@ -16,6 +16,7 @@ private inductive Query where
   | sections (values : Kan.Enumeration Word.bitCode) (f g : Tm)
   | circuit (p : Word.Loop)
   | square (p q : Word.Loop)
+  | endpoints (p : Word.Loop) (x y : Tm)
 
 @[noinline] private def run : Query → Bool
   | .proof a t => (check a t).isOk
@@ -28,6 +29,7 @@ private inductive Query where
   | .sections xs f g => (Kan.checkEquiv xs.lines xs f g).isOk
   | .circuit p => (Word.Circuit.compile p).z.mask == 0x78#8
   | .square p q => (p.compare q Word.triples).isOk
+  | .endpoints p x y => (p.check x y).isOk
 
 private def elapsed (q : Query) (n : Nat) : IO Nat := do
   let start ← IO.monoNanosNow
@@ -66,13 +68,23 @@ def main : IO Unit := do
   let extend := lam bit (dlam (var 0))
   reportTime "sample verification" (.sections Word.bits read extend)
   reportTime "sample with full normalization"
-    (.sections { Word.bits with decoder := none } read extend)
+    (.sections { Word.bits with decoder := none, table := .direct } read extend)
   reportTime "controlled flip verification" (.equivalence Word.triples controlled controlled)
+  reportTime "controlled flip without a table"
+    (.equivalence { Word.triples with table := .direct } controlled controlled)
   reportTime "controlled flip with full normalization"
-    (.equivalence { Word.triples with decoder := none } controlled controlled)
+    (.equivalence { Word.triples with decoder := none, table := .direct } controlled controlled)
   let .ok p := reversible | throw (IO.userError "reversible example failed to verify")
   reportTime "compile three outputs" (.circuit p)
-  reportTime "inverse square" (.square (p.trans p.reverse) (.refl _))
+  let x := Word.Triple.encode ⟨false,true,true⟩
+  let y := Word.Triple.encode ⟨true,true,true⟩
+  reportTime "endpoints" (.endpoints p x.val y.val)
+  reportTime "endpoints with full normalization"
+    (.endpoints (.ua (.ofProof p.code.certified)) x.val y.val)
+  let r := p.trans p.reverse
+  reportTime "inverse square" (.square r (.refl _))
+  reportTime "inverse square with full normalization"
+    (.square (.ua (.ofProof r.code.certified)) (.refl _))
   for n in [8, 32, 128, 512] do
     let t := flips n
     reportTime s!"proof with {n} negations" (.proof (equal t yes) (reflexivity yes))

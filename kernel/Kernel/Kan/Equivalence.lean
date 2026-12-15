@@ -1,4 +1,5 @@
 import Kernel.Kan.Decoder
+import Kernel.Kan.Table
 
 /-! Check inverse programs by conversion on a complete list of normal
     elements. The list is supplied with a proof of coverage, so a
@@ -10,6 +11,7 @@ structure Enumeration (a : Code) where
   values : List a.Elem
   covers : ∀ x, x ∈ values
   decoder : Option (Decoder a) := none
+  table : Table a.Elem := .direct
 
 inductive EquivError where
   | forward (why : Failure)
@@ -33,6 +35,12 @@ theorem run_eq (ys : Enumeration b) (p : Program a b) (x : a.Elem) :
   cases ys.decoder with
   | none => rfl
   | some d => exact d.run_eq p x
+
+/-- A program prepared for repeated calls. The table and the decoder
+    are independently optional optimizations. -/
+def prepare (xs : Enumeration a) (ys : Enumeration b) (p : Program a b) : Program a b :=
+  let data := xs.table.build (ys.run p)
+  p.withRun (xs.table.read data) fun x => by rw [Table.correct,ys.run_eq]
 
 end Enumeration
 
@@ -69,45 +77,16 @@ theorem restores_id (d : Decoder a) (f : p.ErasedId) (g : q.ErasedId) :
   (p.round_trip q).mpr fun x => d.injective
     ((q.run_erased_id g _).trans (p.run_erased_id f x))
 
-private def enumerate (xs : Enumeration a) (ys : Enumeration b) (err : Tm → Tm → EquivError) :
+def checkRoundTrip (xs : Enumeration a) (err : Tm → Tm → EquivError) :
     Verdict EquivError (Restores a p.term q.term) :=
-  let f := ys.run p
-  let g := xs.run q
   let verify := fun x : a.Elem =>
-    let y := g (f x)
+    let y := q.run (p.run x)
     if e : y.val = x.val then Verdict.ok (Subtype.ext e : y = x)
     else .error (err x.val y.val) (fun h => e (congrArg Subtype.val h))
-  (Verdict.all verify xs.values).adapt (by
-    rw [p.round_trip]
-    simp only [g, f, Enumeration.run_eq]
-    exact ⟨fun h x => h x (xs.covers x), fun h x _ => h x⟩)
-
-/-- Changes of representation that erase to identity need no test
-    vectors when erasure distinguishes values of the input type. -/
-def checkRoundTrip (xs : Enumeration a) (ys : Enumeration b) (err : Tm → Tm → EquivError) :
-    Verdict EquivError (Restores a p.term q.term) :=
-  if h : p.term.erase = .lam (.var 0) ∧ q.term.erase = .lam (.var 0) then
-    match xs.decoder with
-    | some d => .ok (p.restores_id q d (by rw [ErasedId,h.1]) (by rw [ErasedId,h.2]))
-    | none => p.enumerate q xs ys err
-  else p.enumerate q xs ys err
+  (Verdict.all verify xs.values).adapt
+    (Iff.trans ⟨fun h x => h x (xs.covers x), fun h x _ => h x⟩ (p.round_trip q).symm)
 
 end Program
-
-def checkEquiv (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
-    Verdict EquivError (IsEquiv a b f g) :=
-  let v : Verdict EquivError (HasType [] f (a.arr b) ∧ HasType [] g (b.arr a) ∧
-      Restores a f g ∧ Restores b g f) :=
-    ((verifyIn .nil (a.arr b) f).mapError EquivError.forward).andThen fun hf =>
-      ((verifyIn .nil (b.arr a) g).mapError EquivError.backward).andThen fun hg =>
-        let p : Program a b := ⟨f,hf⟩
-        let q : Program b a := ⟨g,hg⟩
-        (p.checkRoundTrip q xs ys .left).andThen fun _ => q.checkRoundTrip p ys xs .right
-  v.adapt ⟨fun h => ⟨h.1,h.2.1,h.2.2.1,h.2.2.2⟩,
-    fun h => ⟨h.forward,h.backward,h.left,h.right⟩⟩
-
-theorem checkEquiv_iff (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
-    (checkEquiv xs ys f g).isOk ↔ IsEquiv a b f g := Verdict.correct _
 
 structure Equivalence (a b : Code) where
   forward : Program a b
@@ -118,16 +97,18 @@ structure Equivalence (a b : Code) where
 namespace Equivalence
 
 def ofProof (h : IsEquiv a b f g) : Equivalence a b where
-  forward := ⟨f,h.forward⟩
-  backward := ⟨g,h.backward⟩
+  forward := .ofTyped h.forward
+  backward := .ofTyped h.backward
   left := (Program.round_trip _ _).mp h.left
   right := (Program.round_trip _ _).mp h.right
 
-def verify (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
-    Except EquivError (Equivalence a b) :=
-  match checkEquiv xs ys f g with
-  | .ok h => .ok (ofProof h)
-  | .error e _ => .error e
+@[ext] theorem ext {e k : Equivalence a b}
+    (fwd : e.forward.term = k.forward.term) (back : e.backward.term = k.backward.term) : e = k := by
+  have x := Program.ext fwd
+  have y := Program.ext back
+  cases e; cases k
+  cases x; cases y
+  rfl
 
 def ofErasedId (d : Decoder a) (e : Decoder b) (p : Program a b) (q : Program b a)
     (f : p.ErasedId) (g : q.ErasedId) : Equivalence a b where
@@ -157,6 +138,97 @@ def trans (k : Equivalence b c) : Equivalence a c where
 theorem certified : IsEquiv a b e.forward.term e.backward.term :=
   ⟨e.forward.typed, e.backward.typed, (e.forward.round_trip _).mpr e.left,
    (e.backward.round_trip _).mpr e.right⟩
+
+end Equivalence
+
+/-- Keep the verified programs on success. Both interfaces below use
+    this check so the tables need only be computed once. -/
+private inductive Inspection (a b : Code) (f g : Tm) where
+  | ok (e : Equivalence a b) (front : e.forward.term = f) (back : e.backward.term = g)
+  | error (why : EquivError) (refuted : ¬ IsEquiv a b f g)
+
+private def testPair (xs : Enumeration a) (ys : Enumeration b)
+    (p : Program a b) (q : Program b a) : Inspection a b p.term q.term :=
+  match p.checkRoundTrip q xs .left with
+  | .error why n => .error why (fun h => n h.left)
+  | .ok left =>
+    match q.checkRoundTrip p ys .right with
+    | .error why n => .error why (fun h => n h.right)
+    | .ok right => .ok
+        ⟨p,q,(p.round_trip q).mp left,(q.round_trip p).mp right⟩ rfl rfl
+
+private def testInvolution (xs : Enumeration a) (p : Program a a) :
+    Inspection a a p.term p.term :=
+  match p.checkRoundTrip p xs .left with
+  | .error why n => .error why (fun h => n h.left)
+  | .ok left =>
+    let ok := (p.round_trip p).mp left
+    .ok ⟨p,p,ok,ok⟩ rfl rfl
+
+/-- A representation change that erases to identity is already
+    reversible when the source and target both have decoders. Delay
+    building any tables until this shortcut has been ruled out. -/
+private def inspectPair (xs : Enumeration a) (ys : Enumeration b)
+    (p : Program a b) (q : Program b a) (test : Unit → Inspection a b p.term q.term) :
+    Inspection a b p.term q.term :=
+  if h : p.term.erase = .lam (.var 0) ∧ q.term.erase = .lam (.var 0) then
+    match xs.decoder, ys.decoder with
+    | some d, some e =>
+      .ok (.ofErasedId d e p q (by rw [Program.ErasedId,h.1])
+        (by rw [Program.ErasedId,h.2])) rfl rfl
+    | _, _ => test ()
+  else test ()
+
+private def inspect (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
+    Inspection a b f g :=
+  match verifyIn .nil (a.arr b) f with
+  | .error why n => .error (.forward why) (fun h => n h.forward)
+  | .ok hf =>
+    if same : f = g ∧ a = b then by
+      obtain ⟨rfl,rfl⟩ := same
+      let p := Program.ofTyped hf
+      exact inspectPair xs xs p p fun _ => testInvolution xs (xs.prepare xs p)
+    else
+      match verifyIn .nil (b.arr a) g with
+      | .error why n => .error (.backward why) (fun h => n h.backward)
+      | .ok hg =>
+        let p := Program.ofTyped hf
+        let q := Program.ofTyped hg
+        inspectPair xs ys p q fun _ => testPair xs ys (xs.prepare ys p) (ys.prepare xs q)
+
+def checkEquiv (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
+    Verdict EquivError (IsEquiv a b f g) :=
+  match inspect xs ys f g with
+  | .ok e ef eg => .ok (ef ▸ eg ▸ e.certified)
+  | .error why n => .error why n
+
+theorem checkEquiv_iff (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
+    (checkEquiv xs ys f g).isOk ↔ IsEquiv a b f g := Verdict.correct _
+
+namespace Equivalence
+
+def verify (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) :
+    Except EquivError (Equivalence a b) :=
+  match inspect xs ys f g with
+  | .ok e _ _ => .ok e
+  | .error why _ => .error why
+
+theorem verify_eq (xs : Enumeration a) (ys : Enumeration b) (f g : Tm) (e : Equivalence a b) :
+    verify xs ys f g = .ok e ↔ ∃ h : IsEquiv a b f g, e = ofProof h := by
+  unfold verify
+  cases inspect xs ys f g with
+  | ok k ef eg =>
+    constructor
+    · intro eq
+      cases eq
+      exact ⟨ef ▸ eg ▸ e.certified,ext ef eg⟩
+    · rintro ⟨_,rfl⟩
+      exact congrArg Except.ok (ext ef eg)
+  | error _ n =>
+    constructor
+    · intro eq; cases eq
+    · rintro ⟨h,_⟩
+      exact (n h).elim
 
 end Equivalence
 end Jihoo.Kan

@@ -63,8 +63,10 @@ def run (p : Program a b) : a.Elem → b.Elem :=
     let v := (Run.app f x.val.erase).eval (h.erased_normalizes .nil)
     (d.recover h v).val
 
-theorem run_eq (p : Program a b) (x : a.Elem) : d.run p x = p.run x :=
-  (d.recover (p.apply_typed x.property.1) _).property
+theorem run_eq (p : Program a b) (x : a.Elem) : d.run p x = p.run x := by
+  have h := p.apply_typed x.property.1
+  let v := (app p.term x.val).erase.eval (h.erased_normalizes .nil)
+  exact (d.recover h v).property.trans (p.run_eq (y := b.reduce _ h) (b.reduces h)).symm
 
 theorem congruent {p q : Program a b} (h : Conv p.term.erase.embed q.term.erase.embed)
     (x : a.Elem) : p.run x = q.run x := by
