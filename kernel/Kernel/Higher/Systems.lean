@@ -7,12 +7,14 @@ namespace Jihoo
 /-- An empty side cannot become active after specializing a cube. -/
 theorem Dim.noFaces_subst {r : Dim} (h : r.faces = []) (θ : Nat → Dim) :
     (r.subst θ).faces = [] := by
-  apply List.eq_nil_iff_forall_not_mem.mpr
-  intro f hf
-  have e := restrict_face hf
-  rw [subst_subst] at e
-  obtain ⟨_,mem,_⟩ := covers e
-  simp [h] at mem
+  cases eq : (r.subst θ).faces with
+  | nil => rfl
+  | cons f fs =>
+    have hf : f ∈ (r.subst θ).faces := by simp [eq]
+    have e := restrict_face hf
+    rw [subst_subst] at e
+    obtain ⟨_,mem,_⟩ := covers e
+    simp [h] at mem
 
 namespace Higher.Term
 
