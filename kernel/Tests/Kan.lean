@@ -180,6 +180,20 @@ private def issue {α ε : Type} : Except ε α → Option ε
   | .ok _ => none
   | .error e => some e
 
+-- A complete product has far more rows than a test can allocate.
+-- Identity needs none and a constant function fails on the first.
+private def wide : Domain := (6 : Nat).repeat (fun d => .prod d d) .bit
+private def wideVal (b : Tm) :=
+  ((6 : Nat).repeat (fun (x,t) => (pair x x t, sigma t t)) (b,bit)).1
+private def wideId := lam wide.code.ty (var 0)
+private def wideConst := lam wide.code.ty (wideVal yes)
+
+#guard (Expr.ua wide wide wideId wideId).infer.isOk
+#guard issue (Expr.ua wide wide wideConst wideConst).infer ==
+  some (.equivalence (.left (wideVal no) (wideVal yes)))
+#guard issue ((negate.block 6).square (.refl wide.code.ty) wide wide) ==
+  some (.action ⟨wideVal no,wideVal yes,wideVal no⟩)
+
 #guard (negate.run yes).toOption == some (bit,no)
 #guard (throughAlias.check (app flip no) no).isOk
 #guard ((negate.trans negate).square (.refl bit) .bit .bit).isOk

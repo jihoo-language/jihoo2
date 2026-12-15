@@ -1,15 +1,18 @@
 import Kernel.Kan.Decoder
 import Kernel.Kan.Table
 
-/-! Check inverse programs by conversion on a complete list of normal
-    elements. The list is supplied with a proof of coverage, so a
-    passing test is a certificate for all well-typed inputs. -/
+/-! Decide inverse laws by conversion on normal elements. A successful
+    visit proves the property on every element, even when the visitor
+    works one component at a time without constructing the list. -/
 namespace Jihoo.Kan
 open Tm
 
 structure Enumeration (a : Code) where
-  values : List a.Elem
-  covers : ∀ x, x ∈ values
+  rows : Unit → List a.Elem
+  covers : ∀ x, x ∈ rows ()
+  all : {ε : Type} → {P : a.Elem → Prop} →
+      ((x : a.Elem) → Verdict ε (P x)) → Verdict ε (∀ x, P x) := fun verify =>
+    (Verdict.all verify (rows ())).adapt ⟨fun h x => h x (covers x), fun h x _ => h x⟩
   decoder : Option (Decoder a) := none
   table : Table a.Elem := .direct
 
@@ -23,6 +26,9 @@ inductive EquivError where
 variable {a b c : Code} {f g : Tm}
 
 namespace Enumeration
+
+/-- Materialize the rows only for clients that explicitly ask for them. -/
+def values (xs : Enumeration a) := xs.rows ()
 
 def run (ys : Enumeration b) (p : Program a b) : a.Elem → b.Elem :=
   match ys.decoder with
@@ -83,8 +89,7 @@ def checkRoundTrip (xs : Enumeration a) (err : Tm → Tm → EquivError) :
     let y := q.run (p.run x)
     if e : y.val = x.val then Verdict.ok (Subtype.ext e : y = x)
     else .error (err x.val y.val) (fun h => e (congrArg Subtype.val h))
-  (Verdict.all verify xs.values).adapt
-    (Iff.trans ⟨fun h x => h x (xs.covers x), fun h x _ => h x⟩ (p.round_trip q).symm)
+  (xs.all verify).adapt (p.round_trip q).symm
 
 end Program
 

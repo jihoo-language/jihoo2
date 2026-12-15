@@ -27,10 +27,11 @@ def bool : Table Bool where
   correct _ b := by cases b <;> rfl
 
 def prod (a : Table α) (b : Table β) : Table (α × β) where
-  Data γ := a.Data (b.Data γ)
-  build f := a.build fun x => b.build fun y => f (x,y)
-  read t p := b.read (a.read t p.1) p.2
-  correct f p := by rw [a.correct,b.correct]
+  -- A counterexample in an early row can leave the rest unforced.
+  Data γ := a.Data (Thunk (b.Data γ))
+  build f := a.build fun x => Thunk.mk fun _ => b.build fun y => f (x,y)
+  read t p := b.read (a.read t p.1).get p.2
+  correct f p := by rw [a.correct,Thunk.get]; exact b.correct _ _
 
 def reindex (a : Table α) (e : Iso β α) : Table β where
   Data := a.Data

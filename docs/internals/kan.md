@@ -133,7 +133,11 @@ They may still contain free dimensions. A program between codes is a
 core function with a typing proof.
 
 For a finite code, an enumeration includes a proof that every element
-occurs in the list. The [Boolean enumeration](../../kernel/Word/Value.lean)
+occurs in the list. The checker can visit the elements directly.
+A successful visit proves the property for every element. Products
+visit the second component for each first component and stop at the
+first failure. Only an explicit call to `values` constructs the full
+product list. The [Boolean enumeration](../../kernel/Word/Value.lean)
 uses the canonicity theorem for Church Booleans. Enumerations extend to
 [products](../../kernel/Kernel/Kan/Product.lean) and
 [sections](../../kernel/Kernel/Kan/Lines.lean) by the canonical forms
@@ -170,8 +174,10 @@ erase to the identity and both types have decoders, the round trips
 follow from injectivity alone. No program applications are needed.
 
 The [table implementation](../../kernel/Kernel/Kan/Table.lean) stores
-the results of Boolean functions in pairs. Products use nested tables
-and sections reuse the table of their bodies. The checker reuses the
+the results of Boolean functions in pairs. Products delay each inner
+table until its first lookup. This also lets an incorrect inverse on
+a wide product fail without computing the remaining rows. Sections
+reuse the table of their bodies. The checker reuses the
 same table for both directions of an involution. Composition connects
 the verified actions directly. Each action has a proof that the raw
 application reduces to its answer. Confluence proves that changing the

@@ -65,7 +65,17 @@ def Decoder.prod {a b : Code} (d : Decoder a) (e : Decoder b) : Decoder (a.prod 
 
 def Enumeration.prod {a b : Code} (xs : Enumeration a) (ys : Enumeration b) :
     Enumeration (a.prod b) where
-  values := xs.values.flatMap fun x => ys.values.map (Code.pack x)
+  rows _ :=
+    let right := ys.values
+    xs.values.flatMap fun x => right.map (Code.pack x)
+  all := fun {_ P} verify =>
+    (xs.all (P := fun x => ∀ y, P (Code.pack x y)) fun x =>
+      ys.all (P := fun y => P (Code.pack x y)) fun y => verify (Code.pack x y)).adapt (by
+        constructor
+        · intro h z
+          obtain ⟨x,y,rfl⟩ := Code.surj z
+          exact h x y
+        · exact fun h x y => h (Code.pack x y))
   decoder := Decoder.prod <$> xs.decoder <*> ys.decoder
   table := (xs.table.prod ys.table).reindex (Code.pairIso a b)
   covers z := by

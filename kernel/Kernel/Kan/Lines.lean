@@ -52,7 +52,14 @@ def Decoder.lines {a : Code} (d : Decoder a) : Decoder a.lines where
     exact congrArg some (Code.bind_unbind p)
 
 def Enumeration.lines {a : Code} (xs : Enumeration a) : Enumeration a.lines where
-  values := xs.values.map Code.bind
+  rows _ := xs.values.map Code.bind
+  all := fun {_ P} verify =>
+    (xs.all (P := fun x => P (Code.bind x)) fun x => verify (Code.bind x)).adapt (by
+      constructor
+      · intro h p
+        rw [← Code.bind_unbind p]
+        exact h _
+      · exact fun h x => h (Code.bind x))
   decoder := xs.decoder.map Decoder.lines
   table := xs.table.reindex (Code.lineIso a).symm
   covers p := List.mem_map.mpr ⟨_,xs.covers _,Code.bind_unbind p⟩

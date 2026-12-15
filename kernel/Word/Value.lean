@@ -27,7 +27,7 @@ def boolDecoder : Decoder bitCode where
   left x := by rcases bool_cases x with rfl | rfl <;> rfl
 
 def bits : Enumeration bitCode where
-  values := [boolVal false, boolVal true]
+  rows _ := [boolVal false, boolVal true]
   covers x := by simpa using bool_cases x
   decoder := some boolDecoder
   table := Table.bool.reindex boolIso.symm

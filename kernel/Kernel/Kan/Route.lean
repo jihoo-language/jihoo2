@@ -128,8 +128,7 @@ def compare (q : Route a b) (xs : Enumeration a) :
     let z := q.lower.run x
     if e : y.val = z.val then Verdict.ok (Subtype.ext e : y = z)
     else .error (Difference.mk x.val y.val z.val) (fun h => e (congrArg Subtype.val h))
-  (Verdict.all same xs.values).adapt
-    (Iff.trans ⟨fun h x => h x (xs.covers x), fun h x _ => h x⟩ (p.homotopic_iff q).symm)
+  (xs.all same).adapt (p.homotopic_iff q).symm
 
 theorem compare_iff (q : Route a b) (xs : Enumeration a) :
     (p.compare q xs).isOk ↔ p.path.Homotopic q.path := Verdict.correct _

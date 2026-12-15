@@ -18,6 +18,8 @@ private inductive Query where
   | square (p q : Word.Loop)
   | endpoints (p : Word.Loop) (x y : Tm)
   | predicate (f : Tm)
+  | identity (d : Proof.Domain) (f : Tm)
+  | constant (d : Proof.Domain) (f : Tm)
 
 @[noinline] private def run : Query → Bool
   | .proof a t => (check a t).isOk
@@ -32,6 +34,11 @@ private inductive Query where
   | .square p q => (p.compare q Word.triples).isOk
   | .endpoints p x y => (p.check x y).isOk
   | .predicate f => (Word.checkToggle (Word.bitCode.prod Word.bitCode) f).isOk
+  | .identity d f => (Proof.Expr.ua d d f f).infer.isOk
+  | .constant d f =>
+    match (Proof.Expr.ua d d f f).infer with
+    | .error (.equivalence (.left _ _)) => true
+    | _ => false
 
 private def elapsed (q : Query) (n : Nat) : IO Nat := do
   let start ← IO.monoNanosNow
@@ -77,6 +84,10 @@ def main : IO Unit := do
     (.equivalence { Word.triples with table := .direct } controlled controlled)
   reportTime "controlled flip with full normalization"
     (.equivalence { Word.triples with decoder := none, table := .direct } controlled controlled)
+  let d := (6 : Nat).repeat (fun a => Proof.Domain.prod a a) .bit
+  let (ones,t) := (6 : Nat).repeat (fun (x,a) => (pair x x a, sigma a a)) (yes,bit)
+  reportTime "64-bit identity verification" (.identity d (lam t (var 0)))
+  reportTime "64-bit first counterexample" (.constant d (lam t ones))
   let .ok p := reversible | throw (IO.userError "reversible example failed to verify")
   reportTime "compile three outputs" (.circuit p)
   let x := Word.Triple.encode ⟨false,true,true⟩
