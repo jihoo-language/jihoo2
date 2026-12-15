@@ -1,21 +1,11 @@
 import Kernel.Higher.GlueOps
 import Kernel.Higher.Signature
+import Kernel.Higher.Systems
 
 /-! Oriented computation rules. Both conversion and evaluation must
 produce evidence of forward computation on their original inputs. -/
 namespace Jihoo.Higher
 namespace Term
-
-def guardOf (f : Face) := f.foldr (fun k s => (Dim.atom k).meet s) Dim.one
-
-/-- Read a tube only where each wall is defined. -/
-def sections : Term → List (Dim × Term)
-  | .cons r (.line t) w =>
-    (r.faces.map fun f =>
-      (guardOf f, t.dsub (Dim.up (Face.subst f)))) ++ w.sections
-  | _ => []
-
-def sides (w : Term) := w.sections.map Prod.snd
 
 def applyLine? : Term → Dim → Option Term
   | .line t, r => some (t.dinst r)
@@ -110,6 +100,8 @@ inductive Red (W : World) : Term → Term → Prop where
 Using a constructor from just the cap would miss varying walls. -/
 inductive FieldsOn (W : World) : Nat → List (Dim × Term) → Term → Prop where
   | nil {k} : FieldsOn W k [] .nil
+  | empty {k t rest w} {r : Dim} : r.faces = [] → FieldsOn W k rest w →
+      FieldsOn W k ((r,t) :: rest) (.cons r (.line .nil) w)
   | cons {k t d fs rest w r} : Red W t (.intro d k fs []) → FieldsOn W k rest w →
       FieldsOn W k ((r,t) :: rest) (.cons r (.line fs) w)
 end
@@ -147,8 +139,9 @@ inductive Conv (W : World) : Term → Term → Prop where
   | elim {i a b w t x y} : Conv W a b → Conv W w t → Conv W x y →
       Conv W (.elim i a w x) (.elim i b t y)
   | cons {r x y w t} : Conv W x y → Conv W w t → Conv W (.cons r x w) (.cons r y t)
-  | skipLeft {r x w t} : r.faces = [] → Conv W w t → Conv W (.cons r x w) t
-  | skipRight {r x w t} : r.faces = [] → Conv W t w → Conv W t (.cons r x w)
+  | empty {r : Dim} {x y w t} : r.faces = [] → Conv W w t → Conv W (.cons r x w) (.cons r y t)
+  | skipLeft {r x w t} : r = Dim.zero → Conv W w t → Conv W (.cons r x w) t
+  | skipRight {r x w t} : r = Dim.zero → Conv W t w → Conv W t (.cons r x w)
   | pairEtaL {a b t} : Conv W a (.fst t) → Conv W b (.snd t) → Conv W (.pair a b) t
   | pairEtaR {t a b} : Conv W (.fst t) a → Conv W (.snd t) b → Conv W t (.pair a b)
   | funEtaL {b t} : Conv W b (.app t.wk (.var 0)) → Conv W (.lam b) t

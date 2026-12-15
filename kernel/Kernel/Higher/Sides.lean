@@ -35,9 +35,9 @@ private def scopedGuards (Γ : Ctx) : Term → Result Unit
     scopedGuards Γ w
   | _ => throw "expected a list of walls"
 
-def splitWalls (Γ : Ctx) (w : Term) : Result Term := do
+def splitWalls (Γ : Ctx) (w : Term) (values := false) : Result Term := do
   scopedGuards Γ w
-  return w.refine
+  return if values then w.refine else w.expand
 
 abbrev Check (W : World) :=
   (Γ : Ctx) → Term → (a : Term) → Result { t // Checks W Γ t a }
@@ -48,6 +48,9 @@ def checkTube {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (a x : T
   | .cons r (.line b) tail => do
     let hr ← coordinate Γ r
     match e : r.faces with
+    | [] =>
+      let rest ← checkTube check go Γ a x tail
+      return ⟨_,.empty hr.property e rest.property⟩
     | [f] =>
       let σ := Face.subst f
       let ⟨v, hv⟩ ← context "wall" <|
@@ -65,6 +68,9 @@ def checkPatches {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (l : 
   | .cons r t tail => do
     let hr ← coordinate Γ r
     match e : r.faces with
+    | [] =>
+      let rest ← checkPatches check go Γ l a tail
+      return ⟨_,.empty hr.property e rest.property⟩
     | [f] =>
       let σ := Face.subst f
       let ⟨.pair b v, hv⟩ ← context "Glue equivalence" <|

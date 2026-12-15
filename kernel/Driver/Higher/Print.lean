@@ -49,6 +49,10 @@ private def printTerm : Nat → Env → Term → String
     let go := printTerm n e
     let x := e.x e.vars
     let d := e.d e.dims
+    let wall := fun (p : Dim × Term) =>
+      let (φ,b) := p
+      if φ.faces.isEmpty then form [e.dim φ]
+      else form [e.dim φ,printTerm n e.next ((b.body? 1).getD b)]
     match t with
     | .var i => e.x (e.vars - 1 - i)
     | .ref i us =>
@@ -87,14 +91,14 @@ private def printTerm : Nat → Env → Term → String
     | .atp p r _ _ => form ["at",go p,e.dim r]
     | .coe a r u => form ["transp",d,printTerm n e.next a,e.dim r,go u]
     | .hfill a w cap r =>
-      let ws := (arms w).map fun (φ,b) => form [e.dim φ,printTerm n e.next ((b.body? 1).getD b)]
+      let ws := (arms w).map wall
       form ["hfill",go a,d,form ws,go cap,e.dim r]
     | .fill a w cap r =>
-      let ws := (arms w).map fun (φ,b) => form [e.dim φ,printTerm n e.next ((b.body? 1).getD b)]
+      let ws := (arms w).map wall
       form ["fill",d,printTerm n e.next a,form ws,go cap,e.dim r]
     | .glue a w =>
       let ws := (arms w).map fun
-        | (φ,.pair b v) => form [e.dim φ,go b,go v]
+        | (φ,.pair b v) => if φ.faces.isEmpty then form [e.dim φ] else form [e.dim φ,go b,go v]
         | _ => "?"
       form ("Glue" :: go a :: ws)
     | .pack _ w v => form ("glue" :: go v :: (arms w).map fun (φ,u) => form [e.dim φ,go u])

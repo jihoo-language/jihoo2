@@ -88,7 +88,11 @@ private def system : Term → Higher.Result (List (Dim × Term))
 private def domain (b : Binders) (w : List (Dim × Term)) :=
   join "primIMax" "i0" (w.map fun (r,_) => dim b r)
 
-private def arms (b : Binders) (w : List (Dim × Term)) (print : Term → Higher.Result String) :
+/-- A pattern lambda has exactly the extent of its inhabited cases.
+Restore inconsistent clauses with an empty second partial element.
+A glue value gets its full extent from its expected type. -/
+private def arms (b : Binders) (w : List (Dim × Term)) (print : Term → Higher.Result String)
+    (extra : Dim := .zero) :
     Higher.Result String := do
   let mut items := []
   for (r, u) in w do
@@ -99,7 +103,12 @@ private def arms (b : Binders) (w : List (Dim × Term)) (print : Term → Higher
         b.coord k.index ++ if k.negative then " = i0" else " = i1"
       items := ("(" ++ String.intercalate ") (" eqs ++ ") → " ++ v) :: items
   if items.isEmpty then return "(λ ())"
-  return "(λ { " ++ String.intercalate " ; " items.reverse ++ " })"
+  let branches := "(λ { " ++ String.intercalate " ; " items.reverse ++ " })"
+  let full := w.foldr (fun (r,_) s => r.join s) extra
+  let dead := full.clauses.filter (fun f => !Face.consistent f)
+  if dead.isEmpty then return branches
+  let extent := fun fs : List Face => join "primIMax" "i0" (fs.map (fun f => dim b (Term.guardOf f)))
+  return call "primPOr" [extent full.faces,extent dead,branches,"(λ ())"]
 
 private abbrev Render := Binders → Term → Higher.Result String
 
@@ -115,17 +124,17 @@ private def patches (go : Render) (b : Binders) (a w : Term) :
     | _ => throw "invalid equivalence"
   return (base,domain b ws,types,maps)
 
-private def boxArgs (go : Render) (b : Binders) : Term → Higher.Result (Bool × List String)
+private def boxArgs (go : Render) (b : Binders) : Term → Higher.Result (Bool × Dim × List String)
   | .glue a w => do
     let (base,r,ts,es) ← patches go b a w
-    return (false, [hidden "A" base, hidden "φ" r, hidden "T" ts, hidden "e" es])
+    return (false, w.extent, [hidden "A" base, hidden "φ" r, hidden "T" ts, hidden "e" es])
   | .hfill (.univ l) w a r => do
     unless r = Dim.one do throw "expected a full universe composition"
     let ws ← system w
     let sides ← arms b ws fun
       | .line t => go b.next t
       | _ => throw "invalid universe wall"
-    return (true, [hidden "la" (lvl l), hidden "φ" (domain b ws),
+    return (true, w.extent, [hidden "la" (lvl l), hidden "φ" (domain b ws),
       hidden "T" (lambda b.dim sides), hidden "A" (call "inS" [← go b a])])
   | _ => throw "expected a Glue type or universe composition"
 
@@ -174,11 +183,11 @@ private def node (go : Render) (b : Binders) : Term → Higher.Result String
     let (base,r,ts,es) ← patches go b a w
     return call "glueType" [base,hidden "φ" r,ts,es]
   | .pack q w x => do
-    let (isU,args) ← boxArgs go b q
-    let parts ← arms b (← system w) (go b)
+    let (isU,r,args) ← boxArgs go b q
+    let parts ← arms b (← system w) (go b) r
     return call (if isU then "prim^glueU" else "prim^glue") (args ++ [parts,← go b x])
   | .unglue q x => do
-    let (isU,args) ← boxArgs go b q
+    let (isU,_,args) ← boxArgs go b q
     return call (if isU then "prim^unglueU" else "project") (args ++ [← go b x])
   | .elim i a w x => do
     let cases ← (← system w).mapM fun (_,t) => go b t

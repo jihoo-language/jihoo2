@@ -97,11 +97,17 @@ private def system (items : List Form) (read : Form → Result (Dim × Term)) : 
   let arms ← items.mapM read
   return arms.foldr (fun (r,t) w => Term.cons r t w) .nil
 
+private def emptyArm (s : Scope) (guard : Form) (v : Term) : Result (Dim × Term) := do
+  let r ← s.coord guard
+  unless r.faces.isEmpty do throw "missing value on inhabited face"
+  return (r, v)
+
 private def fill (dependent : Bool) (go : Reader) (s : Scope) (a d walls cap : Form) (r : Dim) : Result Term := do
   let k ← identifier d
   let .group arms := walls | throw "expected a wall list"
   let w ← system arms fun
     | .group [φ,u] => do return (← s.coord φ,Term.line (← go (s.dim k) u))
+    | .group [φ] => emptyArm s φ (.line .nil)
     | _ => throw "expected (guard wall)"
   if dependent then return .fill (← go (s.dim k) a) w (← go s cap) r
   return .hfill (← go s a) w (← go s cap) r
@@ -179,6 +185,7 @@ private def read (go : Reader) (s : Scope) : Form → Result Term
   | .group (.atom "Glue" :: b :: items) => do
     let arms ← system items fun
       | .group [φ,a,e] => do return (← s.coord φ,.pair (← go s a) (← go s e))
+      | .group [φ] => emptyArm s φ (.pair .nil .nil)
       | _ => throw "expected (guard type equivalence)"
     return .glue (← go s b) arms
   | .group (.atom "glue" :: b :: items) => do

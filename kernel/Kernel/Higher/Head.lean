@@ -32,7 +32,8 @@ private def stationary {W : World} (ev : (t : Term) → Result (Reduced W t)) (i
 private def fieldsOn {W : World} (ev : (t : Term) → Result (Reduced W t)) (k : Nat) :
     (walls : List (Dim × Term)) → Result { v // FieldsOn W k walls v }
   | [] => .ok ⟨_,.nil⟩
-  | (_,t) :: rest => do
+  | (r,t) :: rest => do
+    if e : r.faces = [] then return ⟨_,.empty e (← fieldsOn ev k rest).property⟩
     let ⟨.intro _ j _ [],h⟩ ← ev t | throw "neutral side"
     if e : j = k then
       let next ← fieldsOn ev k rest

@@ -192,12 +192,12 @@ private def against (Γ : Ctx) (u : Term) (t : Term) : Result { v // Checks W Γ
     match ← head W depth t with
     | ⟨.glue a w,h⟩ =>
       let v ← context "glue base" (p.check Γ x a)
-      let parts ← checkParts p.check (convert W depth) Γ v.val w.refine (← splitWalls Γ u)
+      let parts ← checkParts p.check (convert W depth) Γ v.val w.refine (← splitWalls Γ u true)
       return ⟨_,.pack h v.property parts.property⟩
     | ⟨.hfill (.univ _) w a r,h⟩ =>
       if e : r = Dim.one then
         let v ← context "glue base" (p.check Γ x a)
-        let parts ← checkParts p.check (convert W depth) Γ v.val w.refine (← splitWalls Γ u)
+        let parts ← checkParts p.check (convert W depth) Γ v.val w.refine (← splitWalls Γ u true)
         return ⟨_,.packU (e ▸ h) v.property parts.property⟩
       throw "glue requires a full universe composition"
     | ⟨a,_⟩ => throw s!"glue expects Glue or a universe composition, found {a.kind}"

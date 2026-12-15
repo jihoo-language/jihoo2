@@ -87,15 +87,17 @@ private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
       proved (h ▸ Conv.elim (← go a b).property (← go w t).property (← go x y).property)
     else throw "different elimination types"
   | .cons r x w, .cons s y t => do
-    if e : r.faces = [] then return ⟨(), .skipLeft e (← go w (.cons s y t)).property⟩
-    if e : s.faces = [] then return ⟨(), .skipRight e (← go (.cons r x w) t).property⟩
-    if h : r = s then proved (h ▸ Conv.cons (← go x y).property (← go w t).property)
+    if e : r = Dim.zero then return ⟨(), .skipLeft e (← go w (.cons s y t)).property⟩
+    if e : s = Dim.zero then return ⟨(), .skipRight e (← go (.cons r x w) t).property⟩
+    if h : r = s then
+      if e : r.faces = [] then return ⟨(), h ▸ Conv.empty e (← go w t).property⟩
+      proved (h ▸ Conv.cons (← go x y).property (← go w t).property)
     else throw "different faces"
   | .cons r _ w, t => do
-    if e : r.faces = [] then proved (.skipLeft e (← go w t).property)
+    if e : r = Dim.zero then proved (.skipLeft e (← go w t).property)
     else throw "extra face"
   | t, .cons r _ w => do
-    if e : r.faces = [] then proved (.skipRight e (← go t w).property)
+    if e : r = Dim.zero then proved (.skipRight e (← go t w).property)
     else throw "missing face"
   | .pair a b, t => do
     proved (.pairEtaL (← go a (.fst t)).property (← go b (.snd t)).property)

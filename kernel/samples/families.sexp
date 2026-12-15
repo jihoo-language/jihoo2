@@ -116,3 +116,28 @@
   (line i j (Glue Bit ((meet i j) Bit unitBit))))
 (check (PathP i (at wedge i (rev i)) (glue off) (glue off))
   (line i (glue off)))
+
+-- An empty face keeps its interval expression, even when the body
+-- can never be observed after a dimension substitution.
+(same (Path (U 0) (Glue Bit) (Glue Bit))
+  (line i (at wedge i (rev i)))
+  (line i (Glue Bit ((meet i (rev i)) Bit unitBit))))
+(same (Path Circle (hcomp Circle k () base) (hcomp Circle k () base))
+  (line i (hcomp Circle k (((meet i (rev i)) (loop k))) base))
+  (line i (hcomp Circle k (((meet i (rev i)) base)) base)))
+
+-- Keep the full extent when only one clause needs a value.
+(check (PathP j (Path (U 0) (Glue Bit ((meet j (rev j)) Bit unitBit)) Bit)
+    sector sector)
+  (line j i (Glue Bit ((join i (meet j (rev j))) Bit unitBit))))
+-- Partial values need to cover the full extent of their expected type.
+(same (Path (Path Bit off off) (line i off) (line i off))
+  (line j i (unglue (Glue Bit ((join i (meet j (rev j))) Bit unitBit))
+              (glue off (i off))))
+  (line j i off))
+
+-- Render inaccessible walls without inventing a body.
+(eval (Path (U 0) (Glue Bit) (Glue Bit))
+  (line i (Glue Bit ((meet i (rev i))))))
+(eval (Path Circle (hcomp Circle k () base) (hcomp Circle k () base))
+  (line i (hcomp Circle k (((meet i (rev i)))) base)))

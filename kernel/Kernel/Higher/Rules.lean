@@ -31,13 +31,6 @@ def Term.snoc : Term → Term → Term
   | .cons r u w, t => .cons r u (w.snoc t)
   | _, t => .cons Dim.one t .nil
 
-/-- Substitution may split a previously atomic guard into several
-faces, or make it impossible. Refine the expected walls before
-matching the values of a box against them. -/
-def Term.refine : Term → Term
-  | .cons r x w => r.faces.foldr (fun f t => .cons (guardOf f) x t) w.refine
-  | _ => .nil
-
 mutual
 /-- Synthesis exposes types only through forward computation. -/
 inductive Synth (W : World) : Ctx → Term → Term → Prop where
@@ -110,10 +103,13 @@ inductive Checks (W : World) : Ctx → Term → Term → Prop where
   | packU {Γ a w l t u x} : Red W t (.hfill (.univ l) w a Dim.one) → Checks W Γ x a →
       Parts W Γ x w.refine u → Checks W Γ (.pack (.hfill (.univ l) w a Dim.one) u x) t
 
-/-- Each stored guard has a single face. The reader can expand a
-disjunction into several clauses. Each body is local to its face. -/
+/-- Each inhabited guard has a single face. An inconsistent clause
+still contributes to the interval extent. Its body is inaccessible
+under every substitution and carries no term data. -/
 inductive Tube (W : World) : Ctx → Term → Term → Term → Prop where
   | nil {Γ a x} : Tube W Γ a x .nil
+  | empty {Γ : Ctx} {a x w} {r : Dim} : r.width ≤ Γ.dims → r.faces = [] →
+      Tube W Γ a x w → Tube W Γ a x (.cons r (.line .nil) w)
   | cons {Γ : Ctx} {a x : Term} {r : Dim} {f b w} : r.width ≤ Γ.dims → r.faces = [f] →
       Checks W (Γ.restrict f).dim b (a.dsub (Dim.up (Face.subst f))) →
       Conv W (b.dinst Dim.zero) (x.dsub (Face.subst f)) →
@@ -121,6 +117,8 @@ inductive Tube (W : World) : Ctx → Term → Term → Term → Prop where
 
 inductive Patches (W : World) : Ctx → Level → Term → Term → Prop where
   | nil {Γ l a} : Patches W Γ l a .nil
+  | empty {Γ : Ctx} {l a w} {r : Dim} : r.width ≤ Γ.dims → r.faces = [] →
+      Patches W Γ l a w → Patches W Γ l a (.cons r (.pair .nil .nil) w)
   | cons {Γ : Ctx} {l} {a : Term} {r : Dim} {f b e w} : r.width ≤ Γ.dims → r.faces = [f] →
       Checks W (Γ.restrict f) (.pair b e) (Term.patch l (a.dsub (Face.subst f))) →
       Agrees W r (.pair b e) w → Patches W Γ l a w →

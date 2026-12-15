@@ -26,7 +26,9 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output glue == some ["ok"]
 #guard output families == some ["ok","ok","off","ok","on","on","Circle","ok",
   "ok","ok","ok","ok","ok","on","ok","ok","off","on","on","off",
-  "ok","ok","ok","ok","ok","ok","ok","ok","ok","ok"]
+  "ok","ok","ok","ok","ok","ok","ok","ok","ok","ok","ok","ok","ok","ok",
+  "(line $i0 (Glue Bit ((meet $i0 (rev $i0)))))",
+  "(line $i0 (hfill Circle $i1 (((meet $i0 (rev $i0)))) base 1))"]
 #guard output pushout == some ["ok","ok","base","ok","ok","ok","base"]
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
@@ -113,6 +115,16 @@ private def overlapping := "
   (line i (glue off (i off))))") "glue faces"
 #guard rejects (families ++ "(eval Bit (unglue (hfill (U 0) k () Bit 0) off))")
   "full universe composition"
+
+-- The only faces on which a guard is active need not determine
+-- the interval expression itself. In particular, i ∧ ~i ≠ 0.
+#guard rejects (families ++ "(same (Path (U 0) (Glue Bit) (Glue Bit))
+  (line i (at wedge i (rev i))) (line i (Glue Bit)))") "extra face"
+#guard rejects (families ++ "(same (Path Circle (hcomp Circle k () base) (hcomp Circle k () base))
+  (line i (hcomp Circle k () base))
+  (line i (hcomp Circle k (((meet i (rev i)))) base)))") "missing face"
+#guard rejects "(data X (a)) (eval (U 0) (Glue X (1)))" "missing value on inhabited face"
+#guard rejects "(data X (a)) (eval X (hcomp X i ((1)) a))" "missing value on inhabited face"
 
 -- The checker cannot install a type before all ordinary fields and
 -- lower-dimensional boundaries have passed their respective checks.
