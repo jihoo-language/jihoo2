@@ -453,6 +453,37 @@ example (p : Loop) (v : Triple (BitVec 0)) :
 
 end
 
+section
+open Jihoo.Kan Jihoo.Examples Jihoo.Word
+
+-- Overlaps require both the same target and the same transport.
+-- Disjoint guards can give the top face different types.
+#guard (Tube.assemble bits bitPanels).isOk
+#guard (Tube.assemble bits bitPanels.reverse).isOk
+#guard (Tube.check bits []).isOk
+#guard (Tube.check bits [.onFace i flipRoute, .onFace (i.meet i.rev) (.refl _)]).isOk
+#guard (Tube.check bits [.onFace Dim.one (flipRoute.trans flipRoute),
+    .onFace (i.join j) (.refl _)]).isOk
+#guard (Tube.check bits.lines [.onFace Dim.one (sampleRoute Dim.zero),
+    .onFace (i.join j) (sampleRoute Dim.one)]).isOk
+#guard (Tube.check bits [.onFace i flipRoute, .onFace j (.refl _)]).problem ==
+    some ⟨0,1,[⟨0,false⟩,⟨1,false⟩],.action ⟨no,yes,no⟩⟩
+#guard (Tube.check bits [.onFace Dim.zero (.refl _), .onFace i flipRoute,
+    .onFace i.rev flipRoute, .onFace i (sampleRoute k).reverse]).problem ==
+    some ⟨1,3,[⟨0,false⟩],.target bit (line bit)⟩
+
+private def top (t : Tube bitCode) (θ : Stage) (v : Tm) :=
+  (t.run θ v).toOption.map fun r => (r.1.ty,r.2.val)
+
+#guard top bitTube Dim.var yes == some (bit,yes)
+#guard top bitTube (Dim.single Dim.zero) yes == some (bit,no)
+#guard top bitTube (Dim.single Dim.one) (app flip yes) == some (line bit,dlam no)
+#guard top (bitTube.restrictTo (Dim.single j.rev)) (fun _ => Dim.one) yes == some (bit,no)
+#guard top bitTube (Dim.single Dim.one) (var 0) == none
+#guard top bitTube (Dim.single (k.meet k.rev)) yes == some (bit,yes)
+
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do

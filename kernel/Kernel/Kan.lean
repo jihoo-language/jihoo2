@@ -4,3 +4,4 @@ import Kernel.Kan.Transport
 import Kernel.Kan.Lines
 import Kernel.Kan.Product
 import Kernel.Kan.Route
+import Kernel.Kan.Tube

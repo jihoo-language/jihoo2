@@ -23,6 +23,10 @@ open Jihoo Jihoo.Kan Jihoo.Examples
 #eval (flipRoute.check no yes).isOk
 #eval (flipRoute.compare (.refl _) Word.bits).isOk
 #eval ((sampleRoute Dim.zero).trans flipRoute).check (Tm.dlam yes) no |>.isOk
+#eval (Tube.assemble Word.bits bitPanels).isOk
+#eval (Tube.check Word.bits [.onFace (Dim.var 0) flipRoute,
+  .onFace (Dim.var 1) (.refl _)]).isOk
+#eval (bitTube.run (Dim.single Dim.one) yes).toOption.map fun r => r.2.val == Tm.dlam yes
 EOF_LEAN
 ```
 
@@ -37,6 +41,9 @@ true
 true
 false
 true
+true
+false
+some true
 ```
 
 ## Where the computation comes from
@@ -180,6 +187,32 @@ their universe paths.
 [Compiling a path on triples of Booleans](dependent-kernel.md#reversible-transformations)
 gives three word operations that work on any number of bits in parallel.
 The inverse path restores the original words.
+
+## Checking guarded walls
+
+A [panel](../../kernel/Kernel/Kan/Panel.lean) contains a guard, a
+target code and a checked route from the common source to that target.
+The guard varies with the ambient dimensions. The route is fixed.
+Each panel uses the canonical ray for its action. `Panel.represents`
+proves that this representative is homotopic to the supplied path.
+
+[`Tube.check`](../../kernel/Kernel/Kan/Tube.lean) decides compatibility
+for a constant cap. For each pair of panels it computes the faces of
+the meet of their guards. An empty list means there is no overlap.
+Otherwise the target codes must agree and the actions must coincide
+on every element of the source. A conflict reports both zero-based
+indices, a face witnessing the intersection and either the two types
+or a distinguishing input with its two results.
+
+`Tube.assemble` returns a system that supplies a `Box` and its filling.
+`Tube.run` checks the input and returns the target type together with
+a typed normal value. Restricting the guards first is equivalent to
+restricting the result. Reordering the panels leaves the answer unchanged.
+
+In `bitTube`, the wall at `i = 0` flips a Boolean and the wall at
+`i = 1` returns a constant Boolean line. Elsewhere the cap is unchanged.
+By contrast, the two guards `i = 1` and `j = 1` overlap. Putting the
+flip on the former and identity on the latter fails at `i = j = 1`.
 
 ## Univalence and scope
 
