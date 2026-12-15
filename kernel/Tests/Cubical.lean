@@ -19,6 +19,7 @@ private def glue := include_str "../samples/glue.sexp"
 private def families := include_str "../samples/families.sexp"
 private def pushout := include_str "../samples/pushout.sexp"
 private def truncation := include_str "../samples/truncation.sexp"
+private def hubs := include_str "../samples/hubs.sexp"
 private def branches := include_str "../samples/branches.sexp"
 private def fields := include_str "../samples/fields.sexp"
 private def quotient := include_str "../samples/quotient.sexp"
@@ -36,10 +37,11 @@ private def specialization := include_str "../samples/specialize.sexp"
   "(line $i0 (hfill Circle $i1 (((meet $i0 (rev $i0)))) base 1))"]
 #guard output pushout == some ["ok","ok","base","ok","ok","ok","base"]
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
+#guard output hubs == some ["ok","ok","ok","ok"]
 #guard output branches == some ["on","off","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
-#guard [circle,winding,surfaces,glue,families,pushout,truncation,branches,fields,quotient,specialization].all fun src =>
+#guard [circle,winding,surfaces,glue,families,pushout,truncation,branches,hubs,fields,quotient,specialization].all fun src =>
   match run src with
   | .ok s => s.recheck.isOk && (Agda.replay s).toOption.any (fun text =>
       text.contains "--cubical --safe" && !text.contains "postulate")
@@ -193,6 +195,12 @@ private def overlapping := "
 #guard rejects "(data A (a)) (data B (b)) (hit Bad ()
   (node ((f (-> A self)))) (edge ((g (-> B self))) (i (node g) (node g))))" "recursive function domain"
 #guard rejects "(data A (a)) (hit Bad () (node ((f (-> A self)))) (edge ((x self)) (i x (node x))))" "expected a recursive function"
+
+#guard rejects (hubs ++ "(same ((@ SetTrunc 0) Bit)
+  (transport change ((@ point 0) Bit on)) ((@ embed 0) Bit off))") "cannot convert"
+#guard rejects (hubs ++ "(same (Path S dot dot) image plain)") "cannot convert"
+#guard rejects (hubs.replace "(loop j) ((@ point 0) Circle) i" "base ((@ point 0) Circle) i")
+  "path at one"
 
 private def chain := "(hit Chain ()
   (pt ())

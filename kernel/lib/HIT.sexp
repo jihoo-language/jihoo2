@@ -40,3 +40,22 @@
       (inl a (l a))
       (inr b (r b))
       (push c i (at (coh c) i)))))
+
+-- A hub for every family indexed by S, and a spoke from this
+-- center to each point of the family.
+(hit (Hubs s l) ((S (U s)) (A (U l)))
+  (incH ((x A)))
+  (hub ((f (-> S self))))
+  (spoke ((t S) (f (-> S self))) (i (hub f) (f t))))
+
+-- Recursion into a type equipped with centers and spokes.
+(def (recHubs s l m)
+  (pi (S (U s)) (A (U l)) (B (U m))
+      (center (-> (-> S B) B))
+      (path (pi (t S) (f (-> S B)) (Path B (center f) (f t))))
+      (g (-> A B)) (-> ((@ Hubs s l) S A) B))
+  (lam S A B center path g z
+    (ind ((@ Hubs s l) S A) (w B) z
+      (incH x (g x))
+      (hub f ih (center ih))
+      (spoke t f ih i (at (path t ih) i)))))
