@@ -1,5 +1,4 @@
-(use hits)
-(use univalence)
+(use universal)
 
 -- The suspension of a two-element type as a pushout.
 (data One (unit))
@@ -59,3 +58,13 @@
 (same (Path Circle base base)
   (line i (transport suspensionPath (at (meridian on) i)))
   (line i (loop i)))
+
+-- A canonical path between a function type and its cocone data.
+(def choices (U 0) ((@ Cocone 0 0 0 0) One One Bit point point Circle))
+(def classify (Equiv (-> susp Circle) choices)
+  ((@ pushoutUniversal 0 0 0 0) One One Bit point point Circle))
+(def given choices ((fst classify) out))
+(same (Path Circle base base) ((snd (snd given)) on) (line i (loop i)))
+(def classificationPath (Path (U 0) (-> susp Circle) choices)
+  ((@ ua 0) (-> susp Circle) choices classify))
+(eval Circle ((fst (transport classificationPath out)) unit))

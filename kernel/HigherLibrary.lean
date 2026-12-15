@@ -3,4 +3,5 @@ Lake tracks its source as an input to this module. -/
 namespace Jihoo.Higher
 def librarySource := include_str "lib/Univalence.sexp"
 def hitSource := include_str "lib/HIT.sexp"
+def universalSource := include_str "lib/Universal.sexp"
 end Jihoo.Higher

@@ -59,15 +59,20 @@ private def command (s : Session) (f : Form) : Result Session := do
   | _ => throw "expected data, hit, def, check, eval, same or use"
 
 def loadLibrary (s : Session) (name : String) : Result Session := do
-  if s.libraries.contains name then return s
-  let src ← match name with
-    | "univalence" => pure librarySource
-    | "hits" => pure hitSource
+  let univalence := ("univalence", librarySource)
+  let hits := ("hits", hitSource)
+  let modules ← match name with
+    | "univalence" => pure [univalence]
+    | "hits" => pure [hits]
+    | "universal" => pure [univalence,hits,("universal",universalSource)]
     | _ => throw s!"unknown library '{name}'"
   let mut state := s
-  for f in ← Form.parse src do
-    state ← command state f
-  return { state with libraries := name :: s.libraries }
+  for (key,src) in modules do
+    unless state.libraries.contains key do
+      for f in ← Form.parse src do
+        state ← context key (command state f)
+      state := {state with libraries := key :: state.libraries}
+  return state
 
 /-- Collect every verdict before printing any result. -/
 def run (text : String) (initial : Session := {}) : Result Session := do

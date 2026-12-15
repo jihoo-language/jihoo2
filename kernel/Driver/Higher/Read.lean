@@ -209,7 +209,10 @@ private def read (go : Reader) (s : Scope) : Form → Result Term
   | .group (f :: args) => do
     if let some t ← application? go s f args then return t
     if let .atom name := f then
-      if let some v ← s.resolve name args then return v
+      let localDef := s.locals.find? (·.name == name)
+      let n := (localDef.map (·.arity)).getD args.length
+      if let some v ← s.resolve name (args.take n) then
+        return (← (args.drop n).mapM (go s)).foldl Term.app v
     if args.isEmpty then throw "empty application"
     return (← args.mapM (go s)).foldl Term.app (← go s f)
   | .group [] => throw "expected a term"

@@ -25,8 +25,8 @@ private def fields := include_str "../samples/fields.sexp"
 #guard output families == some ["ok","ok","off","ok","on","on","Circle","ok",
   "ok","ok","ok","ok","ok","on","ok","ok","off","on","on","off",
   "ok","ok","ok","ok","ok","ok","ok","ok","ok","ok"]
-#guard output pushout == some ["ok","ok","base","ok","ok"]
-#guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok"]
+#guard output pushout == some ["ok","ok","base","ok","ok","ok","base"]
+#guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok"]
 #guard [circle,surfaces,glue,families,pushout,truncation,fields].all fun src =>
   match (run src).bind Agda.replay with

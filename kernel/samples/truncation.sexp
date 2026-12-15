@@ -34,3 +34,11 @@
     ((@ squash 0) Bit v u i))))
 (same ((@ Trunc 0) Bit) (move (hcomp ((@ Trunc 0) Bit) j () u))
   (hcomp ((@ Trunc 0) Bit) j () v))
+
+(use universal)
+-- Restriction along inc is an equivalence for proposition-valued maps.
+(def T (U 0) ((@ Trunc 0) Bit))
+(def restrict (Equiv (-> T T) (-> Bit T))
+  ((@ truncUniversal 0 0) Bit T (lam x y (line i ((@ squash 0) Bit x y i)))))
+(same T ((fst restrict) move off) v)
+(same T ((fst (fst ((snd restrict) (lam b ((@ inc 0) Bit (flip b)))))) v) u)
