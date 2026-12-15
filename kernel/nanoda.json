@@ -5,6 +5,6 @@
   "nat_extension": true,
   "string_extension": true,
   "pp_to_stdout": true,
-  "pp_declars": ["Jihoo.check_iff", "Jihoo.consistency", "Jihoo.evaluate_iff"],
+  "pp_declars": ["Jihoo.check_iff", "Jihoo.consistency", "Jihoo.evaluate_iff", "Jihoo.Examples.Higher.univalence"],
   "print_success_message": true
 }

@@ -1,6 +1,7 @@
 import Driver.Higher.Agda
 import Driver.Higher.Print
 import Driver.Higher.Recheck
+import Kernel.Higher.Univalence
 
 namespace Jihoo.Tests.Cubical
 open Driver.Cubical
@@ -65,6 +66,23 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output "(use univalence) (use univalence)
   (check (Equiv (Path (U 4) (U 3) (U 3)) (Equiv (U 3) (U 3)))
     ((@ univalence 4) (U 3) (U 3)))" == some ["ok"]
+
+-- Check the type and the forward action separately. The variant that
+-- wraps the proof in a constant transport still type checks, but the
+-- restricted uniform reduction cannot expose its action.
+private def certificates : Higher.Result Bool := do
+  let (ds,k) ← univalenceTerms
+  let some d := ds[k]? | return false
+  let _ ← Higher.Univalence.certify ds k
+  let bad := ds.set k { d with value := .univ 0 }
+  if (Higher.Univalence.certify bad k).isOk then return false
+  if (Higher.Univalence.certify ds 0).isOk then return false
+  let opaqueProof := ds.set k { d with value := .coe d.type.dwk .zero d.value }
+  match Higher.Univalence.certify opaqueProof k with
+  | .error "could not expose the forward map" => return true
+  | _ => return false
+
+#guard certificates.toOption == some true
 
 #guard rejects "" "no commands"
 #guard rejects "(def f (U 1) f)" "unknown term"

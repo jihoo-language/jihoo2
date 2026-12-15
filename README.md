@@ -201,7 +201,8 @@ nontrivial higher paths. Try `./kernel/higher kernel/samples/circle.sexp`.
 The examples include [the fundamental group of the circle](kernel/samples/winding.sexp),
 pushouts, set quotients and a
 [universe loop specialized to Jihoo code](docs/internals/higher.md#generating-jihoo-code).
-Cubical Agda can independently replay the examples.
+`./kernel/replay` verifies the [univalence theorem](kernel/Examples/Univalence.lean)
+with Lean and Nanoda. Cubical Agda can independently replay the examples.
 
 [Certified slice extents](docs/language/extents.md) use shape guards and
 unsigned coordinate cuts to check `extent_at` and `extent_slice` at compile

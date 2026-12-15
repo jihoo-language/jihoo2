@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-lake build Tests proofExport
+lake build Tests Examples.Univalence proofExport
 proofs=$(mktemp .lake/build/replay.XXXXXX)
 trap 'rm -- "$proofs" "$proofs.err"' EXIT
 if ! lake env .lake/build/bin/proofExport "$proofs" 2>"$proofs.err" || [[ -s "$proofs.err" ]]; then

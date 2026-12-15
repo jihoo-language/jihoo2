@@ -452,8 +452,9 @@ To replay the examples and their imports in a fresh Lean environment,
 run `lake env leanchecker --fresh Examples` from `kernel/`.
 
 For an independent check, run [`./replay`](../../kernel/replay) from
-`kernel/`. It builds the tests and a [native exporter](../../kernel/ProofExport.lean)
-using the pinned toolchain. The exporter reads its output back to verify
+`kernel/`. It builds the tests, the [univalence certificate](higher.md#direct-kernel-certificate)
+and a [native exporter](../../kernel/ProofExport.lean) using the pinned
+toolchain. The exporter reads its output back to verify
 that it contains every audited declaration. The script then passes the
 same export to Lean and Nanoda.
 [Nanoda's configuration](../../kernel/nanoda.json) enforces the same

@@ -10,8 +10,10 @@ open Lean
 def main (args : List String) : IO Unit := do
   let [path] := args | throw (IO.userError "expected a temporary output path")
   initSearchPath (← findSysroot)
-  let env ← importModules #[{ module := `Examples }] {}
+  let env ← importModules #[{ module := `Examples }, { module := `Examples.Univalence }] {}
   let roots ← IO.ofExcept (proofRoots env)
+  unless roots.contains `Jihoo.Examples.Higher.univalence do
+    throw (IO.userError "missing univalence certificate")
   IO.FS.withFile path .write fun file =>
     IO.withStdout (.ofHandle file) (LeanExport.dumpEnv env (some roots.toList))
   let parsed ← IO.FS.withFile path .read fun file => LeanExport.parseStream (.ofHandle file)

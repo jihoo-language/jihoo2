@@ -1,5 +1,6 @@
 import Examples
 import Driver.Higher.Recheck
+import Kernel.Higher.Univalence
 
 /-! Time native calls on terms built in advance. The optional higher
 mode also measures checking from source strings. File IO, Lake and
@@ -8,6 +9,7 @@ Lean elaboration are outside both timed regions. -/
 open Jihoo Jihoo.Tm Jihoo.Examples
 
 private inductive Query where
+  | certificate (defs : List Higher.Defn) (index : Nat)
   | cubical (s : Driver.Cubical.Session)
   | source (text : String)
   | proof (a t : Tm)
@@ -30,6 +32,7 @@ private inductive Query where
   | cancel (defs : List Proof.Expr) (goal : Proof.Expr)
 
 @[noinline] private def run : Query → Bool
+  | .certificate defs k => (Higher.Univalence.certify defs k).isOk
   | .cubical s => s.recheck.isOk
   | .source text => (Driver.Cubical.run text).isOk
   | .proof a t => (check a t).isOk
@@ -100,12 +103,16 @@ private def timeHigher (label src : String) : IO Unit := do
 
 private def higherTimes (paths : List String) : IO Unit := do
   if paths.isEmpty then
+    let (defs,k) ← IO.ofExcept Driver.Cubical.univalenceTerms
+    reportTime s!"univalence certificate ({defs.length} terms)" (.certificate defs k)
     timeHigher "univalence" "(use univalence)"
     timeHigher "equivalence induction" "(use equivalences)"
     timeHigher "universal properties" "(use universal)"
     let lines := (List.range 1000).map fun i => s!"(def d{i} Bit on)\n"
     timeHigher "1000 point definitions" ("(data Bit (off) (on))\n" ++ String.join lines)
-  let inputs := if paths.isEmpty then ["samples/circle.sexp","samples/winding.sexp"] else paths
+  let inputs := if paths.isEmpty then
+      ["samples/circle.sexp","samples/winding.sexp","samples/histogram.sexp"]
+    else paths
   for path in inputs do timeHigher path (← IO.FS.readFile path)
 
 def main (args : List String) : IO Unit := do

@@ -6,6 +6,14 @@ current terms in the world rebuilt from earlier declarations. -/
 namespace Jihoo.Driver.Cubical
 open Higher
 
+/-- The prefix ending at univalence is shared by native timing and
+kernel replay. The certificate checks the type and computation itself. -/
+def univalenceTerms : Higher.Result (List Defn × Nat) := do
+  let s ← run "(use univalence)"
+  let some (.defn k 1) := s.names.lookup "univalence"
+    | throw "missing universe-polymorphic univalence theorem"
+  return (s.theory.val.defs.toList.take (k+1), k)
+
 private def again (src : World) (T : Theory) : Event → Higher.Result Theory
   | .data i => do
     let some s := src.shapes[i]? | throw "missing data declaration"

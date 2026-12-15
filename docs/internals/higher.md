@@ -109,6 +109,32 @@ and its [conversion from isomorphisms](https://agda.github.io/cubical/Cubical.Fo
 give related constructions. `./kernel/higher` uses the definitions in
 this repository and can check them without Agda.
 
+### Direct kernel certificate
+
+The [Lean theorem](../../kernel/Examples/Univalence.lean)
+`Jihoo.Examples.Higher.univalence` states the result for every
+universe level. A single definition in a valid world without inductive
+declarations inhabits the equivalence type. Its forward action is
+well typed and converts to transport at every level. The
+[statement of the type and action](../../kernel/Kernel/Higher/Univalence.lean)
+is written directly in the higher syntax, independently of the
+library input.
+
+The [quotation procedure](../../kernel/Audit/Quote.lean) supplies a
+list of ordinary definitions ending at `univalence`. Starting from
+the empty world, Lean's kernel reduces the checker on this list with
+`decide +kernel`. It also checks the declared type and exposes the
+forward map. The [specialization proof](../../kernel/Kernel/Higher/Specialization.lean)
+shows that substituting levels commutes with weakening, term
+substitution and the head computations used here. This is how one
+calculation yields a theorem quantified over levels. No native
+evaluation result is trusted by the certificate.
+
+Run `./kernel/replay` to export this theorem and its dependencies and
+verify them with both Lean and Nanoda. The regular `higher` executable
+does not build this certificate. Its checks use the compiled definitions
+of the same typing and conversion procedures.
+
 ## Using univalence
 
 `(use equivalences)` adds the following results.
@@ -517,9 +543,12 @@ Run the following from the checkout root.
 (cd kernel && lake exe measure higher samples/hubs.sexp samples/equivalences.sexp)
 ```
 
-Each query starts from an empty theory and includes any libraries
-loaded by the input. The [timing driver](../../kernel/Measure.lean)
-reports two medians over seven batches. The first
+The first row of the default run times the compiled certificate
+checker on the already quoted definitions through `univalence`.
+It excludes Lean's kernel replay. Each source query starts from an
+empty theory and includes any libraries loaded by the input. For these
+queries the [timing driver](../../kernel/Measure.lean) reports two
+medians over seven batches. The first
 [rechecks the explicit terms](../../kernel/Driver/Higher/Recheck.lean)
 in declaration order. It checks each goal, reruns each evaluation and
 checks its recorded result. For `emit`, it checks the sixteen equations.
