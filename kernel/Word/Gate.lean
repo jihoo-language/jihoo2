@@ -89,7 +89,8 @@ private theorem expand_bit (f : Truth) (a b c : Bool) : (expand f).bitAt a b c =
 
 -- Search by expression size. No part of the correctness proof depends
 -- on finding an optimum, having a total table or trusting the search.
-private def catalogue : Array (Option Gate) := Id.run do
+-- Keep the search opaque to definitional equality during proof checking.
+private opaque catalogue : Array (Option Gate) := Id.run do
   let leaves := [x, y, z, zero, ones]
   let mut table := Array.replicate 256 none
   let mut levels := #[leaves]

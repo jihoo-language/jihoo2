@@ -12,6 +12,10 @@ private inductive Query where
   | composition (a x y z p q : Tm)
   | word (t : Tm)
   | execute (t : Tm)
+  | equivalence (values : Kan.Enumeration Word.tripleCode) (f g : Tm)
+  | sections (values : Kan.Enumeration Word.bitCode) (f g : Tm)
+  | circuit (p : Word.Loop)
+  | square (p q : Word.Loop)
 
 @[noinline] private def run : Query → Bool
   | .proof a t => (check a t).isOk
@@ -20,6 +24,10 @@ private inductive Query where
   | .composition a x y z p q => (composePaths a x y z p q).isOk
   | .word t => (Word.compile t).isOk
   | .execute t => (Jihoo.execute bit t).toOption == some yes.erase
+  | .equivalence xs f g => (Kan.checkEquiv xs xs f g).isOk
+  | .sections xs f g => (Kan.checkEquiv xs.lines xs f g).isOk
+  | .circuit p => (Word.Circuit.compile p).z.mask == 0x78#8
+  | .square p q => (p.compare q Word.triples).isOk
 
 private def elapsed (q : Query) (n : Nat) : IO Nat := do
   let start ← IO.monoNanosNow
@@ -54,6 +62,17 @@ def main : IO Unit := do
   reportTime "composition" (.composition observeType (observe Dim.zero Dim.zero)
     (observe Dim.one Dim.zero) (observe Dim.one Dim.one) across upward)
   reportTime "word compilation" (.word (selectAt Dim.zero))
+  let read := sample Dim.zero
+  let extend := lam bit (dlam (var 0))
+  reportTime "sample verification" (.sections Word.bits read extend)
+  reportTime "sample with full normalization"
+    (.sections { Word.bits with decoder := none } read extend)
+  reportTime "controlled flip verification" (.equivalence Word.triples controlled controlled)
+  reportTime "controlled flip with full normalization"
+    (.equivalence { Word.triples with decoder := none } controlled controlled)
+  let .ok p := reversible | throw (IO.userError "reversible example failed to verify")
+  reportTime "compile three outputs" (.circuit p)
+  reportTime "inverse square" (.square (p.trans p.reverse) (.refl _))
   for n in [8, 32, 128, 512] do
     let t := flips n
     reportTime s!"proof with {n} negations" (.proof (equal t yes) (reflexivity yes))

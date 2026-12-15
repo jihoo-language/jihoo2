@@ -161,6 +161,10 @@ sampling functions are distinct normal forms, but the core path
 `sweep_path` between them induces the square `sweep_square` between
 their universe paths.
 
+[Compiling a path on triples of Booleans](dependent-kernel.md#reversible-transformations)
+gives three word operations that work on any number of bits in parallel.
+The inverse path restores the original words.
+
 ## Univalence and scope
 
 [Endpoint-fixed homotopy](../../kernel/Kernel/Kan/Homotopy.lean) means

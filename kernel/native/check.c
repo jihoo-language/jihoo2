@@ -8,8 +8,10 @@
 #include <time.h>
 
 typedef void loop(uint64_t *, const uint64_t *, const uint64_t *, const uint64_t *, int64_t);
-extern loop jihoo_select, jihoo_majority, jihoo_parity;
-extern loop c_select, c_majority, c_parity;
+extern loop jihoo_select, jihoo_majority, jihoo_parity, jihoo_controlled;
+extern loop c_select, c_majority, c_parity, c_controlled;
+typedef void transform(uint64_t *, uint64_t *, uint64_t *, int64_t);
+extern transform jihoo_forward, jihoo_backward, c_forward, c_backward;
 extern void jihoo_table(int64_t, uint64_t *, const uint64_t *, const uint64_t *,
                         const uint64_t *, int64_t);
 
@@ -19,9 +21,10 @@ static const struct {
     loop *generated;
     loop *reference;
 } cases[] = {
-    {"select",   0xca, jihoo_select,   c_select},
-    {"majority", 0xe8, jihoo_majority, c_majority},
-    {"parity",   0x96, jihoo_parity,   c_parity},
+    {"select",     0xca, jihoo_select,     c_select},
+    {"majority",   0xe8, jihoo_majority,   c_majority},
+    {"parity",     0x96, jihoo_parity,     c_parity},
+    {"controlled", 0x6a, jihoo_controlled, c_controlled},
 };
 
 enum { words = 4096, repeats = 512, samples = 11 };
@@ -76,8 +79,9 @@ static void check_tables(void) {
     }
 }
 
+static const int lengths[] = {0, 1, 2, 3, 7, 8, 15, 16, 17, 63, 64, 65, words-1, words};
+
 static void check_loop(size_t k) {
-    static const int lengths[] = {0, 1, 2, 3, 7, 8, 15, 16, 17, 63, 64, 65, words-1, words};
     for (size_t j = 0; j < sizeof lengths / sizeof *lengths; ++j) {
         int n = lengths[j];
         for (int i = 0; i < words+2; ++i) ref[i] = sentinel;
@@ -91,6 +95,84 @@ static void check_loop(size_t k) {
                 exit(1);
             }
         }
+    }
+}
+
+// Keep guards around every array and check all three results before
+// applying the inverse. Round trips alone would allow two identities.
+typedef uint64_t block[3][words+2];
+static block work, expected, original;
+
+static void init_block(int n) {
+    for (int k = 0; k < 3; ++k)
+        for (int i = 0; i < words+2; ++i)
+            original[k][i] = sentinel;
+    memcpy(original[0]+1, a, n*sizeof *a);
+    memcpy(original[1]+1, b, n*sizeof *b);
+    memcpy(original[2]+1, c, n*sizeof *c);
+    memcpy(work, original, sizeof work);
+}
+
+static void apply(transform *f, int n) {
+    f(work[0]+1, work[1]+1, work[2]+1, n);
+}
+
+static void check_routes(void) {
+    const unsigned tables[2][3] = {{0xcc, 0xaa, 0x78}, {0x6a, 0xf0, 0xcc}};
+    transform *pairs[2][2] = {{jihoo_forward, jihoo_backward}, {c_forward, c_backward}};
+    for (size_t j = 0; j < sizeof lengths / sizeof *lengths; ++j) {
+        int n = lengths[j];
+        init_block(n);
+        for (int dir = 0; dir < 2; ++dir) {
+            memcpy(expected, original, sizeof expected);
+            for (int k = 0; k < 3; ++k)
+                for (int i = 0; i < n; ++i)
+                    expected[k][i+1] = oracle(tables[dir][k], a[i], b[i], c[i]);
+            for (int pass = 0; pass < 2; ++pass) {
+                apply(pairs[pass][dir], n);
+                if (memcmp(work, expected, sizeof work)) {
+                    fprintf(stderr, "%s %s failed for length %d\n", pass ? "C" : "Jihoo",
+                            dir ? "inverse" : "forward", n);
+                    exit(1);
+                }
+                apply(pairs[pass][!dir], n);
+                if (memcmp(work, original, sizeof work)) {
+                    fprintf(stderr, "round trip failed for length %d\n", n);
+                    exit(1);
+                }
+            }
+        }
+    }
+}
+
+// With overlap the scalar store order determines the next input.
+// Compare with the handwritten loops, including cases where only two
+// of the streams overlap. The third can be any of the three arrays.
+enum { overlap_count = 65, padding = 8, separate = overlap_count+2*padding };
+
+static void check_layout(int x, int y, int z) {
+    uint64_t got[2*separate], want[2*separate];
+    transform *generated[2] = {jihoo_forward, jihoo_backward};
+    transform *reference[2] = {c_forward, c_backward};
+    for (int dir = 0; dir < 2; ++dir) {
+        memcpy(got, a, sizeof got);
+        memcpy(want, a, sizeof want);
+        generated[dir](got+x, got+y, got+z, overlap_count);
+        reference[dir](want+x, want+y, want+z, overlap_count);
+        if (memcmp(got, want, sizeof got)) {
+            fprintf(stderr, "direction %d failed at offsets %d, %d, %d\n", dir, x, y, z);
+            exit(1);
+        }
+    }
+}
+
+static void check_route_overlaps(void) {
+    for (int j = 0; j <= 2*padding; ++j) {
+        for (int k = 0; k <= 2*padding; ++k)
+            check_layout(padding, j, k);
+        check_layout(separate, padding, j);
+        check_layout(j, separate, padding);
+        check_layout(padding, j, separate);
     }
 }
 
@@ -133,7 +215,33 @@ static void benchmark(size_t k) {
         if (!(i % 2)) cc[i] = measure(cases[k].reference);
     }
     double t = median(jh), u = median(cc);
-    printf("%-9s Jihoo %.3f ns/word   C %.3f ns/word   Jihoo/C %.2fx\n", cases[k].name, t, u, t/u);
+    printf("%-10s Jihoo %.3f ns/word   C %.3f ns/word   Jihoo/C %.2fx\n", cases[k].name, t, u, t/u);
+}
+
+static double measure_routes(transform *forward, transform *backward) {
+    init_block(words);
+    uint64_t start = now();
+    for (int i = 0; i < repeats/2; ++i) {
+        apply(forward, words);
+        apply(backward, words);
+    }
+    uint64_t elapsed = now() - start;
+    if (memcmp(work, original, sizeof work)) {
+        fprintf(stderr, "wrong result after timed round trip\n");
+        exit(1);
+    }
+    return (double)elapsed / (words * repeats);
+}
+
+static void benchmark_routes(void) {
+    double jh[samples], cc[samples];
+    for (int i = 0; i < samples; ++i) {
+        if (i % 2) cc[i] = measure_routes(c_forward, c_backward);
+        jh[i] = measure_routes(jihoo_forward, jihoo_backward);
+        if (!(i % 2)) cc[i] = measure_routes(c_forward, c_backward);
+    }
+    double t = median(jh), u = median(cc);
+    printf("routes     Jihoo %.3f ns/triple C %.3f ns/triple Jihoo/C %.2fx\n", t, u, t/u);
 }
 
 int main(int argc, char **argv) {
@@ -154,6 +262,11 @@ int main(int argc, char **argv) {
         check_loop(k);
         if (!check_only) benchmark(k);
     }
-    puts("Passed 256 truth tables on 128 u64 triples and 17 overlaps, plus 3 loops on 14 lengths.");
+    check_routes();
+    check_route_overlaps();
+    if (!check_only) benchmark_routes();
+    printf("Passed 256 truth tables on 128 u64 triples and 17 overlaps, "
+           "plus %zu loops and reversible transforms on %zu lengths with overlap checks.\n",
+           sizeof cases / sizeof *cases, sizeof lengths / sizeof *lengths);
     return 0;
 }

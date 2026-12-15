@@ -417,6 +417,32 @@ private def firstBit := lam (sigma bit bit) (fst (var 0))
 
 end
 
+section
+open Jihoo.Kan Jihoo.Examples Jihoo.Word
+
+#guard triples.values.length == 8
+#guard !(Route.verify triples triples rotate rotate).isOk
+#guard (rotation.map Circuit.compile).toOption == some ⟨.y,.z,.x⟩
+#guard (controlledFlip.map Circuit.compile).toOption == some ⟨.x,.y,.xor .z (.and .x .y)⟩
+
+private def checkReversible (p : Loop) : Bool :=
+  let g := Circuit.compile p
+  let h := Circuit.compile p.reverse
+  let input : Triple (BitVec 8) := ⟨0xf0#8,0xcc#8,0xaa#8⟩
+  let output := Circuit.words g input
+  output == ⟨0xcc#8,0xaa#8,0x78#8⟩ && Circuit.words h output == input &&
+    Circuit.compile (p.trans p.reverse) == ⟨.x,.y,.z⟩ &&
+    ((p.trans p.reverse).compare (.refl _) triples).isOk
+
+#guard (reversible.map checkReversible).toOption == some true
+
+-- At width zero the inverse still holds, without a positivity premise.
+example (p : Loop) (v : Triple (BitVec 0)) :
+    Circuit.words (Circuit.compile p.reverse) (Circuit.words (Circuit.compile p) v) = v :=
+  Circuit.left p v
+
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do

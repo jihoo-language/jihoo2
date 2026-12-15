@@ -304,6 +304,24 @@ path compile to identical expressions. For example, `selectAt 0` and
 source terms for all 256 truth tables and check the resulting bits and
 expression sizes.
 
+### Reversible transformations
+
+[The circuit compiler](../../kernel/Word/Circuit.lean) takes a
+[verified universe path](kan.md#checking-paths-between-core-types)
+from a triple of Booleans to itself. Each of the eight assignments
+supplies all three output bits. The compiler synthesizes one expression
+per output and fuses compositions into the same three expressions.
+`Circuit.bit_word` relates every output bit at every width to transport
+along the path. `Circuit.left` and `Circuit.right` prove that compiling
+the reverse path gives a two-sided inverse. Two paths give identical
+expressions exactly when there is an endpoint-fixed square between them.
+
+The [example](../../kernel/Examples/Reversible.lean) checks a cyclic
+permutation and a controlled flip. Their composition maps
+`(x, y, z)` to `(y, z, x ^ (y & z))`. Its inverse maps
+`(x, y, z)` to `(z ^ (x & y), x, y)`. This holds bit by bit and
+therefore also for three whole words.
+
 ### Native comparison
 
 Run the [native check](../../kernel/bench) from the checkout root on a
@@ -318,18 +336,24 @@ library. Set `CC` or `JIHOO_LLVM` to select a local installation.
 ```
 
 The [printer](../../kernel/native/Emit.lean) emits ordinary Jihoo
-functions. To inspect the three loops, use
+functions. To inspect the loops, use
 `lake env lean --run native/Emit.lean` in `kernel/` after `lake build`.
 The driver adds all 256 tables and links the resulting object with
 [a C test](../../kernel/native/check.c). It checks each table against
 an independent bit-by-bit oracle, plus the loop results for short and
 odd lengths, full arrays, in-place updates and partial overlaps.
+The reversible case checks each direction independently and then both
+round trips on separate arrays. It also compares 340 overlapping layouts
+in each direction with C, where stores can affect later inputs.
 
 Each timing is the median of 11 measurements of 512 calls on the same
 4,096-word arrays, alternating the order of Jihoo and
 [handwritten C](../../kernel/native/reference.c). Both compilers use
 `-O3` by default. Pass `-O2` to change both. The ratio divides Jihoo
-time by C time. This measures reuse of compiled code on these loops.
+time by C time. The first four rows report time per output word.
+The last alternates forward and inverse calls, reporting time per
+transformation of three words in place. This measures reuse of compiled
+code on these loops.
 It excludes proof checking, expression search, compilation and linking.
 The test exercises the printer, ABI and machine code beyond the scope
 of the proof.
@@ -378,6 +402,9 @@ builds the input terms before starting the clock and checks every result.
 It reports the median of seven batches, in nanoseconds per query.
 It includes a transitivity proof, a path, a square, path composition,
 word specialization and increasingly long chains of negations.
+For the reversible examples it times verifying both inverse laws
+with and without a decoder, compiling the three outputs and checking
+a square between a round trip and the identity.
 
 The proof for an even-length chain uses reflexivity. The checker has to
 compute the expression in the goal to accept it. The corresponding
