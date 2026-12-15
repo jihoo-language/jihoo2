@@ -87,6 +87,27 @@ end
 section
 open Jihoo.Kan Jihoo.Examples Jihoo.Word
 
+-- Project below both kinds of binders. Only the selected field
+-- needs to be shifted, and its free indices must remain distinct.
+private def wideInput :=
+  pair no (pair (dapp (var 1) i) yes bit) (sigma bit bit)
+
+example : Field.substitute (single wideInput)
+    (lam bit (dlam (fst (snd (var 1))))) =
+    lam bit (dlam (dapp (var 2) j)) := by
+  change lam bit (dlam (dapp (var 2) ((Dim.var 0).subst Dim.shift))) = _
+  rw [Dim.subst_var]
+  rfl
+
+example : Field.substitute (single wideInput)
+    (lam bit (pair (var 0) (snd (snd (var 1))) bit)) =
+    lam bit (pair (var 0) yes bit) := by rfl
+
+-- A neutral projection must survive when the tuple is still unknown.
+example : Field.substitute (single (var 3))
+    (lam bit (fst (snd (var 1)))) =
+    lam bit (fst (snd (var 4))) := by rfl
+
 #guard triples.values.length == 8
 #guard !(Route.verify triples triples rotate rotate).isOk
 #guard (rotation.map Circuit.compile).toOption == some ⟨.y,.z,.x⟩

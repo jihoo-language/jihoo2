@@ -6,10 +6,6 @@ import Kernel.Kan.Probe
 namespace Jihoo.Kan
 open Tm
 
-/-- A path of projections from the input. False selects the first
-    field and true selects the second. -/
-abbrev Field := List Bool
-
 structure Splitter (a : Code) where
   set : Field → Bool → Tm → Tm
   inst : ∀ k b t u, (set k b t).inst u = set k b (t.inst u)
@@ -37,11 +33,12 @@ private def replace (v : Tm) : Nat → Tm
   | 0 => v
   | i+1 => var (i+1)
 
-private def specialize (t v : Tm) := (t.subst (replace v)).fuse
+private def specialize (t v : Tm) := (Field.substitute (replace v) t).fuse
 
 private theorem specialize_inst {v x : Tm} (t : Tm) (h : Conv (v.inst x) x) :
     Conv ((specialize t v).inst x) (t.inst x) := by
-  apply (((t.subst (replace v)).fuse_steps.conv.symm).inst (.refl x)).trans
+  have p := (Field.substitute_steps (replace v) t).trans (Field.substitute (replace v) t).fuse_steps
+  apply (p.conv.symm.inst (.refl x)).trans
   have e : subst (single x) ∘ replace v = single (v.inst x) := by
     funext i; cases i <;> rfl
   rw [Tm.inst,subst_subst,e]
@@ -131,7 +128,7 @@ def compareFinite (c : Option (Splitter a)) (p q : Program a b) :
 def testFinite (c : Option (Splitter a)) (p : Program a b) (q : Program b a) :
     Attempt (∀ x, q.run (p.run x) = x) :=
   let wf := WellFormed.cons .nil a.typed
-  let l := normalize _ ((q.under (p.under s.type)).normalizes wf)
+  let l := Field.reduce _ ((q.under (p.under s.type)).normalizes wf)
   let r := normalize _ (s.type.normalizes wf)
   (Splitter.compare c l r).map fun h x => s.restores_at p q x (h x)
 

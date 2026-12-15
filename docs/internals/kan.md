@@ -259,6 +259,14 @@ for an input projection at the head of a conditional and tries both
 values of that bit. This can prove 32 independent conditional identities
 with two cases each, without examining combinations of all the controls.
 
+An input bit can appear under several ordinary and dimension binders.
+Lifting the whole input under each binder for every occurrence would
+revisit all the other fields. [Substitution](../../kernel/Kernel/Kan/Project.lean)
+collects the projections on the way to the variable, selects the field
+and then shifts its free indices. If the tuple is unknown, the remaining
+projections stay in the term. `Field.substitute_steps` proves that
+ordinary substitution reduces to this result.
+
 `Splitter.covers` requires that at least one branch reconstructs each
 possible input by conversion. Products refine one field while keeping
 the other open. Lines split the body at a fresh dimension. A successful

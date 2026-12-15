@@ -2,6 +2,7 @@ import Kernel.Kan.Homotopy
 import Kernel.Verdict
 import Kernel.Closed
 import Kernel.Kan.Syntax
+import Kernel.Kan.Project
 
 /-! Connect the universe of sets to the checked calculus. Elements
     are typed normal forms, so equality of elements is decidable.
@@ -250,7 +251,7 @@ def combine {t : Tm} {d : Code} (h : Normalizes t) (f : Tm → Tm → Tm)
       rw [e]
       exact (x.property.1.map (fun a => f a _) (fun r => map r (.refl _))).trans
         (y.property.1.map (f x.val) (fun r => map (.refl _) r))
-    let z := normalize (f x.val y.val) (h.conv steps.conv)
+    let z := Field.reduce (f x.val y.val) (h.conv steps.conv)
     ⟨z.val,steps.trans z.property.1,z.property.2⟩⟩
 
 def pairSummary {d : Code} (q : Program a d) :

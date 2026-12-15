@@ -49,7 +49,7 @@ def Same (f g : Tm) := Conv (app f s.term) (app g s.term)
 def result (p : Program a b) : NormalForm (app p.term s.term) :=
   let wf := WellFormed.cons .nil a.typed
   have steps := p.form.get.property.1.map (app · s.term) (fun z => .app z (.refl _))
-  let v := normalize _ (((p.under s.type).normalizes wf).conv steps.conv)
+  let v := Field.reduce _ (((p.under s.type).normalizes wf).conv steps.conv)
   ⟨v.val,steps.trans v.property.1,v.property.2⟩
 
 def compare (p q : Program a b) : Decidable (s.Same p.term q.term) :=

@@ -113,9 +113,12 @@ def main : IO Unit := do
   let ctrl := Proof.Expr.block 5 (.toggle bit (lam bit (var 0)))
   reportTime "64-bit double toggle square"
     (.wideSquare pairs (ctrl.trans ctrl) (.refl pairs.code.ty))
-  let other := Proof.Expr.block 5 (.toggle bit (lam bit (app (lam bit (var 0)) (var 0))))
-  reportTime "64-bit square by cases"
-    (.wideSquare pairs (ctrl.trans other) (.refl pairs.code.ty))
+  for n in [5,6,7,8] do
+    let inputs := (Proof.Domain.prod .bit .bit).block n
+    let first := Proof.Expr.block n (.toggle bit (lam bit (var 0)))
+    let other := Proof.Expr.block n (.toggle bit (lam bit (app (lam bit (var 0)) (var 0))))
+    reportTime s!"{2^(n+1)}-bit square by cases"
+      (.wideSquare inputs (first.trans other) (.refl inputs.code.ty))
   let front := (Proof.Domain.prod .bit .bit).prod d
   let action := Proof.Expr.prod (.toggle bit (lam bit (var 0))) (.refl d.code.ty)
   reportTime "66-bit late counterexample" (.different front action (.refl front.code.ty))

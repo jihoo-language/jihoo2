@@ -421,6 +421,13 @@ also cover compiling three outputs, checking two endpoints and
 comparing a round trip with the identity. The latter two queries
 use an already verified path, with and without stored results.
 
+The [wide inputs](kan.md#splitting-input-bits) measure squares on
+64 to 512 bits. They include two implementations of the same conditional
+toggle. A negative case uses the first of 66 bits as a control. In the
+ordinary enumeration order, the first disagreement occurs after
+`2^65` inputs. The checker tests the candidate from a failed branch
+before returning it as a counterexample.
+
 The proof for an even-length chain uses reflexivity. The checker has to
 compute the expression in the goal to accept it. The corresponding
 execution query checks the same expression at the Boolean type and
