@@ -76,12 +76,20 @@ private def instantiation (u v : Level) : Result Theory := do
 
 -- Direct callers bypassing the reader still cannot forge a recursive
 -- path or substitute a negative occurrence for an ordinary field.
-private def noPoint : Constructor := ⟨[],0,[(0,0)],[]⟩
+private def noPoint : Constructor := ⟨[],0,[(0,0)],[],[]⟩
 private def forged : Constructor :=
-  ⟨[],1,[(0,0)],[(.link 1 0 1 .zero,.input 0)]⟩
-private def hidden : Constructor := ⟨[.arrow (.family 0 [] .nil) (.univ 0)],0,[],[]⟩
+  ⟨[],1,[(0,0)],[],[(.link 1 0 1 .zero,.input 0)]⟩
+private def hidden : Constructor := ⟨[.arrow (.family 0 [] .nil) (.univ 0)],0,[],[],[]⟩
 #guard !(Theory.empty.signature 0 [] [noPoint]).isOk
 #guard !(Theory.empty.signature 0 [] [forged]).isOk
 #guard !(Theory.empty.signature 0 [] [hidden]).isOk
+
+-- The index type of a recursive function must be formed before the
+-- family enters the world. Checking the argument on a face is mandatory.
+private def negative : Constructor := ⟨[],0,[],[.family 0 [] .nil],[]⟩
+private def badApplication : Constructor :=
+  ⟨[],0,[],[.univ 0],[(.branch 0 (.univ 0),.branch 0 (.univ 0))]⟩
+#guard !(Theory.empty.signature 0 [] [negative]).isOk
+#guard !(Theory.empty.signature 0 [] [badApplication]).isOk
 
 end Jihoo.Tests.Higher

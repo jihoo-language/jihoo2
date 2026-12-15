@@ -19,6 +19,7 @@ private def glue := include_str "../samples/glue.sexp"
 private def families := include_str "../samples/families.sexp"
 private def pushout := include_str "../samples/pushout.sexp"
 private def truncation := include_str "../samples/truncation.sexp"
+private def branches := include_str "../samples/branches.sexp"
 private def fields := include_str "../samples/fields.sexp"
 private def quotient := include_str "../samples/quotient.sexp"
 private def specialization := include_str "../samples/specialize.sexp"
@@ -35,9 +36,10 @@ private def specialization := include_str "../samples/specialize.sexp"
   "(line $i0 (hfill Circle $i1 (((meet $i0 (rev $i0)))) base 1))"]
 #guard output pushout == some ["ok","ok","base","ok","ok","ok","base"]
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
+#guard output branches == some ["on","off","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
-#guard [circle,winding,surfaces,glue,families,pushout,truncation,fields,quotient,specialization].all fun src =>
+#guard [circle,winding,surfaces,glue,families,pushout,truncation,branches,fields,quotient,specialization].all fun src =>
   match run src with
   | .ok s => s.recheck.isOk && (Agda.replay s).toOption.any (fun text =>
       text.contains "--cubical --safe" && !text.contains "postulate")
@@ -182,6 +184,15 @@ private def overlapping := "
     (-> ((@ Trunc (max u v)) A) ((@ Trunc (max v u)) A)))
     (lam A x x))" == some []
 #guard rejects "(use hit)" "unknown library"
+
+#guard rejects "(hit Bad ((f (-> (U 0) self))) (kid ()))" "parameters cannot be recursive"
+#guard rejects "(hit Bad () (node ((f (-> (-> self (U 0)) self)))))" "unknown term"
+#guard rejects "(hit Bad () (node ((f (-> (U 0) self)) (x self))))" "points must precede"
+#guard rejects "(hit Bad () (node ((f (-> (U 0) self))))) (check (U 0) Bad)" "universe levels differ"
+#guard rejects "(hit Bad () (edge ((f (-> (U 0) self))) (i (f (U 0)) (f (U 0)))))" "recursive function argument"
+#guard rejects "(data A (a)) (data B (b)) (hit Bad ()
+  (node ((f (-> A self)))) (edge ((g (-> B self))) (i (node g) (node g))))" "recursive function domain"
+#guard rejects "(data A (a)) (hit Bad () (node ((f (-> A self)))) (edge ((x self)) (i x (node x))))" "expected a recursive function"
 
 private def chain := "(hit Chain ()
   (pt ())

@@ -156,12 +156,13 @@ structure Defn where
   value : Term
 
 /-- A boundary can return a recursive input, a point on a recursive
-path or an earlier constructor.
+path, a branch at an ordinary argument or an earlier constructor.
 Its ordinary arguments can depend on parameters, ordinary fields and
 coordinates. Its recursive arguments can only select recursive inputs. -/
 inductive Boundary where
   | input (index : Nat)
   | link (index left right : Nat) (coord : Dim)
+  | branch (index : Nat) (argument : Term)
   | node (tag : Nat) (fields : Term) (inputs : List Nat) (dims : List Dim)
   deriving Repr, DecidableEq
 
@@ -169,6 +170,7 @@ structure Constructor where
   fields : List Term
   points : Nat
   links : List (Nat × Nat)
+  branches : List Term
   faces : List (Boundary × Boundary)
   deriving Repr, DecidableEq
 

@@ -85,6 +85,8 @@ private def along (rs : List Term) (ds : List Dim) (k a b : Nat) (r : Dim) : Ter
 def value (d : Term) (xs recs : List Term) (ds : List Dim) : Boundary → Term
   | .input j => recs.getD j .nil
   | .link k a b r => along recs ds k a b r
+  | .branch k u =>
+    .app (recs.getD k .nil) (u.specialize d.universes (d.params ++ xs) ds)
   | .node tag fs js rs =>
     let p := Point.subst (Point.env ⟨0,ds⟩) ⟨tag,rs⟩
     .intro d tag (.args (payload d xs ds fs ++ select recs js)) p.args
@@ -94,6 +96,8 @@ induction hypotheses. Earlier constructors invoke earlier methods. -/
 def image? (d w : Term) (xs recs ih : List Term) (ds : List Dim) : Boundary → Option Term
   | .input j => ih[j]?
   | .link k a b r => some (along ih ds k a b r)
+  | .branch k u => do
+    return .app (← ih[k]?) (u.specialize d.universes (d.params ++ xs) ds)
   | .node tag fs js rs =>
     let p := Point.subst (Point.env ⟨0,ds⟩) ⟨tag,rs⟩
     w.runMethod? tag (payload d xs ds fs ++ select recs js ++ select ih js) p.args
@@ -109,7 +113,8 @@ def walls (c : Constructor) : List (Dim × Boundary) :=
     let r := Dim.var (c.arity - 1 - k)
     [(r.rev,lo),(r,hi)]
 
-def recursive (c : Constructor) := c.points + c.links.length
+def branchStart (c : Constructor) := c.points + c.links.length
+def recursive (c : Constructor) := c.branchStart + c.branches.length
 def count (c : Constructor) := c.fields.length + c.recursive
 
 def ValidLinks (c : Constructor) :=
@@ -128,6 +133,12 @@ def Fits (c : Constructor) (points : Nat) (links : List (Nat × Nat)) (js : List
 instance (c : Constructor) (n : Nat) (ls : List (Nat × Nat)) (js : List Nat) :
     Decidable (c.Fits n ls js) := by unfold Fits; infer_instance
 
+/-- Branch domains can depend on parameters and all ordinary fields.
+Skip recursive fields and earlier induction hypotheses in this context. -/
+private def domainAt (c : Constructor) (d a : Term) (n : Nat) :=
+  let fs := Term.vars c.fields.length (n-c.fields.length)
+  a.specialize d.universes ((d.raise n 0).params ++ fs)
+
 def domains (c : Constructor) (d : Term) : List Term :=
   let fs := c.fields.zipIdx.map fun (a,n) =>
     a.specialize d.universes ((d.raise n 0).params ++ Term.vars n)
@@ -135,7 +146,10 @@ def domains (c : Constructor) (d : Term) : List Term :=
   let lines := c.links.zipIdx.map fun ((a,b),j) =>
     let n := c.points+j
     Term.eq (d.raise (c.fields.length+n) 0) (.var (n-1-a)) (.var (n-1-b))
-  fs ++ recs ++ lines
+  let children := c.branches.zipIdx.map fun (a,j) =>
+    let n := c.fields.length+c.branchStart+j
+    Term.arrow (c.domainAt d a n) (d.raise n 0)
+  fs ++ recs ++ lines ++ children
 
 private def applyMotive (m : Term) (n k : Nat) (x : Term) : Term :=
   match (Term.lam m).raise n k with
@@ -150,7 +164,11 @@ def methodDomains (c : Constructor) (d m : Term) : List Term :=
     let atI := Term.atp (.var (c.recursive-1)) (.var 0)
       (.var (c.recursive+n-1-a)) (.var (c.recursive+n-1-b))
     Term.path (applyMotive m (c.count+n) 1 atI) (.var (n-1-a)) (.var (n-1-b))
-  c.domains d ++ points ++ lines
+  let children := c.branches.zipIdx.map fun (a,j) =>
+    let n := c.count+c.branchStart+j
+    let value := Term.app (.var c.recursive) (.var 0)
+    Term.pi (c.domainAt d a n) (applyMotive m (n+1) 0 value)
+  c.domains d ++ points ++ lines ++ children
 
 /-- The dependent method is a telescope followed by a cube. All
 faces are the corresponding earlier methods, with recursive calls
@@ -175,6 +193,10 @@ def linkAt (c : Constructor) (xs : Term) (j a b : Nat) : Term :=
   let recs := xs.items.drop c.fields.length
   .atp (recs.getD (c.points+j) .nil).dwk (.var 0)
     (recs.getD a .nil).dwk (recs.getD b .nil).dwk
+
+def branchAt (c : Constructor) (xs : Term) (j : Nat) : Term :=
+  let recs := xs.items.drop c.fields.length
+  .app (recs.getD (c.branchStart+j) .nil).wk (.var 0)
 
 def atFace? (c : Constructor) (d fs : Term) (rs : List Dim) : Option Term := do
   let σ := Point.env ⟨0,rs⟩
@@ -201,7 +223,10 @@ def induction? (W : World) (d m w : Term) (k : Nat) (xs : Term) (ds : List Dim) 
   let points := (recs.take c.points).map (ind d m w)
   let edges := c.links.zipIdx.map fun ((a,b),j) =>
     line (.ind d.dwk m.dwk w.dwk (c.linkAt xs j a b))
-  w.runMethod? k (xs.items ++ points ++ edges) ds
+  let children := (List.range c.branches.length).map fun j =>
+    let motive := ((Term.lam m).wk.strip? 1).getD .nil
+    lam (.ind d.wk motive w.wk (c.branchAt xs j))
+  w.runMethod? k (xs.items ++ points ++ edges ++ children) ds
 
 /-- Transport a field telescope from left to right. Later fields are
 transported over the paths followed by all previous fields. -/

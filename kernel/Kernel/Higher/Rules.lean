@@ -155,24 +155,43 @@ inductive Telescope (W : World) : Ctx → List Term → Level → Prop where
   | cons {Γ a as} {l m : Level} : Forms W Γ a l → Telescope W (Γ.bind a) as m →
       Telescope W Γ (a :: as) (l.join m)
 
+/-- Check the domains of recursive functions without introducing
+any recursive variables into the context. Include their universes in
+the level of the inductive type. -/
+inductive Domains (W : World) (Γ : Ctx) : List Term → Level → Prop where
+  | nil : Domains W Γ [] 0
+  | cons {a as l m} : Forms W Γ a l → Domains W Γ as m → Domains W Γ (a :: as) (l.join m)
+
+/-- A boundary can pass a branch to an earlier constructor only if
+its domain agrees after substituting the ordinary arguments. -/
+def BranchesFit (W : World) (c : Constructor) (vs : List Term) (offset : Nat)
+    (domains : List Term) (js : List Nat) :=
+  ∀ a ∈ c.branches.zipIdx, ∃ k b,
+    js[c.branchStart+a.2]? = some (offset+k) ∧ domains[k]? = some b ∧
+    Conv W (a.1.openSlots vs []) b
+
 inductive End (W : World) (Γ : Ctx) (params : List Term) (n : Nat)
-    (links : List (Nat × Nat)) (prior : List Constructor) : Boundary → Prop where
-  | input {j} : j < n → End W Γ params n links prior (.input j)
+    (links : List (Nat × Nat)) (domains : List Term) (prior : List Constructor) : Boundary → Prop where
+  | input {j} : j < n → End W Γ params n links domains prior (.input j)
   | link {k a b} {r : Dim} : links[k]? = some (a,b) → r.width ≤ Γ.dims →
-      End W Γ params n links prior (.link (n+k) a b r)
+      End W Γ params n links domains prior (.link (n+k) a b r)
+  | branch {k a x} : domains[k]? = some a → Checks W Γ x a →
+      End W Γ params n links domains prior (.branch (n+links.length+k) x)
   | node {k c xs} {js : List Nat} {ds : List Dim} : prior[k]? = some c →
       Arguments W Γ params c.fields xs → c.Fits n links js →
+      BranchesFit W c (params ++ xs.items) (n+links.length) domains js →
       ds.length = c.arity → (∀ r ∈ ds, r.width ≤ Γ.dims) →
-      End W Γ params n links prior (.node k xs js ds)
+      End W Γ params n links domains prior (.node k xs js ds)
 
 inductive Constructors (W : World) (Γ : Ctx) : List Constructor → List Constructor → Level → Prop where
   | nil {prior} : Constructors W Γ prior [] 0
-  | cons {c : Constructor} {prior cs} {l m : Level} : Telescope W Γ c.fields l → c.ValidLinks →
+  | cons {c : Constructor} {prior cs} {l u m : Level} : Telescope W Γ c.fields l → c.ValidLinks →
+      Domains W (Γ.bindAll c.fields) c.branches u →
       (∀ pair ∈ c.faces,
         let valid := End W ((Γ.bindAll c.fields).extend c.arity)
-          (Term.vars Γ.vars.length c.fields.length) c.points c.links prior
+          (Term.vars Γ.vars.length c.fields.length) c.points c.links c.branches prior
         valid pair.1 ∧ valid pair.2) →
-      Constructors W Γ (prior ++ [c]) cs m → Constructors W Γ prior (c :: cs) (l.join m)
+      Constructors W Γ (prior ++ [c]) cs m → Constructors W Γ prior (c :: cs) (l.join (u.join m))
 
 /-- Compatibility is tested in a generic cube with the recursive
 inputs left free. All boundary tags refer strictly backwards. -/

@@ -24,10 +24,10 @@ private theorem checkedFace {W : World} {Γ : Ctx} {prior cs : List Constructor}
     (h : Constructors W Γ prior cs l) {k : Nat} {c : Constructor} {v : Dim × Boundary}
     (look : cs[k]? = some c) (hv : v ∈ c.walls) :
     End W ((Γ.bindAll c.fields).extend c.arity) (Term.vars Γ.vars.length c.fields.length)
-      c.points c.links (prior ++ cs.take k) v.2 := by
+      c.points c.links c.branches (prior ++ cs.take k) v.2 := by
   induction h generalizing k with
   | nil => simp at look
-  | @cons d before tail _ _ _ _ ends _ ih =>
+  | @cons d before tail _ _ _ _ _ _ ends _ ih =>
     cases k with
     | zero =>
       simp only [List.getElem?_cons_zero] at look
@@ -151,8 +151,8 @@ private theorem faceLt {W : World} (valid : W.Valid) {i k : Nat} {us : List Leve
   generalize v.2 = edge at good ⊢
   cases good with
   | input _ => exact under (selected _ _)
-  | link _ _ => exact under (Nat.zero_le _)
-  | @node j a fs js rs h fields _ _ _ =>
+  | link _ _ | branch _ _ => exact under (Nat.zero_le _)
+  | @node j a fs js rs h fields _ _ _ _ =>
     rw [List.getElem?_take] at h
     split at h
     · rename_i lt
@@ -176,6 +176,8 @@ inductive Step (W : World) : Term → Term → Prop where
   | link {d k c} {xs : Term} {rs j a b} : Term.constructor? W d k = some c →
       c.links[j]? = some (a,b) →
       Step W (c.linkAt xs j a b) (.intro d k xs rs)
+  | branch {d k c} {xs : Term} {rs j} : Term.constructor? W d k = some c →
+      j < c.branches.length → Step W (c.branchAt xs j) (.intro d k xs rs)
 
 private theorem decreases {W : World} (valid : W.Valid) {x y : Term} (h : Step W y x) :
     Lt (rank W y) (rank W x) := by
@@ -183,7 +185,7 @@ private theorem decreases {W : World} (valid : W.Valid) {x y : Term} (h : Step W
   | input eq sub =>
     rw [rank.eq_1,eq]
     exact under (member (List.mem_of_mem_take sub))
-  | link _ _ =>
+  | link _ _ | branch _ _ =>
     rw [rank.eq_1]
     exact under (Nat.zero_le _)
   | @boundary d k xs ds y eq =>
