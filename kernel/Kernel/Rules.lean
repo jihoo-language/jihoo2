@@ -1,3 +1,5 @@
+import Kernel.Interval
+
 /-! Specification of the dependent core. The syntax, binding operations,
     computation and typing judgments here are independent of inference,
     the normalization algorithm and its termination proof. -/
@@ -15,6 +17,9 @@ inductive Tm where
   | pair (first second family : Tm)
   | fst (p : Tm)
   | snd (p : Tm)
+  | line (family : Tm)
+  | dlam (body : Tm)
+  | dapp (p : Tm) (r : Dim)
   deriving DecidableEq, Repr
 
 namespace Tm
@@ -33,8 +38,30 @@ def rename (ρ : Nat → Nat) : Tm → Tm
   | .pair x y b => .pair (rename ρ x) (rename ρ y) (rename (lift ρ) b)
   | .fst p => .fst (rename ρ p)
   | .snd p => .snd (rename ρ p)
+  | .line a => .line (rename ρ a)
+  | .dlam t => .dlam (rename ρ t)
+  | .dapp p r => .dapp (rename ρ p) r
 
 abbrev wk := rename Nat.succ
+
+/-- Dimension zero is the most recent interval binder. Crossing a
+    term binder leaves dimensions alone. -/
+def dsub (θ : Nat → Dim) : Tm → Tm
+  | .var i => .var i
+  | .univ l => .univ l
+  | .pi a b => .pi (dsub θ a) (dsub θ b)
+  | .lam a t => .lam (dsub θ a) (dsub θ t)
+  | .app f x => .app (dsub θ f) (dsub θ x)
+  | .sigma a b => .sigma (dsub θ a) (dsub θ b)
+  | .pair x y b => .pair (dsub θ x) (dsub θ y) (dsub θ b)
+  | .fst p => .fst (dsub θ p)
+  | .snd p => .snd (dsub θ p)
+  | .line a => .line (dsub (Dim.up θ) a)
+  | .dlam t => .dlam (dsub (Dim.up θ) t)
+  | .dapp p r => .dapp (dsub θ p) (r.subst θ)
+
+abbrev dwk := dsub Dim.shift
+def dinst (t : Tm) (r : Dim) := t.dsub (Dim.single r)
 
 def up (σ : Nat → Tm) : Nat → Tm
   | 0 => .var 0
@@ -50,6 +77,9 @@ def subst (σ : Nat → Tm) : Tm → Tm
   | .pair x y b => .pair (subst σ x) (subst σ y) (subst (up σ) b)
   | .fst p => .fst (subst σ p)
   | .snd p => .snd (subst σ p)
+  | .line a => .line (subst (dwk ∘ σ) a)
+  | .dlam t => .dlam (subst (dwk ∘ σ) t)
+  | .dapp p r => .dapp (subst σ p) r
 
 def single (x : Tm) : Nat → Tm
   | 0 => x
@@ -72,6 +102,10 @@ inductive Par : Tm → Tm → Prop where
       Par x x' → Par y y' → Par b b' → Par (.pair x y b) (.pair x' y' b')
   | fst {p p'} : Par p p' → Par (.fst p) (.fst p')
   | snd {p p'} : Par p p' → Par (.snd p) (.snd p')
+  | line {a a'} : Par a a' → Par (.line a) (.line a')
+  | dlam {t t'} : Par t t' → Par (.dlam t) (.dlam t')
+  | dapp {p p' r} : Par p p' → Par (.dapp p r) (.dapp p' r)
+  | dbeta {t t' r} : Par t t' → Par (.dapp (.dlam t) r) (t'.dinst r)
   | beta {a b b' x x'} : Par b b' → Par x x' → Par (.app (.lam a b) x) (b'.inst x')
   | first {x x' y b} : Par x x' → Par (.fst (.pair x y b)) x'
   | second {x y y' b} : Par y y' → Par (.snd (.pair x y b)) y'
@@ -107,6 +141,9 @@ inductive HasType : Ctx → Tm → Tm → Prop where
       HasType Γ y (b.inst x) → HasType Γ (.pair x y b) (.sigma a b)
   | fst {Γ p a b} : HasType Γ p (.sigma a b) → HasType Γ (.fst p) a
   | snd {Γ p a b} : HasType Γ p (.sigma a b) → HasType Γ (.snd p) (b.inst (.fst p))
+  | line {Γ a i} : HasType (Γ.map Tm.dwk) a (.univ i) → HasType Γ (.line a) (.univ i)
+  | dlam {Γ t a} : HasType (Γ.map Tm.dwk) t a → HasType Γ (.dlam t) (.line a)
+  | dapp {Γ p a r} : HasType Γ p (.line a) → HasType Γ (.dapp p r) (a.dinst r)
   | conv {Γ t a b i} : HasType Γ t a → Conv a b → HasType Γ b (.univ i) → HasType Γ t b
 
 inductive WellFormed : Ctx → Prop where

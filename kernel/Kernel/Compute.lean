@@ -12,12 +12,14 @@ def headStep : (t : Tm) → Option { u // Par t u }
   | .fst t => (headStep t).map fun u => ⟨.fst u.val, .fst u.property⟩
   | .snd (.pair _ y _) => some ⟨y, .second (.refl _)⟩
   | .snd t => (headStep t).map fun u => ⟨.snd u.val, .snd u.property⟩
+  | .dapp (.dlam t) r => some ⟨t.dinst r, .dbeta (.refl _)⟩
+  | .dapp p r => (headStep p).map fun q => ⟨.dapp q.val r, .dapp q.property⟩
   | _ => none
 
 /-- Weak-head forms with different constructors cannot be convertible.
     Applications and projections are grouped as eliminations. -/
 inductive Head where
-  | index | sort | pi | lam | sigma | pair | elimination
+  | index | sort | pi | lam | sigma | pair | line | dlam | elimination
   deriving DecidableEq
 
 def Tm.head : Tm → Head
@@ -27,6 +29,8 @@ def Tm.head : Tm → Head
   | .lam .. => .lam
   | .sigma .. => .sigma
   | .pair .. => .pair
+  | .line .. => .line
+  | .dlam .. => .dlam
   | _ => .elimination
 
 variable {a b t u : Tm}
@@ -39,6 +43,9 @@ theorem fst_halt : headStep (.fst a) = none ↔ headStep a = none ∧ a.head ≠
 
 theorem snd_halt : headStep (.snd a) = none ↔ headStep a = none ∧ a.head ≠ .pair := by
   cases a <;> simp [headStep, head]
+
+theorem dapp_halt {r : Dim} : headStep (.dapp t r) = none ↔ headStep t = none ∧ t.head ≠ .dlam := by
+  cases t <;> simp [headStep, head]
 
 theorem Par.head (h : Par t u) (done : headStep t = none) :
     headStep u = none ∧ t.head = u.head := by
@@ -55,7 +62,11 @@ theorem Par.head (h : Par t u) (done : headStep t = none) :
     obtain ⟨d, n⟩ := snd_halt.mp done
     obtain ⟨d', e⟩ := ih d
     exact ⟨snd_halt.mpr ⟨d', e ▸ n⟩, rfl⟩
-  | beta | first | second => simp [headStep] at done
+  | dapp _ ih =>
+    obtain ⟨d, n⟩ := dapp_halt.mp done
+    obtain ⟨d', e⟩ := ih d
+    exact ⟨dapp_halt.mpr ⟨d', e ▸ n⟩, rfl⟩
+  | beta | dbeta | first | second => simp [headStep] at done
   | _ => exact ⟨rfl, rfl⟩
 
 theorem Steps.head (h : Steps t u) (done : headStep t = none) : t.head = u.head := by
@@ -76,6 +87,8 @@ def Tm.normal : Tm → Bool
   | .pair x y b => x.normal && y.normal && b.normal
   | .app f x => f.head != .lam && f.normal && x.normal
   | .fst p | .snd p => p.head != .pair && p.normal
+  | .line a | .dlam a => a.normal
+  | .dapp p _ => p.head != .dlam && p.normal
 
 theorem Par.normal (p : Par t u) (h : t.normal) : t = u := by
   induction p <;> simp [Tm.normal, Tm.head] at h <;> simp_all

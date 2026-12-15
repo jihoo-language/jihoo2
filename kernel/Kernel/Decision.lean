@@ -113,6 +113,30 @@ theorem infer_complete (h : HasType Γ t a) (wf : WellFormed Γ) :
     obtain ⟨b, _, _⟩ := v
     cases b <;> cases eq
     rfl
+  | line _ ia =>
+    obtain ⟨_, ⟨_, ha, _⟩, _⟩ := premises h
+    rw [infer]
+    apply bind_ok (ia ha (wf.dsub Dim.shift))
+    intro a
+    apply bind_ok (level_ok ha)
+    rintro ⟨_, _⟩
+    rfl
+  | dlam _ it =>
+    obtain ⟨_, ⟨_, ht, _⟩, _⟩ := premises h
+    rw [infer]
+    apply bind_ok (it ht (wf.dsub Dim.shift))
+    rintro ⟨_, _⟩
+    rfl
+  | dapp _ _ ip =>
+    obtain ⟨_, ⟨_, hp, _⟩, _⟩ := premises h
+    rw [infer]
+    apply bind_ok (ip hp wf)
+    intro p
+    have eq := head_ok (wf := wf) (r := p) hp rfl
+    generalize headType wf p = v at *
+    obtain ⟨b, _, _⟩ := v
+    cases b <;> cases eq
+    rfl
 
 theorem check_complete (h : HasType [] t a) : (check a t).isOk := by
   obtain ⟨_, ha⟩ := h.valid .nil

@@ -44,4 +44,31 @@ theorem transitive : HasType [] compose transitivity :=
 example : (evaluate bit (app flip no)).map Subtype.val = .ok yes := by cbv
 example : (check (equal (app flip no) no) (reflexivity yes)).isOk = false := by cbv
 
+-- Given A : I → U₂ and p : (i : I) → A i, turn p around.
+-- Its result is a section of i ↦ A (~i), even for an unknown A.
+def types := line (univ 2)
+def sectionOf (a : Tm) := line (dapp a.dwk (.var 0))
+def reverseType :=
+  pi types (pi (sectionOf (var 0)) (line (dapp (var 1) (Dim.var 0).rev)))
+def reverse :=
+  lam types (lam (sectionOf (var 0)) (dlam (dapp (var 0) (Dim.var 0).rev)))
+
+theorem reverse_section : HasType [] reverse reverseType :=
+  (check_iff _ _).mp (by cbv)
+
+-- Evaluating at a variable coordinate gives a nonconstant line of
+-- functions. Its ends evaluate an arbitrary input at opposite ends.
+def sampleType := pi (line bit) bit
+def sample (r : Dim) := lam (line bit) (dapp (var 0) r)
+def sweep := dlam (sample (.var 0))
+
+theorem sample_at (r : Dim) :
+    (evaluate sampleType (dapp sweep r)).map Subtype.val = .ok (sample r) := by
+  have h : HasType [] sweep (.line sampleType) := (check_iff _ _).mp (by cbv)
+  have step : Par (dapp sweep r) ((sample (.var 0)).dinst r) := .dbeta (.refl _)
+  have simplified : (sample (.var 0)).dinst r = sample r := by
+    simp [sample, dinst, dsub, Dim.single, Dim.cons, bit]
+  rw [simplified] at step
+  exact evaluate_eq.mpr ⟨.dapp h, step.steps, rfl⟩
+
 end Jihoo.Examples

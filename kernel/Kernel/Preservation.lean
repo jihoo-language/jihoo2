@@ -25,6 +25,16 @@ theorem HasType.pair_inv (h : HasType Γ (.pair x y b) u) :
     exact ⟨_, hx, hy, r.trans c⟩
   | _ => cases e
 
+theorem HasType.dlam_inv (h : HasType Γ (.dlam t) u) :
+    ∃ a, HasType (Γ.map dwk) t a ∧ Conv (.line a) u := by
+  generalize e : Tm.dlam t = p at h
+  induction h with
+  | dlam ht => cases e; exact ⟨_, ht, .refl _⟩
+  | conv _ c _ ih _ =>
+    obtain ⟨_, ht, r⟩ := ih e
+    exact ⟨_, ht, r.trans c⟩
+  | _ => cases e
+
 private theorem restore (wf : WellFormed Γ) (old : HasType Γ t a)
     (new : HasType Γ u b) (eq : Conv b a) : HasType Γ u a := by
   obtain ⟨_, ha⟩ := old.valid wf
@@ -84,6 +94,18 @@ theorem HasType.preserve (h : HasType Γ t a) (wf : WellFormed Γ) (p : Par t u)
       obtain ⟨_, _, second, eq⟩ := (ip wf (.pair (.refl _) py (.refl _))).pair_inv
       exact restore wf (.snd hp) second
         (eq.sigma_inv.2.inst (Par.first (.refl _)).steps.conv.symm)
+  | line _ ia =>
+    cases p with
+    | line pa => exact .line (ia (wf.dsub Dim.shift) pa)
+  | dlam _ it =>
+    cases p with
+    | dlam pt => exact .dlam (it (wf.dsub Dim.shift) pt)
+  | dapp hp ip =>
+    cases p with
+    | dapp pp => exact .dapp (ip wf pp)
+    | dbeta pb =>
+      obtain ⟨_, body, eq⟩ := (ip wf (.dlam pb)).dlam_inv
+      exact restore wf (.dapp hp) (body.dinst _) (eq.line_inv.dinst _)
   | conv _ c hb it _ => exact .conv (it wf p) c hb
 
 theorem HasType.preserveSteps (h : HasType Γ t a) (wf : WellFormed Γ) (p : Steps t u) :

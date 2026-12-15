@@ -52,7 +52,8 @@ a type under `A` and checks `y` at `B[x]`. The second projection of
 
 Universes are predicative with exact levels. `U i` has type `U (i+1)`.
 Products and sums take the maximum of their two levels. Conversion
-means reducing to a common term by beta reduction and pair projection.
+means reducing to a common term by function or interval beta reduction
+and pair projection.
 The rules include reduction under binders and in type annotations.
 
 The [implementation](../../kernel/Kernel/Check.lean) starts in the empty
@@ -76,6 +77,25 @@ the low child implies the high child. `Dim.ext` proves that agreement
 on all literal assignments implies structural equality. Substitution
 rebuilds the diagram so that identifying variables, changing their order
 or replacing one by a compound expression preserves these invariants.
+
+## Dependent lines
+
+`line A` is the type of sections of a family `A` over the interval.
+Both `line A` and the abstraction `dlam t` bind dimension zero. The
+index of an ordinary term variable stays the same under these binders.
+The type of `dapp p r` specializes the family of `p` at `r`. Applying
+`dlam t` substitutes the coordinate for the bound dimension in `t`.
+Dimensions are separate from ordinary types. A term can be closed in
+ordinary variables and still describe a cube with free dimensions.
+
+In the examples, `reverse_section` checks a function that reverses a
+line in an unknown family `A`. Its result at `i` has type `A (~i)`.
+`sample_at` computes a nonconstant line of functions. Its left and right
+ends evaluate a supplied line of Booleans at zero and one respectively.
+
+The theorem `evaluate_dsub` proves that specializing a successful
+evaluation gives the same normal form as evaluating the specialized
+input. This applies to faces, diagonals and arbitrary interval expressions.
 
 ## Guarantees and scope
 

@@ -86,18 +86,48 @@ example : (i.join j.rev).subst (Dim.cons k Dim.var) = k.join i.rev := by cbv
 example : ((i.join j).meet i.rev).subst (Dim.single Dim.zero) = i := by cbv
 end
 
+section
+open Jihoo.Examples
+private def constantType := dlam (univ 1)
+private def constantSection := dlam (univ 0)
+
+example : result (line (univ 1)) (app (app reverse constantType) constantSection) =
+    .ok constantSection := by cbv
+example : result sampleType (dapp sweep Dim.zero) = .ok (sample Dim.zero) := by cbv
+example : result sampleType (dapp sweep Dim.one) = .ok (sample Dim.one) := by cbv
+example : verdict (line (univ 0)) constantSection = .error .mismatch := by cbv
+example : verdict (line (univ 0)) (dlam (var 0)) = .error (.unbound 0) := by cbv
+example : verdict (univ 1) (dapp identity i) = .error .expectedLine := by cbv
+example : verdict (univ 1) (app constantSection (univ 0)) = .error .expectedFunction := by cbv
+
+-- The direction of the domain family matters.
+example : verdict (pi types (pi (sectionOf (var 0)) (sectionOf (var 1)))) reverse =
+    .error .mismatch := by cbv
+-- An ambient dimension moves past a new dimension binder. Ordinary
+-- variables only move under ordinary binders.
+example : (dlam (dapp (var 0) i)).inst (dapp (var 0) i) =
+    dlam (dapp (dapp (var 0) j) i) := by cbv
+example : (dlam (dapp (var 0) (i.meet j))).dinst i.rev =
+    dlam (dapp (var 0) (i.meet j.rev)) := by cbv
+example : verdict (pi (aliasOf 3 (line (univ 2))) (univ 2))
+    (lam (aliasOf 3 (line (univ 2))) (dapp (var 0) i)) = .ok 3 := by cbv
+example : sweep.dimensions = 0 := by cbv
+example : (sample j).dimensions = 2 := by cbv
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
   for name in [``Jihoo.Dim.ext, ``Jihoo.Dim.subst_subst, ``Jihoo.Dim.interior,
                ``Jihoo.Dim.eval_meet, ``Jihoo.Dim.eval_join, ``Jihoo.Dim.eval_rev,
                ``Jihoo.check, ``Jihoo.check_sound, ``Jihoo.check_iff,
-               ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.progress,
-               ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
+               ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.evaluate_dsub, ``Jihoo.progress,
+               ``Jihoo.HasType.dsub, ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
                ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,
                ``Jihoo.Model.fundamental, ``Jihoo.HasType.normalizes,
                ``Jihoo.normalize, ``Jihoo.normalForm_unique, ``Jihoo.consistency,
-               ``Jihoo.reject_false, ``Jihoo.Examples.flip_no, ``Jihoo.Examples.transitive] do
+               ``Jihoo.reject_false, ``Jihoo.Examples.flip_no, ``Jihoo.Examples.transitive,
+               ``Jihoo.Examples.reverse_section, ``Jihoo.Examples.sample_at] do
     for ax in ← collectAxioms name do
       unless ax == ``propext || ax == ``Quot.sound do
         throwError m!"{name} depends on unexpected axiom {ax}"

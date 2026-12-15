@@ -16,6 +16,9 @@ theorem Tm.normal_halt (h : t.normal) : headStep t = none := by
   | snd _ ih =>
     simp only [normal, Bool.and_eq_true, bne_iff_ne] at h
     exact snd_halt.mpr ⟨ih h.2, h.1⟩
+  | dapp _ _ ih =>
+    simp only [normal, Bool.and_eq_true, bne_iff_ne] at h
+    exact dapp_halt.mpr ⟨ih h.2, h.1⟩
   | _ => rfl
 
 def Normalizes (t : Tm) := ∃ v, Steps t v ∧ v.normal
@@ -64,6 +67,19 @@ theorem Neutral.snd (h : Neutral t) : Neutral (.snd t) := by
   refine ⟨.snd p, q.map Tm.snd Par.snd, ?_, .inr rfl⟩
   cases k <;> simp [normal, *]
 
+theorem Neutral.dapp (h : Neutral t) (r : Dim) : Neutral (.dapp t r) := by
+  obtain ⟨p, q, d, k⟩ := h
+  refine ⟨.dapp p r, q.map (.dapp · r) Par.dapp, ?_, .inr rfl⟩
+  cases k <;> simp [normal, *]
+
+theorem Normalizes.line (h : Normalizes a) : Normalizes (.line a) := by
+  obtain ⟨u, q, d⟩ := h
+  exact ⟨.line u, q.map Tm.line Par.line, d⟩
+
+theorem Normalizes.dlam (h : Normalizes t) : Normalizes (.dlam t) := by
+  obtain ⟨u, q, d⟩ := h
+  exact ⟨.dlam u, q.map Tm.dlam Par.dlam, d⟩
+
 theorem Normalizes.pi (ha : Normalizes a) (hb : Normalizes b) : Normalizes (.pi a b) := by
   obtain ⟨x, p, dx⟩ := ha
   obtain ⟨y, q, dy⟩ := hb
@@ -107,7 +123,7 @@ private def width : Tm → Nat
   | .univ _ => 0
   | .pi a b | .sigma a b | .lam a b | .app a b => max (width a) (width b)
   | .pair x y b => max (max (width x) (width y)) (width b)
-  | .fst p | .snd p => width p
+  | .fst p | .snd p | .line p | .dlam p | .dapp p _ => width p
 
 private theorem agree {σ δ : Nat → Tm} (h : ∀ i, i < width t → σ i = δ i) :
     t.subst σ = t.subst δ := by
@@ -119,6 +135,12 @@ private theorem agree {σ δ : Nat → Tm} (h : ∀ i, i < width t → σ i = δ
     | succ i => simp [up, r i (by omega)]
   induction t generalizing σ δ <;> simp only [width] at h <;> simp only [subst]
   case var i => exact h i (Nat.lt_succ_self i)
+  case line ih =>
+    congr 1; apply ih
+    intro i l; exact congrArg dwk (h i l)
+  case dlam ih =>
+    congr 1; apply ih
+    intro i l; exact congrArg dwk (h i l)
   all_goals
     congr 1 <;> apply_assumption <;>
       first | (intro i hi; apply h; omega) | (apply liftEq; intro i hi; apply h; omega)
@@ -137,5 +159,52 @@ theorem Normalizes.under (h : ∀ i, Normalizes (t.inst (.var i))) : Normalizes 
     | zero => simp [single, Tm.rename, ρ]
     | succ i => simp [single, Tm.rename, ρ, show i ≠ width t by omega]
   rwa [e, subst_var] at hn
+
+@[simp] theorem Tm.head_dsub (θ : Nat → Dim) : (t.dsub θ).head = t.head := by
+  cases t <;> rfl
+
+theorem Tm.normal_dsub (θ : Nat → Dim) : (t.dsub θ).normal = t.normal := by
+  induction t generalizing θ <;> simp [normal, dsub, *]
+
+theorem Normalizes.dsub (h : Normalizes t) (θ : Nat → Dim) : Normalizes (t.dsub θ) := by
+  obtain ⟨v, p, d⟩ := h
+  exact ⟨v.dsub θ, p.map (Tm.dsub θ) (fun q => q.dsub θ), by rwa [normal_dsub]⟩
+
+/-- Number of free interval slots required by a term. -/
+def Tm.dimensions : Tm → Nat
+  | .var _ | .univ _ => 0
+  | .pi a b | .lam a b | .sigma a b | .app a b => max a.dimensions b.dimensions
+  | .pair x y b => max (max x.dimensions y.dimensions) b.dimensions
+  | .fst p | .snd p => p.dimensions
+  | .line a | .dlam a => a.dimensions - 1
+  | .dapp p r => max p.dimensions r.width
+
+theorem Tm.dsub_agree {θ η : Nat → Dim} (h : ∀ i, i < t.dimensions → θ i = η i) :
+    t.dsub θ = t.dsub η := by
+  have liftEq {s d : Nat → Dim} {n : Nat} (r : ∀ i, i < n-1 → s i = d i) :
+      ∀ i, i < n → Dim.up s i = Dim.up d i := by
+    intro i hi
+    cases i with
+    | zero => rfl
+    | succ i => simp [Dim.up, r i (by omega)]
+  induction t generalizing θ η <;> simp only [dimensions] at h <;> simp only [dsub]
+  all_goals
+    congr 1 <;> first
+      | apply Dim.agree; intro i hi; apply h; omega
+      | apply_assumption; apply liftEq; exact h
+      | apply_assumption; intro i hi; apply h; omega
+
+theorem Normalizes.dim_under (h : ∀ i, Normalizes (t.dinst (.var i))) : Normalizes t := by
+  let θ := fun i => Dim.var (if i = t.dimensions then 0 else i+1)
+  have hn := (h t.dimensions).dsub θ
+  unfold dinst at hn
+  rw [dsub_dsub] at hn
+  have e : t.dsub (Dim.subst θ ∘ Dim.single (.var t.dimensions)) = t.dsub Dim.var := by
+    apply dsub_agree
+    intro i hi
+    cases i with
+    | zero => simp [Dim.single, Dim.cons, θ]
+    | succ i => simp [Dim.single, Dim.cons, θ, show i ≠ t.dimensions by omega]
+  rwa [e, dsub_id] at hn
 
 end Jihoo

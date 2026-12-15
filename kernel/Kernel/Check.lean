@@ -8,6 +8,7 @@ inductive Failure where
   | expectedType
   | expectedFunction
   | expectedPair
+  | expectedLine
   | mismatch
   deriving DecidableEq, Repr
 
@@ -118,6 +119,16 @@ def infer (Γ : Ctx) (wf : WellFormed Γ) (t : Tm) : Result (Inferred Γ t) :=
   | .snd p => do
     let ⟨.sigma _ b, hp⟩ := headType wf (← infer Γ wf p) | throw .expectedPair
     return ⟨b.inst (.fst p), .snd hp.1⟩
+  | .line a => do
+    let next := wf.dsub Dim.shift
+    let ⟨i, ha⟩ ← level next (← infer (Γ.map dwk) next a)
+    return ⟨.univ i, .line ha⟩
+  | .dlam body => do
+    let ⟨a, ht⟩ ← infer (Γ.map dwk) (wf.dsub Dim.shift) body
+    return ⟨.line a, .dlam ht⟩
+  | .dapp p r => do
+    let ⟨.line a, hp⟩ := headType wf (← infer Γ wf p) | throw .expectedLine
+    return ⟨a.dinst r, .dapp hp.1⟩
 
 /-- Check the caller's closed goal independently of the candidate.
     A success certifies both judgments about those exact inputs. -/

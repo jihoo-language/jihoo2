@@ -9,10 +9,19 @@ variable {a b t u v w : Tm}
   induction t <;> constructor <;> assumption
 
 theorem Par.rename (h : Par t u) (ρ : Nat → Nat) : Par (t.rename ρ) (u.rename ρ) := by
-  induction h generalizing ρ <;> simp only [Tm.rename, rename_inst]
+  induction h generalizing ρ <;> simp only [Tm.rename, rename_inst, rename_dinst]
+  case dbeta _ ib => exact .dbeta (ib ρ)
   case beta _ _ ib ix => exact .beta (ib (lift ρ)) (ix ρ)
   case first ix => exact .first (ix ρ)
   case second iy => exact .second (iy ρ)
+  all_goals constructor <;> apply_assumption
+
+theorem Par.dsub (h : Par t u) (θ : Nat → Dim) : Par (t.dsub θ) (u.dsub θ) := by
+  induction h generalizing θ <;> simp only [Tm.dsub, dsub_inst, dsub_dinst]
+  case dbeta _ ib => exact .dbeta (ib (Dim.up θ))
+  case beta _ _ ib ix => exact .beta (ib θ) (ix θ)
+  case first ix => exact .first (ix θ)
+  case second iy => exact .second (iy θ)
   all_goals constructor <;> apply_assumption
 
 theorem Par.subst (h : Par t u) {σ δ : Nat → Tm} (r : ∀ i, Par (σ i) (δ i)) :
@@ -21,7 +30,10 @@ theorem Par.subst (h : Par t u) {σ δ : Nat → Tm} (r : ∀ i, Par (σ i) (δ 
     cases i with
     | zero => exact .var 0
     | succ j => exact (eq j).rename Nat.succ
-  induction h generalizing σ δ <;> simp only [Tm.subst, subst_inst]
+  induction h generalizing σ δ <;> simp only [Tm.subst, subst_inst, subst_dinst]
+  case dbeta _ ib => exact .dbeta (ib fun i => (r i).dsub Dim.shift)
+  case dlam _ ib => exact .dlam (ib fun i => (r i).dsub Dim.shift)
+  case line _ ib => exact .line (ib fun i => (r i).dsub Dim.shift)
   case var i => exact r i
   case beta hb hx ihb ihx => exact .beta (ihb (under r)) (ihx r)
   case first ih => exact .first (ih r)
@@ -49,6 +61,10 @@ def Tm.dev : Tm → Tm
   | .fst p => .fst p.dev
   | .snd (.pair _ y _) => y.dev
   | .snd p => .snd p.dev
+  | .line a => .line a.dev
+  | .dlam t => .dlam t.dev
+  | .dapp (.dlam t) r => t.dev.dinst r
+  | .dapp p r => .dapp p.dev r
 
 theorem Par.triangle (h : Par t u) : Par u t.dev := by
   induction h with
@@ -61,6 +77,10 @@ theorem Par.triangle (h : Par t u) : Par u t.dev := by
   | @snd p p' hp ih =>
     cases p <;> simp only [dev] at * <;> try exact .snd ih
     cases hp; cases ih with | pair _ iy _ => exact .second iy
+  | @dapp p p' r hp ih =>
+    cases p <;> simp only [dev] at * <;> try exact .dapp ih
+    cases hp; cases ih with | dlam ib => exact .dbeta ib
+  | dbeta _ ib => exact ib.dsub _
   | beta _ _ ib ix => exact ib.inst ix
   | first _ ih | second _ ih => exact ih
   | _ => simp only [dev]; constructor <;> assumption
@@ -115,6 +135,14 @@ theorem Conv.inst (h : Conv t u) (r : Conv a b) : Conv (t.inst a) (u.inst b) :=
   (h.map (·.inst a) fun p => p.inst (.refl a)).trans
     (r.map (u.inst ·) fun p => (Par.refl u).inst p)
 
+theorem Conv.dsub (h : Conv t u) (θ : Nat → Dim) : Conv (t.dsub θ) (u.dsub θ) :=
+  h.map _ fun p => p.dsub θ
+
+theorem Conv.dinst (h : Conv t u) (r : Dim) : Conv (t.dinst r) (u.dinst r) :=
+  h.dsub _
+
+theorem Conv.line (h : Conv t u) : Conv (.line t) (.line u) := h.map _ Par.line
+
 theorem Conv.pi (h : Conv t u) (r : Conv a b) : Conv (.pi t a) (.pi u b) :=
   (h.map (.pi · a) fun p => .pi p (.refl a)).trans
     (r.map (.pi u ·) fun p => .pi (.refl u) p)
@@ -122,6 +150,25 @@ theorem Conv.pi (h : Conv t u) (r : Conv a b) : Conv (.pi t a) (.pi u b) :=
 theorem Conv.sigma (h : Conv t u) (r : Conv a b) : Conv (.sigma t a) (.sigma u b) :=
   (h.map (.sigma · a) fun p => .sigma p (.refl a)).trans
     (r.map (.sigma u ·) fun p => .sigma (.refl u) p)
+
+theorem Steps.line_inv (h : Steps (.line a) t) :
+    ∃ x, t = .line x ∧ Steps a x := by
+  generalize e : Tm.line a = p at h
+  induction h generalizing a with
+  | refl => exact ⟨_, e.symm, .refl _⟩
+  | step q _ ih =>
+    subst_vars
+    cases q with
+    | line l =>
+      obtain ⟨_, eq, hx⟩ := ih rfl
+      exact ⟨_, eq, .step l hx⟩
+
+theorem Conv.line_inv (h : Conv (.line t) (.line u)) : Conv t u := by
+  obtain ⟨_, l, r⟩ := h
+  obtain ⟨_, rfl, ha⟩ := l.line_inv
+  obtain ⟨_, eq, hx⟩ := r.line_inv
+  cases eq
+  exact ⟨_, ha, hx⟩
 
 theorem Steps.pi_inv (h : Steps (.pi a b) t) :
     ∃ x y, t = .pi x y ∧ Steps a x ∧ Steps b y := by

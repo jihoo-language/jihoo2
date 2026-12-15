@@ -23,6 +23,9 @@ def Premises (Γ : Ctx) (t u : Tm) : Prop :=
     ∃ i a, HasType Γ x a ∧ HasType (a :: Γ) b (.univ i) ∧ HasType Γ y (b.inst x) ∧ u = .sigma a b
   | .fst p => ∃ a b, HasType Γ p (.sigma a b) ∧ u = a
   | .snd p => ∃ a b, HasType Γ p (.sigma a b) ∧ u = b.inst (.fst p)
+  | .line b => ∃ i, HasType (Γ.map dwk) b (.univ i) ∧ u = .univ i
+  | .dlam body => ∃ b, HasType (Γ.map dwk) body b ∧ u = .line b
+  | .dapp p r => ∃ b, HasType Γ p (.line b) ∧ u = b.dinst r
 
 theorem premises (h : HasType Γ t a) : ∃ u, Premises Γ t u ∧ Conv u a := by
   induction h with
@@ -35,6 +38,7 @@ theorem premises (h : HasType Γ t a) : ∃ u, Premises Γ t u ∧ Conv u a := b
   | lam ha ht | app ha ht => exact ⟨_, ⟨_, _, ha, ht, rfl⟩, .refl _⟩
   | pair hx hb hy => exact ⟨_, ⟨_, _, hx, hb, hy, rfl⟩, .refl _⟩
   | fst hf | snd hf => exact ⟨_, ⟨_, _, hf, rfl⟩, .refl _⟩
+  | line h | dlam h | dapp h => exact ⟨_, ⟨_, h, rfl⟩, .refl _⟩
 
 /-- Any two types of the same explicit term agree up to conversion. -/
 theorem HasType.unique (h : HasType Γ t a) (k : HasType Γ t b) : Conv a b := by
@@ -66,6 +70,15 @@ theorem HasType.unique (h : HasType Γ t a) (k : HasType Γ t b) : Conv a b := b
   | snd _ ip =>
     obtain ⟨_, ⟨_, _, hp, rfl⟩, eq⟩ := premises k
     exact ((ip hp).sigma_inv.2.inst (.refl _)).trans eq
+  | line _ ia =>
+    obtain ⟨_, ⟨_, ha, rfl⟩, eq⟩ := premises k
+    exact (ia ha).trans eq
+  | dlam _ it =>
+    obtain ⟨_, ⟨_, ht, rfl⟩, eq⟩ := premises k
+    exact (it ht).line.trans eq
+  | dapp _ ip =>
+    obtain ⟨_, ⟨_, hp, rfl⟩, eq⟩ := premises k
+    exact ((ip hp).line_inv.dinst _).trans eq
 
 theorem no_self_universe (Γ : Ctx) (i : Nat) : ¬ HasType Γ (.univ i) (.univ i) := by
   intro h
@@ -78,6 +91,8 @@ inductive Value : Tm → Prop where
   | sigma (a b : Tm) : Value (.sigma a b)
   | lam (a t : Tm) : Value (.lam a t)
   | pair (x y b : Tm) : Value (.pair x y b)
+  | line (a : Tm) : Value (.line a)
+  | dlam (t : Tm) : Value (.dlam t)
 
 /-- If the only parameters are types, a weak-head form cannot be a
     stuck elimination. A variable in this context has a universe type. -/
@@ -85,7 +100,8 @@ private def Canonical (t a : Tm) : Prop :=
   match t with
   | .lam .. => ∃ x y, Conv (.pi x y) a
   | .pair .. => ∃ x y, Conv (.sigma x y) a
-  | .app .. | .fst .. | .snd .. => False
+  | .dlam .. => ∃ b, Conv (.line b) a
+  | .app .. | .fst .. | .snd .. | .dapp .. => False
   | _ => ∃ l, Conv (.univ l) a
 
 private theorem functionValue (h : Canonical t (.pi a b)) : t.head = .lam := by
@@ -98,6 +114,13 @@ private theorem pairValue (h : Canonical t (.sigma a b)) : t.head = .pair := by
   cases t <;> simp only [Canonical] at h <;> try contradiction
   case pair => rfl
   case lam => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
+  all_goals obtain ⟨_, c⟩ := h; cases c.head rfl rfl
+
+private theorem lineValue (h : Canonical t (.line a)) : t.head = .dlam := by
+  cases t <;> simp only [Canonical] at h <;> try contradiction
+  case dlam => rfl
+  case lam => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
+  case pair => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
   all_goals obtain ⟨_, c⟩ := h; cases c.head rfl rfl
 
 private theorem canonical (types : ∀ {i b}, Lookup Γ i b → ∃ j, b = .univ j)
@@ -131,6 +154,13 @@ private theorem canonical (types : ∀ {i b}, Lookup Γ i b → ∃ j, b = .univ
     obtain ⟨_, ⟨_, _, hp, _⟩, _⟩ := premises typed
     obtain ⟨done, no⟩ := snd_halt.mp halt
     exact (no (pairValue (ih hp done))).elim
+  | line | dlam =>
+    obtain ⟨_, ⟨_, _, rfl⟩, e⟩ := premises typed
+    exact ⟨_, e⟩
+  | dapp p _ ih =>
+    obtain ⟨_, ⟨_, hp, _⟩, _⟩ := premises typed
+    obtain ⟨done, no⟩ := dapp_halt.mp halt
+    exact (no (lineValue (ih hp done))).elim
 
 theorem progress (typed : HasType [] t a) (halt : headStep t = none) : Value t := by
   have h := canonical (by intro i b l; cases l) typed halt

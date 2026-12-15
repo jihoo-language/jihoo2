@@ -9,8 +9,10 @@ trap 'rm -- "$proofs"' EXIT
 lake env leanexport Examples -- \
     Jihoo.Dim.ext Jihoo.Dim.subst_subst Jihoo.Dim.interior Jihoo.Dim.meet_join \
     Jihoo.check_iff Jihoo.evaluate_iff Jihoo.reject_false Jihoo.no_self_universe \
+    Jihoo.evaluate_dsub Jihoo.HasType.dsub \
     Jihoo.HasType.normalizes Jihoo.HasType.unique Jihoo.HasType.preserve \
     Jihoo.normalForm_unique Jihoo.Steps.confluent \
+    Jihoo.Examples.reverse_section Jihoo.Examples.sample_at \
     Jihoo.Examples.flip_no Jihoo.Examples.transitive > "$proofs"
 lake env leanchecker --from-export "$proofs"
 lake env nanoda_bin nanoda.json < "$proofs"
