@@ -113,6 +113,32 @@ theorem bent_rejected : (checkCube sampleType tile bent).isOk = false := by
     Dim.subst_var, θ, Dim.single, Dim.cons, Dim.zero_meet] at eq
   exact (Dim.interior 0).1 (Tm.dapp.inj (Tm.lam.inj eq).2).2.symm
 
+-- Ask for the sampling coordinate, without supplying the interior.
+-- The left edge may have a different value away from the corners.
+def walls (left : Dim) : List Dim.Wall :=
+  [⟨horizontal.rev, left⟩, ⟨horizontal, vertical⟩,
+   ⟨vertical.rev, Dim.zero⟩, ⟨vertical, horizontal⟩]
+
+def bentCoord := vertical.meet vertical.rev
+
+def inferredTile (left : Dim) := sample (Dim.extend (walls left))
+
+theorem straight_interior : inferredTile Dim.zero = tile := by cbv
+
+theorem bent_filled : Fills [] sampleType (inferredTile bentCoord) bent := by
+  have ok : Dim.Compatible (walls bentCoord) := (Dim.solve_iff _).mp (by cbv)
+  obtain ⟨h, step, _⟩ := evaluate_eq.mp (sample_at (Dim.extend (walls bentCoord)))
+  exact ok.extend.fills sample (h.preserveSteps .nil step)
+    fun θ v e => by rw [sample_subst, sample_subst, e]
+
+theorem curved_interior : inferredTile bentCoord ≠ tile := by
+  intro e
+  have edge : (inferredTile bentCoord).dsub (Dim.cons Dim.zero Dim.shift) = bentEdge := by cbv
+  rw [e] at edge
+  have c : tile.dsub (Dim.cons Dim.zero Dim.shift) = sample Dim.zero := by cbv
+  rw [c] at edge
+  exact (Dim.interior 1).1 (Tm.dapp.inj (Tm.lam.inj edge).2).2.symm
+
 -- Each function has the form λ x y z A t f. body. Inside body the
 -- arguments have indices 5, 4, 3 and the two choices have indices 1, 0.
 private def boolean3 (body : Tm) :=

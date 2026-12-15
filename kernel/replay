@@ -11,6 +11,9 @@ lake env leanexport Examples -- \
     Jihoo.check_iff Jihoo.evaluate_iff Jihoo.reject_false Jihoo.no_self_universe \
     Jihoo.checkCube_iff Jihoo.Fills.dsub Jihoo.Fills.compatible Jihoo.HasPath.connection \
     Jihoo.Examples.bent_rejected \
+    Jihoo.Dim.extend_iff Jihoo.Dim.solve_iff Jihoo.Dim.Extends.least Jihoo.Dim.Extends.dsub \
+    Jihoo.HasType.fillLine Jihoo.fillLine_iff Jihoo.Examples.bent_filled \
+    Jihoo.Examples.curved_interior Jihoo.Examples.straight_interior \
     Jihoo.checkPath_iff Jihoo.HasPath.dsub Jihoo.HasPath.refl Jihoo.HasPath.reverse \
     Jihoo.HasPath.ap Jihoo.Examples.sweep_path Jihoo.Examples.distinct_ends \
     Jihoo.Tm.erase_dsub Jihoo.HasPath.same_code Jihoo.HasPath.execute_eq Jihoo.execute_correct \

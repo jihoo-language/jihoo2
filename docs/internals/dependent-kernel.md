@@ -155,8 +155,30 @@ catches the error.
 
 `HasPath.connection` constructs this shape for any dependent path.
 `Fills.compatible` proves agreement of accepted sides on their entire
-intersection. The checker takes the filling as input. It does not infer
-a missing side of an arbitrary open box.
+intersection.
+
+### Constructing a filling along a line
+
+[`fillLine A p walls`](../../kernel/Kernel/Fill.lean) takes a line
+`p : line A`. Each wall gives a face condition and the coordinate at
+which to evaluate the line there. The operation returns an interior
+coordinate `r` with a proof that `p r` has type `A[r]` and fills all
+the walls. This construction also works with a varying family.
+
+[`Dim.solve`](../../kernel/Kernel/Extension.lean) restricts each requested
+coordinate to each consistent face of its condition, meets the result
+with that face's literals, and joins the pieces. It then checks this
+candidate against all faces. `Dim.solve_iff` proves that a solution exists
+exactly when the coordinates agree on every intersection.
+`Dim.Extends.least` proves that any other solution is true on at least
+the same literal assignments.
+
+For `sweep` with `walls Dim.zero`, the solver constructs `i ∧ j`. With
+`walls bentCoord` it produces a different coordinate. The previous
+interior fails the changed boundary, and `bent_filled` proves the new one
+succeeds. The solver requires compatible coordinates even when a constant
+line could hide their disagreement. General composition in arbitrary
+types remains outside this construction.
 
 ## Erasure
 

@@ -147,10 +147,26 @@ private theorem ctxOk : WellFormed ctx := by
     (dapp (var 0) Dim.one) (var 0)).isOk
 #guard (checkPathIn ctxOk (dapp (var 1) i) (dapp (var 0) Dim.one)
     (dapp (var 0) Dim.one) (var 0)).problem == some (.endpoint false (.invalid .mismatch))
+#guard (fillLineIn ctxOk (dapp (var 1) i) (var 0) (walls bentCoord)).isOk
+#guard !(fillLineIn ctxOk (dapp (var 1) i) (var 1) (walls bentCoord)).isOk
 end
 
 section
 open Jihoo.Examples
+-- Solve the whole boundary of a line, including a nonconstant left edge.
+#guard (fillLine sampleType sweep (walls Dim.zero)).toOption.map Subtype.val == some (i.meet j)
+#guard (fillLine sampleType sweep (walls bentCoord)).isOk
+#guard (checkCube sampleType (inferredTile bentCoord) bent).isOk
+#guard !(checkCube sampleType (inferredTile bentCoord) edges).isOk
+#guard !(fillLine sampleType sweep (walls Dim.one)).isOk
+#guard !(Dim.solve [⟨i, j.meet j.rev⟩, ⟨i, Dim.zero⟩]).isSome
+#guard (Dim.solve [⟨i.join j, i.meet j⟩, ⟨i, j⟩, ⟨j, i⟩]).isSome
+#guard (Dim.solve [⟨i.meet i.rev, Dim.one⟩]).map Subtype.val == some Dim.zero
+#guard (Dim.solve [⟨Dim.one, k.rev⟩]).map Subtype.val == some k.rev
+#guard (Dim.solve [⟨i, j⟩, ⟨i.rev, k⟩]).isSome
+#guard (Dim.solve []).map Subtype.val == some Dim.zero
+#guard !(fillLine sampleType (var 0) []).isOk
+
 -- The two corner restrictions of the bent edge agree with the boundary.
 example : bentEdge.dsub (Dim.cons i (Dim.single Dim.zero)) = sample Dim.zero := by cbv
 example : bentEdge.dsub (Dim.cons i (Dim.single Dim.one)) = sample Dim.zero := by cbv
@@ -226,6 +242,10 @@ run_cmd do
                ``Jihoo.Dim.covers, ``Jihoo.Dim.restrict_face, ``Jihoo.checkCube_iff,
                ``Jihoo.HasPath.connection, ``Jihoo.Fills.dsub, ``Jihoo.Fills.compatible,
                ``Jihoo.Examples.bent_rejected,
+               ``Jihoo.Dim.extend_iff, ``Jihoo.Dim.solve_iff, ``Jihoo.Dim.Extends.least,
+               ``Jihoo.Dim.Extends.dsub, ``Jihoo.Dim.Extends.fills, ``Jihoo.HasType.fillLine,
+               ``Jihoo.fillLine_iff, ``Jihoo.Examples.bent_filled, ``Jihoo.Examples.straight_interior,
+               ``Jihoo.Examples.curved_interior,
                ``Jihoo.checkPath_iff, ``Jihoo.HasPath.dsub, ``Jihoo.HasPath.reverse,
                ``Jihoo.HasPath.refl, ``Jihoo.HasPath.funExt, ``Jihoo.HasPath.ap,
                ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,
