@@ -139,6 +139,81 @@ theorem curved_interior : inferredTile bentCoord ≠ tile := by
   rw [c] at edge
   exact (Dim.interior 1).1 (Tm.dapp.inj (Tm.lam.inj edge).2).2.symm
 
+-- Evaluate a square of Booleans at two independent coordinates.
+-- Going along its bottom and then up the right edge composes to a
+-- diagonal when the second coordinate is filled by their meet.
+def observeType := pi (line (line bit)) bit
+def observe (i j : Dim) := lam (line (line bit)) (dapp (dapp (var 0) i) j)
+def across := dlam (observe horizontal Dim.zero)
+def upward := dlam (observe Dim.one horizontal)
+def diagonal := dlam (observe horizontal horizontal)
+def diagonalSquare := observe horizontal (horizontal.meet vertical)
+
+def around := composePaths observeType (observe Dim.zero Dim.zero) (observe Dim.one Dim.zero)
+  (observe Dim.one Dim.one) across upward
+
+private theorem observe_typed (r s : Dim) : HasType [] (observe r s) observeType := by
+  have ty : HasType [] (line (line bit)) (univ 1) := (check_iff _ _).mp (by cbv)
+  have arg : HasType [line (line bit)] (var 0) (line (line bit)) := .var (.here (a := line (line bit)))
+  have p : HasType [line (line bit)] (dapp (var 0) r) (line bit) := .dapp arg
+  exact .lam ty (.dapp p)
+
+private theorem observe_subst (r s : Dim) (θ : Nat → Dim) :
+    (observe r s).dsub θ = observe (r.subst θ) (s.subst θ) := by simp [observe, bit, dsub]
+
+private theorem observe_at (r s t : Dim) :
+    Conv (dapp (dlam (observe r s)) t)
+      (observe (r.subst (Dim.single t)) (s.subst (Dim.single t))) := by
+  apply (Par.dbeta (.refl _)).steps.conv.trans
+  rw [dinst, observe_subst]
+
+private theorem trace (r s : Dim) :
+    HasPath [] observeType.dwk
+      (observe (r.subst (Dim.single Dim.zero)) (s.subst (Dim.single Dim.zero)))
+      (observe (r.subst (Dim.single Dim.one)) (s.subst (Dim.single Dim.one)))
+      (dlam (observe r s)) :=
+  ⟨.dlam (observe_typed _ _), ⟨observe_typed _ _, observe_at _ _ _⟩,
+    ⟨observe_typed _ _, observe_at _ _ _⟩⟩
+
+private theorem rev_zero {r : Dim} (e : r.rev = Dim.one) : r = Dim.zero := by
+  rw [← Dim.rev_rev r, e]; rfl
+
+theorem around_square : Composes [] observeType (observe Dim.zero Dim.zero)
+    (observe Dim.one Dim.zero) (observe Dim.one Dim.one) across upward diagonalSquare := by
+  have bottom : HasPath [] observeType.dwk (observe Dim.zero Dim.zero) (observe Dim.one Dim.zero)
+      across := by simpa [across, horizontal, Dim.single, Dim.cons, Dim.zero] using trace horizontal Dim.zero
+  have right : HasPath [] observeType.dwk (observe Dim.one Dim.zero) (observe Dim.one Dim.one)
+      upward := by simpa [upward, horizontal, Dim.single, Dim.cons, Dim.one] using trace Dim.one horizontal
+  refine ⟨bottom, right, observe_typed _ _, ?_⟩
+  simp only [horn, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true]
+  refine ⟨?_, ?_, ?_⟩
+  all_goals
+    intro θ eq
+    simp only [Dim.subst_rev, Dim.subst_var] at eq
+  · have h := rev_zero eq
+    simp only [diagonalSquare, observe_subst, horizontal, Dim.subst_meet, Dim.subst_var, h,
+      Dim.zero_meet]
+    exact ⟨observe_typed _ _, .refl _⟩
+  · have closed : upward.overSquare.dsub θ = upward := by
+      simp [upward, horizontal, overSquare, dwk, dsub, observe_subst, Dim.up, Dim.one]
+    simp only [diagonalSquare, observe_subst, horizontal, vertical, Dim.subst_meet, Dim.subst_var,
+      eq, Dim.one_meet, dsub, closed]
+    refine ⟨.dapp right.line, ?_⟩
+    simpa [upward, horizontal, Dim.single, Dim.cons, Dim.one] using (observe_at Dim.one horizontal (θ 1)).symm
+  · have h := rev_zero eq
+    have closed : across.overSquare.dsub θ = across := by
+      simp [across, horizontal, overSquare, dwk, dsub, observe_subst, Dim.up, Dim.zero]
+    simp only [diagonalSquare, observe_subst, horizontal, vertical, Dim.subst_meet, Dim.subst_var,
+      h, Dim.meet_zero, dsub, closed]
+    refine ⟨.dapp bottom.line, ?_⟩
+    simpa [across, horizontal, Dim.single, Dim.cons, Dim.zero] using (observe_at horizontal Dim.zero (θ 0)).symm
+
+theorem diagonal_path :
+    HasPath [] observeType.dwk (observe Dim.zero Dim.zero) (observe Dim.one Dim.one) diagonal := by
+  have eq : diagonalSquare.top = diagonal := by cbv
+  rw [← eq]
+  exact around_square.path
+
 -- Each function has the form λ x y z A t f. body. Inside body the
 -- arguments have indices 5, 4, 3 and the two choices have indices 1, 0.
 private def boolean3 (body : Tm) :=

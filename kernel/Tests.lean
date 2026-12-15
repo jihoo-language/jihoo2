@@ -153,6 +153,37 @@ end
 
 section
 open Jihoo.Examples
+-- Compose two perpendicular observations of a square. The inferred
+-- top edge varies both coordinates even though each input varies one.
+#guard around.toOption.map (fun f => f.val == diagonalSquare) == some true
+#guard around.toOption.map (fun f => f.val.top == diagonal) == some true
+#guard (checkPath observeType (observe Dim.zero Dim.zero) (observe Dim.one Dim.one) diagonal).isOk
+#guard (composePaths sampleType start finish start sweep (sweep.reparam i.rev)).toOption.map
+  (fun f => f.val.top == start.constant) == some true
+
+private def firstFailure := composePaths sampleType start start finish sweep sweep
+private def secondFailure := composePaths sampleType start finish finish sweep sweep
+#guard match firstFailure with | .error (.first _) => true | _ => false
+#guard match secondFailure with | .error (.second _) => true | _ => false
+
+-- The square candidate has to meet all three edges. A constant square
+-- happens to have the correct outer endpoints in the round trip.
+#guard !(checkCube sampleType start (horn start sweep (sweep.reparam i.rev))).isOk
+
+-- Compose in an ordinary open context, with the input line unknown.
+private theorem lineCtx : WellFormed [line bit] :=
+  .cons .nil (a := line bit) (i := 1) ((check_iff _ _).mp (by cbv))
+#guard (composeIn lineCtx bit (dapp (var 0) Dim.zero) (dapp (var 0) Dim.one)
+  (dapp (var 0) Dim.zero) (var 0) ((var 0).reparam i.rev)).isOk
+
+-- A dimension binder inside an endpoint must stay distinct from the
+-- two new coordinates of the composition square.
+private def nested (r : Dim) := dlam (observe (r.wk) (Dim.var 0))
+private def nestedPath := dlam (nested i)
+#guard (composePaths (line observeType) (nested Dim.zero) (nested Dim.one)
+    (nested Dim.zero) nestedPath (nestedPath.reparam i.rev)).toOption.map
+      (fun f => f.val.top == (nested Dim.zero).constant) == some true
+
 -- Solve the whole boundary of a line, including a nonconstant left edge.
 #guard (fillLine sampleType sweep (walls Dim.zero)).toOption.map Subtype.val == some (i.meet j)
 #guard (fillLine sampleType sweep (walls bentCoord)).isOk
@@ -246,6 +277,8 @@ run_cmd do
                ``Jihoo.Dim.Extends.dsub, ``Jihoo.Dim.Extends.fills, ``Jihoo.HasType.fillLine,
                ``Jihoo.fillLine_iff, ``Jihoo.Examples.bent_filled, ``Jihoo.Examples.straight_interior,
                ``Jihoo.Examples.curved_interior,
+               ``Jihoo.Composes.path, ``Jihoo.composeIn, ``Jihoo.Examples.around_square,
+               ``Jihoo.Examples.diagonal_path, ``Jihoo.Examples.around,
                ``Jihoo.checkPath_iff, ``Jihoo.HasPath.dsub, ``Jihoo.HasPath.reverse,
                ``Jihoo.HasPath.refl, ``Jihoo.HasPath.funExt, ``Jihoo.HasPath.ap,
                ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,

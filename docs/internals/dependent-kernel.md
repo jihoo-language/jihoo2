@@ -23,6 +23,8 @@ open Jihoo Jihoo.Tm Jihoo.Examples
 #eval (checkPath sampleType (sample Dim.zero) (sample Dim.zero) sweep).isOk
 #eval (checkCube sampleType tile edges).isOk
 #eval (checkCube sampleType tile bent).isOk
+#eval (checkCube sampleType (inferredTile bentCoord) bent).isOk
+#eval around.toOption.map (fun f => f.val.top == diagonal)
 EOF_LEAN
 ```
 
@@ -34,6 +36,8 @@ true
 false
 true
 false
+true
+some true
 ```
 
 The [examples](../../kernel/Examples.lean) encode a Boolean as a function
@@ -49,8 +53,10 @@ makes the same candidate fail. The computation and the proof use only
 the rules below.
 
 The next pair checks a [path between functions](#paths). Changing the
-requested right endpoint changes the verdict. The last pair checks
-[a square](#cube-boundaries) with two different left edges.
+requested right endpoint changes the verdict. The next three lines
+check [a square](#cube-boundaries) with two different left edges, then
+construct a new interior for the changed boundary. The last line
+compares a [composite path](#path-composition) with a diagonal.
 
 ## What the checker decides
 
@@ -179,6 +185,23 @@ interior fails the changed boundary, and `bent_filled` proves the new one
 succeeds. The solver requires compatible coordinates even when a constant
 line could hide their disagreement. General composition in arbitrary
 types remains outside this construction.
+
+### Path composition
+
+[`composePaths A x y z p q`](../../kernel/Kernel/Compose.lean) first
+checks paths `p` from `x` to `y` and `q` from `y` to `z` in a fixed type
+`A`. It looks for a square with left edge constantly `x`, bottom edge
+`p` and right edge `q`. The proposal comes from interpolating the
+interval expressions in the normal forms of the two paths. The
+checker then verifies the proposed term against its type and all three
+edges. A failed proposal leaves open whether another filling exists.
+
+On success, `f.val` is the entire square. `Composes.path` proves that
+`f.val.top` connects `x` to `z`. In the example `around`, both paths
+observe a square of Booleans. The first observes it at `(i, 0)`, the
+second at `(1, j)`. The generated square observes it at `(i, i ∧ j)`,
+so the top edge is the diagonal `(i, i)`. The example also gives an
+explicit derivation of the three edges in `around_square`.
 
 ## Erasure
 
