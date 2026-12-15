@@ -1,42 +1,18 @@
 import Examples
+import Driver.Command
 
 /-! Print checked bitwise expressions as ordinary Jihoo code for the
     native test. The proofs end at the expression trees. -/
 
 open Jihoo Jihoo.Word Jihoo.Examples
 
-private def expression : Gate → String
-  | .x => "x"
-  | .y => "y"
-  | .z => "z"
-  | .zero => "(0 as u64)"
-  | .ones => "(!(0 as u64))"
-  | .and a b => "(" ++ expression a ++ " & " ++ expression b ++ ")"
-  | .or a b => "(" ++ expression a ++ " | " ++ expression b ++ ")"
-  | .xor a b => "(" ++ expression a ++ " ^ " ++ expression b ++ ")"
-
 private def gate (t : Tm) : IO Gate := do
   match Word.compile t with
   | .ok g => return g
   | .error e => throw (IO.userError s!"rejected Boolean program: {repr e}")
 
-private def emit (name args : String) (stores : List (String × Gate)) : IO Unit := do
-  IO.println "#[no_alloc]\n#[no_panic]"
-  IO.println ("export fn jihoo_" ++ name ++ "(" ++ args ++ "a: *u64, b: *u64, c: *u64, n: i64) {")
-  IO.println "    for i in 0..n {"
-  IO.println "        unsafe {"
-  IO.println "            let x = *(a + i)"
-  IO.println "            let y = *(b + i)"
-  IO.println "            let z = *(c + i)"
-  for (dst,g) in stores do
-    IO.println ("            *(" ++ dst ++ " + i) = " ++ expression g)
-  IO.println "        }\n    }\n}\n"
-
 private def emitLoop (name : String) (g : Gate) : IO Unit :=
-  emit name "dst: *u64, " [("dst",g)]
-
-private def emitInPlace (name : String) (g : Circuit) : IO Unit :=
-  emit name "" [("a",g.x),("b",g.y),("c",g.z)]
+  IO.println (Driver.emitLoop name g)
 
 private def verified (e : Except Kan.EquivError Loop) : IO Loop :=
   match e with
@@ -44,8 +20,10 @@ private def verified (e : Except Kan.EquivError Loop) : IO Loop :=
   | .error why => throw (IO.userError s!"rejected reversible program: {repr why}")
 
 private def emitRoutes : IO Unit := do
-  let p := rotationByPairs
-  let .ok q := byControls | throw (IO.userError "rejected the control predicate")
+  let .ok p := Paths.rotation.expect tripleCode tripleCode |
+    throw (IO.userError "rejected the rotation")
+  let .ok q := Paths.controls.expect tripleCode tripleCode |
+    throw (IO.userError "rejected the control predicate")
   unless (p.compare (← verified rotation) triples).isOk &&
       (q.compare (← verified controlledFlip) triples).isOk do
     throw (IO.userError "compositional and enumerated paths disagree")
@@ -53,9 +31,12 @@ private def emitRoutes : IO Unit := do
   unless g.x == .x && g.y == .y do
     throw (IO.userError "controlled flip changed a control bit")
   emitLoop "controlled" g.z
-  let r := p.trans q
-  emitInPlace "forward" (Circuit.compile r)
-  emitInPlace "backward" (Circuit.compile r.reverse)
+  let .ok result := Driver.run (← IO.FS.readFile "samples/words.sexp") |
+    throw (IO.userError "rejected the route input")
+  let some program := result.code | throw (IO.userError "no generated program")
+  unless program == Driver.emitPair (p.trans q) do
+    throw (IO.userError "the path file and the embedded program disagree")
+  IO.println program
 
 private def emitTables : IO Unit := do
   for n in [:256] do

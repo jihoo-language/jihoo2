@@ -26,7 +26,7 @@ def main():
     opt = "-O" + args.O
     os.chdir(ROOT)
     run(["./dev"])
-    run(["lake", "build", "Examples"], cwd=KERNEL)
+    run(["lake", "build", "Examples", "Driver.Command"], cwd=KERNEL)
     cc = shlex.split(os.getenv("CC", "cc"))
     version = subprocess.check_output([*cc, "--version"], text=True).splitlines()[0]
     env = {**os.environ, "JIHOO_PATH": str(ROOT / "lib"), "JIHOO_BACKEND": "tinyasm"}

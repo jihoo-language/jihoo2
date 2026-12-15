@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Keep build output separate from the generated Jihoo source.
+set -euo pipefail
+root=$(cd "$(dirname "$0")" && pwd)
+(cd "$root" && lake -q build route >&2)
+exec "$root/.lake/build/bin/route" "$@"

@@ -191,6 +191,8 @@ Lean project. Its proofs cover erasure and the specialization of
 three-input Boolean functions to bitwise expressions. Ordinary Jihoo
 builds have no dependency on Lean. The [groupoid model](docs/internals/kan.md)
 also supports transport, path composition and univalence for sets.
+Use [path files](docs/internals/path-files.md) to check reversible paths
+and generate ordinary Jihoo functions for three arrays of words.
 
 [Certified slice extents](docs/language/extents.md) use shape guards and
 unsigned coordinate cuts to check `extent_at` and `extent_slice` at compile

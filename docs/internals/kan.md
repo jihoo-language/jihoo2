@@ -222,6 +222,9 @@ vector.
 
 ## Checking raw path expressions
 
+Run [a path file](path-files.md) with `./kernel/route` to check paths,
+compute values and generate Jihoo source.
+
 [Path expressions](../../kernel/Word/PathExpr.lean) need no embedded
 Lean proofs. The inputs are raw core terms, dimensions, and finite
 domain descriptions built from `bit`, `prod` and `lines`. The

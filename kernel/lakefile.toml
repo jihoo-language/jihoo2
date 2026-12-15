@@ -27,3 +27,10 @@ name = "Audit"
 [[lean_exe]]
 name = "proofExport"
 root = "ProofExport"
+
+[[lean_lib]]
+name = "Driver"
+
+[[lean_exe]]
+name = "route"
+root = "Route"
