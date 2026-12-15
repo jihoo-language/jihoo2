@@ -22,8 +22,6 @@
     (off (elim Bit (b (prop (code off b))) y (off oneProp) (on emptyProp)))
     (on  (elim Bit (b (prop (code on b))) y (off emptyProp) (on oneProp))))))
 
-(def encode (pi (x Bit) (y Bit) (-> (Path Bit x y) (code x y)))
-  (lam x y p (transp i (code x (at p i)) 0 (diagonal x))))
 (def decode (pi (x Bit) (y Bit) (-> (code x y) (Path Bit x y)))
   (lam x y (elim Bit (a (-> (code a y) (Path Bit a y))) x
     (off (elim Bit (b (-> (code off b) (Path Bit off b))) y
@@ -33,26 +31,8 @@
       (off (lam u (elim Empty (v (Path Bit on off)) u)))
       (on (lam u (line i on))))))))
 
--- Based path induction along the prefixes of p.
-(def decodeEncode (pi (x Bit) (y Bit) (p (Path Bit x y))
-    (Path (Path Bit x y) (decode x y (encode x y p)) p))
-  (lam x y p
-    (with (prefix i) (ann (Path Bit x (at p i)) (line j (at p (meet i j))))
-      (transp i (Path (Path Bit x (at p i))
-        (decode x (at p i) (encode x (at p i) (prefix i))) (prefix i)) 0
-        (elim Bit (z (Path (Path Bit z z)
-          (decode z z (encode z z (line j z))) (line j z))) x
-          (off (line i j off))
-          (on  (line i j on)))))))
-
 (def bitSet ((@ IsSet 0) Bit)
-  (lam x y p q
-    (with (copy) (ann (-> (Path Bit x y) (Path Bit x y)) (lam u (decode x y (encode x y u))))
-      ((@ compose 0) (Path Bit x y) p (copy p) q
-        (line i (at (decodeEncode x y p) (rev i)))
-        ((@ compose 0) (Path Bit x y) (copy p) (copy q) q
-          (line i (decode x y (at (codeProp x y (encode x y p) (encode x y q)) i)))
-          (decodeEncode x y q))))))
+  ((@ isSetByCodes 0 0) Bit code diagonal codeProp decode))
 
 -- Quotient four inputs by equality of their first component.
 (def Pair (U 0) (sigma (x Bit) Bit))

@@ -4,6 +4,28 @@
   (lam A (pi (x A) (y A) (p (Path A x y)) (q (Path A x y))
     (Path (Path A x y) p q))))
 
+-- A reflexive, proposition-valued relation implying equality makes
+-- the type a set. Decode the code of each prefix of p and q. Both
+-- resulting squares have the same initial edge, and the proposition
+-- gives the last face of a cube. Its lid is a path from p to q.
+(def (isSetByCodes l m)
+  (pi (A (U l)) (C (-> A A (U m))) (diag (pi (x A) (C x x)))
+      (prop (pi (x A) (y A) (u (C x y)) (v (C x y)) (Path (C x y) u v)))
+      (read (pi (x A) (y A) (-> (C x y) (Path A x y))))
+    ((@ IsSet l) A))
+  (lam A C diag prop read x y p q
+    (with (code) (ann (pi (t A) (-> (Path A x t) (C x t)))
+      (lam t r (transp k (C x (at r k)) 0 (diag x))))
+    (with (edge) (ann (pi (t A) (-> (Path A x t) (Path A x t)))
+      (lam t r (read x t (code t r))))
+      (line i j
+        (hcomp A k
+          (((rev i) (at (edge (at p j) (line t (at p (meet j t)))) k))
+           (i       (at (edge (at q j) (line t (at q (meet j t)))) k))
+           ((rev j) (at (edge x (line t x)) k))
+           (j       (at (read x y (at (prop x y (code y p) (code y q)) i)) k)))
+          x))))))
+
 (hit (SetTrunc l) ((A (U l)))
   (embed ((a A)))
   (unique ((x self) (y self) (p (Path self x y)) (q (Path self x y)))

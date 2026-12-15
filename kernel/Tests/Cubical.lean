@@ -12,6 +12,7 @@ private def rejects (s part : String) :=
   | .ok _ => false
 
 private def circle := include_str "../samples/circle.sexp"
+private def winding := include_str "../samples/winding.sexp"
 private def surfaces := include_str "../samples/surfaces.sexp"
 private def glue := include_str "../samples/glue.sexp"
 private def families := include_str "../samples/families.sexp"
@@ -22,6 +23,7 @@ private def quotient := include_str "../samples/quotient.sexp"
 private def specialization := include_str "../samples/specialize.sexp"
 
 #guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
+#guard output winding == some (List.replicate 12 "ok")
 #guard output surfaces == some ["ok","ok","ok","ok"]
 #guard output glue == some ["ok"]
 #guard output families == some ["ok","ok","off","ok","on","on","Circle","ok",
@@ -34,7 +36,7 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
-#guard [circle,surfaces,glue,families,pushout,truncation,fields,quotient,specialization].all fun src =>
+#guard [circle,winding,surfaces,glue,families,pushout,truncation,fields,quotient,specialization].all fun src =>
   match (run src).bind Agda.replay with
   | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
   | .error _ => false
@@ -63,6 +65,12 @@ private def specialization := include_str "../samples/specialize.sexp"
 -- The free coordinate and the square's interior still have to agree.
 #guard rejects (circle ++ "(same (Path Circle base base) (line i base) (line i (loop i)))")
   "cannot convert"
+#guard rejects (winding ++ "(same Int (winding (append ccw ccw)) (pos (suc zero)))")
+  "different constructors"
+#guard rejects (winding ++ "(same Int (winding cw) (pos (suc zero)))") "different constructors"
+#guard rejects (winding.replace "(pos n (iterate next a n))" "(pos n (iterate prev a n))")
+  "walkPower"
+#guard rejects (winding ++ "(check (Path Omega ccw cw) (line i ccw))") "path at one"
 #guard rejects (surfaces ++ "(same squareType generator (line i j pole))") "cannot convert"
 #guard rejects (surfaces ++ "(same squareType generator (line i j (surf j i)))") "cannot convert"
 #guard rejects (circle ++ "(eval Bit (transp k (cover (loop k)) 1 off))") "must be constant"

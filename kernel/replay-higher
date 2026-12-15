@@ -10,7 +10,7 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -f -- "$tmp/Replay.agda" "$tmp/Replay.agdai"; rmdir -- "$tmp"' EXIT
 if [ "$#" -eq 0 ]; then
-  set -- "$root"/samples/{circle,surfaces,glue,families,pushout,truncation,fields,quotient,specialize}.sexp
+  set -- "$root"/samples/{circle,winding,surfaces,glue,families,pushout,truncation,fields,quotient,specialize}.sexp
 fi
 for path in "$@"; do
   printf 'Replaying %s\n' "$path"
