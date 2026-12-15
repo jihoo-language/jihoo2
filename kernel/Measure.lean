@@ -101,6 +101,7 @@ private def timeHigher (label src : String) : IO Unit := do
 private def higherTimes (paths : List String) : IO Unit := do
   if paths.isEmpty then
     timeHigher "univalence" "(use univalence)"
+    timeHigher "equivalence induction" "(use equivalences)"
     timeHigher "universal properties" "(use universal)"
     let lines := (List.range 1000).map fun i => s!"(def d{i} Bit on)\n"
     timeHigher "1000 point definitions" ("(data Bit (off) (on))\n" ++ String.join lines)

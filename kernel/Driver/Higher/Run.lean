@@ -84,6 +84,7 @@ def loadLibrary (s : Session) (name : String) : Higher.Result Session := do
   let sets := ("sets", setSource)
   let modules ← match name with
     | "univalence" => pure [univalence]
+    | "equivalences" => pure [univalence,("equivalences",equivSource)]
     | "hits" => pure [hits]
     | "sets" => pure [sets]
     | "universal" => pure [univalence,hits,sets,("universal",universalSource)]

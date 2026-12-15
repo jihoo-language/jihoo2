@@ -102,7 +102,8 @@ private def emptyArm (s : Scope) (guard : Form) (v : Term) : Result (Dim × Term
   unless r.faces.isEmpty do throw "missing value on inhabited face"
   return (r, v)
 
-private def fill (dependent : Bool) (go : Reader) (s : Scope) (a d walls cap : Form) (r : Dim) : Result Term := do
+private def fill (dependent : Bool) (go : Reader) (s : Scope)
+    (a d walls cap : Form) (r : Dim) : Result Term := do
   let k ← identifier d
   let .group arms := walls | throw "expected a wall list"
   let w ← system arms fun

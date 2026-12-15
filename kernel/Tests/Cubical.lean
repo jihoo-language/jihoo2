@@ -13,6 +13,7 @@ private def rejects (s part : String) :=
   | .ok _ => false
 
 private def circle := include_str "../samples/circle.sexp"
+private def equivalences := include_str "../samples/equivalences.sexp"
 private def winding := include_str "../samples/winding.sexp"
 private def surfaces := include_str "../samples/surfaces.sexp"
 private def glue := include_str "../samples/glue.sexp"
@@ -26,6 +27,7 @@ private def quotient := include_str "../samples/quotient.sexp"
 private def specialization := include_str "../samples/specialize.sexp"
 
 #guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
+#guard output equivalences == some (List.replicate 6 "ok")
 #guard output winding == some (List.replicate 12 "ok")
 #guard output surfaces == some ["ok","ok","ok","ok"]
 #guard output glue == some ["ok"]
@@ -41,7 +43,8 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output branches == some ["on","off","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
-#guard [circle,winding,surfaces,glue,families,pushout,truncation,branches,hubs,fields,quotient,specialization].all fun src =>
+#guard [circle,equivalences,winding,surfaces,glue,families,pushout,truncation,
+    branches,hubs,fields,quotient,specialization].all fun src =>
   match run src with
   | .ok s => s.recheck.isOk && (Agda.replay s).toOption.any (fun text =>
       text.contains "--cubical --safe" && !text.contains "postulate")
@@ -81,6 +84,9 @@ private def specialization := include_str "../samples/specialize.sexp"
 -- The free coordinate and the square's interior still have to agree.
 #guard rejects (circle ++ "(same (Path Circle base base) (line i base) (line i (loop i)))")
   "cannot convert"
+#guard rejects (equivalences.replace "(line i (loop (rev i)))" "(line i (loop i))")
+  "cannot convert"
+#guard rejects (equivalences ++ "(same auto turn (line i Circle))") "cannot convert"
 #guard rejects (winding ++ "(same Int (winding (append ccw ccw)) (pos (suc zero)))")
   "different constructors"
 #guard rejects (winding ++ "(same Int (winding cw) (pos (suc zero)))") "different constructors"
@@ -194,7 +200,8 @@ private def overlapping := "
 #guard rejects "(hit Bad () (edge ((f (-> (U 0) self))) (i (f (U 0)) (f (U 0)))))" "recursive function argument"
 #guard rejects "(data A (a)) (data B (b)) (hit Bad ()
   (node ((f (-> A self)))) (edge ((g (-> B self))) (i (node g) (node g))))" "recursive function domain"
-#guard rejects "(data A (a)) (hit Bad () (node ((f (-> A self)))) (edge ((x self)) (i x (node x))))" "expected a recursive function"
+#guard rejects "(data A (a)) (hit Bad () (node ((f (-> A self))))
+  (edge ((x self)) (i x (node x))))" "expected a recursive function"
 
 #guard rejects (hubs ++ "(same ((@ SetTrunc 0) Bit)
   (transport change ((@ point 0) Bit on)) ((@ embed 0) Bit off))") "cannot convert"
