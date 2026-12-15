@@ -1,3 +1,0 @@
-// error: cubical proofs require string literals
-fn check(source: str) { cubical_check(source) }
-fn main() { check("check true : Bool;") }

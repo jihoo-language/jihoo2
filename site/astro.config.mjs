@@ -2,10 +2,8 @@
 import fs from 'node:fs';
 import { defineConfig } from 'astro/config';
 
-// Syntax highlighting for Jihoo programs and cubical proofs.
-const langs = ['jihoo', 'jhp'].map((name) =>
-  JSON.parse(fs.readFileSync(new URL(`./src/${name}.tmLanguage.json`, import.meta.url), 'utf-8')),
-);
+// Syntax highlighting for ```jihoo code blocks.
+const jihoo = JSON.parse(fs.readFileSync(new URL('./src/jihoo.tmLanguage.json', import.meta.url), 'utf-8'));
 
 // ```lang title="file.jh" puts the title above the block: the layout draws the
 // frame from data-title (see src/styles/global.css and the copy button script).
@@ -15,10 +13,6 @@ const titles = {
   pre(node) {
     const title = this.options.meta?.__raw?.match(/title="([^"]*)"/)?.[1];
     if (title) node.properties['data-title'] = title;
-    const proof = title?.match(/^([\w-]+)\.jhp$/);
-    if (proof) node.properties.id = `proof-${proof[1]}`;
-    const diagram = this.options.meta?.__raw?.match(/diagram="([\w-]+)"/)?.[1];
-    if (diagram) node.properties['data-diagram'] = diagram;
   },
 };
 
@@ -35,7 +29,7 @@ export default defineConfig({
     shikiConfig: {
       themes: { light: 'github-light', dark: 'github-dark-dimmed' },
       defaultColor: false,
-      langs,
+      langs: [jihoo],
       transformers: [titles],
     },
   },

@@ -690,25 +690,6 @@ dialog::backdrop {
   background: var(--accent);
 }
 
-.code-title a[data-proof] {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  white-space: nowrap;
-  font: 600 0.78rem var(--font-sans);
-  text-decoration: none;
-}
-
-.code-title a[data-proof]:hover {
-  text-decoration: underline;
-}
-
-/* The fragment names the code. Keep the filename and actions in view. */
-pre.astro-code[id^='proof-'] {
-  scroll-margin-top: 3.5rem;
-}
-
 .code-frame pre,
 pre.astro-code {
   margin: 0;

@@ -56,84 +56,6 @@ def validate_span(span):
     assert span["end"] == position(source, end), span
 
 
-def cubical_diagnostics(compiler, path):
-    # Only a fully checked input may produce evaluation output.
-    for before, token, after, message in [
-        (b"eval true;\ncheck ", b"path", b"(i, true) : Path(Bool, true, false);\n", "endpoint at 1"),
-        (b"def Ty : U = Bool; type Ty; def ", b"Ty", b" : U = Nat;", "duplicate definition"),
-        (b"type true; def ", b"false", b" : U = Nat;", "reserved"),
-        (b"type true; type ", b"unknown", b";", "unknown name"),
-        (b"eval ", "가".encode(), b";", "expected a name"),
-        (b"eval true", b"", b"", "expected `;`"),
-    ]:
-        source = before + token + after
-        path.write_bytes(source)
-        result = run(compiler, "prove", path, "--error-format=json")
-        assert result.returncode == 1 and not result.stdout, result
-        diagnostic, = document(result.stderr)["diagnostics"]
-        assert message in diagnostic["message"], diagnostic
-        assert diagnostic["span"] == {
-            "file": str(path), "start": position(source, len(before)),
-            "end": position(source, len(before) + len(token)),
-        }, diagnostic
-    path.write_bytes(b"type true; eval true;\n")
-    ok = run(compiler, "prove", "--error-format=json", path)
-    assert ok.returncode == 0 and ok.stdout == b"Bool\ntrue\n" and not ok.stderr, ok
-
-    # Each line takes 64 bytes including its newline. Change only the last
-    # true to false to cross the aggregate limit by one byte.
-    line = b"lam(" + b"x" * 46 + b", Bool, true)"
-    count = (1 << 20) // (len(line) + 1)
-    prefix = b"def f : Bool -> Bool = " + line + b";\n" + b"eval f;\n" * (count - 1) + b"eval "
-    path.write_bytes(prefix + line + b";")
-    exact = run(compiler, "prove", path)
-    assert exact.returncode == 0 and not exact.stderr, exact.stderr
-    assert len(exact.stdout) == 1 << 20 and exact.stdout == (line + b"\n") * count
-    source = prefix + line.replace(b"true", b"false") + b";"
-    path.write_bytes(source)
-    over = run(compiler, "prove", path, "--error-format=json")
-    assert over.returncode == 1 and not over.stdout, over.stderr
-    error, = document(over.stderr)["diagnostics"]
-    assert "combined query output" in error["message"], error
-    assert error["span"]["start"] == position(source, len(prefix)), error
-
-
-def cubical_literal_spans(compiler, path):
-    # Select the original spelling of the token, including whole escapes.
-    # Several functions exercise the primary diagnostic and all further ones.
-    cases = [
-        (rb'cubical_check("def A : U = Bool;", (/* " */ "// \u{ac00}\ncheck ',
-         rb'\x70ath', b'(i, true) : Path(A, true, false);"))', "endpoint at 1"),
-        (b'cubical_eval("def a : Bool = ', b'missing_2', b';")', "unknown name"),
-        (b'cubical_eval("eval true;", "eval ', rb'f\u{61}lse', b';")', "exactly one eval"),
-        (b'fin_at([10, 20], "eval ', b'fzero', b'(zero);", "check true : Bool;")', "expected Fin(2)"),
-        (b'fin_at([10], "eval ', b'zero', b';")', "requires a Fin result"),
-        (b'cubical_eval("eval ', b'fsucc', b'(fzero(zero));")', "for a Fin result"),
-        (b'cubical_check("eval ', rb'\u{1f642}', b';")', "expected a name"),
-        (b'cubical_check("eval ', rb'\xe2\x82\xac', b';")', "expected a name"),
-        (b'cubical_check("check true : Bool', b'', b'")', "expected `;`"),
-        (b'cubical_eval("', b'', b'")', "exactly one eval"),
-    ]
-    source = b"fn main() {}\n"
-    expected = []
-    for i, (before, token, after, message) in enumerate(cases):
-        source += f"fn proof{i}() {{ ".encode() + before
-        expected.append((len(source), len(source) + len(token), message))
-        source += token + after + b"; }\n"
-    path.write_bytes(source)
-    text = run(compiler, "check", path)
-    result = run(compiler, "check", path, "--error-format=json")
-    assert result.returncode == text.returncode == 1 and not result.stdout and not text.stdout
-    value = document(result.stderr)
-    compare(text.stderr.decode("utf-8"), value)
-    assert value["error_count"] == len(cases), value
-    for diagnostic, (start, end, message) in zip(value["diagnostics"], expected):
-        assert message in diagnostic["message"], diagnostic
-        assert diagnostic["span"] == {
-            "file": str(path), "start": position(source, start), "end": position(source, end),
-        }, diagnostic
-
-
 def tabbed_diagnostic_snippets(compiler, path):
     source = (
         'fn main() {\n'
@@ -404,7 +326,7 @@ def main():
     # Both renderers may be asked to report a file that could not be read.
     with tempfile.TemporaryDirectory(prefix="jihoo-diagnostics-") as directory:
         missing = Path(directory) / "missing.jh"
-        for command in ["check", "fmt", "emit-tokens", "emit-ast", "prove"]:
+        for command in ["check", "fmt", "emit-tokens", "emit-ast"]:
             result = run(compiler, command, missing, "--error-format=json")
             assert result.returncode == 1 and not result.stdout
             value = document(result.stderr)
@@ -412,8 +334,6 @@ def main():
             assert value["diagnostics"][0]["kind"] == "io", value
             assert "cannot read" in value["diagnostics"][0]["message"], value
 
-        cubical_diagnostics(compiler, Path(directory) / "proof.jhp")
-        cubical_literal_spans(compiler, Path(directory) / "proof.jh")
         tabbed_diagnostic_snippets(compiler, Path(directory) / "tabbed.jh")
 
         # Every unsuccessful invocation has one document: usage errors,

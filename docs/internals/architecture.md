@@ -89,7 +89,6 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `check.jh` | the borrow kernel: exclusivity and the lifetimes of views |
 | `effects.jh` | structural checks for `#[no_alloc]` and `#[no_panic]` |
 | `extent.jh` | exact shape and coordinate checks for certified slice access |
-| `lib/jihoo/cubical.jh`, `lib/jihoo/cubical/` | [cubical kernel](cubical-kernel.md) shared by `prove` and [proof literals](../language/cubical.md#using-a-proof-in-jihoo) |
 | `service.jh` | foreground compilation with shared parsing and checked results |
 | `native_cache.jh`, `cache.jh` | keys for checked ELF objects and shared atomic cache storage |
 | `extras/llvm/compat.jh`, `extras/llvm/llvm.jh` | optional driver and MIR to LLVM IR text |

@@ -439,9 +439,13 @@ pub fn lex(file: u32, src: str) -> Result(Vec(Token), Diag) {
                     break
                 }
                 if c == '\\' {
-                    var bytes: [u8; 4] = [0; 4]
-                    let width = string_escape(file, src, &i, &bytes)?
-                    for k in 0..width { t.text.push(bytes[k]) }
+                    if at(src, i) == 'u' {
+                        var bytes: [u8; 4] = [0; 4]
+                        let width = unicode_escape(file, src, &i, &bytes)?
+                        for k in 0..width { t.text.push(bytes[k]) }
+                    } else {
+                        t.text.push(escape(file, src, &i)?)
+                    }
                 } else {
                     t.text.push(c)
                 }
@@ -700,61 +704,6 @@ fn hex_value(c: u8) -> i64 {
         'A'..'Z' => (c - 'A') as i64 + 10
         _ => 99
     }
-}
-
-fn string_escape(file: u32, src: str, inout i: i64, inout bytes: [u8; 4]) -> Result(i64, Diag) {
-    if at(src, i) == 'u' { return unicode_escape(file, src, &i, &bytes) }
-    bytes[0] = escape(file, src, &i)?
-    Ok(1)
-}
-
-// Replay just the affected literal using the same decoder as the lexer.
-// Keep each escape intact even if it expands into several UTF-8 bytes.
-fn literal_span(source: str, span: Span, lo: i64, hi: i64) -> Option(Span) {
-    let base = span.lo as i64
-    if span.hi < span.lo || span.hi as i64 > source.len { return None }
-    let src = source[base..span.hi as i64]
-    var i = 0
-    if at(src, i) != '"' {
-        // The parser includes grouping parentheses and intervening comments.
-        let tokens = lex(span.file, src).ok()?
-        for token in tokens {
-            if token.tok == Tok.Str {
-                i = token.span.lo as i64
-                break
-            }
-        }
-        if at(src, i) != '"' { return None }
-    }
-    i += 1
-    var decoded = 0
-    var start = i
-    while i < src.len && src[i] != '"' && decoded < hi {
-        if decoded <= lo { start = i }
-        let c = src[i]
-        i += 1
-        if c == '\\' {
-            var bytes: [u8; 4] = [0; 4]
-            decoded += string_escape(span.file, src, &i, &bytes).ok()?
-        } else {
-            decoded += 1
-        }
-    }
-    if decoded < hi { return None }
-    if lo == hi { start = i }
-    Some(Span.new(span.file, base + start, base + i))
-}
-
-pub fn locate_literals(sources: diag.Sources, inout d: Diag) {
-    match d.literal {
-        Some((lo, hi)) if (d.span.file as i64) < sources.files.len() => {
-            let src = sources.files[d.span.file as i64].text.as_str()
-            d.span = literal_span(src, d.span, lo as i64, hi as i64).unwrap_or(d.span)
-            d.literal = None
-        }
-        _ => {}
-    }
-    for i in 0..d.more.len() { locate_literals(sources, &d.more[i]) }
 }
 
 fn escape(file: u32, src: str, inout i: i64) -> Result(u8, Diag) {

@@ -459,86 +459,6 @@ def effect_diagnostics(compiler, directory):
     client.close()
 
 
-def cubical_diagnostics(compiler, directory):
-    proof = {"uri": uri(directory / "unsaved proof.jhp")}
-    for encodings, utf8 in ((["utf-8", "utf-16"], True), (None, False)):
-        client = Client(compiler, encodings, diagnostic_version_support=True)
-        with client.process:
-            def update(version, text):
-                document = {**proof, "version": version}
-                if version == 1:
-                    client.notify("textDocument/didOpen", {"textDocument": {
-                        **document, "languageId": "jihoo", "text": text}})
-                else:
-                    client.notify("textDocument/didChange", {
-                        "textDocument": document, "contentChanges": [{"text": text}]})
-                report = client.diagnostic_report(proof["uri"])
-                assert report["version"] == version, report
-                return report["diagnostics"]
-
-            def hints(start=(0, 0), end=(100, 0)):
-                return client.request("textDocument/inlayHint", {"textDocument": proof, "range": {
-                    "start": {"line": start[0], "character": start[1]},
-                    "end": {"line": end[0], "character": end[1]}}})
-
-            for version, before, token, after, message in [
-                (1, "eval true;\r\ncheck ", "path", "(i, true) : Path(Bool, true, false);", "endpoint at 1"),
-                (2, "eval ", "🙂", ";", "expected a name"),
-                (3, "eval true", "", "", "expected `;`"),
-                (4, "check fun(A, fun(x, ", "?", ")) : Pi(T, U, T -> T);",
-                 "unsolved hole, goal A\n  A : U\n  x : A"),
-            ]:
-                source = before + token + after
-                error, = update(version, source)
-                assert message in error["message"] and error["severity"] == 1, error
-                start = len(before.encode())
-                assert error["range"] == {
-                    "start": position(source, start, utf8),
-                    "end": position(source, start + len(token.encode()), utf8)}, error
-                assert hints() == []  # A failed file has no partial output.
-
-            # Both silent checks and commands with output clear diagnostics.
-            assert update(5, "check fun(A, fun(x, x)) : Pi(T, U, T -> T);") == []
-            assert hints() == []
-            query = "// π🙂\r\ntype (true) // comment ;\r  ; eval false; type\n  succ(zero) ;"
-            assert update(6, query) == []
-            expected = [
-                {"position": {"line": 1, "character": 11}, "label": ": Bool", "kind": 1},
-                {"position": {"line": 2, "character": 14}, "label": " = false"},
-                {"position": {"line": 3, "character": 12}, "label": ": Nat", "kind": 1},
-            ]
-            assert hints() == expected
-            assert hints((1, 11), (2, 14)) == expected[:1]
-            assert hints((2, 14), (3, 12)) == expected[1:2]
-            assert hints((2, 14), (2, 14)) == []
-            big = "succ(" * 15 + "zero" + ")" * 15
-            assert update(7, f"eval {big};") == []
-            long_hint, = hints()
-            assert long_hint["tooltip"] == big
-            assert long_hint["label"] == " = " + big[:77] + "..."
-
-            # Only the .jh buffer accepts Jihoo edits, even when the proof
-            # contains the same text and the client sends the same diagnostic.
-            jihoo = {"uri": uri(directory / "program.jh")}
-            program = "fn main(){ let x=0; x=1 }\n"
-            client.notify("textDocument/didOpen", {"textDocument": {
-                **jihoo, "languageId": "jihoo", "version": 1, "text": program}})
-            diagnostic, = client.diagnostics(jihoo["uri"])
-            assert update(8, program)
-            assert hints() == []
-            for method, params in [
-                ("textDocument/formatting", {"options": {}}),
-                ("textDocument/codeAction", {"range": diagnostic["range"],
-                                             "context": {"diagnostics": [diagnostic]}}),
-                ("textDocument/rename", {"position": diagnostic["range"]["start"], "newName": "total"}),
-            ]:
-                assert client.request(method, {"textDocument": jihoo, **params})
-                assert client.request(method, {"textDocument": proof, **params}) is None
-            client.notify("textDocument/didClose", {"textDocument": proof})
-            assert client.diagnostic_report(proof["uri"]) == {**proof, "version": 8, "diagnostics": []}
-            client.close()
-
-
 def queued_diagnostics(compiler, directory):
     # Send independent opens in one write and leave stdin open and idle.
     docs = [(uri(directory / f"queued_{name}.jh"), f"missing_{name}") for name in ("alpha", "beta")]
@@ -1763,7 +1683,6 @@ def main():
         erasure_symbols(compiler, directory)
         adjoint_symbols(compiler, directory)
         effect_diagnostics(compiler, directory)
-        cubical_diagnostics(compiler, directory)
         queued_diagnostics(compiler, directory)
         diagnostic_versions(compiler, directory)
         diagnostic_aliases(compiler, directory)

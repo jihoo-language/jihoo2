@@ -127,11 +127,9 @@ C and UEFI builds use a COFF toolchain. See the
 | path | what |
 |------|------|
 | `compiler` | parser, type checker, MIR, borrow checker, compiler service, tinyasm and direct WebAssembly backends |
-| `compiler/fvdd`, `proofs` | [Proof terms for extent tests and their Lean verification](docs/internals/fvdd.md) |
 | `extras/llvm` | optional LLVM IR writer, C API and clang drivers |
 | `dev`, `scripts/*.jh` | offline seed launcher, local build and test selection |
 | `lib/std` | the standard library, in jihoo |
-| `lib/jihoo/cubical.jh`, `lib/jihoo/cubical/` | [cubical proof checker and computation rules](docs/internals/cubical-kernel.md) |
 | `lib/gpu` | opt-in Vulkan compute and SPIR-V for quantum circuits on Linux |
 | `bootstrap` | checksum-pinned release archives used as the self-hosting seed |
 | `tests/run`, `tests/fail` | programs and their expected output or error; `tests/runner.jh` runs them |
@@ -186,20 +184,10 @@ Integer [range loops](docs/language/data.md#loops) now accept `lo..=hi`
 to include both ends, even when `hi` is the type's maximum. `inline for`
 and reversible functions accept this spelling too.
 
-The experimental [cubical proof language](docs/language/cubical.md) checks
-dependent functions, pairs, finite indices and paths. Try
-`out/dev-jihoo prove examples/cubical/intro.jhp` to see a function whose
-result type depends on its input. Proofs can also compute constants and
-[select an array element](examples/cubical.jh) during compilation.
-[Proof language reference](docs/reference/cubical-proofs.md) ·
-[Examples](examples/cubical)
-
 [Certified slice extents](docs/language/extents.md) use shape guards and
 unsigned coordinate cuts to check `extent_at` and `extent_slice` at compile
 time. The opt-in `std.extent` module provides matrix, partition and tensor
-helpers. For `std.extent.cell`, [a proof](proofs/Cell.lean) shows that
-the computed index equals the mathematical row-major offset and stays
-within the slice. Ordinary builds and tests run without Lean.
+helpers.
 
 Functions marked `#[reversible(inv)]` synthesize an ordinary callable
 inverse. The reversible subset supports integer updates, whole-value

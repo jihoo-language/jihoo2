@@ -1,9 +1,0 @@
-// error: `text` goes away here while it is still borrowed
-fn main() {
-    let borrowed = {
-        let text = String.from("local")
-        let xs = [text.as_str()]
-        fin_at(xs, "eval fzero(zero);")
-    }
-    println(borrowed)
-}

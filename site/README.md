@@ -16,8 +16,7 @@ npm run dev
 ```
 
 Open [the local site](http://localhost:4321/jihoo2/). Edit a program and use
-**Run**, or choose **More examples → Cubical proofs** and use **Check**.
-Ctrl+Enter and ⌘+Enter work for both. Use **Stop** to cancel. To check the
+**Run**, Ctrl+Enter or ⌘+Enter. Use **Stop** to cancel it. To check the
 production build, stop the development server and run the following commands.
 
 ```sh
@@ -27,8 +26,7 @@ npm run preview
 
 For a quick documentation preview on a fresh checkout, skip `./dev`
 and `npm run playground`. The home page still shows the starter programs and
-their expected results. Proof pages still include the source and local
-commands. Interactive runs require the browser compiler.
+their expected results. The editor and Run button require the browser compiler.
 
 ## Playground
 
@@ -36,27 +34,17 @@ commands. Interactive runs require the browser compiler.
 compile `compiler/main.jh` to WebAssembly and packages the `lib/std/*.jh`
 sources. It checks each [starter](src/lib/samples.ts) against its expected
 output or diagnostic. It also runs the selected programs in `examples/` and
-records their output for the preview. It checks every
-[cubical proof](../examples/cubical/) against the native compiler's output
-and checks that a failed proof discards earlier output. An **Open in
-playground** link appears on each runnable example page.
-
-Each `jhp` code block in the documentation runs as an independent proof.
-An immediately following `text` block gives its expected output. Use
-a unique filename such as `title="answer.jhp"` on the opening fence to
-add a **Try it** link and a matching entry in **Proofs from the docs**.
-The playground links back to that exact block.
+records their output for the preview. A matching **Open in playground** link
+appears on each of those example pages.
 
 After compiler or library changes, rerun `./dev` in the
 repository root. Run `npm run playground` in `site/` after changing the
-compiler, library, starters, proof blocks or selected examples. The generated files in
+compiler, library, starters or selected examples. The generated files in
 `src/generated/playground/` are ignored by Git.
 
 The browser loads the compiler and library on the first run. A
 [worker](src/lib/playground.worker.ts) runs the compiler and the program
 with the [same WASI adapter](src/lib/playground.ts) as the build checks.
-For a `.jhp` file the worker invokes `jihoo prove` directly. The console
-reports a successful check even when the proof prints nothing.
 Source edits stay in memory in the current tab. An example link selects a
 bundled source file and waits for the reader to run it.
 
@@ -73,12 +61,9 @@ Edit the source files in the repository and rerun the sync to pick up changes.
 - Add a Markdown page with a `# Title` under `docs/` and register it in
   [`docs/README.md`](../docs/README.md). Its section sets the route and
   sidebar order. The sync checks the table of contents and file references.
-- Add a program under `examples/` or a proof under `examples/cubical/`.
-  The leading comment becomes the page introduction. The proof editor
-  keeps that comment so line numbers match the source file.
-  [The example reader](scripts/example.mjs) sets proof titles and order.
-  Relative Markdown links to `.jh` and `.jhp` examples open the corresponding
-  pages. Use `jhp` as the fence language for proof snippets.
+- Add an example under `examples/`. Its leading comment becomes the page
+  introduction. [The same reader](scripts/example.mjs) extracts the program
+  for the page and the playground.
 - Edit [Getting started](src/content/docs/start/getting-started.md) directly.
   The release script updates its download commands and `RELEASE` in
   [`src/lib/site.ts`](src/lib/site.ts).
@@ -96,7 +81,7 @@ the playground asset URLs.
 | `src/layouts/Base.astro` | Header, footer, theme, search and code block controls |
 | `src/layouts/Docs.astro` | Sidebar, page outline and previous and next pages |
 | `src/styles/global.css` | Shared layout, documentation and themes |
-| `src/jihoo.tmLanguage.json`, `src/jhp.tmLanguage.json` | Shiki highlighting for programs and proofs |
+| `src/jihoo.tmLanguage.json` | Shiki syntax highlighting for documentation code blocks |
 
 ## Publishing
 

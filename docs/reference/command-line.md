@@ -6,7 +6,6 @@ jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files
 jihoo deps --manifest-batch <files...>     write one manifest result per file
 jihoo deps --inputs-batch <files...>       list inputs even for failed loads
 jihoo check <file.jh> [--lib]                check without generating code
-jihoo prove <file.jhp>                      check cubical proofs and evaluate terms
 jihoo daemon [requests.jsonl]                process foreground compiler jobs
 jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio
 jihoo run <file.jh> [link inputs] [-- args]   compile and run a program
@@ -23,12 +22,6 @@ jihoo --version                               print the compiler's version
 
 `jihoo --version` (or `-V`) prints `jihoo` and the release the compiler
 belongs to, such as `jihoo 0.2.0`; `jihoo --help` prints the usage.
-
-`jihoo prove` takes one [cubical proof file](../language/cubical.md)
-and the optional `--error-format=text|json` flag. Each `type` prints the
-inferred type and each `eval` prints the value, in source order, after
-the entire file checks. A file with only definitions and checks succeeds
-silently. See [proof commands](cubical-proofs.md#commands-and-expressions).
 
 `emit-tokens` prints one token per line (its byte range, whether a newline
 came before it, the token), and `emit-ast` the syntax tree as
@@ -511,22 +504,12 @@ jihoo lsp
 jihoo lsp -I src --target aarch64
 ```
 
-`lsp` speaks the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/)
-on standard input and output, for editors that start it as a server. It
-takes no files.
+`jihoo lsp` takes no file arguments. Editors communicate with the server
+using the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/)
+over standard input and output. The options `-I`, `--target` and
+`--freestanding` apply to every document.
 
-For [cubical proofs](cubical-proofs.md), configure the editor to send
-`.jhp` documents to the same server. It checks each unsaved buffer
-independently, highlights the first failing token and reports the goal
-and context at a hole. After a successful check, inlay hints show the
-inferred type beside each `type` expression and the value beside each
-`eval` expression. Long hints have a tooltip with the full result.
-Formatting, rename and other Jihoo-specific edits are disabled for proofs.
-
-For Jihoo documents, `-I`, `--target` and `--freestanding` apply to every
-document. The server provides the following features.
-
-- **Diagnostics.** Each open Jihoo document is checked as `check --lib` would
+- **Diagnostics.** Each open document is checked as `check --lib` would
   check it, with the editor's unsaved text used for every open document in
   place of the file on disk, so a document checks against the open versions
   of the modules it imports. Checks run when a document is opened, changed

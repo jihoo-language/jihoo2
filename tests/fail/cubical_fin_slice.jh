@@ -1,5 +1,0 @@
-// error: `fin_at` requires a fixed-size array [T; N]
-fn first(xs: [i64]) -> i64 {
-    fin_at(xs, "eval fzero(zero);")
-}
-fn main() { println(first([10])) }

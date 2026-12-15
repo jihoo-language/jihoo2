@@ -2,7 +2,7 @@
 // `docs/` and `examples/` stay the single source of truth:
 //
 //   docs/**/*.md   -> one page each, placed as docs/README.md's table of contents says
-//   examples/*.jh and examples/cubical/*.jhp -> leading comment, commands and code
+//   examples/*.jh  -> examples/*.md, the leading comment as text, then the code
 //   src/generated/nav.json -> the sidebar: the table of contents, with the
 //                  examples after the language
 //
@@ -14,15 +14,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { docs, readToc, repo } from './toc.mjs';
-import { programs, proofs, readExample } from './example.mjs';
+import { readExample } from './example.mjs';
 
 const site = path.join(repo, 'site');
 const out = path.join(site, 'src/content/docs');
 const github = 'https://github.com/jihoo-language/jihoo2/blob/main';
 const { groups, pages } = readToc();
-const examplePages = new Map([...programs, ...proofs].map(({ id, file }) => [
-  path.join('examples', file), `examples/${id}`,
-]));
 const errors = [];
 
 function reset(dir) {
@@ -49,7 +46,9 @@ function pageOf(abs) {
   }
   const handwritten = rel.match(/^site\/src\/content\/docs\/(.+)\.mdx?$/);
   if (handwritten) return handwritten[1].replace(/(^|\/)index$/, '');
-  return examplePages.get(rel);
+  const example = rel.match(/^examples\/([\w-]+)\.jh$/);
+  if (example) return `examples/${example[1]}`;
+  return undefined;
 }
 
 /** A link from page `from` to page `to`, relative so that any base path works. */
@@ -140,30 +139,31 @@ for (const page of pages) {
   }
 })(docs);
 
-// ---- programs and cubical proofs ----
+// ---- examples/*.jh ----
 
 reset('examples');
-function examplePage({ file, title, id }) {
+const examples = fs.readdirSync(path.join(repo, 'examples')).filter((f) => f.endsWith('.jh')).sort();
+// Simple programs first, then alphabetical.
+const first = ['hello.jh', 'fib.jh'];
+const rank = (f) => (first.includes(f) ? first.indexOf(f) : first.length);
+examples.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+const exampleNav = [];
+examples.forEach((file) => {
   const { attr, commands, prose, code } = readExample(file);
-  const slug = `examples/${id}`;
-  const proof = file.endsWith('.jhp');
-  const guide = proof ? `[Cubical proof guide](${relative(slug, 'language/cubical')}) · ` : '';
+  const name = file.replace(/\.jh$/, '');
+  const slug = `examples/${name}`;
   const body = [
     linkPaths(prose, slug),
     commands.length ? '```sh\n' + commands.join('\n') + '\n```' : '',
-    '```' + (proof ? 'jhp' : 'jihoo') + ` title="examples/${file}"\n` + code + '\n```',
-    `${guide}[View on GitHub](${github}/examples/${file})`,
+    '```jihoo title="' + `examples/${file}` + '"\n' + code + '\n```',
+    `[View on GitHub](${github}/examples/${file})`,
   ]
     .filter(Boolean)
     .join('\n\n');
-  writePage(slug, { title, description: firstParagraph(prose), source: `examples/${file}` }, body);
   // Examples for another profile are marked with it in the sidebar.
-  return { label: title, slug, ...(attr && { badge: attr }) };
-}
-
-const exampleNav = programs.map(examplePage);
-const bridge = exampleNav.findIndex((page) => page.slug === 'examples/cubical');
-exampleNav.splice(bridge + 1, 0, { label: 'Cubical proofs', items: proofs.map(examplePage) });
+  exampleNav.push({ label: name, slug, ...(attr && { badge: attr }) });
+  writePage(slug, { title: name, description: firstParagraph(prose), source: `examples/${file}` }, body);
+});
 
 // ---- the sidebar ----
 
@@ -182,4 +182,4 @@ if (errors.length) {
   console.error(errors.map((e) => `error: ${e}`).join('\n'));
   process.exit(1);
 }
-console.log(`synced ${pages.length} pages from docs/, ${programs.length} programs and ${proofs.length} proofs`);
+console.log(`synced ${pages.length} pages from docs/ and ${examples.length} examples`);

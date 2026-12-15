@@ -1,4 +1,0 @@
-// error: use `fin_at` for a Fin result or convert it with `toNat`
-fn main() {
-    println(cubical_eval("eval fzero(zero);"))
-}

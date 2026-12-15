@@ -1,5 +1,0 @@
-// error: `fin_at` expected Fin(2), found Fin(1)
-fn main() {
-    // The value is in range, but the bound must match too.
-    println(fin_at([10, 20], "eval fzero(zero);"))
-}

@@ -179,7 +179,7 @@ fn dependencies(
         // The compiler sees source imports, but the C driver also sees
         // linked files and headers in tests/ffi.
         let source = fs.read_file(path).map_err(fn(e) { e.to_string() })?
-        // Some programs read fixtures such as .jhp proofs at run time.
+        // Some programs read fixtures at run time.
         // Record the paths without opening anything outside the inventory.
         for line in source.lines() {
             let Some(input) = line.trim_start().strip_prefix("// input:") else { continue }

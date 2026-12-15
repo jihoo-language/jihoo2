@@ -1,5 +1,0 @@
-// error: `fin_at` requires a Plain array element
-fn main() {
-    let xs = [String.from("owner")]
-    println(fin_at(xs, "eval fzero(zero);"))
-}

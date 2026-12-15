@@ -161,7 +161,7 @@ const logo = `${url()}favicon.svg`;
       }
 
       const touch = matchMedia('(hover: none)').matches;
-      const codeLabels = new Map([['sh', 'Shell'], ['jhp', 'Cubical proof'], ['plaintext', 'Text'], ['text', 'Text']]);
+      const codeLabels = new Map([['sh', 'Shell'], ['plaintext', 'Text'], ['text', 'Text']]);
       for (const pre of document.querySelectorAll<HTMLPreElement>('.prose pre.astro-code')) {
         const frame = document.createElement('div');
         frame.className = 'code-frame';
@@ -172,13 +172,6 @@ const logo = `${url()}favicon.svg`;
           title.className = 'code-title';
           const language = pre.dataset.language ?? 'Code';
           title.textContent = pre.dataset.title ?? codeLabels.get(language) ?? language;
-          if (pre.id && language === 'jhp') {
-            const link = document.querySelector<HTMLAnchorElement>(`a[data-proof="${CSS.escape(pre.id)}"]`);
-            if (link) {
-              link.hidden = false;
-              title.append(link);
-            }
-          }
           frame.append(title);
         }
         frame.append(pre);

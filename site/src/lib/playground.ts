@@ -15,14 +15,13 @@ class Workspace extends PreopenDirectory {
 export type Toolchain = { compiler: WebAssembly.Module; library: Record<string, string> };
 
 export function run({ compiler, library }: Toolchain, file: string, source: string) {
-  const proof = file.endsWith('.jhp');
-  const files = new Map<string, File | Directory>([[file, new File(encoder.encode(source))]]);
-  if (!proof) {
-    files.set('std', new Directory(
-      Object.entries(library).map(([name, text]) => [name, new File(encoder.encode(text), { readonly: true })]),
-    ));
-  }
-  const workspace = new Workspace('.', files);
+  const std = new Directory(
+    Object.entries(library).map(([name, text]) => [name, new File(encoder.encode(text), { readonly: true })]),
+  );
+  const workspace = new Workspace('.', new Map<string, File | Directory>([
+    [file, new File(encoder.encode(source))],
+    ['std', std],
+  ]));
 
   const decoder = new TextDecoder();
   let output = '';
@@ -39,12 +38,6 @@ export function run({ compiler, library }: Toolchain, file: string, source: stri
     ], { debug: false });
     const instance = new WebAssembly.Instance(module, { wasi_snapshot_preview1: host.wasiImport });
     return host.start(instance as WebAssembly.Instance & Parameters<WASI['start']>[0]);
-  }
-
-  // The proof checker returns diagnostics or computed values directly.
-  if (proof) {
-    const status = start(compiler, ['jihoo', 'prove', file], true);
-    return { status, output: output + decoder.decode(), phase: 'prove' };
   }
 
   // Only the compiler sees the in-memory directory. The user's command gets

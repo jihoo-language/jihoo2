@@ -1,4 +1,0 @@
-// error: `fin_at` requires a Fin result
-fn main() {
-    println(fin_at([10], "eval zero;"))
-}

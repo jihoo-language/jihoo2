@@ -1,6 +1,3 @@
-import fvdd.bounds
-import fvdd.claims
-
 // Exact slice extent proofs. Atom IDs are local to one body builder.
 // The low bit distinguishes a slice length from a scalar.
 pub fn scalar(local: u32) -> u64 { (local as u64) * 2 }
@@ -451,7 +448,7 @@ fn test_literal(inout ev: Evidence, n: u128) -> u32 {
 }
 
 #[test]
-fn accepted_extents_hold_on_all_natural_valuations() {
+fn extent_decisions_match_small_matrices() {
     let x = scalar(1)
     let y = scalar(2)
     let n = scalar(3)
@@ -459,8 +456,8 @@ fn accepted_extents_hold_on_all_natural_valuations() {
     for mode in 0..4 {
         let strict_x = mode % 2 == 0
         let strict_y = mode < 2
-        for slack in (0 as u64)..3 {
-            for extra in (0 as u64)..4 {
+        for slack in 0..3 {
+            for extra in 0..4 {
                 for product_demand in [false, true] {
                     var ev = Evidence.new()
                     let xn = test_atom(&ev, x)
@@ -480,19 +477,19 @@ fn accepted_extents_hold_on_all_natural_valuations() {
                         ev.node(Expr.Add(row, yn))
                     }
                     let demand = ev.node(Expr.Add(p, offset))
-                    if certify(ev, demand, supply).is_ok() {
-                        // Prove the accepted implication for every natural x, y and n.
-                        let proof = bounds.prove(strict_x, strict_y, product_demand, extra > slack)
-                        assert(
-                            claims.covers(proof, strict_x, strict_y, product_demand, extra, slack),
-                            "unsound extent proof"
-                        )
-                    } else {
-                        assert(
-                            !claims.feasible(strict_x, strict_y, product_demand, extra, slack),
-                            "rejected extent has no counterexample"
-                        )
+                    // Both demands are largest at the last allowed pair.
+                    // There, width² - pos is linear. Its minimum is at
+                    // width 0 or 1 unless a non-strict row makes it
+                    // decrease. Width 4 then exceeds even the largest slack.
+                    var fits = true
+                    for width in 0..=4 {
+                        if width == 0 && (strict_x || strict_y) { continue }
+                        let i = if strict_x { width - 1 } else { width }
+                        let j = if strict_y { width - 1 } else { width }
+                        let pos = if product_demand { i * j } else { i * width + j }
+                        if pos + extra > width * width + slack { fits = false }
                     }
+                    assert(certify(ev, demand, supply).is_ok() == fits, "wrong extent decision")
                 }
             }
         }

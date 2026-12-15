@@ -73,10 +73,10 @@ def check(compiler, work):
     broken = write("lib/pkg/bad.jh", "fn (")
     for path in (test, library):
         write(path, "#[test]\nfn example() {}\n")
-    write(sample, "// input: examples/cubical/first.jhp\n"
-                  "// input: examples/cubical/second.jhp\nfn main() {}\n")
-    write("examples/cubical/first.jhp", "check true : Bool;\n")
-    proof = write("examples/cubical/second.jhp", "eval false;\n")
+    write(sample, "// input: tests/run/data/first.txt\n"
+                  "// input: tests/run/data/second.txt\nfn main() {}\n")
+    write("tests/run/data/first.txt", "first\n")
+    fixture = write("tests/run/data/second.txt", "second\n")
     write(linked, "// link: tests/ffi/native.c\nfn main() {}\n")
     write("tests/ffi/native.c", '#include "header.h"\n')
     header = write("tests/ffi/header.h")
@@ -129,7 +129,7 @@ def check(compiler, work):
     header.write_text("// updated header\n")
     assert run() == [linked]
     run(mode="record")
-    proof.write_text("eval true;\n")
+    fixture.write_text("changed\n")
     assert run() == [sample]
     run(mode="record")
     extra = "tests/run/new.jh"

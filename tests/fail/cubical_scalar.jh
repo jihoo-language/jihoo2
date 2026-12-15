@@ -1,4 +1,0 @@
-// error: cubical proof: scalar output requires exactly one eval
-fn main() {
-    println(cubical_eval("eval true; eval false;"))
-}
