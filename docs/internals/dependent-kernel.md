@@ -202,6 +202,36 @@ path compile to identical expressions. For example, `selectAt 0` and
 source terms for all 256 truth tables and check the resulting bits and
 expression sizes.
 
+### Native comparison
+
+Run the [native check](../../kernel/bench) from the checkout root on a
+supported Linux host with the pinned Lean toolchain, Python 3 and a C
+compiler. The last command also requires the optional LLVM 23 shared
+library. Set `CC` or `JIHOO_LLVM` to select a local installation.
+
+```sh
+./kernel/bench --check-only
+./kernel/bench
+./kernel/bench --llvm
+```
+
+The [printer](../../kernel/native/Emit.lean) emits ordinary Jihoo
+functions. To inspect the three loops, use
+`lake env lean --run native/Emit.lean` in `kernel/` after `lake build`.
+The driver adds all 256 tables and links the resulting object with
+[a C test](../../kernel/native/check.c). It checks each table against
+an independent bit-by-bit oracle, plus the loop results for short and
+odd lengths, full arrays, in-place updates and partial overlaps.
+
+Each timing is the median of 11 measurements of 512 calls on the same
+4,096-word arrays, alternating the order of Jihoo and
+[handwritten C](../../kernel/native/reference.c). Both compilers use
+`-O3` by default. Pass `-O2` to change both. The ratio divides Jihoo
+time by C time. This measures reuse of compiled code on these loops.
+It excludes proof checking, expression search, compilation and linking.
+The test exercises the printer, ABI and machine code beyond the scope
+of the proof.
+
 ## Guarantees and scope
 
 - [Soundness and completeness](../../kernel/Kernel/Decision.lean).

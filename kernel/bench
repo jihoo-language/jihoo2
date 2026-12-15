@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Check generated Jihoo word operations and compare them with C on this host."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import shlex
+import subprocess
+import tempfile
+
+KERNEL = Path(__file__).resolve().parent
+ROOT = KERNEL.parent
+NATIVE = KERNEL / "native"
+
+
+def run(command, **kwargs):
+    subprocess.run(command, check=True, **kwargs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-only", action="store_true", help="skip timing")
+    parser.add_argument("--llvm", action="store_true", help="also use the optional LLVM 23 driver")
+    parser.add_argument("-O", choices=("2", "3"), default="3", help="optimization for both languages")
+    args = parser.parse_args()
+    opt = "-O" + args.O
+    os.chdir(ROOT)
+    run(["./dev"])
+    run(["lake", "build", "Examples"], cwd=KERNEL)
+    cc = shlex.split(os.getenv("CC", "cc"))
+    version = subprocess.check_output([*cc, "--version"], text=True).splitlines()[0]
+    env = {**os.environ, "JIHOO_PATH": str(ROOT / "lib"), "JIHOO_BACKEND": "tinyasm"}
+    env.pop("JIHOO_CACHE_DIR", None)
+    print(f"{platform.machine()}   {version}   {opt}", flush=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "out", prefix="word-") as directory:
+        work = Path(directory)
+        program = work / "words.jh"
+        with program.open("w") as output:
+            run(["lake", "env", "lean", "--run", "native/Emit.lean", "--tables"],
+                stdout=output, cwd=KERNEL)
+        compilers = {"tinyasm": ROOT / "out/dev-jihoo"}
+        if args.llvm:
+            compilers["llvm"] = work / "jihoo-compat"
+            run([compilers["tinyasm"], "build", "-O2", "-I", "compiler", "extras/llvm/compat.jh",
+                 "-o", compilers["llvm"]], env=env)
+        for backend, compiler in compilers.items():
+            obj, test = work / "words.o", work / "check"
+            print(f"[{backend}]", flush=True)
+            run([compiler, "emit-obj", opt, "--release", "--lib", program, "-o", obj],
+                env={**env, "JIHOO_BACKEND": backend})
+            run([*cc, opt, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 NATIVE / "check.c", NATIVE / "reference.c", obj, "-o", test])
+            run([test, "--check-only"] if args.check_only else [test])
+
+
+if __name__ == "__main__":
+    main()
