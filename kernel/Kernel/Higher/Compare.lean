@@ -12,7 +12,9 @@ def Term.kind : Term → String
   | .ref i _ => s!"definition {i}"
   | .univ l => s!"U {repr l}"
   | .hit i => s!"type {i}"
-  | .cell i p => s!"constructor {i}.{p.tag}"
+  | .cell i p =>
+    let coords := if p.args.isEmpty then "" else " at " ++ reprStr p.args
+    s!"constructor {i}.{p.tag}{coords}"
   | .family i _ _ => s!"inductive family {i}"
   | .intro _ k _ _ => s!"constructor {k}"
   | .ind .. => "induction"
@@ -134,10 +136,82 @@ private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
     else throw "path eta needs the bound dimension"
   | x, y => throw s!"cannot convert {x.kind} to {y.kind}"
 
+/-- A single direct contraction. Stop before entering the result so
+a shared inner computation can be compared by congruence. -/
+private def immediate {W : World} : (u : Term) → Option (Reduced W u)
+  | .ann .. => some ⟨_,.ann⟩
+  | .app (.lam _) _ => some ⟨_,.beta⟩
+  | .fst (.pair ..) => some ⟨_,.first⟩
+  | .snd (.pair ..) => some ⟨_,.second⟩
+  | .atp p r _ _ =>
+    if h : r = Dim.zero then some ⟨_,h ▸ Red.left⟩
+    else if h : r = Dim.one then some ⟨_,h ▸ Red.right⟩
+    else match p with
+      | .line _ => some ⟨_,.dbeta⟩
+      | _ => none
+  | .coe _ r _ => if h : r = Dim.one then some ⟨_,h ▸ Red.full⟩ else none
+  | _ => none
+
+/-- Open one named definition at the head of an application and
+instantiate its explicit binders, leaving all other names folded. -/
+private def openName (W : World) : Nat → (u : Term) → Option (Reduced W u)
+  | 0, _ => none
+  | _+1, .ref i _ =>
+    match h : W.defs[i]? with
+    | some _ => some ⟨_,.delta h⟩
+    | none => none
+  | n+1, .app f _ => do
+    let ⟨.lam _,h⟩ ← openName W n f | none
+    return ⟨_,(Red.app h).trans .beta⟩
+  | n+1, .fst p => do
+    let ⟨.pair ..,h⟩ ← openName W n p | none
+    return ⟨_,(Red.fst h).trans .first⟩
+  | n+1, .snd p => do
+    let ⟨.pair ..,h⟩ ← openName W n p | none
+    return ⟨_,(Red.snd h).trans .second⟩
+  | _, _ => none
+
+private abbrev Probe (W : World) := (x y : Term) → Option (Evidence (Conv W x y))
+
+private def matchSpine {W : World} (go : Probe W) (n : Nat) : Probe W
+  | .fst p, .fst q => do return ⟨(),.fst (← go p q).property⟩
+  | .snd p, .snd q => do return ⟨(),.snd (← go p q).property⟩
+  | .app f a, .app g b => do
+    return ⟨(),.app (← go f g).property (← go a b).property⟩
+  | .atp p r a b, .atp q s u v => do
+    if e : r = s then
+      return ⟨(),e ▸ Conv.atp (← go p q).property (← go a u).property
+        (← go b v).property⟩
+    none
+  | .pair a b, .pair u v => do
+    return ⟨(),.pair (← go a u).property (← go b v).property⟩
+  | x, y => do
+    if let some ⟨v,h⟩ := openName W n x then
+      return ⟨(),.heads h .refl (← go v y).property⟩
+    let ⟨v,h⟩ ← openName W n y
+    return ⟨(),.heads .refl h (← go x v).property⟩
+
+/-- Compare eliminations before unfolding their common argument.
+There is no recursive fallback inside the probe. Failure hands the
+original pair of terms back to the ordinary head comparison. -/
+private def spine (W : World) : Nat → Probe W
+  | 0, _, _ => none
+  | n+1, x, y => do
+    if e : x = y then return ⟨(),e ▸ Conv.refl⟩
+    if let some ⟨v,h⟩ := immediate (W := W) x then
+      return ⟨(),.heads h .refl (← spine W n v y).property⟩
+    if let some ⟨v,h⟩ := immediate (W := W) y then
+      return ⟨(),.heads .refl h (← spine W n x v).property⟩
+    matchSpine (spine W n) n x y
+
 def convert (W : World) : Nat → Compare W
   | 0, _, _ => throw "conversion depth exceeded"
   | n+1, x, y => do
     if h : x = y then return ⟨(), h ▸ Conv.refl⟩
+    match x,y with
+    | .fst _,.fst _ | .snd _,.snd _ | .app ..,.app .. | .atp ..,.atp .. =>
+      if let some h := spine W (n+1) x y then return h
+    | _,_ => pure ()
     let ⟨a, hx⟩ ← head W (n+1) x
     let ⟨b, hy⟩ ← head W (n+1) y
     if h : a = b then return ⟨(), .heads hx hy (h ▸ Conv.refl)⟩

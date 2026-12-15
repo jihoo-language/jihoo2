@@ -43,6 +43,28 @@ private def tt := Term.cell 0 other
 #guard !(bits.check (.hit 0) (.coe (.hit 0) (.var 0) ff)).isOk
 #guard !(bits.check (.hit 0) (.app (.ann (.arrow (.hit 0) (.hit 0)) (.lam ff)) (.var 9))).isOk
 
+-- Changing the spelling of an argument can be checked without
+-- forcing a chain of definitions whose head exceeds this budget.
+private def shared : Result Bool := do
+  let b := Term.hit 0
+  let ty := Term.arrow b b
+  let seed ← bits.define b ff
+  let mut T ← seed.define ty (.lam (.var 0))
+  for i in [:12] do T ← T.define ty (.ref (i+1) [])
+  let f := Term.ref 13 []
+  let x := Term.app f (.ref 0 [])
+  let budget : Budget := {depth := 4}
+  let _ ← T.compare b x (.app f ff) budget
+  unless !(T.evaluate b x budget).isOk do return false
+  unless !(T.compare b x (.app f tt)).isOk do return false
+  -- Different arguments can still give equal results. Let ordinary
+  -- evaluation decide after the comparison of arguments fails.
+  let U ← T.define ty (.lam tt)
+  let g := Term.ref 14 []
+  return (U.compare b (.app g ff) (.app g tt)).isOk
+
+#guard shared.toOption == some true
+
 -- No untrusted cached path endpoint is used.
 private def fake := Term.atp (.ann (.eq (.hit 0) ff ff) (.line ff)) .one tt tt
 #guard (bits.compare (.hit 0) fake ff).isOk
