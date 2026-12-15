@@ -91,6 +91,17 @@ theorem Steps.erase (h : Steps t u) : Steps t.erase.embed u.erase.embed :=
 theorem Conv.erase (h : Conv t u) : Conv t.erase.embed u.erase.embed :=
   h.map (fun v => v.erase.embed) Par.erase
 
+/-- Even disjoint faces of a single filling must have convertible
+    erasures. The two restrictions may fix entirely different coordinates. -/
+theorem Fills.erase_agreement {Γ : Ctx} {sides : List Side} {s r : Side} {θ η : Nat → Dim}
+    (h : Fills Γ a t sides) (ms : s ∈ sides) (mr : r ∈ sides)
+    (hs : s.condition.subst θ = Dim.one) (hr : r.condition.subst η = Dim.one) :
+    Conv s.value.erase.embed r.value.erase.embed := by
+  have left := (h.2 s ms θ hs).2.erase
+  have right := (h.2 r mr η hr).2.erase
+  simp only [Tm.erase_dsub] at left right
+  exact left.symm.trans right
+
 theorem HasPath.erase (h : HasPath Γ a x y t) : Conv x.erase.embed y.erase.embed :=
   h.left.2.erase.symm.trans h.right.2.erase
 

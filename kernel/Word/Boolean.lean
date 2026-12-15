@@ -65,6 +65,35 @@ theorem canonical {t : Tm} (h : HasType [] t bit) (d : t.normal) : t = yes ∨ t
       | here => cases c.head rfl rfl
       | there v => cases v
 
+/-- For Boolean boundaries the two normal forms suffice to decide
+    existence of a filling, even with arbitrary free dimensions. -/
+theorem filling_iff (sides : List Side) :
+    (∃ t, Fills [] bit t sides) ↔ Fills [] bit no sides ∨ Fills [] bit yes sides := by
+  constructor
+  · rintro ⟨t, h⟩
+    obtain ⟨u, steps, done⟩ := h.1.normalizes .nil
+    have hu := h.reduce .nil steps
+    rcases canonical hu.1 done with rfl | rfl
+    · exact .inr hu
+    · exact .inl hu
+  · rintro (h | h) <;> exact ⟨_, h⟩
+
+def fill (sides : List Side) :
+    Except (CubeError × CubeError) { b : Bool // Fills [] bit (lit b) sides } :=
+  match checkCube bit no sides with
+  | .ok h => .ok ⟨false, h⟩
+  | .error first _ =>
+    match checkCube bit yes sides with
+    | .ok h => .ok ⟨true, h⟩
+    | .error second _ => .error (first, second)
+
+theorem fill_iff (sides : List Side) :
+    (fill sides).isOk ↔ ∃ t, Fills [] bit t sides := by
+  rw [filling_iff, ← checkCube_iff bit no sides, ← checkCube_iff bit yes sides]
+  unfold fill
+  cases checkCube bit no sides <;> cases checkCube bit yes sides <;>
+    simp [Verdict.isOk] <;> rfl
+
 private theorem read_correct (t : Tm) (h : HasType [] t bit)
     {v : Run} (p : t.erase.Produces v) : Steps t (lit (decide (v = yes.erase))) := by
   obtain ⟨u, st, d⟩ := h.normalizes .nil

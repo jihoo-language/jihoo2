@@ -149,6 +149,10 @@ private theorem ctxOk : WellFormed ctx := by
     (dapp (var 0) Dim.one) (var 0)).problem == some (.endpoint false (.invalid .mismatch))
 #guard (fillLineIn ctxOk (dapp (var 1) i) (var 0) (walls bentCoord)).isOk
 #guard !(fillLineIn ctxOk (dapp (var 1) i) (var 1) (walls bentCoord)).isOk
+-- An endpoint has the required dependent type only on its own face.
+#guard (checkBoundaryIn ctxOk (dapp (var 1) i) [⟨i.rev, dapp (var 0) Dim.zero⟩,
+    ⟨i, dapp (var 0) Dim.one⟩]).isOk
+#guard !(checkBoundaryIn ctxOk (dapp (var 1) i) [⟨i, dapp (var 0) Dim.zero⟩]).isOk
 end
 
 section
@@ -183,6 +187,27 @@ private def nestedPath := dlam (nested i)
 #guard (composePaths (line observeType) (nested Dim.zero) (nested Dim.one)
     (nested Dim.zero) nestedPath (nestedPath.reparam i.rev)).toOption.map
       (fun f => f.val.top == (nested Dim.zero).constant) == some true
+
+-- Validate partial elements before committing to an interior.
+#guard (checkBoundary sampleType edges).isOk
+#guard (checkBoundary sampleType bent).isOk
+#guard (checkBoundary bit opposite).isOk
+#guard !(Word.fill opposite).isOk
+#guard (Word.fill [⟨i.rev, app flip no⟩, ⟨i, yes⟩]).toOption.map Subtype.val == some true
+#guard (Word.fill [⟨i, no⟩, ⟨i.meet i.rev, var 0⟩]).toOption.map Subtype.val == some false
+#guard (Word.fill []).isOk
+#guard !(Word.fill [⟨Dim.one, app (lam (univ 1) no) (univ 1)⟩]).isOk
+#guard (checkBoundary bit []).isOk
+#guard (checkBoundary (var 0) []).problem == some (.goal (.unbound 0))
+#guard (checkBoundary bit [⟨i.meet i.rev, var 0⟩]).isOk
+#guard (checkBoundary bit [⟨i, var 0⟩]).problem == some (.side 0 [⟨0,false⟩] (.unbound 0))
+#guard (checkBoundary bit [⟨i.join j, app flip no⟩, ⟨j, yes⟩]).isOk
+#guard (checkBoundary sampleType [⟨j.rev, start⟩, ⟨j, sample i⟩, ⟨i.meet j, start⟩]).problem ==
+    some (.overlap 1 2 [⟨1,false⟩,⟨0,false⟩] (.different start finish))
+-- The disagreement disappears at both corners of the intersection.
+#guard (checkBoundary sampleType [⟨i, sample (k.meet k.rev)⟩, ⟨j, start⟩]).problem ==
+    some (.overlap 0 1 [⟨0,false⟩,⟨1,false⟩] (.different start (sample (k.meet k.rev))))
+#guard !(checkBoundary sampleType [⟨j, start⟩, ⟨i, sample (k.meet k.rev)⟩]).isOk
 
 -- Solve the whole boundary of a line, including a nonconstant left edge.
 #guard (fillLine sampleType sweep (walls Dim.zero)).toOption.map Subtype.val == some (i.meet j)
@@ -294,6 +319,9 @@ run_cmd do
                ``Jihoo.Dim.Extends.dsub, ``Jihoo.Dim.Extends.fills, ``Jihoo.HasType.fillLine,
                ``Jihoo.fillLine_iff, ``Jihoo.Examples.bent_filled, ``Jihoo.Examples.straight_interior,
                ``Jihoo.Examples.curved_interior,
+               ``Jihoo.checkBoundary_iff, ``Jihoo.IsBoundary.dsub, ``Jihoo.Fills.boundary,
+               ``Jihoo.no_filling, ``Jihoo.Fills.erase_agreement,
+               ``Jihoo.Examples.opposite_coherent, ``Jihoo.Examples.opposite_unfillable,
                ``Jihoo.Composes.path, ``Jihoo.composeIn, ``Jihoo.Examples.around_square,
                ``Jihoo.Examples.diagonal_path, ``Jihoo.Examples.around,
                ``Jihoo.checkPath_iff, ``Jihoo.HasPath.dsub, ``Jihoo.HasPath.reverse,
@@ -301,6 +329,7 @@ run_cmd do
                ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,
                ``Jihoo.Tm.erase_dsub, ``Jihoo.Par.erase, ``Jihoo.HasType.erase_normal,
                ``Jihoo.HasPath.same_code, ``Jihoo.HasPath.execute_eq, ``Jihoo.execute_correct,
+               ``Jihoo.Fills.reduce, ``Jihoo.Word.filling_iff, ``Jihoo.Word.fill_iff,
                ``Jihoo.Word.canonical, ``Jihoo.Word.read,
                ``Jihoo.Word.Gate.bit_word, ``Jihoo.Word.Gate.mask_complete, ``Jihoo.Word.Gate.synthesize,
                ``Jihoo.Word.compile_iff, ``Jihoo.Word.compile_word, ``Jihoo.Word.compile_path,

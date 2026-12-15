@@ -178,6 +178,36 @@ private theorem trace (r s : Dim) :
 private theorem rev_zero {r : Dim} (e : r.rev = Dim.one) : r = Dim.zero := by
   rw [← Dim.rev_rev r, e]; rfl
 
+-- The two disjoint endpoints form a coherent partial element. Its
+-- proposed values still cannot be endpoints of a single Boolean line.
+def opposite : List Side := [⟨horizontal.rev, yes⟩, ⟨horizontal, no⟩]
+
+theorem opposite_coherent : IsBoundary [] bit opposite := by
+  have ty : HasType [] bit (.univ 1) := (check_iff _ _).mp (by cbv)
+  refine ⟨⟨1, ty⟩, ?_, ?_⟩
+  · intro s mem θ _
+    simp only [opposite, List.mem_cons, List.not_mem_nil, or_false] at mem
+    rcases mem with rfl | rfl
+    · exact (Word.typed true).dsub θ
+    · exact (Word.typed false).dsub θ
+  · intro s m r n θ es er
+    simp only [opposite, List.mem_cons, List.not_mem_nil, or_false] at m n
+    rcases m with rfl | rfl <;> rcases n with rfl | rfl
+    · exact .refl _
+    · simp only [Dim.subst_rev, Dim.subst_var, horizontal] at es er
+      cases (rev_zero es).symm.trans er
+    · simp only [Dim.subst_rev, Dim.subst_var, horizontal] at es er
+      cases (rev_zero er).symm.trans es
+    · exact .refl _
+
+theorem opposite_unfillable (t : Tm) : ¬ Fills [] bit t opposite := by
+  intro fill
+  have e := fill.erase_agreement (s := ⟨horizontal.rev, yes⟩) (r := ⟨horizontal, no⟩)
+    (θ := Dim.single Dim.zero) (η := Dim.single Dim.one) (by simp [opposite]) (by simp [opposite])
+    (by simp [horizontal, Dim.single, Dim.cons, Dim.zero, Dim.one])
+    (by simp [horizontal, Dim.single, Dim.cons])
+  cases e.normal rfl rfl
+
 theorem around_square : Composes [] observeType (observe Dim.zero Dim.zero)
     (observe Dim.one Dim.zero) (observe Dim.one Dim.one) across upward diagonalSquare := by
   have bottom : HasPath [] observeType.dwk (observe Dim.zero Dim.zero) (observe Dim.one Dim.zero)

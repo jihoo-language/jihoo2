@@ -130,11 +130,15 @@ def infer (Γ : Ctx) (wf : WellFormed Γ) (t : Tm) : Result (Inferred Γ t) :=
     let ⟨.line a, hp⟩ := headType wf (← infer Γ wf p) | throw .expectedLine
     return ⟨a.dinst r, .dapp hp.1⟩
 
+def inferLevel {Γ : Ctx} (wf : WellFormed Γ) (t : Tm) :
+    Result { i // HasType Γ t (.univ i) } := do
+  level wf (← infer Γ wf t)
+
 /-- Verify the goal independently of the candidate. The caller must
     supply evidence for any assumptions already in the context. -/
 def checkIn {Γ : Ctx} (wf : WellFormed Γ) (goal candidate : Tm) :
     Result { i // HasType Γ goal (.univ i) ∧ HasType Γ candidate goal } := do
-  let ⟨i, hg⟩ ← level wf (← infer Γ wf goal)
+  let ⟨i, hg⟩ ← inferLevel wf goal
   let ⟨_, ht⟩ ← infer Γ wf candidate
   let isTrue eq := convertible (ht.typeNormalizes wf) (hg.normalizes wf)
     | throw .mismatch

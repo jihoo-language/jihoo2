@@ -138,12 +138,17 @@ theorem infer_complete (h : HasType Γ t a) (wf : WellFormed Γ) :
     cases b <;> cases eq
     rfl
 
+theorem inferLevel_complete (wf : WellFormed Γ) (h : HasType Γ a (.univ i)) :
+    (inferLevel wf a).isOk := by
+  unfold inferLevel
+  apply bind_ok (infer_complete h wf)
+  intro r
+  exact level_ok h
+
 theorem checkIn_complete (wf : WellFormed Γ) (h : HasType Γ t a) : (checkIn wf a t).isOk := by
   obtain ⟨_, ha⟩ := h.valid wf
   unfold checkIn
-  apply bind_ok (infer_complete ha wf)
-  intro x
-  apply bind_ok (level_ok ha)
+  apply bind_ok (inferLevel_complete wf ha)
   rintro ⟨_, _⟩
   apply bind_ok (infer_complete h wf)
   rintro ⟨_, ht⟩

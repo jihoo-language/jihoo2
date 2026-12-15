@@ -167,6 +167,26 @@ catches the error.
 `Fills.compatible` proves agreement of accepted sides on their entire
 intersection.
 
+### Checking partial elements
+
+[`checkBoundary A sides`](../../kernel/Kernel/System.lean) checks the
+type `A`, each side on its own faces and agreement on each pairwise
+intersection. It needs no proposed interior. A conflict reports the
+two zero-based side indices and the face where their values disagree.
+`no_filling` proves that a rejected boundary has no filling.
+
+A coherent boundary can still have no interior. The example `opposite`
+places `yes` and `no` on the two disjoint ends of a line. The two faces
+never meet, so the check succeeds. The theorem `Fills.erase_agreement`
+requires even disjoint sides of a single filling to have convertible
+erasures. The two Booleans have distinct erased normal forms, which
+rules out every candidate in `opposite_unfillable`.
+
+For the [Boolean type](../../kernel/Word/Boolean.lean), `Word.fill`
+decides existence of an interior in the empty ordinary context. It
+tries both normal Booleans. `Word.fill_iff` proves that success is
+equivalent to existence of a filling, including with free dimensions.
+
 ### Constructing a filling along a line
 
 [`fillLine A p walls`](../../kernel/Kernel/Fill.lean) takes a line
