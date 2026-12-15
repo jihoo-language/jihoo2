@@ -32,6 +32,14 @@ private def dir := Dim.var 0
 #guard !(Theory.empty.check (.univ 0) (.univ 0)).isOk
 #guard !(Theory.empty.check (.pi (.univ 0) (.var 0)) (.lam (.var 0))).isOk
 #guard !(Theory.empty.check (.univ 1) (.univ 0) {nesting := 0}).isOk
+#guard (Theory.empty.check (.univ 1) (.univ 0) {nesting := 1}).isOk
+
+-- Checking a synthesized term uses one level per syntax node.
+private def nest : Nat → Term
+  | 0 => .univ 0
+  | n+1 => .ann (.univ 1) (nest n)
+#guard (Theory.empty.check (.univ 1) (nest 24) {nesting := 25}).isOk
+#guard !(Theory.empty.check (.univ 1) (nest 24) {nesting := 24}).isOk
 #guard !(Theory.empty.compare (.univ 1) (.univ 0) (.univ 0) {depth := 0}).isOk
 
 private def bits : Theory := ⟨_, .shape .empty (S := [point,point]) (by decide)⟩

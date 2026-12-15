@@ -202,7 +202,9 @@ private def against (Γ : Ctx) (u : Term) (t : Term) : Result { v // Checks W Γ
       throw "glue requires a full universe composition"
     | ⟨a,_⟩ => throw s!"glue expects Glue or a universe composition, found {a.kind}"
   | x =>
-    let v ← p.infer Γ x
+    -- Synthesis examines the same node. Spend a level of nesting
+    -- only when descending to one of its children.
+    let v ← p.synthesize depth Γ x
     let eq ← convert W depth v.type t
     return ⟨_,.synth v.proof eq.property⟩
 
