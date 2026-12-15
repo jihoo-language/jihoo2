@@ -14,11 +14,14 @@ private def rejects (s part : String) :=
 private def circle := include_str "../samples/circle.sexp"
 private def surfaces := include_str "../samples/surfaces.sexp"
 private def glue := include_str "../samples/glue.sexp"
+private def families := include_str "../samples/families.sexp"
 
 #guard output circle == some ["on","off","off","ok","ok","ok","ok","ok"]
 #guard output surfaces == some ["ok","ok","ok","ok"]
 #guard output glue == some ["ok"]
-#guard [circle,surfaces,glue].all fun src =>
+#guard output families == some ["ok","ok","off","ok","on","on","Circle","ok",
+  "ok","ok","ok","ok","ok","on","ok","ok"]
+#guard [circle,surfaces,glue,families].all fun src =>
   match (run src).bind Agda.replay with
   | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
   | .error _ => false
@@ -78,5 +81,11 @@ private def overlapping := "
   (line i (glue u ((rev i) u) (i a) (i b))))"
 #guard rejects overlapping "incompatible walls"
 #guard output (overlapping.replace "(i b)" "(i a)") == some ["ok"]
+
+#guard rejects (circle ++ "(eval Bit (comp i (at turn i) ((1 on)) off))") "wall"
+#guard rejects (circle ++ "(eval Bit (comp i (at turn i)
+  ((1 (transp j (at turn (meet i j)) (rev i) on))) off))") "disagrees with cap"
+#guard rejects (circle ++ "(same Circle (hcomp Circle i () base) base)") "cannot convert"
+#guard output "(data X (a) (b)) (eval X (hcomp X i () a))" == some ["a"]
 
 end Jihoo.Tests.Cubical

@@ -129,6 +129,13 @@ private def node (go : Render) (b : Binders) : Term → Result String
       | _ => throw "invalid wall"
     return call "Helpers.hfill" [hidden "A" (← go b a), hidden "φ" (domain b ws),
       lambda b.dim sides, call "inS" [← go b x],dim b r]
+  | .fill a w x r => do
+    let ws ← system w
+    let sides ← arms b ws fun
+      | .line t => go b.next t
+      | _ => throw "invalid wall"
+    return call "Helpers.fill" [lambda b.dim (← go b.next a), hidden "φ" (domain b ws),
+      lambda b.dim sides, call "inS" [← go b x],dim b r]
   | .glue a w => do
     let (base,r,ts,es) ← patches go b a w
     return call "primGlue" [base,hidden "φ" r,ts,es]

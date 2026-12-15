@@ -57,7 +57,9 @@ inductive Synth (W : World) : Ctx → Term → Term → Prop where
       ConstantOn W a r → Checks W Γ x (a.dinst Dim.zero) →
       Synth W Γ (.coe a r x) (a.dinst Dim.one)
   | hfill {Γ a l x w} {r : Dim} : Forms W Γ a l → Checks W Γ x a →
-      Tube W Γ a x w → r.width ≤ Γ.dims → Synth W Γ (.hfill a w x r) a
+      Tube W Γ a.dwk x w → r.width ≤ Γ.dims → Synth W Γ (.hfill a w x r) a
+  | fill {Γ : Ctx} {a l x w} {r : Dim} : Forms W Γ.dim a l → Checks W Γ x (a.dinst Dim.zero) →
+      Tube W Γ a x w → r.width ≤ Γ.dims → Synth W Γ (.fill a w x r) (a.dinst r)
   | glue {Γ a l w} : Forms W Γ a l → Patches W Γ l a w →
       Synth W Γ (.glue a w) (.univ l)
   | unglue {Γ a l w x} : Forms W Γ (.glue a w) l → Checks W Γ x (.glue a w) →
@@ -88,7 +90,7 @@ disjunction into several clauses. Each body is local to its face. -/
 inductive Tube (W : World) : Ctx → Term → Term → Term → Prop where
   | nil {Γ a x} : Tube W Γ a x .nil
   | cons {Γ : Ctx} {a x : Term} {r : Dim} {f b w} : r.width ≤ Γ.dims → r.faces = [f] →
-      Checks W (Γ.restrict f).dim b (a.dsub (Face.subst f)).dwk →
+      Checks W (Γ.restrict f).dim b (a.dsub (Dim.up (Face.subst f))) →
       Conv W (b.dinst Dim.zero) (x.dsub (Face.subst f)) →
       Agrees W r (.line b) w → Tube W Γ a x w → Tube W Γ a x (.cons r (.line b) w)
 

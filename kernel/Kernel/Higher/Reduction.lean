@@ -1,4 +1,4 @@
-import Kernel.Higher.Term
+import Kernel.Higher.KanOps
 
 /-! Oriented computation rules. Both conversion and evaluation must
 produce evidence of forward computation on their original inputs. -/
@@ -10,6 +10,12 @@ every pair of overlapping arms before using a system. -/
 def active? : Term → Option Term
   | .cons r t w => if r = Dim.one then some t else w.active?
   | _ => none
+
+/-- Read a tube only where each wall is defined. -/
+def sides : Term → List Term
+  | .cons r (.line t) w =>
+    (r.faces.map fun f => t.dsub (Dim.up (Face.subst f))) ++ w.sides
+  | _ => []
 
 def applyLine? : Term → Dim → Option Term
   | .line t, r => some (t.dinst r)
@@ -53,10 +59,23 @@ inductive Red (W : World) : Term → Term → Prop where
   | full {a x} : Red W (.coe a Dim.one x) x
   | coe {a b r x} : Red W a b → Red W (.coe a r x) (.coe b r x)
   | constant {h r x} : Red W (.coe (.hit h) r x) x
+  | universe {l r x} : Red W (.coe (.univ l) r x) x
+  | coePi {a b r x} : Red W (.coe (.pi a b) r x) (Term.coePi a b r x)
+  | coeSigma {a b r x} : Red W (.coe (.sigma a b) r x) (Term.coeSigma a b r x)
+  | coePath {a x y r p} : Red W (.coe (.path a x y) r p) (Term.coePath a x y r p)
   | cross {a x y} : a.across? x = some y → Red W (.coe a Dim.zero x) y
+  | fill {a w x r} : Red W (.fill a w x r) (Term.fillAt a w x r)
+  | shorten {a w x r} : Red W (.hfill a w x r) (.hfill a (Term.cut w x r) x .one)
   | cap {a w x} : Red W (.hfill a w x Dim.zero) x
   | wall {a w x r t y} : w.active? = some t → t.applyLine? r = some y →
       Red W (.hfill a w x r) y
+  | discrete {i} {S : Shape} {p} {w : Term} {x r} : W.shapes[i]? = some S → (∀ c ∈ S, c.arity = 0) →
+      Red W x (.cell i p) → (∀ t ∈ w.sides, Red W t (.cell i p)) →
+      Red W (.hfill (.hit i) w x r) (.cell i p)
+  | hfill {a b w x r} : Red W a b → Red W (.hfill a w x r) (.hfill b w x r)
+  | fillPi {a b w x r} : Red W (.hfill (.pi a b) w x r) (Term.fillPi b w x r)
+  | fillSigma {a b w x r} : Red W (.hfill (.sigma a b) w x r) (Term.fillSigma a b w x r)
+  | fillPath {a x y w p r} : Red W (.hfill (.path a x y) w p r) (Term.fillPath a x y w p r)
   | glue {a w t e} : w.active? = some (.pair t e) → Red W (.glue a w) t
   | pack {w x t} : w.active? = some t → Red W (.pack w x) t
   | unpack {a x y} : Red W x y → Red W (.unglue a x) (.unglue a y)
@@ -65,6 +84,8 @@ inductive Red (W : World) : Term → Term → Prop where
       Red W (.unglue (.glue a w) x) (.app (.fst e) x)
   | cell {i S p q} : W.shapes[i]? = some S → Shape.Steps S p q → Red W (.cell i p) (.cell i q)
   | elim {i a w x y} : Red W x y → Red W (.elim i a w x) (.elim i a w y)
+  | elimFill {i S a methods w x r} : W.shapes[i]? = some S → S.any (fun c => c.arity > 0) →
+      Red W (.elim i a methods (.hfill (.hit i) w x r)) (Term.elimFill i a methods w x r)
   | method {i a w p b} : w.method? p = some b → Red W (.elim i a w (.cell i p)) b
 
 /-- Compare head reducts by the same constructor. A discarded

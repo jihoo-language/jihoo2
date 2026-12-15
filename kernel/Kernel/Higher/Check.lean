@@ -98,8 +98,14 @@ private def synthesize (Γ : Ctx) : Term → Result (Inferred W Γ)
     let hr ← coordinate Γ r
     let b ← p.form depth Γ a
     let v ← context "cap" (p.check Γ x b.term)
-    let t ← checkTube p.check (convert W depth) Γ b.term v.val (← splitWalls Γ walls)
+    let t ← checkTube p.check (convert W depth) Γ b.term.dwk v.val (← splitWalls Γ walls)
     return ⟨_,_,.hfill b.proof v.property t.property hr.property⟩
+  | .fill a walls x r => do
+    let hr ← coordinate Γ r
+    let b ← p.form depth Γ.dim a
+    let v ← context "cap" (p.check Γ x (b.term.dinst Dim.zero))
+    let t ← checkTube p.check (convert W depth) Γ b.term v.val (← splitWalls Γ walls)
+    return ⟨_,_,.fill b.proof v.property t.property hr.property⟩
   | .glue a walls => do
     let b ← p.form depth Γ a
     let w ← checkPatches p.check (convert W depth) Γ b.level b.term (← splitWalls Γ walls)

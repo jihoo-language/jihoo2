@@ -71,6 +71,9 @@ private def printTerm : Nat → Env → Term → String
     | .hfill a w cap r =>
       let ws := (arms w).map fun (φ,b) => form [e.dim φ,printTerm n e.next ((b.body? 1).getD b)]
       form ["hfill",go a,d,form ws,go cap,e.dim r]
+    | .fill a w cap r =>
+      let ws := (arms w).map fun (φ,b) => form [e.dim φ,printTerm n e.next ((b.body? 1).getD b)]
+      form ["fill",d,printTerm n e.next a,form ws,go cap,e.dim r]
     | .glue a w =>
       let ws := (arms w).map fun
         | (φ,.pair b v) => form [e.dim φ,go b,go v]

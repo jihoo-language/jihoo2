@@ -7,6 +7,28 @@ namespace Jihoo.Higher
 abbrev Result := Except String
 abbrev Reduced (W : World) (u : Term) := { v // Red W u v }
 
+abbrev Evidence (P : Prop) := { _u : Unit // P }
+
+def allOf {α : Type} {P : α → Prop}
+    (test : (x : α) → Result (Evidence (P x))) :
+    (xs : List α) → Result (Evidence (∀ x ∈ xs, P x))
+  | [] => .ok ⟨(), by simp⟩
+  | x :: xs => do
+    let a ← test x
+    let b ← allOf test xs
+    return ⟨(), by
+      intro t h
+      rcases List.mem_cons.mp h with e | mem
+      · exact e ▸ a.property
+      · exact b.property t mem⟩
+
+private def stationary {W : World} (ev : (t : Term) → Result (Reduced W t)) (i : Nat)
+    (v : Point) (w : Term) : Result (Evidence (∀ t ∈ w.sides, Red W t (.cell i v))) :=
+  allOf (P := fun t => Red W t (.cell i v)) (fun t => do
+    let ⟨u,h⟩ ← ev t
+    if e : u = .cell i v then return ⟨(),e ▸ h⟩
+    else throw "nonconstant wall") w.sides
+
 private def keep {W : World} (u : Term) : Result (Reduced W u) := .ok ⟨u,.refl⟩
 
 private def onward {W : World} {u v : Term} (h : Red W u v)
@@ -43,20 +65,41 @@ def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
     if h : r = Dim.one then return ← onward (h ▸ Red.full) (head W n)
     match ← head W n a with
     | ⟨.hit _, h⟩ => onward ((Red.coe h).trans .constant) (head W n)
+    | ⟨.univ _, h⟩ => onward ((Red.coe h).trans .universe) (head W n)
+    | ⟨.pi ..,h⟩ => return ⟨_,(Red.coe h).trans .coePi⟩
+    | ⟨.sigma ..,h⟩ => return ⟨_,(Red.coe h).trans .coeSigma⟩
+    | ⟨.path ..,h⟩ => return ⟨_,(Red.coe h).trans .coePath⟩
     | ⟨b, h⟩ =>
       if e : r = Dim.zero then
         match z : b.across? x with
         | some _ => return ← onward (e ▸ ((Red.coe h).trans (.cross z))) (head W n)
         | none => pure ()
       return ⟨_,.coe h⟩
-  | n+1, .hfill _ w _ r => do
+  | n+1, .fill .. => onward .fill (head W n)
+  | n+1, .hfill a w x r => do
     if h : r = Dim.zero then return ← onward (h ▸ Red.cap) (head W n)
     match h : w.active? with
     | some t =>
       match e : t.applyLine? r with
       | some _ => onward (.wall h e) (head W n)
       | none => keep _
-    | none => keep _
+    | none =>
+      if r ≠ Dim.one then return ← onward .shorten (head W n)
+      match ← head W n a with
+      | ⟨.pi ..,h⟩ => return ⟨_,(Red.hfill h).trans .fillPi⟩
+      | ⟨.sigma ..,h⟩ => return ⟨_,(Red.hfill h).trans .fillSigma⟩
+      | ⟨.path ..,h⟩ => return ⟨_,(Red.hfill h).trans .fillPath⟩
+      | ⟨.hit i,h⟩ =>
+        match k : W.shapes[i]? with
+        | some S =>
+          if flat : ∀ c ∈ S, c.arity = 0 then
+            if let ⟨.cell j p, hx⟩ ← head W n x then
+              if e : i = j then
+                if let .ok sides := stationary (head W n) i p w then
+                  return ⟨_,(Red.hfill h).trans (.discrete k flat (e ▸ hx) sides.property)⟩
+        | none => pure ()
+        return ⟨_,.hfill h⟩
+      | ⟨_,h⟩ => return ⟨_,.hfill h⟩
   | n+1, .glue _ w =>
     match h : w.active? with
     | some (.pair _ _) => onward (.glue h) (head W n)
@@ -85,6 +128,14 @@ def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
       if e : i = j then
         match k : w.method? p with
         | some _ => return ← onward ((Red.elim (e ▸ h)).trans (.method k)) (head W n)
+        | none => pure ()
+      return ⟨_,.elim h⟩
+    | ⟨.hfill (.hit j) _ _ _, h⟩ =>
+      if e : i = j then
+        match k : W.shapes[i]? with
+        | some S =>
+          if a : S.any (fun c => c.arity > 0) then
+            return ← onward ((Red.elim (e ▸ h)).trans (.elimFill k a)) (head W n)
         | none => pure ()
       return ⟨_,.elim h⟩
     | ⟨_, h⟩ => return ⟨_,.elim h⟩

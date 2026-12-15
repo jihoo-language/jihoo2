@@ -5,8 +5,6 @@ a conversion derivation. Failure can also mean that the implemented
 reductions did not suffice. -/
 namespace Jihoo.Higher
 
-abbrev Evidence (P : Prop) := { _u : Unit // P }
-
 private def proved {P : Prop} (h : P) : Result (Evidence P) := .ok ⟨(),h⟩
 
 def Term.kind : Term → String
@@ -26,7 +24,8 @@ def Term.kind : Term → String
   | .line .. => "path abstraction"
   | .atp .. => "path application"
   | .coe .. => "transport"
-  | .hfill .. => "filling"
+  | .hfill .. => "homogeneous filling"
+  | .fill .. => "dependent filling"
   | .glue .. => "Glue"
   | .pack .. => "glue"
   | .unglue .. => "unglue"

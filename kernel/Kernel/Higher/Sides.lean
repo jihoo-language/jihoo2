@@ -9,19 +9,6 @@ namespace Jihoo.Higher
 def context {α : Type} (label : String) (x : Result α) : Result α :=
   x.mapError fun s => label ++ " / " ++ s
 
-private def allOf {α : Type} {P : α → Prop}
-    (test : (x : α) → Result (Evidence (P x))) :
-    (xs : List α) → Result (Evidence (∀ x ∈ xs, P x))
-  | [] => .ok ⟨(), by simp⟩
-  | x :: xs => do
-    let a ← test x
-    let b ← allOf test xs
-    return ⟨(), by
-      intro t h
-      rcases List.mem_cons.mp h with e | mem
-      · exact e ▸ a.property
-      · exact b.property t mem⟩
-
 def coordinate (Γ : Ctx) (r : Dim) : Result (Evidence (r.width ≤ Γ.dims)) :=
   if h : r.width ≤ Γ.dims then .ok ⟨(),h⟩ else .error "unbound dimension"
 
@@ -66,7 +53,7 @@ def checkTube {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (a x : T
     | [f] =>
       let σ := Face.subst f
       let ⟨v, hv⟩ ← context "wall" <|
-        check (Γ.restrict f).dim (b.dsub (Dim.up σ)) (a.dsub σ).dwk
+        check (Γ.restrict f).dim (b.dsub (Dim.up σ)) (a.dsub (Dim.up σ))
       let bottom ← context "wall at zero disagrees with cap" <| go (v.dinst Dim.zero) (x.dsub σ)
       let ⟨w, hw⟩ ← checkTube check go Γ a x tail
       let h ← agree go r (.line v) w

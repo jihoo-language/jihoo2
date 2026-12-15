@@ -9,7 +9,7 @@ open Jihoo.Higher
 def identifier : Form → Result String
   | .atom s => do
     if s.toNat?.isSome || ["U", "@", "pi", "sigma", "lam", "line", "Path", "PathP", "->",
-        "at", "transp", "transport", "hfill", "hcomp", "pair", "fst", "snd", "Contr",
+        "at", "transp", "transport", "hfill", "hcomp", "fill", "comp", "pair", "fst", "snd", "Contr",
         "Fiber", "IsEquiv", "Equiv", "Glue", "glue", "unglue", "elim", "ann", "with",
         "max", "+", "meet", "join", "rev"].contains s then
       throw s!"reserved name '{s}'"

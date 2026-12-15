@@ -69,12 +69,13 @@ private def system (items : List Form) (read : Form → Result (Dim × Term)) : 
   let arms ← items.mapM read
   return arms.foldr (fun (r,t) w => Term.cons r t w) .nil
 
-private def fill (go : Reader) (s : Scope) (a d walls cap : Form) (r : Dim) : Result Term := do
+private def fill (dependent : Bool) (go : Reader) (s : Scope) (a d walls cap : Form) (r : Dim) : Result Term := do
   let k ← identifier d
   let .group arms := walls | throw "expected a wall list"
   let w ← system arms fun
     | .group [φ,u] => do return (← s.coord φ,Term.line (← go (s.dim k) u))
     | _ => throw "expected (guard wall)"
+  if dependent then return .fill (← go (s.dim k) a) w (← go s cap) r
   return .hfill (← go s a) w (← go s cap) r
 
 private def methods (go : Reader) (s : Scope) (d : Data) (items : List Form) : Result Term := do
@@ -119,8 +120,10 @@ private def read (go : Reader) (s : Scope) : Form → Result Term
     return .coe (← go (s.dim (← identifier i)) a) (← s.coord r) (← go s x)
   | .group [.atom "transport",p,x] => do
     return .coe (.atp (← go s p).dwk (.var 0) .nil .nil) .zero (← go s x)
-  | .group [.atom "hfill",a,d,w,x,r] => do fill go s a d w x (← s.coord r)
-  | .group [.atom "hcomp",a,d,w,x] => fill go s a d w x .one
+  | .group [.atom "hfill",a,d,w,x,r] => do fill false go s a d w x (← s.coord r)
+  | .group [.atom "hcomp",a,d,w,x] => fill false go s a d w x .one
+  | .group [.atom "fill",d,a,w,x,r] => do fill true go s a d w x (← s.coord r)
+  | .group [.atom "comp",d,a,w,x] => fill true go s a d w x .one
   | .group [.atom "Contr",a] => Term.contractible <$> go s a
   | .group [.atom "Fiber",a,b,f,y] => Term.fiber <$> go s a <*> go s b <*> go s f <*> go s y
   | .group [.atom "IsEquiv",a,b,f] => Term.isEquiv <$> go s a <*> go s b <*> go s f
