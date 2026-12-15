@@ -66,6 +66,12 @@ def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
     match ← head W n a with
     | ⟨.hit _, h⟩ => onward ((Red.coe h).trans .constant) (head W n)
     | ⟨.univ _, h⟩ => onward ((Red.coe h).trans .universe) (head W n)
+    | ⟨.family _ [] .nil,h⟩ => onward ((Red.coe h).trans .closed) (head W n)
+    | ⟨.family i us ps,h⟩ =>
+      let ⟨y,hy⟩ ← head W n x
+      match e : Term.moveData? W (.family i us ps) r y with
+      | some _ => onward ((Red.coe h).trans (.moveData hy e)) (head W n)
+      | none => return ⟨_,.coe h⟩
     | ⟨.pi ..,h⟩ => return ⟨_,(Red.coe h).trans .coePi⟩
     | ⟨.sigma ..,h⟩ => return ⟨_,(Red.coe h).trans .coeSigma⟩
     | ⟨.path ..,h⟩ => return ⟨_,(Red.coe h).trans .coePath⟩
@@ -120,6 +126,28 @@ def head (W : World) : Nat → (u : Term) → Result (Reduced W u)
       match t : y.project? with
       | some _ => onward ((Red.unpack h).trans (.project t)) (head W n)
       | none => return ⟨_,.unpack h⟩
+  | n+1, .intro d k xs ds =>
+    match h : Term.boundary? W d k xs ds with
+    | some _ => onward (.boundary h) (head W n)
+    | none => keep _
+  | n+1, .ind d m w x => do
+    match ← head W n x with
+    | ⟨.intro _ k xs ds, h⟩ =>
+      match z : Term.induction? W d m w k xs ds with
+      | some _ => onward ((Red.ind h).trans (.recurse z)) (head W n)
+      | none => return ⟨_,.ind h⟩
+    | ⟨.hfill _ _ _ r,h⟩ =>
+      match hd : d with
+      | .family i _ _ =>
+        match z : W.signatures[i]? with
+        | some s =>
+          if hi : s.constructors.any (fun c => c.arity > 0) then
+            if hr : r = Dim.one then
+              return ← onward ((Red.ind h).trans (hd ▸ hr ▸ Red.indFill z hi)) (head W n)
+        | none => pure ()
+      | _ => pure ()
+      return ⟨_, .ind h⟩
+    | ⟨_,h⟩ => return ⟨_, .ind h⟩
   | _+1, .cell i p =>
     match h : W.shapes[i]? with
     | some S => .ok ⟨_,.cell h (Shape.reduces S p)⟩

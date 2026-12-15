@@ -45,6 +45,7 @@ private def arg (x a : String) := "(" ++ x ++ " : " ++ a ++ ")"
 private def hidden (x a : String) := "{" ++ x ++ " = " ++ a ++ "}"
 private def slot (base : String) (i : Nat) := base ++ toString i
 private def ctor (i k : Nat) := slot "c" i ++ slot "x" k
+private def introName (i k : Nat) := slot "d" i ++ slot "x" k
 private def join (op unit : String) : List String → String
   | [] => unit
   | [x] => x
@@ -132,6 +133,16 @@ private def node (go : Render) (b : Binders) : Term → Result String
   | .var i => pure (slot "x" (b.vars - 1 - i))
   | .ref i ls => pure (call (slot "f" i) (ls.map lvl))
   | .univ l => pure (call "Set" [lvl l])
+  | .family i us ps => return call (slot "D" i) (us.map lvl ++ (← ps.items.mapM (go b)))
+  | .intro (.family i us ps) k xs ds => do
+    let ls := us.zipIdx.map fun (l,j) => hidden (slot "u" j) (lvl l)
+    let params ← ps.items.zipIdx.mapM fun (p,j) => do return hidden (slot "x" j) (← go b p)
+    return call (introName i k) (ls ++ params ++ (← xs.items.mapM (go b)) ++ ds.map (dim b))
+  | .ind (.family i us ps) m w x => do
+    let params ← ps.items.mapM (go b)
+    let motive := lambda b.var (← go b.bind m)
+    return call (slot "indD" i) (us.map lvl ++ params ++ [motive] ++
+      (← w.items.mapM (go b)) ++ [← go b x])
   | .hit i => pure (slot "H" i)
   | .cell i p => pure (point b p (ctor i))
   | .pi a t => return "(" ++ arg b.var (← go b a) ++ " → " ++ (← go b.bind t) ++ ")"
@@ -213,6 +224,58 @@ private def dataType (i : Nat) (S : Shape) : String := Id.run do
     " (z : " ++ h ++ ") → P z"
   return String.intercalate "\n" (lines ++ ["",sig] ++ eqs)
 
+private def fieldBinders (ps : List Term) : Result (List String) :=
+  ps.zipIdx.mapM fun (a,j) => do
+    let b : Binders := {vars := j}
+    return arg b.var (← term 1024 b a)
+
+/-- Eta-expand the method variables so the same computation of
+boundary types used by the checker can be reused for replay. Agda
+infers the endpoints on every path application in this expansion. -/
+private def etaMethod (c : Constructor) (k : Nat) : Term :=
+  let n := c.count + c.recursive
+  let f := (Term.vars n).foldl Term.app (.var (k+n))
+  let b := (Term.coords c.arity).foldl (fun q r => .atp q r .nil .nil) f
+  .lambdas n (.bindDims c.arity b)
+
+private def signature (i : Nat) (s : Signature) : Result String := do
+  let h := slot "D" i
+  let indName := slot "indD" i
+  let levels := (List.range s.numLevels).map (slot "u")
+  let ps := s.params.length
+  let b : Binders := {vars := ps}
+  let args := levels.map (fun x => arg x "Level") ++ (← fieldBinders s.params)
+  let family := s.generic i 0
+  let ty ← term 1024 b family
+  let mut dataLines := [String.intercalate " " (["data",h] ++ args ++ [":", "Set", lvl s.level, "where"])]
+  let mut params := args ++ [arg b.var (ty ++ " → Set out")]
+  let vars := (List.range (ps + 1 + s.constructors.length)).map (slot "x")
+  let prefixArgs := levels ++ vars
+  let lhs := String.intercalate " " (indName :: prefixArgs)
+  let mut eqs := []
+  for (c,k) in s.constructors.zipIdx do
+    let name := introName i k
+    let d := family.raise c.count c.arity
+    let read := c.value d (.args (Term.vars c.count)) (Term.coords c.arity)
+    let ends := c.faces.map fun (lo,hi) => (read lo,read hi)
+    let a := Term.telescope (c.domains family) (.cube d ends)
+    dataLines := dataLines ++ ["  " ++ name ++ " : " ++ (← term 1024 b a)]
+    let scope : Binders := {vars := ps + 1 + k}
+    let methods := ((s.constructors.take k).zipIdx.map fun (v,j) => etaMethod v (k-1-j))
+    let motive := Term.app (.var (k+1)) (.var 0)
+    let some mt := c.methodType? (family.raise (k+1) 0) motive (.args methods) k
+      | throw "invalid induction signature"
+    params := params ++ [arg scope.var (← term 1024 scope mt)]
+    let xs := (List.range c.count).map (slot "y")
+    let ds := (List.range c.arity).map (slot "r")
+    let ih := (xs.drop c.fields.length).map (fun x => call indName (prefixArgs ++ [x]))
+    let clause := lhs ++ " " ++ call name (xs ++ ds) ++ " = " ++ call scope.var (xs ++ ih ++ ds)
+    eqs := eqs ++ [clause]
+  if eqs.isEmpty then eqs := [lhs ++ " ()"]
+  let sig := indName ++ " : ∀ {out} " ++ String.intercalate " " params ++
+    " (z : " ++ ty ++ ") → " ++ b.var ++ " z"
+  return String.intercalate "\n" (dataLines ++ ["",sig] ++ eqs)
+
 private def definition (name : String) (n : Nat) (a x : Term) : Result String := do
   let us := (List.range n).map (slot "u")
   let params := if us.isEmpty then "" else "(" ++ String.intercalate " " us ++ " : Level) → "
@@ -227,6 +290,9 @@ def replay (s : Session) : Result String := do
         let some d := s.theory.val.defs[i]? | throw "missing definition"
         let some l := s.names.defs[i]? | throw "missing level parameters"
         definition (slot "f" i) l.levels.length d.type d.value
+      | .signature i => do
+        let some d := s.theory.val.signatures[i]? | throw "missing signature"
+        signature i d
       | .data i => do
         let some S := s.theory.val.shapes[i]? | throw "missing shape"
         pure (dataType i S)

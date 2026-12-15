@@ -127,5 +127,10 @@ theorem Same.inst {u v : Level} (h : Same u v) (us : List Level) :
   rw [eval_inst,eval_inst]
   exact h _
 
+def Agree (us vs : List Level) :=
+  us.length = vs.length ∧ ∀ p ∈ us.zip vs, Same p.1 p.2
+
+instance (us vs : List Level) : Decidable (Agree us vs) := by unfold Agree; infer_instance
+
 end Level
 end Jihoo.Higher

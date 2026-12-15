@@ -16,6 +16,9 @@ inductive Term where
   | univ (level : Level)
   | hit (index : Nat)
   | cell (index : Nat) (point : Point)
+  | family (index : Nat) (levels : List Level) (params : Term)
+  | intro (type : Term) (tag : Nat) (fields : Term) (dims : List Dim)
+  | ind (type motive methods arg : Term)
   | pi (domain codomain : Term)
   | lam (body : Term)
   | app (fn arg : Term)
@@ -49,6 +52,11 @@ def visit (l : Level → Level) (f : Nat → Nat → Nat → Term) (g : Nat → 
   | .univ i => .univ (l i)
   | .hit i => .hit i
   | .cell i p => .cell i (p.subst (g m))
+  | .family i us ps => .family i (us.map l) (visit l f g n m ps)
+  | .intro a k xs ds => .intro (visit l f g n m a) k (visit l f g n m xs)
+      (ds.map (Dim.subst (g m)))
+  | .ind a b w x => .ind (visit l f g n m a) (visit l f g (n+1) m b)
+      (visit l f g n m w) (visit l f g n m x)
   | .pi a b => .pi (visit l f g n m a) (visit l f g (n+1) m b)
   | .lam b => .lam (visit l f g (n+1) m b)
   | .app u v => .app (visit l f g n m u) (visit l f g n m v)
@@ -70,10 +78,8 @@ def visit (l : Level → Level) (f : Nat → Nat → Nat → Term) (g : Nat → 
   | .cons r u w => .cons (r.subst (g m)) (visit l f g n m u) (visit l f g n m w)
   | .ann a u => .ann (visit l f g n m a) (visit l f g n m u)
 
-/-- A reference can specialize all the universe parameters of a
-declaration simultaneously. An empty argument list keeps them as is. -/
+/-- Specialize all the universe parameters simultaneously. -/
 def levels (us : List Level) (u : Term) : Term :=
-  if us.isEmpty then u else
   visit (Level.inst us) (fun _ _ i => var i) (fun _ => Dim.var) 0 0 u
 
 def raise (n m : Nat) (u : Term) :=
@@ -142,9 +148,30 @@ structure Defn where
   type : Term
   value : Term
 
-/-- Definitions and shapes get stable indices in order of declaration. -/
+/-- A boundary can return a recursive input or an earlier constructor.
+Its ordinary arguments can depend on parameters, ordinary fields and
+coordinates. Its recursive arguments can only select recursive inputs. -/
+inductive Boundary where
+  | input (index : Nat)
+  | node (tag : Nat) (fields : Term) (inputs : List Nat) (dims : List Dim)
+  deriving Repr, DecidableEq
+
+structure Constructor where
+  fields : List Term
+  recursive : Nat
+  faces : List (Boundary × Boundary)
+  deriving Repr, DecidableEq
+
+structure Signature where
+  numLevels : Nat
+  params : List Term
+  constructors : List Constructor
+  level : Level
+
+/-- Definitions, shapes and signatures get stable indices. -/
 structure World where
   shapes : Array Shape := #[]
+  signatures : Array Signature := #[]
   defs : Array Defn := #[]
 
 structure Ctx where

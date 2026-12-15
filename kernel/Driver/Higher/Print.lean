@@ -54,6 +54,24 @@ private def printTerm : Nat → Env → Term → String
     | .ref i us =>
       let name := (e.ns.defs[i]?.map Label.name).getD "?"
       if us.isEmpty then name else form ("@" :: name :: us.map printLevel)
+    | .family i us ps =>
+      let name := (e.ns.families[i]?.map (·.label.name)).getD "?"
+      let head := if us.isEmpty then name else form ("@" :: name :: us.map printLevel)
+      call head (ps.items.map go)
+    | .intro (.family i us ps) k xs rs =>
+      let c := e.ns.families[i]?.bind fun d => d.constructors[k]?
+      let name := (c.map Prod.fst).getD "?"
+      let head := if us.isEmpty then name else form ("@" :: name :: us.map printLevel)
+      call head ((ps.items ++ xs.items).map go ++ rs.map e.dim)
+    | .ind (.family i us ps) a w u =>
+      let cs := (e.ns.families[i]?.map (·.constructors)).getD []
+      let ms := (w.items.zip cs).map fun (b,(name,c)) =>
+        let k := c.count + c.recursive
+        let xs := (List.range k).map (fun j => e.x (e.vars+j))
+        let ds := (List.range c.arity).map (fun j => e.d (e.dims+j))
+        let scope := {e with vars := e.vars+k, dims := e.dims+c.arity}
+        form ([name] ++ xs ++ ds ++ [printTerm n scope ((c.branchBody? b).getD b)])
+      form (["ind",go (.family i us ps),form [x,printTerm n e.bind a],go u] ++ ms)
     | .hit i => (e.data i).name
     | .cell i p => call (e.cell i p.tag) (p.args.map e.dim)
     | .univ l => form ["U",printLevel l]
@@ -94,6 +112,8 @@ private def printTerm : Nat → Env → Term → String
 def render (ns : Names) (t : Term) : String :=
   let all := ns.defs.toList.map Label.name ++ ns.types.toList.flatMap
     (fun d => d.name :: d.cells.map Prod.fst)
+  let all := all ++ ns.families.toList.flatMap
+    (fun d => d.label.name :: d.constructors.map Prod.fst)
   let m := all.foldl (fun i s => if s.startsWith "$" then max i s.length else i) 0
   printTerm 1024 { ns, stem := String.ofList (List.replicate (m+1) '$') } t
 

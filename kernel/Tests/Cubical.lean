@@ -15,6 +15,9 @@ private def circle := include_str "../samples/circle.sexp"
 private def surfaces := include_str "../samples/surfaces.sexp"
 private def glue := include_str "../samples/glue.sexp"
 private def families := include_str "../samples/families.sexp"
+private def pushout := include_str "../samples/pushout.sexp"
+private def truncation := include_str "../samples/truncation.sexp"
+private def fields := include_str "../samples/fields.sexp"
 
 #guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
 #guard output surfaces == some ["ok","ok","ok","ok"]
@@ -22,7 +25,10 @@ private def families := include_str "../samples/families.sexp"
 #guard output families == some ["ok","ok","off","ok","on","on","Circle","ok",
   "ok","ok","ok","ok","ok","on","ok","ok","off","on","on","off",
   "ok","ok","ok","ok","ok","ok","ok","ok","ok","ok"]
-#guard [circle,surfaces,glue,families].all fun src =>
+#guard output pushout == some ["ok","ok","base","ok","ok"]
+#guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok"]
+#guard output fields == some ["ok","ok","base","ok","ok"]
+#guard [circle,surfaces,glue,families,pushout,truncation,fields].all fun src =>
   match (run src).bind Agda.replay with
   | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
   | .error _ => false
@@ -104,5 +110,32 @@ private def overlapping := "
   (line i (glue off (i off))))") "glue faces"
 #guard rejects (families ++ "(eval Bit (unglue (hfill (U 0) k () Bit 0) off))")
   "full universe composition"
+
+-- The checker cannot install a type before all ordinary fields and
+-- lower-dimensional boundaries have passed their respective checks.
+#guard rejects "(hit Bad () (intro ((f (-> Bad (U 0))))))" "unknown term"
+#guard rejects "(hit Bad () (intro ((f (-> self (U 0))))))" "unknown term"
+#guard rejects "(hit Bad ((A self)) (intro ()))" "parameters cannot be recursive"
+#guard rejects "(hit Bad () (intro ((x self) (f (U 0)))))" "must precede"
+#guard rejects "(hit Bad () (loop () (i loop loop)))" "earlier constructor"
+#guard rejects "(hit Bad () (p ()) (q ()) (c () (i p p) (j p q)))" "incompatible constructor"
+#guard rejects "(hit Bad () (p ()) (q ((x self) (y self)) (i x x) (j y y)))"
+  "incompatible constructor"
+#guard rejects "(hit Bad () (p ()) (f ((x self))) (c ((x self)) (i x (f p))))"
+  "must be a recursive input"
+#guard rejects "(data One (u)) (hit Bad () (f ((x One))) (c () (i (f One) (f u))))"
+  "boundary of constructor"
+#guard rejects "(use hits) (data Bit (off) (on)) (def leak (-> ((@ Trunc 0) Bit) Bit)
+  (lam t (ind ((@ Trunc 0) Bit) (w Bit) t
+    (inc x x) (squash x y u v i u))))" "path at one"
+#guard rejects (fields.replace "(sheet a b i j (loop j))" "(sheet a b i j (loop i))") "path at"
+#guard rejects (truncation ++ "(same ((@ Trunc 0) Bit) u v)") "cannot convert"
+#guard rejects (pushout ++ "(same (Path susp north south) (meridian on) (meridian off))")
+  "cannot convert"
+#guard output "(use hits) (use hits)
+  (def (sym u v) (pi (A (U (max u v)))
+    (-> ((@ Trunc (max u v)) A) ((@ Trunc (max v u)) A)))
+    (lam A x x))" == some []
+#guard rejects "(use hit)" "unknown library"
 
 end Jihoo.Tests.Cubical

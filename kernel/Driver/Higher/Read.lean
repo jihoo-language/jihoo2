@@ -48,6 +48,34 @@ private def Scope.atom (s : Scope) (x : String) : Result Term := do
 
 private abbrev Reader := Scope → Form → Result Term
 
+private def application? (go : Reader) (s : Scope) (head : Form) (args : List Form) :
+    Result (Option Term) := do
+  let (name,ls) ← match head with
+    | .atom x => do
+      if s.vars.contains x || s.locals.any (·.name == x) then return none
+      pure (x,[])
+    | .group (.atom "@" :: .atom x :: ls) => pure (x,ls)
+    | _ => return none
+  let (i,tag) ← match s.names.lookup name with
+    | some (.family i) => pure (i,none)
+    | some (.intro i k) => pure (i,some k)
+    | _ => return none
+  let some d := s.names.families[i]? | throw "missing signature"
+  arity name d.label.levels.length ls.length
+  let us ← ls.mapM (level s.levels)
+  let ps ← (args.take d.arity).mapM (go s)
+  let t := Term.family i us (.args ps)
+  match tag with
+  | none =>
+    arity name d.arity args.length
+    return some t
+  | some k =>
+    let some (_,c) := d.constructors[k]? | throw "missing constructor"
+    arity name (d.arity + c.count + c.arity) args.length
+    let fields ← ((args.drop d.arity).take c.count).mapM (go s)
+    let ds ← (args.drop (d.arity + c.count)).mapM s.coord
+    return some (.intro t k (.args fields) ds)
+
 private def bindAll (go : Reader) (s : Scope) (ds : List Form) (isDim : Bool) :
     Result Term := do
   let body :: names := ds.reverse | throw "missing abstraction body"
@@ -92,10 +120,30 @@ private def methods (go : Reader) (s : Scope) (d : Data) (items : List Form) : R
     result := result.snoc (.bindDims n t)
   return result
 
+private def branches (go : Reader) (s : Scope) (d : Family) (items : List Form) : Result Term := do
+  arity d.label.name d.constructors.length items.length
+  let mut result := Term.nil
+  for (name,c) in d.constructors, item in items do
+    let .group (.atom tag :: args) := item | throw s!"expected a method for '{name}'"
+    unless tag == name do throw s!"expected method '{name}', got '{tag}'"
+    let n := c.count + c.recursive
+    arity tag (n+c.arity+1) args.length
+    let body :: bs := args.reverse | throw "missing method body"
+    let ns ← bs.mapM identifier
+    distinct ns
+    let vars := ns.drop c.arity ++ s.vars
+    let dims := ns.take c.arity ++ s.dims
+    let t ← go { s with vars, dims } body
+    result := result.snoc (.lambdas n (.bindDims c.arity t))
+  return result
+
 private def read (go : Reader) (s : Scope) : Form → Result Term
-  | .atom x => s.atom x
+  | .atom x => do
+    if let some t ← application? go s (.atom x) [] then return t
+    s.atom x
   | .group [.atom "U",l] => return .univ (← level s.levels l)
   | .group (.atom "@" :: .atom name :: us) => do
+    if let some t ← application? go s (.group (.atom "@" :: .atom name :: us)) [] then return t
     let some (.defn i n) := s.names.lookup name | throw s!"expected a definition, got '{name}'"
     arity name n us.length
     return .ref i (← us.mapM (level s.levels))
@@ -139,6 +187,11 @@ private def read (go : Reader) (s : Scope) : Form → Result Term
       | _ => throw "expected (guard partial-value)"
     return .pack .nil arms (← go s b)
   | .group [.atom "unglue",a,x] => Term.unglue <$> go s a <*> go s x
+  | .group (.atom "ind" :: ty :: .group [z,m] :: x :: items) => do
+    let t ← go s ty
+    let .family i _ _ := t | throw "ind expects an explicit family application"
+    let some d := s.names.families[i]? | throw "missing signature"
+    return .ind t (← go (s.bind (← identifier z)) m) (← branches go s d items) (← go s x)
   | .group (.atom "elim" :: .atom name :: .group [z,a] :: x :: items) => do
     let some (.type i) := s.names.lookup name | throw s!"expected a data type, got '{name}'"
     let some d := s.names.types[i]? | throw "missing data type"
@@ -154,6 +207,7 @@ private def read (go : Reader) (s : Scope) : Form → Result Term
     let localDef := Local.mk name ds.length s.vars.length s.dims.length b
     go { s with locals := localDef :: s.locals } u
   | .group (f :: args) => do
+    if let some t ← application? go s f args then return t
     if let .atom name := f then
       if let some v ← s.resolve name args then return v
     if args.isEmpty then throw "empty application"

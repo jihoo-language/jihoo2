@@ -1,4 +1,5 @@
 import Kernel.Higher.GlueOps
+import Kernel.Higher.Signature
 
 /-! Oriented computation rules. Both conversion and evaluation must
 produce evidence of forward computation on their original inputs. -/
@@ -54,6 +55,9 @@ inductive Red (W : World) : Term → Term → Prop where
   | coe {a b r x} : Red W a b → Red W (.coe a r x) (.coe b r x)
   | constant {h r x} : Red W (.coe (.hit h) r x) x
   | universe {l r x} : Red W (.coe (.univ l) r x) x
+  | closed {i r x} : Red W (.coe (.family i [] .nil) r x) x
+  | moveData {d φ x y z} : Red W x y → Term.moveData? W d φ y = some z →
+      Red W (.coe d φ x) z
   | coePi {a b r x} : Red W (.coe (.pi a b) r x) (Term.coePi a b r x)
   | coeSigma {a b r x} : Red W (.coe (.sigma a b) r x) (Term.coeSigma a b r x)
   | coePath {a x y r p} : Red W (.coe (.path a x y) r p) (Term.coePath a x y r p)
@@ -77,6 +81,15 @@ inductive Red (W : World) : Term → Term → Prop where
   | unglue {a b w x} : Red W (.unglue a (.pack b w x)) x
   | onFace {a x y} : Term.faceMap? a x = some y → Red W (.unglue a x) y
   | project {a x y} : Term.project? x = some y → Red W (.unglue a x) y
+  | boundary {d k xs ds y} : Term.boundary? W d k xs ds = some y →
+      Red W (.intro d k xs ds) y
+  | ind {d m w x y} : Red W x y → Red W (.ind d m w x) (.ind d m w y)
+  | recurse {d m w t k xs ds y} : Term.induction? W d m w k xs ds = some y →
+      Red W (.ind d m w (.intro t k xs ds)) y
+  | indFill {i s us ps m cases a w x} : W.signatures[i]? = some s →
+      s.constructors.any (fun c => c.arity > 0) →
+      Red W (.ind (.family i us ps) m cases (.hfill a w x Dim.one))
+        (Term.indFill (.family i us ps) m cases w x)
   | cell {i S p q} : W.shapes[i]? = some S → Shape.Steps S p q → Red W (.cell i p) (.cell i q)
   | elim {i a w x y} : Red W x y → Red W (.elim i a w x) (.elim i a w y)
   | elimFill {i S a methods w x r} : W.shapes[i]? = some S → S.any (fun c => c.arity > 0) →
@@ -89,6 +102,12 @@ inductive Conv (W : World) : Term → Term → Prop where
   | refl {x : Term} : Conv W x x
   | level {l m : Level} : l.Same m → Conv W (.univ l) (.univ m)
   | heads {u v x y} : Red W u x → Red W v y → Conv W x y → Conv W u v
+  | family {i us vs ps qs} : Level.Agree us vs → Conv W ps qs →
+      Conv W (.family i us ps) (.family i vs qs)
+  | intro {d t k xs ys rs} : Conv W d t → Conv W xs ys →
+      Conv W (.intro d k xs rs) (.intro t k ys rs)
+  | ind {d t a b w v x y} : Conv W d t → Conv W a b → Conv W w v → Conv W x y →
+      Conv W (.ind d a w x) (.ind t b v y)
   | pi {a b c d} : Conv W a c → Conv W b d → Conv W (.pi a b) (.pi c d)
   | lam {a b} : Conv W a b → Conv W (.lam a) (.lam b)
   | app {f g x y} : Conv W f g → Conv W x y → Conv W (.app f x) (.app g y)

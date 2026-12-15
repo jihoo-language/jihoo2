@@ -48,6 +48,19 @@ inductive Synth (W : World) : Ctx → Term → Term → Prop where
   | hit {Γ i S} : W.shapes[i]? = some S → Synth W Γ (.hit i) (.univ 0)
   | cell {Γ : Ctx} {i S p} : W.shapes[i]? = some S → Shape.Fits S Γ.dims p →
       Synth W Γ (.cell i p) (.hit i)
+  | family {Γ i s us ps} : W.signatures[i]? = some s → us.length = s.numLevels →
+      Arguments W Γ [] (s.params.map (Term.levels us)) ps →
+      Synth W Γ (.family i us ps) (.univ (s.level.inst us))
+  | intro {Γ : Ctx} {d l i s us ps k c xs} {ds : List Dim} : Forms W Γ d l →
+      Red W d (.family i us ps) → W.signatures[i]? = some s → s.constructors[k]? = some c →
+      Arguments W Γ [] (c.domains (.family i us ps)) xs → ds.length = c.arity →
+      (∀ r ∈ ds, r.width ≤ Γ.dims) →
+      Synth W Γ (.intro (.family i us ps) k xs ds) (.family i us ps)
+  | ind {Γ : Ctx} {d l i s us ps m u x w} : Forms W Γ d l → Red W d (.family i us ps) →
+      W.signatures[i]? = some s → Forms W (Γ.bind (.family i us ps)) m u →
+      Checks W Γ x (.family i us ps) →
+      Branches W Γ (.family i us ps) m s.constructors .nil 0 w →
+      Synth W Γ (.ind (.family i us ps) m w x) (m.inst x)
   | pi {Γ a b l m} : Forms W Γ a l → Forms W (Γ.bind a) b m →
       Synth W Γ (.pi a b) (.univ (l.join m))
   | sigma {Γ a b l m} : Forms W Γ a l → Forms W (Γ.bind a) b m →
@@ -121,6 +134,20 @@ inductive Parts (W : World) : Ctx → Term → Term → Term → Prop where
       Conv W ((p.dsub (Face.subst f)).toBase y) (x.dsub (Face.subst f)) →
       Agrees W r y t → Parts W Γ x w t → Parts W Γ x (.cons r p w) (.cons r y t)
 
+/-- Check the actual values of a dependent telescope from left to right. -/
+inductive Arguments (W : World) : Ctx → List Term → List Term → Term → Prop where
+  | nil {Γ vs} : Arguments W Γ vs [] .nil
+  | cons {Γ vs} {a : Term} {as x xs} : Checks W Γ x (a.openSlots vs []) →
+      Arguments W Γ (vs ++ [x]) as xs → Arguments W Γ vs (a :: as) (.cons .one x xs)
+
+inductive Branches (W : World) : Ctx → Term → Term →
+    List Constructor → Term → Nat → Term → Prop where
+  | nil {Γ d m prior k} : Branches W Γ d m [] prior k prior
+  | cons {c : Constructor} {Γ d m cs prior k w a b u} : c.methodType? d m prior k = some a →
+      Checks W Γ b a → c.branchBody? b = some u →
+      Branches W Γ d m cs (prior.snoc b) (k+1) w →
+      Branches W Γ d m (c :: cs) prior k w
+
 inductive Methods (W : World) : Ctx → Nat → Term → Shape → Term → Nat → Term → Prop where
   | nil {Γ i a prior k} : Methods W Γ i a [] prior k prior
   | cons {Γ : Ctx} {i} {a : Term} {c : Cell} {cs} {prior : Term} {k b w} : Checks W (Γ.extend c.arity) b
@@ -129,10 +156,45 @@ inductive Methods (W : World) : Ctx → Nat → Term → Shape → Term → Nat 
       Methods W Γ i a (c :: cs) prior k w
 end
 
+/-- Check every field before the inductive type enters the world.
+Only the designated recursive slots can refer to the current type. -/
+inductive Telescope (W : World) : Ctx → List Term → Level → Prop where
+  | nil {Γ} : Telescope W Γ [] 0
+  | cons {Γ a as} {l m : Level} : Forms W Γ a l → Telescope W (Γ.bind a) as m →
+      Telescope W Γ (a :: as) (l.join m)
+
+inductive End (W : World) (Γ : Ctx) (params : List Term) (n : Nat)
+    (prior : List Constructor) : Boundary → Prop where
+  | input {j} : j < n → End W Γ params n prior (.input j)
+  | node {k c xs} {js : List Nat} {ds : List Dim} : prior[k]? = some c →
+      Arguments W Γ params c.fields xs → js.length = c.recursive → (∀ j ∈ js, j < n) →
+      ds.length = c.arity → (∀ r ∈ ds, r.width ≤ Γ.dims) →
+      End W Γ params n prior (.node k xs js ds)
+
+inductive Constructors (W : World) (Γ : Ctx) : List Constructor → List Constructor → Level → Prop where
+  | nil {prior} : Constructors W Γ prior [] 0
+  | cons {c : Constructor} {prior cs} {l m : Level} : Telescope W Γ c.fields l →
+      (∀ pair ∈ c.faces,
+        let valid := End W ((Γ.bindAll c.fields).extend c.arity)
+          (Term.vars Γ.vars.length c.fields.length) c.recursive prior
+        valid pair.1 ∧ valid pair.2) →
+      Constructors W Γ (prior ++ [c]) cs m → Constructors W Γ prior (c :: cs) (l.join m)
+
+/-- Compatibility is tested in a generic cube with the recursive
+inputs left free. All boundary tags refer strictly backwards. -/
+def Signature.Coherent (W : World) (s : Signature) :=
+  ∀ c ∈ s.constructors, ∀ a ∈ c.walls, ∀ b ∈ c.walls, ∀ f ∈ (a.1.meet b.1).faces,
+    let read := fun e => (c.value (s.generic W.signatures.size c.count)
+      (.args (Term.vars c.count)) (Term.coords c.arity) e).dsub (Face.subst f)
+    Conv (W.extend s) (read a.2) (read b.2)
+
 inductive World.Valid : World → Prop where
   | empty : World.Valid {}
   | shape {W : World} {S : Shape} : W.Valid → S.Valid →
       World.Valid { W with shapes := W.shapes.push S }
+  | signature {W : World} {s : Signature} {l} : W.Valid → Telescope W {} s.params l →
+      Constructors W (({} : Ctx).bindAll s.params) [] s.constructors s.level →
+      s.Coherent W → World.Valid (W.extend s)
   | define {W : World} {a l t} : W.Valid → Forms W {} a l → Checks W {} t a →
       World.Valid { W with defs := W.defs.push ⟨a,t⟩ }
 

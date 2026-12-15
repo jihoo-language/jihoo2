@@ -13,6 +13,9 @@ def Term.kind : Term → String
   | .univ l => s!"U {repr l}"
   | .hit i => s!"type {i}"
   | .cell i p => s!"constructor {i}.{p.tag}"
+  | .family i _ _ => s!"inductive family {i}"
+  | .intro _ k _ _ => s!"constructor {k}"
+  | .ind .. => "induction"
   | .pi .. => "Pi"
   | .lam .. => "lambda"
   | .app .. => "application"
@@ -39,6 +42,18 @@ abbrev Compare (W : World) := (x y : Term) → Result (Evidence (Conv W x y))
 private def compareHeads {W : World} (go : Compare W) (depth : Nat) : Compare W
   | .univ l, .univ m =>
     if h : l.Same m then proved (.level h) else throw "universe levels differ"
+  | .family i us ps, .family j vs qs => do
+    if h : i = j then
+      if e : Level.Agree us vs then
+        return ⟨(), h ▸ Conv.family e (← go ps qs).property⟩
+    throw "different inductive families"
+  | .intro d k xs rs, .intro t j ys ss => do
+    if h : k = j then
+      if e : rs = ss then
+        return ⟨(), h ▸ e ▸ Conv.intro (← go d t).property (← go xs ys).property⟩
+    throw "different constructors or coordinates"
+  | .ind d a w x, .ind t b v y => do
+    proved (.ind (← go d t).property (← go a b).property (← go w v).property (← go x y).property)
   | .pi a b, .pi c d => do
     proved (.pi (← go a c).property (← go b d).property)
   | .lam b, .lam d => do proved (.lam (← go b d).property)

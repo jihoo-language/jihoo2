@@ -11,7 +11,7 @@ def identifier : Form → Result String
     if s.toNat?.isSome || ["U", "@", "pi", "sigma", "lam", "line", "Path", "PathP", "->",
         "at", "transp", "transport", "hfill", "hcomp", "fill", "comp", "pair", "fst", "snd", "Contr",
         "Fiber", "IsEquiv", "Equiv", "Glue", "glue", "unglue", "elim", "ann", "with",
-        "max", "+", "meet", "join", "rev"].contains s then
+        "hit", "ind", "max", "+", "meet", "join", "rev"].contains s then
       throw s!"reserved name '{s}'"
     return s
   | _ => throw "expected a name"
@@ -35,7 +35,13 @@ structure Data where
   cells : List (String × Nat)
   shape : Shape
 
+structure Family where
+  label : Label
+  arity : Nat
+  constructors : List (String × Constructor)
+
 structure Names where
+  families : Array Family := #[]
   defs : Array Label := #[]
   types : Array Data := #[]
 
@@ -43,6 +49,8 @@ inductive Global where
   | defn (idx n : Nat)
   | type (idx : Nat)
   | ctor (idx tag n : Nat)
+  | family (idx : Nat)
+  | intro (idx tag : Nat)
 
 def Names.lookup (ns : Names) (name : String) : Option Global := Id.run do
   for d in ns.defs, i in [0:ns.defs.size] do
@@ -51,6 +59,10 @@ def Names.lookup (ns : Names) (name : String) : Option Global := Id.run do
     if name == d.name then return some (.type i)
     for (s,n) in d.cells, k in [0:d.cells.length] do
       if name == s then return some (.ctor i k n)
+  for d in ns.families, i in [0:ns.families.size] do
+    if name == d.label.name then return some (.family i)
+    for (s,_) in d.constructors, k in [0:d.constructors.length] do
+      if name == s then return some (.intro i k)
   return none
 
 def Names.fresh (ns : Names) (s : String) : Result Unit := do

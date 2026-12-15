@@ -34,14 +34,14 @@ name = "Audit"
 name = "proofExport"
 root = "ProofExport"
 
-[[input_file]]
-name = "univalence"
-path = "lib/Univalence.sexp"
+[[input_dir]]
+name = "higherSources"
+path = "lib"
 text = true
 
 [[lean_lib]]
 name = "HigherLibrary"
-needs = ["univalence"]
+needs = ["higherSources"]
 
 [[lean_lib]]
 name = "Driver"

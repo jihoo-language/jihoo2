@@ -1,5 +1,5 @@
 import HigherLibrary
-import Driver.Higher.Read
+import Driver.Higher.Signature
 
 /-! A module grows monotonically. No earlier term can refer to a later
 definition. Preserve checked terms so another checker can replay them. -/
@@ -9,6 +9,7 @@ open Jihoo.Higher
 inductive Event where
   | decl (idx : Nat)
   | data (idx : Nat)
+  | signature (idx : Nat)
   | check (type value : Term)
   | eval (type value result : Term)
   | same (type left right : Term)
@@ -17,7 +18,7 @@ structure Session where
   theory : Theory := Theory.empty
   names : Names := {}
   events : Array Event := #[]
-  library : Bool := false
+  libraries : List String := []
 
 private def Session.log (s : Session) (event : Event) :=
   { s with events := s.events.push event }
@@ -25,6 +26,12 @@ private def Session.log (s : Session) (event : Event) :=
 private def command (s : Session) (f : Form) : Result Session := do
   let read := term 256 { names := s.names }
   match f with
+  | .group (.atom "hit" :: key :: params :: ctors) =>
+    let (d,ps) ← readSignature s.names key params ctors
+    let T ← context d.label.name (s.theory.signature d.label.levels.length ps
+      (d.constructors.map Prod.snd))
+    let names := { s.names with families := s.names.families.push d }
+    return { s.log (.signature s.names.families.size) with theory := T, names }
   | .group (.atom "data" :: tag :: ctors) =>
     let d ← readData s.names tag ctors
     let T ← context d.name (s.theory.declare d.shape)
@@ -49,14 +56,18 @@ private def command (s : Session) (f : Form) : Result Session := do
   | .group [.atom "same",ty,x,y] =>
     let t ← s.theory.compare (← read ty) (← read x) (← read y)
     return s.log (.same t.goal.term t.left t.right)
-  | _ => throw "expected data, def, check, eval, same or (use univalence)"
+  | _ => throw "expected data, hit, def, check, eval, same or use"
 
-def loadLibrary (s : Session) : Result Session := do
-  if s.library then return s
+def loadLibrary (s : Session) (name : String) : Result Session := do
+  if s.libraries.contains name then return s
+  let src ← match name with
+    | "univalence" => pure librarySource
+    | "hits" => pure hitSource
+    | _ => throw s!"unknown library '{name}'"
   let mut state := s
-  for f in ← Form.parse librarySource do
+  for f in ← Form.parse src do
     state ← command state f
-  return { state with library := true }
+  return { state with libraries := name :: s.libraries }
 
 /-- Collect every verdict before printing any result. -/
 def run (text : String) (initial : Session := {}) : Result Session := do
@@ -65,7 +76,7 @@ def run (text : String) (initial : Session := {}) : Result Session := do
   let mut s := initial
   for f in fs, i in [1:fs.length + 1] do
     let result := match f with
-      | .group [.atom "use",.atom "univalence"] => loadLibrary s
+      | .group [.atom "use",.atom name] => loadLibrary s name
       | _ => command s f
     s ← context s!"form {i}" result
   return s

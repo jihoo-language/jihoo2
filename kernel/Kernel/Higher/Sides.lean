@@ -93,6 +93,38 @@ def checkParts {W : World} (check : Check W) (go : Compare W) (Γ : Ctx) (x : Te
     | _ => throw "expected one face per glue value"
   | _, _ => throw "glue needs one value per patch"
 
+def checkArguments {W : World} (check : Check W) (Γ : Ctx) :
+    (vs as : List Term) → Term → Result { xs // Arguments W Γ vs as xs }
+  | _, [], .nil => .ok ⟨.nil,.nil⟩
+  | vs, a :: as, .cons _ x xs => do
+    let v ← context s!"argument {vs.length}" (check Γ x (a.openSlots vs []))
+    let rest ← checkArguments check Γ (vs ++ [v.val]) as xs
+    return ⟨_, .cons v.property rest.property⟩
+  | _,_,_ => throw "wrong number of arguments"
+
+def checkCoords (Γ : Ctx) (n : Nat) (ds : List Dim) :
+    Result (Evidence (ds.length = n ∧ ∀ r ∈ ds, r.width ≤ Γ.dims)) := do
+  if h : ds.length = n then
+    let ok ← allOf (P := fun r : Dim => r.width ≤ Γ.dims) (coordinate Γ) ds
+    return ⟨(), h,ok.property⟩
+  throw "wrong number of dimensions"
+
+def checkBranches {W : World} (check : Check W) (Γ : Ctx) (d m : Term) :
+    (cs : List Constructor) → (prior : Term) → (k : Nat) → Term →
+    Result { w // Branches W Γ d m cs prior k w }
+  | [],prior,_,.nil => .ok ⟨prior,.nil⟩
+  | c :: cs,prior,k,.cons _ b rest => do
+    match h : c.methodType? d m prior k with
+    | none => throw "missing boundary method"
+    | some a =>
+      let v ← context s!"method {k}" (check Γ b a)
+      match e : c.branchBody? v.val with
+      | none => throw "expected explicit field and dimension binders"
+      | some _ =>
+        let next ← checkBranches check Γ d m cs (prior.snoc v.val) (k+1) rest
+        return ⟨_, .cons h v.property e next.property⟩
+  | _,_,_,_ => throw "expected one method per constructor"
+
 private def respects {W : World} (go : Compare W) (c : Cell) (prior b : Term) :
     Result (Evidence (Respects W c prior b)) :=
   let P := fun (w : Dim × Point) (f : Face) => ∃ t,

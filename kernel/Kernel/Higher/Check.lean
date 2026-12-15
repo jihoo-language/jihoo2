@@ -52,6 +52,36 @@ private def synthesize (Γ : Ctx) : Term → Result (Inferred W Γ)
       if e : S.Fits Γ.dims v then .ok ⟨_,_,.cell h e⟩
       else throw "bad constructor, arity or dimension scope"
     | none => throw s!"unknown higher inductive type {i}"
+  | .family i us ps => do
+    match h : W.signatures[i]? with
+    | some s =>
+      if e : us.length = s.numLevels then
+        let v ← context "parameters" <| checkArguments p.check Γ [] (s.params.map (Term.levels us)) ps
+        return ⟨_,_,.family h e v.property⟩
+      throw "wrong number of universe arguments"
+    | none => throw "unknown inductive family"
+  | .intro d k xs ds => do
+    let a ← p.form depth Γ d
+    let ⟨.family i us ps,hd⟩ ← head W depth a.term | throw "expected an inductive family"
+    match h : W.signatures[i]? with
+    | none => throw "unknown inductive family"
+    | some s =>
+      match e : s.constructors[k]? with
+      | none => throw "unknown constructor"
+      | some c =>
+        let fields ← checkArguments p.check Γ [] (c.domains (.family i us ps)) xs
+        let ok ← checkCoords Γ c.arity ds
+        return ⟨_,_,.intro a.proof hd h e fields.property ok.property.1 ok.property.2⟩
+  | .ind d m w x => do
+    let a ← p.form depth Γ d
+    let ⟨.family i us ps,hd⟩ ← head W depth a.term | throw "expected an inductive family"
+    match h : W.signatures[i]? with
+    | none => throw "unknown inductive family"
+    | some s =>
+      let b ← context "motive" (p.form depth (Γ.bind (.family i us ps)) m)
+      let t ← context "eliminand" (p.check Γ x (.family i us ps))
+      let cases ← checkBranches p.check Γ (.family i us ps) b.term s.constructors .nil 0 w
+      return ⟨_,_,.ind a.proof hd h b.proof t.property cases.property⟩
   | .pi a b => do
     let x ← p.form depth Γ a
     let y ← p.form depth (Γ.bind x.term) b
