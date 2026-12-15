@@ -167,6 +167,24 @@ without an enumeration.
 * `p.compare q xs` decides whether a square relates the paths. It
   returns a distinguishing input with the two results on failure.
 
+### Cancelling inverse programs
+
+Composition keeps the path and simplifies its executable programs.
+Suppose a path uses `f` with inverse `g`. If the next path runs `g`
+or has `f` as its inverse, one of the two existing inverse proofs
+already shows that the composite acts as the identity. Uniqueness
+of typing gives equality of the endpoint codes. The checker also
+omits identity programs on either side. `Route.run_trans` proves that
+the resulting action still applies the programs in order.
+
+A fingerprint computed from the component programs can rule out
+syntactic equality. A match always requires a [structural comparison](../../kernel/Kernel/Kan/Syntax.lean)
+of the actual terms, including type annotations and dimensions. The
+comparison shares common subexpressions and skips identical subtrees.
+It returns either an equality proof or a proof of inequality. A
+mismatch leaves open the possibility that the programs have the same
+action. The ordinary square checker can still prove that claim.
+
 A [decoder](../../kernel/Kernel/Kan/Decoder.lean) proves that the
 normal value can be recovered from its erasure. This lets the inverse
 checker use the runtime evaluator on decoded types. If both programs
@@ -213,9 +231,10 @@ the core.
 If the two programs have convertible results on this input,
 `Probe.same_action` proves agreement on every normal input.
 `Probe.restores` gives the corresponding rule for an inverse law.
-For example, the [wide examples](../../kernel/samples/wide.sexp)
-check a swap of two halves and a double negation over 64 bits.
-Both would require `2^64` rows by exhaustive testing.
+The [wide examples](../../kernel/samples/wide.sexp) check a swap of
+two halves using a symbolic input. Double negation and 32 simultaneous
+conditional toggles applied twice use inverse cancellation. Each
+square would require `2^64` rows by exhaustive testing.
 
 The finite checker uses concrete rows for small tables. On a larger
 domain it tests the first row before attempting symbolic conversion.
@@ -325,10 +344,12 @@ until use. Unrecognized types use the original function. The theorem
 
 For a stress test, `Examples.Paths.powers n` starts with negation and
 composes each new path from two references to the last. The expanded
-program has `2^n` applications. There are only two possible inputs at
-each of the `n + 1` definitions. Run `lake exe measure` from `kernel/` to
-time checking and executing these definitions, the identity on 64 bits
-and a failed inverse with a counterexample on the first row.
+program has `2^n` applications, but the first double negation cancels.
+`Examples.Paths.rotations n` builds separate sequences of rotations and
+their inverses. A rotation of three elements has order three, so neither
+sequence becomes the identity by repeated squaring. The final comparison
+recognizes the common structure of the two independently built programs.
+Run `lake exe measure` from `kernel/` to time both cases.
 
 ## Checking guarded walls
 

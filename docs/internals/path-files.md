@@ -90,11 +90,14 @@ source `(prod (univ 2) bit)` and target `(prod bit (univ 2))`. The
 command `(same exchange (swap (univ 2) bit))` proves that the proposed
 program acts just like the built-in swap. No list of types is needed.
 
-`iso` and `same` check a sufficient condition by conversion. A failed
+`iso` and `same` check a sufficient condition by conversion. Before
+comparing paths, the checker [cancels matching inverses](kan.md#cancelling-inverse-programs)
+and discards identity programs in compositions. A failed
 conversion means that this particular proof did not work. For a
 finite domain, use `ua` and `square` to ask for a complete decision.
-For example, applying a conditional toggle twice can leave symbolic
-branches that disappear on every concrete input.
+For example, two toggles with different implementations of the same
+predicate can leave symbolic branches that disappear on every
+concrete input.
 
 ## Generating native code
 
@@ -142,8 +145,8 @@ A path is an earlier name or one of the following forms.
 Finite domains `D` and `E` are `bit`, `(prod D E)` and `(line D)`.
 Both domains and types accept `(block n A)` for a balanced product of
 `2^n` copies. Try the [wide example](../../kernel/samples/wide.sexp)
-with `./kernel/route kernel/samples/wide.sexp`. Its two squares use
-[symbolic comparison](kan.md#comparing-programs-on-a-variable).
+with `./kernel/route kernel/samples/wide.sexp`. Its three squares use
+inverse cancellation and [symbolic comparison](kan.md#comparing-programs-on-a-variable).
 
 Exhaustive checks can take exponential time in the number of bits.
 Use structural operations such as `prod`, `toggle` and `block` to reuse

@@ -169,6 +169,43 @@ def trans (k : Equivalence b c) : Equivalence a c where
   left _ := by simp only [Program.run_trans, k.left, e.left]
   right _ := by simp only [Program.run_trans, e.right, k.right]
 
+private def omitUnits (k : Equivalence b c) :
+    { r : Equivalence a c // ∀ x, r.forward.run x = k.forward.run (e.forward.run x) } :=
+  match e.forward.sameTerm (.identity a) with
+  | .isTrue h =>
+    have eq := e.forward.target_eq (.identity a) h
+    ⟨eq ▸ k, by subst b; intro x; rw [Program.ext h]; rfl⟩
+  | .isFalse _ =>
+    match k.forward.sameTerm (.identity b) with
+    | .isTrue h =>
+      have eq := k.forward.target_eq (.identity b) h
+      ⟨eq.symm ▸ e, by subst c; intro x; rw [Program.ext h]; rfl⟩
+    | .isFalse _ => ⟨e.trans k, fun _ => rfl⟩
+
+/-- Reuse a checked inverse when composing programs. It suffices to
+    recognize one direction. Uniqueness of typing supplies the other
+    endpoint and the existing inverse law covers every input. -/
+def compose (k : Equivalence b c) :
+    { r : Equivalence a c // ∀ x, r.forward.run x = k.forward.run (e.forward.run x) } :=
+  match e.backward.sameTerm k.forward with
+  | .isTrue h =>
+    have eq := e.backward.target_eq k.forward h
+    ⟨eq ▸ identity a, by
+      subst c
+      intro x
+      rw [← Program.ext h,e.left]
+      rfl⟩
+  | .isFalse _ =>
+    match e.forward.sameTerm k.backward with
+    | .isTrue h =>
+      have eq := e.forward.source_eq k.backward h
+      ⟨eq ▸ identity a, by
+        subst c
+        intro x
+        rw [Program.ext h,k.right]
+        rfl⟩
+    | .isFalse _ => e.omitUnits k
+
 theorem certified : IsEquiv a b e.forward.term e.backward.term :=
   ⟨e.forward.typed, e.backward.typed, (e.forward.round_trip _).mpr e.left,
    (e.backward.round_trip _).mpr e.right⟩

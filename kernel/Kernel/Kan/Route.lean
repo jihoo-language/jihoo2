@@ -64,16 +64,20 @@ def reverse : Route b a where
 
 def trans (q : Route b c) : Route a c where
   path := p.path.trans q.path
-  code := p.code.trans q.code
+  code := (p.code.compose q.code).val
   correct := by
     apply (p.path.arrow_trans q.path).trans
     rw [p.correct,q.correct]
     apply Iso.ext
     intro x
-    exact (Program.run_trans p.code.forward q.code.forward x).symm
+    exact ((p.code.compose q.code).property x).symm
 
 /-- Only this ordinary core function is needed to run the path. -/
 def lower := p.code.forward
+
+@[simp] theorem run_trans (q : Route b c) (x : a.Elem) :
+    (p.trans q).lower.run x = q.lower.run (p.lower.run x) :=
+  (p.code.compose q.code).property x
 
 theorem transport (x : a.Elem) :
     Code.family.transport p.path x = p.lower.run x :=
@@ -119,9 +123,7 @@ structure Difference where
   second : Tm
   deriving Repr, DecidableEq
 
-/-- Compare on a symbolic input or on all concrete rows. Only a
-    distinguishing input can refute the square. -/
-def compare (q : Route a b) (xs : Enumeration a) :
+private def compareActions (q : Route a b) (xs : Enumeration a) :
     Verdict Difference (p.path.Homotopic q.path) :=
   let same := fun x : a.Elem =>
     let y := p.lower.run x
@@ -132,6 +134,15 @@ def compare (q : Route a b) (xs : Enumeration a) :
     match xs.probe.compare p.lower q.lower with
     | .isTrue h => some ⟨xs.probe.same_action _ _ h⟩
     | .isFalse _ => none).adapt (p.homotopic_iff q).symm
+
+/-- Identical programs agree on all inputs. Otherwise compare on a
+    symbolic input or on all concrete rows. Only a distinguishing
+    input can refute the square. -/
+def compare (q : Route a b) (xs : Enumeration a) :
+    Verdict Difference (p.path.Homotopic q.path) :=
+  match p.lower.sameTerm q.lower with
+  | .isTrue h => .ok ((p.homotopic_iff q).mpr fun x => by rw [Program.ext h])
+  | .isFalse _ => p.compareActions q xs
 
 theorem compare_iff (q : Route a b) (xs : Enumeration a) :
     (p.compare q xs).isOk ↔ p.path.Homotopic q.path := Verdict.correct _

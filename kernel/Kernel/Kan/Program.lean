@@ -1,6 +1,7 @@
 import Kernel.Kan.Homotopy
 import Kernel.Verdict
 import Kernel.Closed
+import Kernel.Kan.Syntax
 
 /-! Connect the universe of sets to the checked calculus. Elements
     are typed normal forms, so equality of elements is decidable.
@@ -104,18 +105,37 @@ end Code
     Stop counting once the hint would disable the shortcut. -/
 private def limit := 8
 
-private def appCost (f x : Tm) (u v : Nat) : Nat :=
+private structure Summary where
+  calls : Nat
+  fingerprint : UInt64
+
+-- Use ordinary reducible arithmetic so that closed comparisons can
+-- also compute in proofs. Distinguish the order of the two subterms.
+private def mix (x y : UInt64) := 31 * x + 2 * y + 1
+
+private def appInfo (f x : Tm) (u v : Summary) : Summary :=
   let extra := match f,x with
     | .lam ..,_ => 0
     | _,.app .. => 1
     | _,_ => 0
-  min (limit + 1) (u + v + extra)
+  ⟨min (limit + 1) (u.calls + v.calls + extra), mix u.fingerprint v.fingerprint⟩
 
-private def weight : Tm → Nat
-  | .app f x => appCost f x (weight f) (weight x)
-  | .pair x y _ => max (weight x) (weight y)
-  | .lam _ x | .fst x | .snd x | .dapp x _ | .dlam x => weight x
-  | _ => 0
+private def pairInfo (u v : Summary) : Summary :=
+  ⟨max u.calls v.calls, mix 1 (mix u.fingerprint v.fingerprint)⟩
+
+private def project (i : UInt64) (u : Summary) : Summary :=
+  ⟨u.calls, mix i u.fingerprint⟩
+
+-- The fingerprint is a cheap rejection test only. It can ignore
+-- annotations and dimensions because a match always checks the terms.
+private def summarize : Tm → Summary
+  | .var i => ⟨0,i.toUInt64⟩
+  | .app f x => appInfo f x (summarize f) (summarize x)
+  | .pair x y _ => pairInfo (summarize x) (summarize y)
+  | .fst x => project 2 (summarize x)
+  | .snd x => project 3 (summarize x)
+  | .lam _ x | .dapp x _ | .dlam x => summarize x
+  | _ => ⟨0,0⟩
 
 structure Program (a b : Code) where
   term : Tm
@@ -123,7 +143,7 @@ structure Program (a b : Code) where
   run : a.Elem → b.Elem
   runs : ∀ x, Steps (app term x.val) (run x).val
   form : Thunk (NormalForm term) := ⟨fun _ => normalize term (typed.normalizes .nil)⟩
-  calls : { n : Nat // n = weight term } := ⟨_,rfl⟩
+  info : { s : Summary // s = summarize term } := ⟨_,rfl⟩
 
 namespace Program
 variable {a b c : Code} (p : Program a b)
@@ -151,7 +171,7 @@ theorem run_eq {x : a.Elem} {y : b.Elem} (s : Steps (app p.term x.val) y.val) :
     p.run x = y :=
   Subtype.ext (((p.runs x).confluent s).normal (p.run x).property.2 y.property.2)
 
-private theorem same_cost {n : Nat} (x y : { k : Nat // k = n }) : x = y :=
+private theorem same_info {n : Summary} (x y : { k : Summary // k = n }) : x = y :=
   Subtype.ext (x.property.trans y.property.symm)
 
 private theorem same_normal {t : Tm} (x y : Thunk (NormalForm t)) : x = y := by
@@ -167,10 +187,25 @@ private theorem same_normal {t : Tm} (x y : Thunk (NormalForm t)) : x = y := by
   cases e; cases eq
   congr 1
   · apply same_normal
-  · apply same_cost
+  · apply same_info
+
+/-- Shared programs often refer to the very same syntax tree. Lean
+    can skip walking it in that case. The logical test is structural
+    equality, including all type annotations and dimensions. -/
+def sameTerm {d : Code} (q : Program d c) : Decidable (p.term = q.term) :=
+  if h : p.info.val.fingerprint = q.info.val.fingerprint then p.term.sameSyntax q.term
+  else .isFalse fun e => h (by rw [p.info.property,q.info.property,e])
+
+theorem target_eq (q : Program a c) (h : p.term = q.term) : b = c := by
+  have k : HasType [] p.term (a.arr c) := h.symm ▸ q.typed
+  exact Code.ext ((p.typed.unique k).pi_inv.2.normal b.normal c.normal)
+
+theorem source_eq (q : Program c b) (h : p.term = q.term) : a = c := by
+  have k : HasType [] p.term (c.arr b) := h.symm ▸ q.typed
+  exact Code.ext ((p.typed.unique k).pi_inv.1.normal a.normal c.normal)
 
 def withRun (f : a.Elem → b.Elem) (e : ∀ x, f x = p.run x) : Program a b :=
-  ⟨p.term, p.typed, f, (fun x => by rw [e]; exact p.runs x), p.form, p.calls⟩
+  ⟨p.term, p.typed, f, (fun x => by rw [e]; exact p.runs x), p.form, p.info⟩
 
 theorem correct {t : Tm} {x : a.Elem} (e : a.read t = .ok x) :
     b.read (app p.term t) = .ok (p.run x) := by
@@ -218,17 +253,17 @@ def combine {t : Tm} {d : Code} (h : Normalizes t) (f : Tm → Tm → Tm)
     let z := normalize (f x.val y.val) (h.conv steps.conv)
     ⟨z.val,steps.trans z.property.1,z.property.2⟩⟩
 
-def pairCalls {d : Code} (q : Program a d) :
-    { n : Nat // n = weight (lam a.ty (pair (app p.term (var 0)) (app q.term (var 0)) d.ty)) } :=
-  ⟨max (appCost p.term (var 0) p.calls.val 0) (appCost q.term (var 0) q.calls.val 0),
-    by rw [p.calls.property,q.calls.property]; rfl⟩
+def pairSummary {d : Code} (q : Program a d) :
+    { s : Summary // s = summarize (lam a.ty (pair (app p.term (var 0)) (app q.term (var 0)) d.ty)) } :=
+  ⟨pairInfo (appInfo p.term (var 0) p.info.val ⟨0,0⟩) (appInfo q.term (var 0) q.info.val ⟨0,0⟩),
+    by rw [p.info.property,q.info.property]; rfl⟩
 
-def compact {d : Code} (q : Program c d) : Bool := p.calls.val + q.calls.val ≤ limit
+def compact {d : Code} (q : Program c d) : Bool := p.info.val.calls + q.info.val.calls ≤ limit
 
 def trans (q : Program b c) : Program a c where
   term := p.compose q
-  calls := ⟨appCost q.term (app p.term (var 0)) q.calls.val
-    (appCost p.term (var 0) p.calls.val 0), by rw [p.calls.property,q.calls.property]; rfl⟩
+  info := ⟨appInfo q.term (app p.term (var 0)) q.info.val
+    (appInfo p.term (var 0) p.info.val ⟨0,0⟩), by rw [p.info.property,q.info.property]; rfl⟩
   typed := .lam a.typed (q.under (p.under a.input))
   form := p.combine ((HasType.lam a.typed (q.under (p.under a.input))).normalizes .nil)
     (fun f g => lam a.ty (app g (app f (var 0))))

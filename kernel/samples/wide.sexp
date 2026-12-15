@@ -1,7 +1,12 @@
--- 64 independent bits. Both squares quantify over all 2^64 inputs.
+-- Each square quantifies over all 2^64 inputs.
 (path invert (block 6 (ua bit bit flip flip)))
 (square (block 6 bit) (block 6 bit)
   (trans invert invert) (refl (block 6 bit)))
+
+-- The 32 control bits need no case split. Each checked toggle is its own inverse.
+(path toggles (block 5 (toggle bit (lam bit (var 0)))))
+(square (block 5 (prod bit bit)) (block 5 (prod bit bit))
+  (trans toggles toggles) (refl (block 5 (prod bit bit))))
 
 -- Check a proposed involution against a structural swap.
 (path exchange

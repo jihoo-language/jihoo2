@@ -34,4 +34,14 @@ def throughAlias : Expr := (.refl alias : Expr).trans negate
 def powers (n : Nat) : List Expr :=
   negate :: (List.range n).map fun j => .trans (.ref j) (.ref j)
 
+/-- Repeatedly square a three-cycle and, independently, its inverse.
+    Neither sequence collapses to the identity on its own. -/
+def rotations (n : Nat) : List Expr :=
+  let steps := (List.range n).map fun j =>
+    [Expr.trans (.ref (2*j)) (.ref (2*j)), Expr.trans (.ref (2*j+1)) (.ref (2*j+1))]
+  rotation :: Expr.reverse (.ref 0) :: steps.flatten
+
+def cancelRotations (n : Nat) : Expr :=
+  .trans (.ref (2*n)) (.ref (2*n+1))
+
 end Jihoo.Examples.Paths

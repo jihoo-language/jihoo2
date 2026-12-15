@@ -46,7 +46,7 @@ private theorem pairTyped (p : Program a b) (q : Program a c) :
 def pairWith (p : Program a b) (q : Program a c) : Program a (b.prod c) where
   term := lam a.ty (p.both q)
   typed := p.pairTyped q
-  calls := p.pairCalls q
+  info := p.pairSummary q
   form := p.combine ((p.pairTyped q).normalizes .nil)
     (fun f g => lam a.ty (pair (app f (var 0)) (app g (var 0)) c.ty))
     (fun u v => .lam (.refl _) (.pair (.app u (.refl _)) (.app v (.refl _)) (.refl _))) q rfl

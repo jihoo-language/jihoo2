@@ -35,8 +35,8 @@ theorem flip_square :
     (flipRoute.trans flipRoute).path.Homotopic (Route.refl bitCode).path := by
   apply (Route.homotopic_iff _ _).mpr
   intro x
-  change (negate.trans negate).run x = (Program.identity _).run x
-  rw [Program.run_trans, negate_twice, Program.run_id]
+  rw [Route.run_trans]
+  exact negate_twice x
 
 def sampleRoute (r : Dim) : Route bitCode.lines bitCode :=
   .ua (.sections boolDecoder rfl r)

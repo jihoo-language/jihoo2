@@ -46,7 +46,7 @@ theorem represents (x : a.Elem) : Conv (s.term.inst x.val) x.val := by
 
 def Same (f g : Tm) := Conv (app f s.term) (app g s.term)
 
-def compare (p q : Program a b) : Decidable (s.Same p.term q.term) :=
+private def compareForms (p q : Program a b) : Decidable (s.Same p.term q.term) :=
   let wf := WellFormed.cons .nil a.typed
   have l := p.form.get.property.1.map (app · s.term) (fun z => .app z (.refl _))
   have r := q.form.get.property.1.map (app · s.term) (fun z => .app z (.refl _))
@@ -54,6 +54,11 @@ def compare (p q : Program a b) : Decidable (s.Same p.term q.term) :=
       (((q.under s.type).normalizes wf).conv r.conv) with
   | .isTrue h => .isTrue (l.conv.trans (h.trans r.conv.symm))
   | .isFalse n => .isFalse fun h => n (l.conv.symm.trans (h.trans r.conv))
+
+def compare (p q : Program a b) : Decidable (s.Same p.term q.term) :=
+  match p.sameTerm q with
+  | .isTrue h => .isTrue (by rw [h]; exact .refl _)
+  | .isFalse _ => s.compareForms p q
 
 private theorem apply (p : Program a b) (x : a.Elem) :
     Conv ((app p.term s.term).inst x.val) (p.run x).val := by

@@ -25,7 +25,7 @@ private def roundTrip (t : Tm) :=
   "(pair (univ 1) (univ 0) (var 0)) : (sigma (univ 2) (var 0))"]
 #guard messages "(same (iso bit bit flip flip) (ua bit bit flip flip))" == some #["ok"]
 
-#guard messages (include_str "../samples/wide.sexp") == some #["ok","ok"]
+#guard messages (include_str "../samples/wide.sexp") == some #["ok","ok","ok"]
 #guard messages (include_str "../samples/transport.sexp") == some #[
   "(line bit) -> bit", "ok", "yes : bit", "ok", "no : bit", "(dlam yes) : (line bit)"]
 #guard ((Driver.run (include_str "../samples/words.sexp")).toOption.bind Output.code) ==
@@ -71,10 +71,14 @@ private def roundTrip (t : Tm) :=
 #guard rejects "(infer (iso bit (prod bit bit)
   (lam bit (pair (var 0) (var 0) bit)) (lam (prod bit bit) (fst (var 0)))))" "forward after backward"
 #guard rejects "(same (refl (line bit)) (refl bit))" "expected source"
-#guard rejects "(path e (toggle bit (lam bit (var 0))))
-  (same (trans e e) (refl (prod bit bit)))" "could not prove equality by conversion"
 #guard messages "(path e (toggle bit (lam bit (var 0))))
-  (square (prod bit bit) (prod bit bit) (trans e e) (refl (prod bit bit)))" == some #["ok"]
+  (same (trans e e) (refl (prod bit bit)))" == some #["ok"]
+#guard rejects "(path e (toggle bit (lam bit (var 0))))
+  (path f (toggle bit (lam bit (app (lam bit (var 0)) (var 0)))))
+  (same (trans e f) (refl (prod bit bit)))" "could not prove equality by conversion"
+#guard messages "(path e (toggle bit (lam bit (var 0))))
+  (path f (toggle bit (lam bit (app (lam bit (var 0)) (var 0)))))
+  (square (prod bit bit) (prod bit bit) (trans e f) (refl (prod bit bit)))" == some #["ok"]
 #guard rejects "(square bit bit (refl bit) (ua bit bit flip flip))" "disagree on no"
 #guard rejects "(fill bit (((i 0) (refl bit)) ((i 1) (ua bit bit flip flip))) (0 0) yes)"
   "walls 1 and 2 conflict on (meet (i 0) (i 1))"

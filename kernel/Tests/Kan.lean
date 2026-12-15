@@ -95,7 +95,15 @@ open Jihoo.Kan Jihoo.Examples Jihoo.Word
 -- Eta expansion of the symbolic bit exposes both alternatives.
 #guard !(Probe.input bitCode |>.test flipRoute.lower flipRoute.lower).decide
 #guard (bitProbe.test flipRoute.lower flipRoute.lower).decide
-#guard (bitProbe.compare (flipRoute.trans flipRoute).lower (.identity _)).decide
+#guard (bitProbe.compare (flipRoute.lower.trans flipRoute.lower) (.identity _)).decide
+
+-- The optimization is computable by kernel reduction alone. Sampling
+-- at different dimensions shares only the constant-line direction.
+example : (flipRoute.trans flipRoute).lower.term = (Program.identity bitCode).term := by rfl
+example : ((sampleRoute .zero).reverse.trans (sampleRoute .one)).lower.term =
+    (Program.identity bitCode).term := by rfl
+example : ((sampleRoute .zero).trans (sampleRoute .one).reverse).lower.term =
+    (Program.identity bitCode.lines).term := by rfl
 
 private def checkReversible (p : Loop) : Bool :=
   let g := Circuit.compile p
@@ -125,6 +133,11 @@ private def checkReversible (p : Loop) : Bool :=
     (check (tripleCode.arr tripleCode) p.reverse.lower.term).isOk &&
     (check (tripleCode.arr tripleCode) rotationByPairs.lower.term).isOk
   | _, _, _ => false
+-- The fingerprints of the two samples ignore their dimension.
+-- Syntactic equality still checks every dimension argument.
+#guard !((sampleRoute .zero).lower.sameTerm (sampleRoute .one).lower).decide
+#guard ((sampleRoute .zero).lower.sameTerm (sampleRoute .zero).lower).decide
+
 #guard !(checkToggle bitCode (var 0)).isOk
 #guard !(checkToggle (bitCode.prod bitCode) (lam bit yes)).isOk
 #guard (retainType.check (pair (pair yes (univ 0) (univ 1)) no bit)
@@ -198,6 +211,19 @@ private def issue {α ε : Type} : Except ε α → Option ε
       ((Expr.ref 64).square (.refl bit) .bit .bit env).isOk &&
       issue ((Expr.ref 65).infer env) == some (.unknown 65)
 
+-- Two independently built trees share their structure after comparison.
+-- Rotation has order three, so the forward powers keep acting nontrivially.
+#guard match Scope.load (rotations 64) with
+  | .error _ => false
+  | .ok env =>
+    let id := Expr.refl tripleCode.ty
+    let p := Expr.ref 128
+    let r := cancelRotations 64
+    (r.same id env).isOk && (p.same p env).isOk &&
+    ((p.trans r).trans (.ref 129) |>.same id env).isOk &&
+    ((r.trans p).trans (.ref 129) |>.same id env).isOk &&
+    !(p.square id three three env).isOk
+
 -- A complete product has far more rows than a test can allocate.
 -- Identity needs none and a constant function fails on the first.
 private def wide := Domain.bit.block 6
@@ -227,18 +253,29 @@ private def exchange := Expr.swap half.code.ty half.code.ty
 private def seven := three.prod (Domain.bit.block 2)
 private def nine := (Domain.prod .bit .bit).prod seven
 private def ctrl := Expr.prod (.toggle bit (lam bit (var 0))) (.refl seven.code.ty)
-#guard match (ctrl.trans ctrl).expect nine.code nine.code with
+private def ctrlAlt := Expr.prod (.toggle bit (lam bit (app bitId (var 0)))) (.refl seven.code.ty)
+#guard match (ctrl.trans ctrlAlt).expect nine.code nine.code with
   | .error _ => false
   | .ok p =>
     !(nine.enumerate.probe.compare p.lower (.identity _)).decide &&
     (p.compare (.refl _) nine.enumerate).isOk
 
+-- Reuse the inverse proof before trying conversion or enumeration.
+-- These two conditional toggles have exactly the same program.
+private def toggles := Expr.block 5 (.toggle bit (lam bit (var 0)))
+private def pairs64 := (Domain.prod .bit .bit).block 5
+#guard match (toggles.trans toggles).expect pairs64.code pairs64.code with
+  | .error _ => false
+  | .ok p =>
+    p.lower.term == (Kan.Program.identity pairs64.code).term &&
+    (p.compare (.refl _) pairs64.enumerate).isOk
+
 private def repeatPath (p : Expr) (n : Nat) :=
   p :: (List.range n).map fun j => Expr.trans (.ref j) (.ref j)
 
--- Avoid expanding the branches of a repeated conditional in an
--- open term. The concrete action on nine bits remains small.
-#guard match Scope.load (repeatPath ctrl 6) with
+-- Avoid expanding the branches of repeated conditionals that use
+-- distinct programs. The concrete action on nine bits remains small.
+#guard match Scope.load (repeatPath (ctrl.trans ctrlAlt) 6) with
   | .error _ => false
   | .ok env => ((Expr.ref 6).square (.refl nine.code.ty) nine nine env).isOk
 

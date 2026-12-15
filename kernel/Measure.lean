@@ -22,6 +22,7 @@ private inductive Query where
   | constant (d : Proof.Domain) (f : Tm)
   | wideSquare (d : Proof.Domain) (p q : Proof.Expr)
   | shared (defs : List Proof.Expr) (goal : Proof.Expr)
+  | cancel (defs : List Proof.Expr) (goal : Proof.Expr)
 
 @[noinline] private def run : Query → Bool
   | .proof a t => (check a t).isOk
@@ -46,6 +47,10 @@ private inductive Query where
     match Proof.Scope.load defs with
     | .error _ => false
     | .ok env => (goal.check yes yes env).isOk
+  | .cancel defs goal =>
+    match Proof.Scope.load defs with
+    | .error _ => false
+    | .ok env => (goal.same (.refl Word.tripleCode.ty) env).isOk
 
 private def elapsed (q : Query) (n : Nat) : IO Nat := do
   let start ← IO.monoNanosNow
@@ -99,9 +104,14 @@ def main : IO Unit := do
   reportTime "64-bit half swap verification" (.involution d swap)
   let neg := Paths.negate.block 6
   reportTime "64-bit double negation square" (.wideSquare d (neg.trans neg) (.refl t))
+  let pairs := (Proof.Domain.prod .bit .bit).block 5
+  let ctrl := Proof.Expr.block 5 (.toggle bit (lam bit (var 0)))
+  reportTime "64-bit double toggle square"
+    (.wideSquare pairs (ctrl.trans ctrl) (.refl pairs.code.ty))
   reportTime "64-bit first counterexample" (.constant d (lam t ones))
   for n in [16,64,512] do
     reportTime s!"check and run 2^{n} shared negations" (.shared (Paths.powers n) (.ref n))
+    reportTime s!"cancel 2^{n} rotations" (.cancel (Paths.rotations n) (Paths.cancelRotations n))
   let .ok p := reversible | throw (IO.userError "reversible example failed to verify")
   reportTime "compile three outputs" (.circuit p)
   let x := Word.Triple.encode ⟨false,true,true⟩
@@ -109,8 +119,9 @@ def main : IO Unit := do
   reportTime "endpoints" (.endpoints p x.val y.val)
   reportTime "endpoints with full normalization"
     (.endpoints (.ua (.ofProof p.code.certified)) x.val y.val)
-  let r := p.trans p.reverse
-  reportTime "inverse square" (.square r (.refl _))
+  reportTime "inverse square after cancellation" (.square (p.trans p.reverse) (.refl _))
+  let r := Kan.Route.ua (p.code.trans p.reverse.code)
+  reportTime "inverse square by enumeration" (.square r (.refl _))
   reportTime "inverse square with full normalization"
     (.square (.ua (.ofProof r.code.certified)) (.refl _))
   for n in [8, 32, 128, 512] do
