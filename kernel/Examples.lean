@@ -49,6 +49,46 @@ def reverse :=
 theorem reverse_section : HasType [] reverse reverseType :=
   (check_iff _ _).mp (by cbv)
 
+-- At coordinate r this type asks for a function F 0 → F r for every
+-- type line F. It has an inhabitant at zero and none at one.
+def movingType (r : Dim) := transportType 0 Dim.zero r
+
+theorem moving_path :
+    HasPath [] (univ 1) (movingType Dim.zero) (movingType Dim.one)
+      (dlam (movingType (Dim.var 0))) := by
+  have atDim (r : Dim) : Conv (dapp (dlam (movingType (Dim.var 0))) r) (movingType r) := by
+    apply (Par.dbeta (.refl _)).steps.conv.trans
+    simp [movingType, transportType, dinst, dsub, Dim.single, Dim.cons, Dim.zero]
+    exact .refl _
+  exact ⟨.dlam (transportType_typed _ _ _), ⟨transportType_typed _ _ _, atDim _⟩,
+    ⟨transportType_typed _ _ _, atDim _⟩⟩
+
+theorem moving_start : HasType [] (stay 0 Dim.zero) (movingType Dim.zero) :=
+  stay_typed 0 Dim.zero
+
+theorem moving_end (t : Tm) : ¬ HasType [] t (movingType Dim.one) := by
+  intro h
+  cases (transport_iff 0 Dim.zero Dim.one).mp ⟨t, h⟩
+
+-- Bend the family back to zero. The same input fits at both ends,
+-- but no section can reach the generic interior.
+def returningType := movingType ((Dim.var 0).meet (Dim.var 0).rev)
+
+theorem returning_ends :
+    returningType.dinst Dim.zero = movingType Dim.zero ∧
+    returningType.dinst Dim.one = movingType Dim.zero := by constructor <;> cbv
+
+theorem returning_empty (p : Tm) : ¬ HasType [] p (line returningType) := by
+  intro h
+  exact (Dim.interior 0).1 ((transport_iff 0 _ _).mp ⟨_, h.generic⟩).symm
+
+-- A computed constant family admits a strict lift for every input.
+def hiddenBit := dapp (dlam bit) (Dim.var 0)
+
+theorem hidden_path : HasPath [] hiddenBit yes yes yes.constant := by
+  have ok := (checkLift_iff hiddenBit).mp (by cbv)
+  exact ok.path .nil ((check_iff _ _).mp (by cbv))
+
 -- Evaluating at a variable coordinate gives a nonconstant line of
 -- functions. Its ends evaluate an arbitrary input at opposite ends.
 def sampleType := pi (line bit) bit

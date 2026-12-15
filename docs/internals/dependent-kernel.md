@@ -140,6 +140,37 @@ separately. The proofs include reflexivity, reversal, dependent
 congruence and function extensionality for explicit lambda endpoints.
 There is no eta rule for arbitrary functions.
 
+## When transport is possible
+
+For arbitrary `F : line (U i)`, can one turn an input of type `F r`
+into a result of type `F s`? [The theorem
+`transport_iff`](../../kernel/Kernel/Transport.lean) proves that the
+type `Π (F : line (U i)). F r → F s` has a term exactly when `r = s`.
+For the forward direction, apply the proposed function to a fresh
+family and a fresh input. Of all possible normal forms, only the input
+could have the required type. This forces the two coordinates to agree.
+
+In the examples, `movingType r` asks for such a function from zero to
+`r`. There is a checked path of types from `movingType 0` to
+`movingType 1`. The former has the identity function as an inhabitant.
+The latter has none. In `returningType` the coordinate is `i ∧ ~i`,
+so the identity fits at both ends. The theorem `returning_empty` still
+excludes every section through the interior.
+
+For a **fixed family** `A`, `checkLift A` decides whether a section
+can start at an arbitrary fresh `x : A[0]` and compute to `x` at zero.
+The theorem `strictLift_iff` proves this is possible exactly when the
+whole family is convertible to the constant family at `A[0]`. Dimension
+substitution preserves normal forms, so a normal body specializing to
+the variable `x` must already be that variable. The test normalizes
+the family once. On success, `CanLift.path` gives the constant section
+for each input. For example, `checkLift hiddenBit` succeeds after
+interval beta reduction. A particular input may admit a section even
+when this uniform test fails.
+
+These results apply to the present reduction and typing rules. General
+transport would require a change to the calculus and its proofs.
+
 ## Cube boundaries
 
 [`checkCube A t sides`](../../kernel/Kernel/Cube.lean) checks a proposed

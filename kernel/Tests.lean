@@ -101,6 +101,23 @@ example : verdict (line (univ 0)) (dlam (var 0)) = .error (.unbound 0) := by cbv
 example : verdict (univ 1) (dapp identity i) = .error .expectedLine := by cbv
 example : verdict (univ 1) (app constantSection (univ 0)) = .error .expectedFunction := by cbv
 
+-- An input can be returned at a convertible coordinate. Merely
+-- agreeing at every endpoint is insufficient for conversion.
+#guard (check (transportType 2 i (i.meet (i.join j))) (stay 2 i)).isOk
+#guard !(check (transportType 2 Dim.zero (i.meet i.rev)) (stay 2 Dim.zero)).isOk
+#guard (checkPath (univ 1) (movingType Dim.zero) (movingType Dim.one)
+  (dlam (movingType i))).isOk
+#guard (check (movingType Dim.zero) (stay 0 Dim.zero)).isOk
+#guard !(check (movingType Dim.one) (stay 0 Dim.zero)).isOk
+#guard (check (returningType.dinst Dim.zero) (stay 0 Dim.zero)).isOk
+#guard (check (returningType.dinst Dim.one) (stay 0 Dim.zero)).isOk
+#guard (checkLift returningType).problem == some .mismatch
+#guard (checkLift (movingType i)).problem == some .mismatch
+#guard (checkLift (movingType j)).isOk
+#guard (checkLift hiddenBit).isOk
+#guard (checkLift (var 0)).problem == some (.unbound 0)
+#guard (checkLift yes).problem == some .expectedType
+
 -- The direction of the domain family matters.
 example : verdict (pi types (pi (sectionOf (var 0)) (sectionOf (var 1)))) reverse =
     .error .mismatch := by cbv
@@ -144,6 +161,8 @@ private theorem ctxOk : WellFormed ctx := by
   have wf : WellFormed [types] := .cons .nil h
   exact wf.cons ((checkIn_iff wf (univ 2) _).mp (by cbv))
 
+#guard !(checkLiftIn ctxOk (dapp (var 1) i)).isOk
+#guard (checkLiftIn ctxOk (dapp (var 1) j)).isOk
 #guard (checkPathIn ctxOk (dapp (var 1) i) (dapp (var 0) Dim.zero)
     (dapp (var 0) Dim.one) (var 0)).isOk
 #guard (checkPathIn ctxOk (dapp (var 1) i) (dapp (var 0) Dim.one)

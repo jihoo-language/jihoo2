@@ -97,15 +97,18 @@ private theorem funExt_at (a p : Tm) (r : Dim) :
   rw [← Tm.dinst, ← Tm.dinst, dinst_dwk, dinst_dwk]
   exact .refl _
 
+/-- Read a section at a fresh dimension, leaving all its parameters open. -/
+theorem HasType.generic (h : HasType Γ p (.line a)) :
+    HasType (Γ.map dwk) (.dapp p.dwk (.var 0)) a := by
+  have idim : Dim.cons (.var 0) Dim.shift = Dim.var := by funext k; cases k <;> rfl
+  have hd : HasType (Γ.map dwk) (.dapp p.dwk (.var 0))
+      ((a.dsub (Dim.up Dim.shift)).dinst (.var 0)) := .dapp (h.dsub Dim.shift)
+  rwa [Tm.dinst, dsub_dsub, Dim.up_cons, idim, dsub_id] at hd
+
 theorem HasPath.funExt {i : Nat} (ha : HasType Γ a (.univ i))
     (h : HasPath (a :: Γ) b x y p) :
     HasPath Γ (.pi a.dwk b) (.lam a x) (.lam a y) (a.funExt p) := by
-  have ht : HasType (a.dwk :: Γ.map dwk) (.dapp p.dwk (.var 0)) b := by
-    have idim : Dim.cons (.var 0) Dim.shift = Dim.var := by funext k; cases k <;> rfl
-    have hd : HasType (a.dwk :: Γ.map dwk) (.dapp p.dwk (.var 0))
-        ((b.dsub (Dim.up Dim.shift)).dinst (.var 0)) := .dapp (h.line.dsub Dim.shift)
-    rwa [Tm.dinst, dsub_dsub, Dim.up_cons, idim, dsub_id] at hd
-  refine ⟨.dlam (.lam (ha.dsub Dim.shift) ht), ?_, ?_⟩
+  refine ⟨.dlam (.lam (ha.dsub Dim.shift) h.line.generic), ?_, ?_⟩
   · have typed := HasType.lam ha h.left.1
     have eq := h.left.2.map (.lam a) fun q => .lam (.refl _) q
     refine ⟨?_, (funExt_at _ _ _).trans eq⟩
@@ -138,11 +141,7 @@ private theorem ap_endpoint {f : Tm} {r : Dim} (wf : WellFormed Γ)
 theorem HasPath.ap {f : Tm} (wf : WellFormed Γ) (hf : HasType Γ f (.pi a b))
     (h : HasPath Γ a.dwk x y p) :
     HasPath Γ (b.dwk.inst (.dapp p.dwk (.var 0))) (.app f x) (.app f y) (f.ap p) := by
-  have hp : HasType (Γ.map dwk) (.dapp p.dwk (.var 0)) a.dwk := by
-    have e : HasType (Γ.map dwk) (.dapp p.dwk (.var 0))
-        ((a.dwk.dsub (Dim.up Dim.shift)).dinst (.var 0)) := .dapp (h.line.dsub Dim.shift)
-    rwa [dsub_dwk, dinst_dwk] at e
-  exact ⟨.dlam (.app (hf.dsub Dim.shift) hp), ap_endpoint wf hf h.line h.left,
+  exact ⟨.dlam (.app (hf.dsub Dim.shift) h.line.generic), ap_endpoint wf hf h.line h.left,
     ap_endpoint wf hf h.line h.right⟩
 
 end Jihoo
