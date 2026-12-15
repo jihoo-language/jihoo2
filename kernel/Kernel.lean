@@ -1,3 +1,4 @@
+import Kernel.Kan
 import Kernel.Runtime
 import Kernel.Compose
 import Kernel.System

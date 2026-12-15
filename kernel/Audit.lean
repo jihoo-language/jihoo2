@@ -10,7 +10,7 @@ def proofRoots (env : Environment) : Except String (Array Name) := do
   for (name, info) in env.constants do
     let some idx := env.getModuleIdxFor? name | continue
     let mod := env.header.moduleNames[idx.toNat]!
-    unless (`Kernel).isPrefixOf mod || (`Word).isPrefixOf mod || mod == `Examples do continue
+    unless (`Kernel).isPrefixOf mod || (`Word).isPrefixOf mod || (`Examples).isPrefixOf mod do continue
     if info.isUnsafe || info.isPartial then
       unless (privateToUserName name).isInternal do
         throw s!"unexpected non-logical definition {name}"

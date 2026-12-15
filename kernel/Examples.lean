@@ -1,4 +1,5 @@
 import Word
+import Examples.Kan
 
 /-! Objects built from the core alone. Each declaration below is ordinary
     Lean data. Only the explicit calls to the checker certify these terms. -/

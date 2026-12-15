@@ -169,7 +169,9 @@ interval beta reduction. A particular input may admit a section even
 when this uniform test fails.
 
 These results apply to the present reduction and typing rules. General
-transport would require a change to the calculus and its proofs.
+transport needs more structure. In the [groupoid model](kan.md), every
+family carries an action on paths. Transport in that extension can
+change a Boolean even along a loop with identical endpoints.
 
 ## Cube boundaries
 
@@ -361,11 +363,12 @@ of the proof.
   rejects every candidate at this goal and that evaluation succeeds
   exactly on well-typed inputs.
 
-The statements concern Lean definitions on explicit term trees. They
+The statements above concern Lean definitions on explicit term trees. They
 do not cover a source parser, native machine code, Jihoo ownership or
 slice bounds. The core has no first-class path type with prescribed
 endpoints, general transport, univalence, inductive declarations or
-recursion. Extending the rules requires extending the proofs as well.
+recursion. [The Kan operations](kan.md) use a separate typed interface
+in the same library. They do not add constructors to `Tm`.
 
 ## Measure proof checking
 

@@ -343,6 +343,37 @@ private def duplicate := lam bit (pair (var 0) (var 0) bit)
   | .error _ => false
 end
 
+section
+open Jihoo.Kan Jihoo.Examples
+
+-- Transport through the universe may compute on a Boolean.
+#guard !(Family.elements.transport notPath true : Bool)
+#guard (Family.elements.transport notPath false : Bool)
+#guard (Family.elements.transport (notPath.trans notPath) true : Bool)
+#guard Option.isSome (Family.elements.transport optionPath true)
+#guard Option.isNone (Family.elements.transport changeType true)
+#guard Option.isSome (Family.elements.transport changeType false)
+#guard (Family.elements.transport changeType.reverse none : Bool)
+#guard !(Family.elements.transport changeType.reverse (some ()) : Bool)
+#guard !(liftedTrue.sectionAlong.val Dim.one : Bool)
+
+-- Test constancy throughout the restricted line. A condition can
+-- contain a disjunction, a contradictory pair, or a free coordinate.
+#guard Guard.fixed i i.rev
+#guard Guard.fixed (i.join j) (i.rev.meet j.rev)
+#guard !(Guard.fixed (i.join j) i.rev)
+#guard Guard.fixed (i.meet i.rev) Dim.one
+#guard !(Guard.fixed Dim.one (i.meet i.rev))
+#guard Guard.fixed Dim.zero k
+#guard !(Guard.fixed i (k.meet k.rev))
+
+example : twoWalls.hfill.reindex (fun x => (x,Dim.zero)) = base := twoWalls.bottom
+example : (twoWalls.reindex (restrict (Dim.single j))).hcomp =
+    twoWalls.hcomp.reindex (restrict (Dim.single j)) := twoWalls.hcomp_reindex _
+example : Path.Homotopic (changeType.trans changeType.reverse) (Path.refl Space.sets Bool) :=
+  changeType.cancel
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
