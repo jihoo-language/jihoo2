@@ -345,9 +345,13 @@ of the proof.
   in a well-formed context has a normal form. The
   [normalizer](../../kernel/Kernel/Normalize.lean) first tries a
   [single traversal](../../kernel/Kernel/Contract.lean) that reduces
-  applications and projections exposed by substitution. `Tm.fuse_steps`
-  proves this traversal uses only the specified reductions. The erased
-  evaluator performs the corresponding traversal on runtime terms.
+  applications and projections exposed by substitution. At a direct
+  projection it visits only the selected field. For a beta step it
+  delays the argument until the bound variable is used and shares the
+  result. Type checking still covers all fields and arguments.
+  `Tm.fuse_steps` proves this traversal uses only the specified
+  reductions. The erased evaluator performs the corresponding traversal
+  on runtime terms.
   If work remains, each subsequent pass contracts the redexes present
   at its start. This strategy terminates and yields a unique normal form.
   The proof gives no time or memory bound.
@@ -375,8 +379,12 @@ word specialization and increasingly long chains of negations.
 The proof for an even-length chain uses reflexivity. The checker has to
 compute the expression in the goal to accept it. The corresponding
 execution query checks the same expression at the Boolean type and
-evaluates its erasure. These measurements exclude building the Lean
-project and replaying the proofs of the checker itself.
+evaluates its erasure. Two more examples build a function by doubling
+an unknown function ten times. Expanding it would produce 1,024 calls.
+One example discards it by projecting the other field of a pair. The
+other passes it to a function that ignores its input. These measurements
+exclude building the Lean project and replaying the proofs of the checker
+itself.
 
 ## Recheck the proofs
 

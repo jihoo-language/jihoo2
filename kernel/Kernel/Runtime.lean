@@ -70,50 +70,6 @@ theorem embed_dev : r.dev.embed = r.embed.dev := by
     cases p <;> simp [dev, embed, Tm.dev] at ih ⊢ <;> simp_all
   | _ => simp [dev, embed, Tm.dev, *]
 
-private def contract (put : Run → Run → Run) (σ : Nat → Run) : Run → Run
-  | .var i => σ i
-  | .unit => .unit
-  | .lam t => .lam (contract put (up σ) t)
-  | .app f x =>
-    match contract put σ f with
-    | .lam b => put b (contract put σ x)
-    | g => .app g (contract put σ x)
-  | .pair x y => .pair (contract put σ x) (contract put σ y)
-  | .fst p => match contract put σ p with
-    | .pair x _ => x
-    | t => .fst t
-  | .snd p => match contract put σ p with
-    | .pair _ y => y
-    | t => .snd t
-
-private theorem embed_contract {op : Run → Run → Run} {put : Tm → Tm → Tm}
-    (h : ∀ b x, (op b x).embed = put b.embed x.embed) (σ : Nat → Run) :
-    (r.contract op σ).embed = r.embed.contract put (embed ∘ σ) := by
-  have e (s : Nat → Run) : embed ∘ up s = Tm.up (embed ∘ s) := by
-    funext i; cases i <;> simp [up, Tm.up, Tm.wk, embed, embed_rename]
-  induction r generalizing σ with
-  | app f x i j =>
-    rw [embed, Tm.contract, ← i σ, ← j σ, contract]
-    cases f.contract op σ <;> first | rfl | exact h _ _
-  | fst p i | snd p i =>
-    rw [embed, Tm.contract, ← i σ, contract]
-    cases p.contract op σ <;> rfl
-  | _ => simp [embed, Tm.contract, contract, *] <;> rfl
-
-private def inst (b x : Run) := b.subst (single x)
-
-def fuse (r : Run) := r.contract (fun b x => b.contract inst (single x)) var
-
-theorem embed_fuse : r.fuse.embed = r.embed.fuse := by
-  have e (x : Run) : embed ∘ single x = Tm.single x.embed := by
-    funext i; cases i <;> rfl
-  have beta (b x : Run) : (b.inst x).embed = b.embed.inst x.embed := by
-    rw [inst, embed_subst, e, Tm.inst]
-  have step (b x : Run) :
-      (b.contract inst (single x)).embed = b.embed.contract Tm.inst (Tm.single x.embed) := by
-    rw [embed_contract _ beta, e]
-  exact embed_contract r step var
-
 theorem embed_normal : r.embed.normal = r.normal := by
   induction r with
   | app f x ih ix =>
@@ -121,6 +77,86 @@ theorem embed_normal : r.embed.normal = r.normal := by
   | fst p ih | snd p ih =>
     cases p <;> simp [normal, embed, Tm.normal, Tm.head] at ih ⊢ <;> simp_all <;> rfl
   | _ => simp [normal, embed, Tm.normal, *]
+
+private def delayed (σ : Nat → Run) (x : Thunk Run) : Nat → Run
+  | 0 => x.get
+  | i+1 => σ i
+
+private def contract (put : (Nat → Run) → Run → Run) (σ : Nat → Run) : Run → Run
+  | .var i => σ i
+  | .unit => .unit
+  | .lam t => .lam (contract put (up σ) t)
+  | .app (.lam b) x =>
+    let arg : Thunk Run := ⟨fun _ => contract put σ x⟩
+    if b.normal then put (delayed σ arg) b
+    else put (delayed var arg) (contract put (up σ) b)
+  | .app f x =>
+    match contract put σ f with
+    | .lam b => put (delayed var ⟨fun _ => contract put σ x⟩) b
+    | g => .app g (contract put σ x)
+  | .pair x y => .pair (contract put σ x) (contract put σ y)
+  | .fst (.pair x _) => contract put σ x
+  | .snd (.pair _ y) => contract put σ y
+  | .fst p => match contract put σ p with
+    | .pair x _ => x
+    | t => .fst t
+  | .snd p => match contract put σ p with
+    | .pair _ y => y
+    | t => .snd t
+
+private theorem contract_fst (op : (Nat → Run) → Run → Run) (σ : Nat → Run) (p : Run) :
+    (.fst p : Run).contract op σ = (match p.contract op σ with
+      | .pair x _ => x
+      | t => .fst t) := by cases p <;> rfl
+
+private theorem contract_snd (op : (Nat → Run) → Run → Run) (σ : Nat → Run) (p : Run) :
+    (.snd p : Run).contract op σ = (match p.contract op σ with
+      | .pair _ y => y
+      | t => .snd t) := by cases p <;> rfl
+
+private theorem embed_contract {op : (Nat → Run) → Run → Run} {put : (Nat → Tm) → Tm → Tm}
+    (h : ∀ b τ, (op τ b).embed = put (embed ∘ τ) b.embed) (σ : Nat → Run) :
+    (r.contract op σ).embed = r.embed.contract put (embed ∘ σ) := by
+  have e (s : Nat → Run) : embed ∘ up s = Tm.up (embed ∘ s) := by
+    funext i; cases i <;> simp [up, Tm.up, Tm.wk, embed, embed_rename]
+  induction r generalizing σ with
+  | app f x i j =>
+    cases f
+    case lam b =>
+      have body := i σ
+      simp only [embed, contract, Tm.contract] at body
+      rw [embed, embed, Tm.contract, ← j σ, contract]
+      simp only [embed_normal]
+      split
+      · rw [h]
+        congr 1
+        funext k; cases k <;> rfl
+      · rw [h, (Tm.lam.inj body).2]
+        congr 1
+        funext k; cases k <;> rfl
+    all_goals
+      rw [embed, embed, Tm.contract, ← j σ, contract] <;> try solve | simp
+      simp only [embed] at i
+      rw [← i σ]
+      generalize contract op σ _ = g
+      cases g <;> try rfl
+      simp only [h]
+      congr 1
+      funext k; cases k <;> rfl
+  | fst p i | snd p i =>
+    first
+    | rw [embed, Tm.contract_fst, ← i σ, contract_fst]
+    | rw [embed, Tm.contract_snd, ← i σ, contract_snd]
+    cases p.contract op σ <;> rfl
+  | _ => simp [embed, Tm.contract, contract, *] <;> rfl
+
+def fuse (r : Run) := r.contract (contract subst) var
+
+theorem embed_fuse : r.fuse.embed = r.embed.fuse := by
+  have step (b : Run) (σ : Nat → Run) :
+      (b.contract subst σ).embed = b.embed.contract Tm.subst (embed ∘ σ) :=
+    embed_contract b embed_subst σ
+  exact embed_contract r step var
 
 def Produces (r v : Run) := Steps r.embed v.embed ∧ v.normal
 

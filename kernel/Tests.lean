@@ -311,6 +311,23 @@ private def nestedNegations := (512 : Nat).repeat (fun x => app flip x) yes
 #guard !(check (equal nestedNegations no) (reflexivity yes)).isOk
 #guard (execute bit nestedNegations).toOption == some yes.erase
 
+-- A redex in a directly applied body gets the full outer traversal.
+private def wrappedNegations := app (lam bit nestedNegations) no
+#guard wrappedNegations.fuse == yes
+#guard wrappedNegations.erase.fuse == yes.erase
+
+-- Dropped arguments and fields remain subject to the original checks.
+private def ignoreBit := lam bit yes
+private def duplicate := lam bit (pair (var 0) (var 0) bit)
+#guard (app duplicate nestedNegations).fuse == pair yes yes bit
+#guard (app duplicate nestedNegations).erase.fuse == (pair yes yes bit).erase
+#guard (execute bit (app ignoreBit nestedNegations)).toOption == some yes.erase
+#guard !(execute bit (app ignoreBit (univ 0))).isOk
+#guard (execute bit (snd (pair nestedNegations no bit))).toOption == some no.erase
+#guard (execute bit (fst (pair no nestedNegations bit))).toOption == some no.erase
+#guard !(execute bit (fst (pair no (univ 1) bit))).isOk
+#guard !(execute bit (snd (pair (var 0) no bit))).isOk
+
 -- Reduction must also handle open binders, projections and newly
 -- exposed interval applications, including dimension weakening.
 #guard (app (lam (line bit) (dlam (dapp (var 0) j))) (dlam (dapp (var 0) i))).fuse ==

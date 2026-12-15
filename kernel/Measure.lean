@@ -40,6 +40,13 @@ private def reportTime (name : String) (q : Query) : IO Unit := do
 -- Reflexivity checks only after computing the chain in the goal.
 private def flips (n : Nat) : Tm := n.repeat (fun x => app flip x) yes
 
+-- Doubling an unknown function n times takes a small term to a
+-- normal form with 2^n calls. Both examples discard that value.
+private def arrow := pi bit bit
+private def higher := pi arrow arrow
+private def twice := lam arrow (lam bit (app (var 1) (app (var 1) (var 0))))
+private def tower (n : Nat) := lam arrow (n.repeat (app twice) (var 0))
+
 def main : IO Unit := do
   reportTime "transitivity" (.proof transitivity compose)
   reportTime "path" (.path sampleType (sample Dim.zero) (sample Dim.one) sweep)
@@ -51,3 +58,8 @@ def main : IO Unit := do
     let t := flips n
     reportTime s!"proof with {n} negations" (.proof (equal t yes) (reflexivity yes))
     reportTime s!"execute {n} negations" (.execute t)
+
+  let large := tower 10
+  for (name, t) in [("field", fst (pair yes large higher)), ("argument", app (lam higher yes) large)] do
+    reportTime s!"proof discarding {name}" (.proof (equal t yes) (reflexivity yes))
+    reportTime s!"execute discarding {name}" (.execute t)
