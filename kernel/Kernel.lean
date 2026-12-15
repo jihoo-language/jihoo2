@@ -1,3 +1,4 @@
+import Kernel.Interval
 import Kernel.Decision
 
 namespace Jihoo

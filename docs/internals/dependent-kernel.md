@@ -61,6 +61,22 @@ type inferred for the candidate. Success carries a derivation for the
 original inputs and reports the universe level of the goal. In particular,
 submitting a malformed goal cannot make a malformed proof acceptable.
 
+## Interval expressions
+
+[Interval.lean](../../kernel/Kernel/Interval.lean) implements the
+[De Morgan interval used in Cubical Agda](https://agda.readthedocs.io/en/latest/language/cubical.html#the-interval-and-path-types).
+Dimensions have two endpoints, meet, join and reversal. The lattice
+generators for `i` and `~i` are independent. Testing just the two
+endpoints would wrongly identify `i ∧ ~i` with zero and `i ∨ ~i` with one.
+`Dim.interior` proves both distinctions for every variable.
+
+An ordered decision tree branches on a variable and its polarity.
+Each branch skips irrelevant literals. Equal children collapse, and
+the low child implies the high child. `Dim.ext` proves that agreement
+on all literal assignments implies structural equality. Substitution
+rebuilds the diagram so that identifying variables, changing their order
+or replacing one by a compound expression preserves these invariants.
+
 ## Guarantees and scope
 
 - [Soundness and completeness](../../kernel/Kernel/Decision.lean).

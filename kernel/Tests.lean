@@ -71,10 +71,27 @@ example : result (pi (univ 1) (univ 1))
     (lam (aliasOf 2 (univ 1)) (app (lam (univ 1) (var 0)) (var 0))) =
     .ok (lam (univ 1) (var 0)) := by cbv
 
+-- Polarity, order, absorption and simultaneous dimension substitution.
+section
+private def i := Dim.var 0
+private def j := Dim.var 1
+private def k := Dim.var 1000000
+example : i.meet i.rev != Dim.zero := by cbv
+example : i.join i.rev != Dim.one := by cbv
+example : (i.meet j).join (i.meet j.rev) != i := by cbv
+example : (j.meet i).join i = i := by cbv
+example : (i.join j).rev = j.rev.meet i.rev := by cbv
+example : k.meet (j.join i) = (i.meet k).join (k.meet j) := by cbv
+example : (i.join j.rev).subst (Dim.cons k Dim.var) = k.join i.rev := by cbv
+example : ((i.join j).meet i.rev).subst (Dim.single Dim.zero) = i := by cbv
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
-  for name in [``Jihoo.check, ``Jihoo.check_sound, ``Jihoo.check_iff,
+  for name in [``Jihoo.Dim.ext, ``Jihoo.Dim.subst_subst, ``Jihoo.Dim.interior,
+               ``Jihoo.Dim.eval_meet, ``Jihoo.Dim.eval_join, ``Jihoo.Dim.eval_rev,
+               ``Jihoo.check, ``Jihoo.check_sound, ``Jihoo.check_iff,
                ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.progress,
                ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
                ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,
