@@ -8,27 +8,26 @@ open Tm
 namespace Code
 
 def prod (a b : Code) : Code where
-  ty := sigma a.ty b.ty.wk
+  ty := sigma a.ty b.ty
   level := max a.level b.level
-  typed := .sigma a.typed b.typed.weaken
-  normal := by simp [Tm.normal, wk, normal_rename, a.normal, b.normal]
+  typed := .sigma a.typed (b.typed.inContext _)
+  normal := by simp [Tm.normal, a.normal, b.normal]
 
 variable {a b : Code}
 
 def pack (x : a.Elem) (y : b.Elem) : (a.prod b).Elem :=
-  ⟨pair x.val y.val b.ty.wk,
-    .pair x.property.1 b.typed.weaken (by rw [inst_wk]; exact y.property.1),
-    by simp [Tm.normal, wk, normal_rename, x.property.2, y.property.2, b.normal]⟩
+  ⟨pair x.val y.val b.ty,
+    .pair x.property.1 (b.typed.inContext _) (by rw [b.typed.inst_closed]; exact y.property.1),
+    by simp [Tm.normal, x.property.2, y.property.2, b.normal]⟩
 
 private theorem fields {x y s : Tm} (h : HasType [] (pair x y s) (a.prod b).ty)
     (n : (pair x y s).normal) :
-    (HasType [] x a.ty ∧ x.normal) ∧ (HasType [] y b.ty ∧ y.normal) ∧ s = b.ty.wk := by
+    (HasType [] x a.ty ∧ x.normal) ∧ (HasType [] y b.ty ∧ y.normal) ∧ s = b.ty := by
   obtain ⟨d,hx,hy,e⟩ := h.pair_inv
   obtain ⟨ea,eb⟩ := e.sigma_inv
   simp only [Tm.normal, Bool.and_eq_true] at n
-  have sn : b.ty.wk.normal := by rw [wk, normal_rename]; exact b.normal
-  have eq := eb.normal n.2 sn
-  rw [eq, inst_wk] at hy
+  have eq := eb.normal n.2 b.normal
+  rw [eq, b.typed.inst_closed] at hy
   exact ⟨⟨hx.conv ea a.typed,n.1.1⟩,⟨hy,n.1.2⟩,eq⟩
 
 def unpack (z : (a.prod b).Elem) : a.Elem × b.Elem := by

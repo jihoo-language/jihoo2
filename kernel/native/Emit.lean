@@ -44,8 +44,11 @@ private def verified (e : Except Kan.EquivError Loop) : IO Loop :=
   | .error why => throw (IO.userError s!"rejected reversible program: {repr why}")
 
 private def emitRoutes : IO Unit := do
-  let p ← verified rotation
-  let q ← verified controlledFlip
+  let p := rotationByPairs
+  let .ok q := byControls | throw (IO.userError "rejected the control predicate")
+  unless (p.compare (← verified rotation) triples).isOk &&
+      (q.compare (← verified controlledFlip) triples).isOk do
+    throw (IO.userError "compositional and enumerated paths disagree")
   let g := Circuit.compile q
   unless g.x == .x && g.y == .y do
     throw (IO.userError "controlled flip changed a control bit")

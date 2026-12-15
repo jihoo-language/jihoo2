@@ -321,6 +321,9 @@ permutation and a controlled flip. Their composition maps
 `(x, y, z)` to `(y, z, x ^ (y & z))`. Its inverse maps
 `(x, y, z)` to `(z ^ (x & y), x, y)`. This holds bit by bit and
 therefore also for three whole words.
+The printer compares these paths with independently verified
+[compositions of swaps, regrouping and a controlled bit flip](kan.md#composing-proofs-without-enumerating-the-inputs)
+before emitting the latter.
 
 ### Native comparison
 
@@ -404,7 +407,9 @@ It includes a transitivity proof, a path, a square, path composition,
 word specialization and increasingly long chains of negations.
 For the reversible examples it times inverse checks with three
 strategies. The first stores tables, the second decodes each erased
-result on demand, and the third uses full normalization. The timings
+result on demand, and the third uses full normalization.
+A separate query checks the control predicate for the same flip and
+uses the general inverse theorem for toggles. The timings
 also cover compiling three outputs, checking two endpoints and
 comparing a round trip with the identity. The latter two queries
 use an already verified path, with and without stored results.

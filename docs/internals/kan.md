@@ -188,6 +188,32 @@ their universe paths.
 gives three word operations that work on any number of bits in parallel.
 The inverse path restores the original words.
 
+## Composing proofs without enumerating the inputs
+
+[Product operations](../../kernel/Kernel/Kan/Parallel.lean) build
+checked core programs for projections, pairing, swaps and regrouping.
+`p.prod q` applies each route to its own component. The inverse laws
+follow from the two component proofs, even if neither input type can
+be enumerated. [Closed terms](../../kernel/Kernel/Closed.lean) can be
+shared under new ordinary binders, so composing programs can reuse
+their input syntax without traversing it to shift variable indices.
+
+[`Word.checkToggle a f`](../../kernel/Word/Toggle.lean) checks that
+`f` is a predicate on `a`. It produces the reversible transformation
+`(x, b) ↦ (x, b XOR f(x))`. Its inverse is itself because the control
+value `x` stays unchanged. In `retainType_action` the control includes
+an arbitrary type from a universe. No list of types is required.
+
+[`p.block n`](../../kernel/Kernel/Kan/Block.lean) applies a route
+to a balanced product of `2^n` inputs. `Code.blockIso` proves that
+forming a block and reading back its positions are two-sided inverses.
+The [packed representation](../../kernel/Word/Block.lean) takes blocks
+of Boolean triples to triples of words. `Circuit.transport64` shows
+that the three bitwise expressions implement transport on the product
+of 64 triples. `Circuit.run_packed` proves the converse direction from
+any typed block. Neither theorem assumes the block came from a test
+vector.
+
 ## Checking guarded walls
 
 A [panel](../../kernel/Kernel/Kan/Panel.lean) contains a guard, a

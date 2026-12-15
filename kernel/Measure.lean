@@ -17,6 +17,7 @@ private inductive Query where
   | circuit (p : Word.Loop)
   | square (p q : Word.Loop)
   | endpoints (p : Word.Loop) (x y : Tm)
+  | predicate (f : Tm)
 
 @[noinline] private def run : Query → Bool
   | .proof a t => (check a t).isOk
@@ -30,6 +31,7 @@ private inductive Query where
   | .circuit p => (Word.Circuit.compile p).z.mask == 0x78#8
   | .square p q => (p.compare q Word.triples).isOk
   | .endpoints p x y => (p.check x y).isOk
+  | .predicate f => (Word.checkToggle (Word.bitCode.prod Word.bitCode) f).isOk
 
 private def elapsed (q : Query) (n : Nat) : IO Nat := do
   let start ← IO.monoNanosNow
@@ -70,6 +72,7 @@ def main : IO Unit := do
   reportTime "sample with full normalization"
     (.sections { Word.bits with decoder := none, table := .direct } read extend)
   reportTime "controlled flip verification" (.equivalence Word.triples controlled controlled)
+  reportTime "controlled flip from its predicate" (.predicate bothSet)
   reportTime "controlled flip without a table"
     (.equivalence { Word.triples with table := .direct } controlled controlled)
   reportTime "controlled flip with full normalization"

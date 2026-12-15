@@ -1,4 +1,5 @@
-import Word.Circuit
+import Word.Block
+import Word.Toggle
 
 /-! A verified specialization pass from a closed, three-argument Boolean
     function to a bitwise expression. Only checking and the eight calls to

@@ -1,5 +1,6 @@
 import Kernel.Kan.Homotopy
 import Kernel.Verdict
+import Kernel.Closed
 
 /-! Connect the universe of sets to the checked calculus. Elements
     are typed normal forms, so equality of elements is decidable.
@@ -86,7 +87,11 @@ theorem read_eq {t : Tm} (x : a.Elem) :
       exact congrArg Except.ok (Subtype.ext ((s.conv.symm.trans c).normal
         (a.reduce t h).property.2 x.property.2))
 
-def arr (b : Code) := pi a.ty b.ty.wk
+def arr (b : Code) := pi a.ty b.ty
+
+theorem input : HasType [a.ty] (var 0) a.ty := by
+  have h : HasType [a.ty] (var 0) a.ty.wk := .var .here
+  rwa [a.typed.wk_closed] at h
 
 abbrev space := Space.codes Elem
 abbrev family := Family.decode Elem
@@ -104,7 +109,7 @@ variable {a b c : Code} (p : Program a b)
 
 theorem apply_typed {t : Tm} (h : HasType [] t a.ty) : HasType [] (app p.term t) b.ty := by
   have e := p.typed.app h
-  rwa [inst_wk] at e
+  rwa [b.typed.inst_closed] at e
 
 theorem apply_iff (t : Tm) :
     HasType [] (app p.term t) b.ty ↔ HasType [] t a.ty := by
@@ -116,7 +121,7 @@ theorem apply_iff (t : Tm) :
 def ofTyped {t : Tm} (h : HasType [] t (a.arr b)) : Program a b :=
   let apply := fun x : a.Elem => show HasType [] (app t x.val) b.ty from by
     have e := h.app x.property.1
-    rwa [inst_wk] at e
+    rwa [b.typed.inst_closed] at e
   ⟨t,h,fun x => b.reduce _ (apply x),fun x => b.reduces (apply x)⟩
 
 theorem run_eq {x : a.Elem} {y : b.Elem} (s : Steps (app p.term x.val) y.val) :
@@ -142,35 +147,32 @@ theorem correct {t : Tm} {x : a.Elem} (e : a.read t = .ok x) :
 
 def identity (a : Code) : Program a a where
   term := lam a.ty (var 0)
-  typed := .lam a.typed (.var .here)
+  typed := .lam a.typed a.input
   run := id
   runs x := (Par.beta (.refl (var 0)) (.refl x.val)).steps
 
 @[simp] theorem run_id (x : a.Elem) : (identity a).run x = x := rfl
 
-private theorem under {t : Tm} {d : Code} (h : HasType [d.ty] t a.ty.wk) :
-    HasType [d.ty] (app p.term.wk t) b.ty.wk := by
-  have e := p.typed.weaken.app h
-  have shift : b.ty.wk.rename (Tm.lift Nat.succ) = b.ty.wk.wk := by
-    simp only [wk, rename_rename]; rfl
-  change HasType _ _ ((b.ty.wk.rename (Tm.lift Nat.succ)).inst t) at e
-  rwa [shift, inst_wk] at e
+theorem under {Γ : Ctx} {t : Tm} (h : HasType Γ t a.ty) :
+    HasType Γ (app p.term t) b.ty := by
+  have e := (p.typed.inContext Γ).app h
+  rwa [b.typed.inst_closed] at e
 
 private def compose (q : Program b c) :=
-  lam a.ty (app q.term.wk (app p.term.wk (var 0)))
+  lam a.ty (app q.term (app p.term (var 0)))
 
 theorem trans_step (q : Program b c) (t : Tm) :
     Par (app (p.compose q) t) (app q.term (app p.term t)) := by
-  let body := app q.term.wk (app p.term.wk (var 0))
+  let body := app q.term (app p.term (var 0))
   have e : body.inst t = app q.term (app p.term t) := by
-    change app (q.term.wk.inst t) (app (p.term.wk.inst t) t) = _
-    rw [inst_wk, inst_wk]
+    change app (q.term.inst t) (app (p.term.inst t) t) = _
+    rw [q.typed.inst_closed,p.typed.inst_closed]
   rw [← e]
   exact .beta (.refl _) (.refl _)
 
 def trans (q : Program b c) : Program a c where
   term := p.compose q
-  typed := .lam a.typed (q.under (d := a) (p.under (d := a) (.var .here)))
+  typed := .lam a.typed (q.under (p.under a.input))
   run := q.run ∘ p.run
   runs x := (p.trans_step q x.val).steps.trans
     (((p.runs x).map (app q.term) (fun h => .app (.refl _) h)).trans (q.runs _))

@@ -1,4 +1,5 @@
 import Word.Circuit
+import Word.Toggle
 
 /-! Raw program pairs. Verification checks the generated terms, including
     both directions of the cyclic permutation and the controlled flip. -/
@@ -30,5 +31,34 @@ def reversible : Except EquivError Loop := do
   let p ← rotation
   let q ← controlledFlip
   return p.trans q
+
+-- The same permutation and controlled transformation, built without
+-- enumerating triples. Reassociate to isolate the two control bits.
+def rotationByPairs : Loop :=
+  (Route.swap bitCode (bitCode.prod bitCode)).trans (.assoc bitCode bitCode bitCode)
+
+def bothSet :=
+  let choose := fun b t f => app (app (app b (var 2)) t) f
+  let body := choose (fst (var 3)) (choose (snd (var 3)) (var 1) (var 0)) (var 0)
+  lam (sigma bit bit) (lam (univ 0) (lam (var 0) (lam (var 1) body)))
+
+def byControls : Result Loop := do
+  let p ← checkToggle (bitCode.prod bitCode) bothSet
+  let group := Route.assoc bitCode bitCode bitCode
+  return (group.reverse.trans p).trans group
+
+def typeCode : Code := ⟨univ 1,2,.univ 1,rfl⟩
+
+-- The input includes an arbitrary type. There is no table of all
+-- types in U₁. The bit in the first field controls the last one.
+def retainType := togglePath (Program.first bitCode typeCode)
+
+theorem retainType_action (t : typeCode.Elem) (b v : Bool) :
+    Code.family.transport retainType.path (Code.pack (Code.pack (boolVal b) t) (boolVal v)) =
+      Code.pack (Code.pack (boolVal b) t) (boolVal (b ^^ v)) := by
+  rw [Route.transport]
+  apply (toggle_action _ _ _).trans
+  change Code.pack _ (boolVal (boolIso.invFun (boolIso.toFun b) ^^ v)) = _
+  rw [boolIso.left]
 
 end Jihoo.Examples

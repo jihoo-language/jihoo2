@@ -65,18 +65,18 @@ def Program.extend (e : a.ty.dwk = a.ty) : Program a a.lines :=
   .ofTyped (t := lam a.ty (dlam (var 0))) (by
     apply HasType.lam a.typed
     apply HasType.dlam
-    change HasType [a.ty.dwk] (var 0) a.ty.wk
+    change HasType [a.ty.dwk] (var 0) a.ty
     rw [e]
-    exact .var .here)
+    exact a.input)
 
 def Program.sample (e : a.ty.dwk = a.ty) (r : Dim) : Program a.lines a :=
   .ofTyped (t := lam a.lines.ty (dapp (var 0) r)) (by
     apply HasType.lam a.lines.typed
-    have v : HasType [a.lines.ty] (var 0) (line a.ty.wk) := .var .here
+    have v : HasType [a.lines.ty] (var 0) (line a.ty) := a.lines.input
     have s := HasType.dapp (r := r) v
     have eq : a.ty.dinst r = a.ty := by
       simpa only [e] using dinst_dwk (t := a.ty) (r := r)
-    rw [← rename_dinst, eq] at s
+    rw [eq] at s
     exact s)
 
 def Equivalence.sections (d : Decoder a) (e : a.ty.dwk = a.ty) (r : Dim) :

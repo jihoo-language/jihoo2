@@ -446,6 +446,31 @@ private def checkReversible (p : Loop) : Bool :=
 
 #guard (reversible.map checkReversible).toOption == some true
 
+-- The compositional proofs and the enumeration checks independently
+-- certify programs with the same action. Recheck the lowered functions.
+#guard match byControls, controlledFlip, rotation with
+  | .ok p, .ok q, .ok r =>
+    (p.compare q triples).isOk && (rotationByPairs.compare r triples).isOk &&
+    Circuit.compile p == Circuit.compile q &&
+    (check (tripleCode.arr tripleCode) p.lower.term).isOk &&
+    (check (tripleCode.arr tripleCode) p.reverse.lower.term).isOk &&
+    (check (tripleCode.arr tripleCode) rotationByPairs.lower.term).isOk
+  | _, _, _ => false
+#guard !(checkToggle bitCode (var 0)).isOk
+#guard !(checkToggle (bitCode.prod bitCode) (lam bit yes)).isOk
+#guard (retainType.check (pair (pair yes (univ 0) (univ 1)) no bit)
+    (pair (pair yes (univ 0) (univ 1)) yes bit)).isOk
+
+private def blockTest (n : Nat) (v : Triple (BitVec (2^n))) (p : Loop) : Bool :=
+  let input := Circuit.block n v
+  let output := (p.block n).lower.run input
+  Circuit.unpack n output == Circuit.words (Circuit.compile p) v &&
+    (p.block n).reverse.lower.run output == input
+
+#guard (reversible.map (blockTest 0 ⟨1#1,0#1,1#1⟩)).toOption == some true
+#guard (reversible.map (blockTest 6
+    ⟨0xd0208010a0800041#64,0x33cccc3300004411#64,0x99eea88abbcc695a#64⟩)).toOption == some true
+
 -- At width zero the inverse still holds, without a positivity premise.
 example (p : Loop) (v : Triple (BitVec 0)) :
     Circuit.words (Circuit.compile p.reverse) (Circuit.words (Circuit.compile p) v) = v :=
