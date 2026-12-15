@@ -62,6 +62,10 @@ For changes in `kernel/`, run `./kernel/replay` to build the
 [dependent type checker](dependent-kernel.md#recheck-the-proofs), run its
 tests and recheck its proofs. This uses a separate Lean toolchain.
 The Jihoo test runner has no dependency on it.
+For changes to word specialization or the Jihoo printer,
+[`./kernel/bench --check-only`](dependent-kernel.md#native-comparison)
+compares the generated loops with a C oracle. Use `--llvm` to also
+check the optional backend.
 
 ### CPU budget
 

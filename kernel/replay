@@ -2,31 +2,12 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-lake build
+lake build Tests proofExport
 proofs=$(mktemp .lake/build/replay.XXXXXX)
-trap 'rm -- "$proofs"' EXIT
-
-lake env leanexport Examples -- \
-    Jihoo.Dim.ext Jihoo.Dim.subst_subst Jihoo.Dim.interior Jihoo.Dim.meet_join \
-    Jihoo.check_iff Jihoo.evaluate_iff Jihoo.reject_false Jihoo.no_self_universe \
-    Jihoo.checkCube_iff Jihoo.Fills.dsub Jihoo.Fills.compatible Jihoo.HasPath.connection \
-    Jihoo.Examples.bent_rejected \
-    Jihoo.Dim.extend_iff Jihoo.Dim.solve_iff Jihoo.Dim.Extends.least Jihoo.Dim.Extends.dsub \
-    Jihoo.HasType.fillLine Jihoo.fillLine_iff Jihoo.Examples.bent_filled \
-    Jihoo.Examples.curved_interior Jihoo.Examples.straight_interior \
-    Jihoo.checkBoundary_iff Jihoo.IsBoundary.dsub Jihoo.Fills.boundary Jihoo.no_filling \
-    Jihoo.Fills.erase_agreement Jihoo.Examples.opposite_coherent Jihoo.Examples.opposite_unfillable \
-    Jihoo.Composes.path Jihoo.composeIn Jihoo.Examples.around_square Jihoo.Examples.diagonal_path \
-    Jihoo.checkPath_iff Jihoo.HasPath.dsub Jihoo.HasPath.refl Jihoo.HasPath.reverse \
-    Jihoo.HasPath.ap Jihoo.Examples.sweep_path Jihoo.Examples.distinct_ends \
-    Jihoo.Tm.erase_dsub Jihoo.HasPath.same_code Jihoo.HasPath.execute_eq Jihoo.execute_correct \
-    Jihoo.Word.canonical Jihoo.Word.fill_iff Jihoo.Word.compile_iff Jihoo.Word.compile_word Jihoo.Word.compile_path \
-    Jihoo.Examples.select_same_code \
-    Jihoo.evaluate_dsub Jihoo.HasType.dsub \
-    Jihoo.HasType.normalizes Jihoo.HasType.unique Jihoo.HasType.preserve \
-    Jihoo.Tm.fuse_steps Jihoo.Run.embed_fuse \
-    Jihoo.normalForm_unique Jihoo.Steps.confluent \
-    Jihoo.Examples.wrong_end_rejected Jihoo.Examples.reverse_section Jihoo.Examples.sample_at \
-    Jihoo.Examples.flip_no Jihoo.Examples.transitive > "$proofs"
+trap 'rm -- "$proofs" "$proofs.err"' EXIT
+if ! lake env .lake/build/bin/proofExport "$proofs" 2>"$proofs.err" || [[ -s "$proofs.err" ]]; then
+    cat "$proofs.err" >&2
+    exit 1
+fi
 lake env leanchecker --from-export "$proofs"
 lake env nanoda_bin nanoda.json < "$proofs"

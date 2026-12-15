@@ -1,4 +1,5 @@
 import Examples
+import Audit
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
 
@@ -309,39 +310,8 @@ end
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
-  for name in [``Jihoo.Dim.ext, ``Jihoo.Dim.subst_subst, ``Jihoo.Dim.interior,
-               ``Jihoo.Dim.eval_meet, ``Jihoo.Dim.eval_join, ``Jihoo.Dim.eval_rev,
-               ``Jihoo.check, ``Jihoo.check_sound, ``Jihoo.check_iff,
-               ``Jihoo.Dim.covers, ``Jihoo.Dim.restrict_face, ``Jihoo.checkCube_iff,
-               ``Jihoo.HasPath.connection, ``Jihoo.Fills.dsub, ``Jihoo.Fills.compatible,
-               ``Jihoo.Examples.bent_rejected,
-               ``Jihoo.Dim.extend_iff, ``Jihoo.Dim.solve_iff, ``Jihoo.Dim.Extends.least,
-               ``Jihoo.Dim.Extends.dsub, ``Jihoo.Dim.Extends.fills, ``Jihoo.HasType.fillLine,
-               ``Jihoo.fillLine_iff, ``Jihoo.Examples.bent_filled, ``Jihoo.Examples.straight_interior,
-               ``Jihoo.Examples.curved_interior,
-               ``Jihoo.checkBoundary_iff, ``Jihoo.IsBoundary.dsub, ``Jihoo.Fills.boundary,
-               ``Jihoo.no_filling, ``Jihoo.Fills.erase_agreement,
-               ``Jihoo.Examples.opposite_coherent, ``Jihoo.Examples.opposite_unfillable,
-               ``Jihoo.Composes.path, ``Jihoo.composeIn, ``Jihoo.Examples.around_square,
-               ``Jihoo.Examples.diagonal_path, ``Jihoo.Examples.around,
-               ``Jihoo.checkPath_iff, ``Jihoo.HasPath.dsub, ``Jihoo.HasPath.reverse,
-               ``Jihoo.HasPath.refl, ``Jihoo.HasPath.funExt, ``Jihoo.HasPath.ap,
-               ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,
-               ``Jihoo.Tm.erase_dsub, ``Jihoo.Par.erase, ``Jihoo.HasType.erase_normal,
-               ``Jihoo.HasPath.same_code, ``Jihoo.HasPath.execute_eq, ``Jihoo.execute_correct,
-               ``Jihoo.Fills.reduce, ``Jihoo.Word.filling_iff, ``Jihoo.Word.fill_iff,
-               ``Jihoo.Word.canonical, ``Jihoo.Word.read,
-               ``Jihoo.Word.Gate.bit_word, ``Jihoo.Word.Gate.mask_complete, ``Jihoo.Word.Gate.synthesize,
-               ``Jihoo.Word.compile_iff, ``Jihoo.Word.compile_word, ``Jihoo.Word.compile_path,
-               ``Jihoo.Examples.select_same_code,
-               ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.evaluate_dsub, ``Jihoo.progress,
-               ``Jihoo.HasType.dsub, ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
-               ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,
-               ``Jihoo.Model.fundamental, ``Jihoo.HasType.normalizes,
-               ``Jihoo.Tm.contract_steps, ``Jihoo.Tm.fuse_steps, ``Jihoo.Run.embed_fuse,
-               ``Jihoo.normalize, ``Jihoo.normalForm_unique, ``Jihoo.consistency,
-               ``Jihoo.reject_false, ``Jihoo.Examples.flip_no, ``Jihoo.Examples.transitive,
-               ``Jihoo.Examples.reverse_section, ``Jihoo.Examples.sample_at] do
+  let roots ← IO.ofExcept (proofRoots (← getEnv))
+  for name in roots do
     for ax in ← collectAxioms name do
       unless ax == ``propext || ax == ``Quot.sound do
         throwError m!"{name} depends on unexpected axiom {ax}"

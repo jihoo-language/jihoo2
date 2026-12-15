@@ -20,3 +20,10 @@ name = "Examples"
 [[lean_exe]]
 name = "measure"
 root = "Measure"
+
+[[lean_lib]]
+name = "Audit"
+
+[[lean_exe]]
+name = "proofExport"
+root = "ProofExport"
