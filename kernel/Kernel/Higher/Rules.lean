@@ -170,18 +170,21 @@ def BranchesFit (W : World) (c : Constructor) (vs : List Term) (offset : Nat)
     js[c.branchStart+a.2]? = some (offset+k) ∧ domains[k]? = some b ∧
     Conv W (a.1.openSlots vs []) b
 
-inductive End (W : World) (Γ : Ctx) (params : List Term) (n : Nat)
-    (links : List (Nat × Nat)) (domains : List Term) (prior : List Constructor) : Boundary → Prop where
-  | input {j} : j < n → End W Γ params n links domains prior (.input j)
-  | link {k a b} {r : Dim} : links[k]? = some (a,b) → r.width ≤ Γ.dims →
-      End W Γ params n links domains prior (.link (n+k) a b r)
-  | branch {k a x} : domains[k]? = some a → Checks W Γ x a →
-      End W Γ params n links domains prior (.branch (n+links.length+k) x)
-  | node {k c xs} {js : List Nat} {ds : List Dim} : prior[k]? = some c →
+inductive End (W : World) (Γ : Ctx) (params domains : List Term) (prior : List Constructor) :
+    Nat → List (Nat × Nat) → Boundary → Prop where
+  | input {n links j} : j < n → End W Γ params domains prior n links (.input j)
+  | link {n links k a b} {r : Dim} : links[k]? = some (a,b) → r.width ≤ Γ.dims →
+      End W Γ params domains prior n links (.link (n+k) a b r)
+  | branch {n links k a x} : domains[k]? = some a → Checks W Γ x a →
+      End W Γ params domains prior n links (.branch (n+links.length+k) x)
+  | node {n links k c xs} {js : List Nat} {ds : List Dim} : prior[k]? = some c →
       Arguments W Γ params c.fields xs → c.Fits n links js →
       BranchesFit W c (params ++ xs.items) (n+links.length) domains js →
       ds.length = c.arity → (∀ r ∈ ds, r.width ≤ Γ.dims) →
-      End W Γ params n links domains prior (.node k xs js ds)
+      End W Γ params domains prior n links (.node k xs js ds)
+  | letPoint {n links a b} : End W Γ params domains prior n links a →
+      End W Γ params domains prior (n+1) (Boundary.shiftLinks links) b →
+      End W Γ params domains prior n links (.letPoint a b)
 
 inductive Constructors (W : World) (Γ : Ctx) : List Constructor → List Constructor → Level → Prop where
   | nil {prior} : Constructors W Γ prior [] 0
@@ -189,7 +192,7 @@ inductive Constructors (W : World) (Γ : Ctx) : List Constructor → List Constr
       Domains W (Γ.bindAll c.fields) c.branches u →
       (∀ pair ∈ c.faces,
         let valid := End W ((Γ.bindAll c.fields).extend c.arity)
-          (Term.vars Γ.vars.length c.fields.length) c.points c.links c.branches prior
+          (Term.vars Γ.vars.length c.fields.length) c.branches prior c.points c.links
         valid pair.1 ∧ valid pair.2) →
       Constructors W Γ (prior ++ [c]) cs m → Constructors W Γ prior (c :: cs) (l.join (u.join m))
 

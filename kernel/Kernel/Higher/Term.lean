@@ -158,12 +158,14 @@ structure Defn where
 /-- A boundary can return a recursive input, a point on a recursive
 path, a branch at an ordinary argument or an earlier constructor.
 Its ordinary arguments can depend on parameters, ordinary fields and
-coordinates. Its recursive arguments can only select recursive inputs. -/
+coordinates. A nested application is bound as a fresh recursive point for the
+rest of the boundary. It never enters the ordinary field context. -/
 inductive Boundary where
   | input (index : Nat)
   | link (index left right : Nat) (coord : Dim)
   | branch (index : Nat) (argument : Term)
   | node (tag : Nat) (fields : Term) (inputs : List Nat) (dims : List Dim)
+  | letPoint (value body : Boundary)
   deriving Repr, DecidableEq
 
 structure Constructor where

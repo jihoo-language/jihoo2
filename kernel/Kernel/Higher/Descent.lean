@@ -24,7 +24,7 @@ private theorem checkedFace {W : World} {Γ : Ctx} {prior cs : List Constructor}
     (h : Constructors W Γ prior cs l) {k : Nat} {c : Constructor} {v : Dim × Boundary}
     (look : cs[k]? = some c) (hv : v ∈ c.walls) :
     End W ((Γ.bindAll c.fields).extend c.arity) (Term.vars Γ.vars.length c.fields.length)
-      c.points c.links c.branches (prior ++ cs.take k) v.2 := by
+      c.branches (prior ++ cs.take k) c.points c.links v.2 := by
   induction h generalizing k with
   | nil => simp at look
   | @cons d before tail _ _ _ _ _ _ ends _ ih =>
@@ -55,15 +55,12 @@ private theorem fieldCount {W : World} {Γ : Ctx} {vs as : List Term} {fs : Term
 
 namespace Descent
 
-private noncomputable def weight : Term → Nat
-  | .intro d k xs rs => sizeOf (Term.intro d k xs rs)
-  | _ => 0
-
-private noncomputable def largest : List Term → Nat
+private def largest : List Nat → Nat
   | [] => 0
-  | x :: xs => max (weight x) (largest xs)
+  | x :: xs => max x (largest xs)
 
-private theorem member {x : Term} {xs : List Term} (h : x ∈ xs) : weight x ≤ largest xs := by
+private theorem member {α : Type} {x : α} {xs : List α} (f : α → Nat)
+    (h : x ∈ xs) : f x ≤ largest (xs.map f) := by
   induction xs with
   | nil => simp at h
   | cons a xs ih =>
@@ -71,40 +68,66 @@ private theorem member {x : Term} {xs : List Term} (h : x ∈ xs) : weight x ≤
     · exact Nat.le_max_left _ _
     · exact Nat.le_trans (ih e) (Nat.le_max_right _ _)
 
-private theorem small {t : Term} {n : Nat} (h : ∀ x ∈ t.items, sizeOf x < n)
-    (xs : List Term) (sub : ∀ x ∈ xs, x ∈ t.items) (pos : 0 < n) : largest xs < n := by
-  induction xs with
-  | nil => exact pos
-  | cons x xs ih =>
-    have xle : weight x ≤ sizeOf x := by cases x <;> simp [weight]
-    have y := Nat.lt_of_le_of_lt xle (h _ (sub x (by simp)))
-    have z := ih (fun a ha => sub a (List.mem_cons_of_mem _ ha))
-    exact Nat.max_lt.mpr ⟨y,z⟩
+/-- Count applications in the boundary program. Let-bound points
+may be used more than once. Each application is charged only once. -/
+private def nodes : Boundary → Nat
+  | .letPoint a b => nodes a + nodes b
+  | .node .. => 1
+  | _ => 0
 
-private theorem itemSmaller (t : Term) : ∀ x ∈ t.items, sizeOf x < sizeOf t := by
-  induction t using Term.items.induct with
-  | case1 _ a ts ih =>
-    intro x mem
-    rw [Term.items] at mem
-    rw [Term.cons.sizeOf_spec]
-    rcases List.mem_cons.mp mem with rfl | h
-    · omega
-    · have := ih x h
-      omega
-  | case2 t ne => rw [Term.items.eq_2 t ne]; simp
+private def bound (s : Signature) :=
+  largest ((s.constructors.flatMap Constructor.walls).map (fun v => nodes v.2))
 
-private theorem selected (xs : List Term) (j : Nat) :
-    weight (xs.getD j .nil) ≤ largest xs := by
+private def base (W : World) : Term → Nat
+  | .family i _ _ => ((W.signatures[i]?).map bound).getD 0 + 1
+  | _ => 1
+
+private theorem positive (W : World) (d : Term) : 0 < base W d := by
+  cases d <;> simp [base]
+
+private def fields (W : World) (d : Term) (k : Nat) :=
+  ((Term.constructor? W d k).map (fun c => c.fields.length)).getD 0
+
+/- Give a node of tag k weight B^k, with B larger than any single
+boundary program. Count only the heaviest chain of recursive children.
+This permits arbitrary duplication without charging for ordinary fields.
+Structural recursion on the argument list avoids a size assumption. -/
+mutual
+private def rank (W : World) : Term → Nat
+  | .intro d k xs _ => largest ((ranks W xs).drop (fields W d k)) + base W d ^ k
+  | _ => 0
+
+private def ranks (W : World) : Term → List Nat
+  | .cons _ x xs => rank W x :: ranks W xs
+  | _ => []
+end
+
+private theorem ranks_items (W : World) (xs : Term) :
+    ranks W xs = xs.items.map (rank W) := by
+  induction xs using Term.items.induct with
+  | case1 _ _ _ ih => rw [ranks,Term.items, List.map_cons, ih]
+  | case2 t ne => rw [ranks.eq_2 _ t ne,Term.items.eq_2 t ne]; rfl
+
+private def height (W : World) (xs : List Term) := largest (xs.map (rank W))
+
+private theorem rank_intro {W : World} {d : Term} {k : Nat} {c : Constructor}
+    (h : Term.constructor? W d k = some c) (xs : Term) (ds : List Dim) :
+    rank W (.intro d k xs ds) = height W (xs.items.drop c.fields.length) + base W d ^ k := by
+  simp only [rank, ranks_items, fields, h, Option.map_some, Option.getD_some,
+    height, List.map_drop]
+
+private theorem selected (W : World) (xs : List Term) (j : Nat) :
+    rank W (xs.getD j .nil) ≤ height W xs := by
   rw [List.getD_eq_getElem?_getD]
   cases e : xs[j]? with
   | none => exact Nat.zero_le _
-  | some t => exact member (List.mem_of_getElem? e)
+  | some t => exact member _ (List.mem_of_getElem? e)
 
-private theorem selection (xs : List Term) (js : List Nat) :
-    largest (Boundary.select xs js) ≤ largest xs := by
+private theorem selection (W : World) (xs : List Term) (js : List Nat) :
+    height W (Boundary.select xs js) ≤ height W xs := by
   induction js with
   | nil => exact Nat.zero_le _
-  | cons j js ih => exact Nat.max_le.mpr ⟨selected xs j,ih⟩
+  | cons j js ih => exact Nat.max_le.mpr ⟨selected W xs j,ih⟩
 
 private theorem listArgs (xs : List Term) : (Term.args xs).items = xs := by
   induction xs with
@@ -113,59 +136,67 @@ private theorem listArgs (xs : List Term) : (Term.args xs).items = xs := by
     change x :: (Term.args xs).items = _
     rw [ih]
 
-private abbrev Lt := Prod.Lex (α := Nat) (β := Nat) (· < ·) (· < ·)
+/-- The maximum possible charge for one earlier constructor. -/
+private def earlier (b : Nat) : Nat → Nat
+  | 0 => 0
+  | k+1 => b ^ k
 
-private noncomputable def rank (W : World) : Term → Nat × Nat
-  | .intro d k xs _ =>
-    let n := ((Term.constructor? W d k).map (fun c => c.fields.length)).getD 0
-    (largest (xs.items.drop n),k+1)
-  | _ => (0,0)
+private theorem earlier_le {b j k : Nat} (pos : 0 < b) (h : j < k) :
+    b ^ j ≤ earlier b k := by
+  cases k with
+  | zero => contradiction
+  | succ k => exact Nat.pow_le_pow_right pos (by omega)
 
-private theorem under {W : World} {y : Term} {n k : Nat} (h : weight y ≤ n) :
-    Lt (rank W y) (n,k+1) := by
-  unfold rank
-  split
-  · rename_i d j xs rs
-    change sizeOf (Term.intro d j xs rs) ≤ n at h
-    rw [Term.intro.sizeOf_spec] at h
-    apply Prod.Lex.left
-    exact small (t := xs) (n := n) (fun x hx => Nat.lt_trans (itemSmaller xs x hx) (by omega))
-      _ (fun x hx => List.mem_of_mem_drop hx) (by omega)
-  ·
-    cases n with
-    | zero => exact Prod.Lex.right _ (Nat.zero_lt_succ _)
-    | succ _ => exact Prod.Lex.left _ _ (Nat.zero_lt_succ _)
+private theorem program {W V : World} {Γ : Ctx} {ps domains : List Term}
+    {i k n : Nat} {us : List Level} {p : Term} {s : Signature} {e : Boundary}
+    {links : List (Nat × Nat)} (decl : W.signatures[i]? = some s)
+    (good : End V Γ ps domains (s.constructors.take k) n links e)
+    (xs recs : List Term) (ds : List Dim) :
+    rank W (e.value (.family i us p) xs recs ds) ≤
+      height W recs + nodes e * earlier (base W (.family i us p)) k := by
+  let d := Term.family i us p
+  induction good generalizing recs with
+  | input _ => exact Nat.le_trans (selected _ _ _) (Nat.le_add_right _ _)
+  | link _ _ | branch _ _ => exact Nat.zero_le _
+  | @node _ _ j c fs js rs h chk _ _ _ _ =>
+    rw [List.getElem?_take] at h
+    split at h
+    · rename_i lt
+      have prev : Term.constructor? W (.family i us p) j = some c := by
+        simp [Term.constructor?, decl, h]
+      rw [Boundary.value,rank_intro prev,listArgs,← fieldCount chk d xs ds]
+      simp only [d,List.drop_left,nodes,Nat.one_mul]
+      exact Nat.add_le_add (selection W recs js) (earlier_le (positive _ _) lt)
+    · contradiction
+  | @letPoint _ _ a b _ _ left right =>
+    have la := left recs
+    have lb := right (a.value d xs recs ds :: recs)
+    change _ ≤ max (rank W (a.value d xs recs ds)) (height W recs) + _ at lb
+    rw [Boundary.value,nodes,Nat.add_mul,← Nat.add_assoc]
+    exact Nat.le_trans lb (Nat.add_le_add_right
+      (Nat.max_le.mpr ⟨la, Nat.le_add_right _ _⟩) _)
 
 private theorem faceLt {W : World} (valid : W.Valid) {i k : Nat} {us : List Level}
     {ps xs : Term} {ds : List Dim} {s : Signature} {c : Constructor} {v : Dim × Boundary}
     (decl : W.signatures[i]? = some s) (look : s.constructors[k]? = some c) (hv : v ∈ c.walls) :
-    Lt (rank W (c.value (.family i us ps) xs ds v.2))
-      (rank W (.intro (.family i us ps) k xs ds)) := by
+    rank W (c.value (.family i us ps) xs ds v.2) <
+      rank W (.intro (.family i us ps) k xs ds) := by
   obtain ⟨_,sig⟩ := checkedSignature valid decl
   have good := checkedFace sig look hv
   rw [List.nil_append] at good
   have ctor : Term.constructor? W (.family i us ps) k = some c := by
-    simp [Term.constructor?, decl,look]
-  rw [rank.eq_1,ctor]
-  simp only [Option.map_some,Option.getD_some]
-  generalize v.2 = edge at good ⊢
-  cases good with
-  | input _ => exact under (selected _ _)
-  | link _ _ | branch _ _ => exact under (Nat.zero_le _)
-  | @node j a fs js rs h fields _ _ _ _ =>
-    rw [List.getElem?_take] at h
-    split at h
-    · rename_i lt
-      have prev : Term.constructor? W (.family i us ps) j = some a := by
-        simp [Term.constructor?, decl,h]
-      simp only [Constructor.value,Boundary.value,rank,prev,Option.map_some,Option.getD_some,
-        listArgs,← fieldCount fields (Term.family i us ps) (xs.items.take c.fields.length) ds,
-        List.drop_left]
-      rcases Nat.lt_or_eq_of_le (selection (xs.items.drop c.fields.length) js) with he | he
-      · exact Prod.Lex.left _ _ he
-      · rw [he]
-        exact Prod.Lex.right _ (Nat.succ_lt_succ lt)
-    · contradiction
+    simp [Term.constructor?,decl,look]
+  rw [rank_intro ctor]
+  refine Nat.lt_of_le_of_lt (program decl good _ _ _) (Nat.add_lt_add_left ?_ _)
+  have low : nodes v.2 < base W (.family i us ps) := by
+    simp only [base, decl, Option.map_some, Option.getD_some]
+    exact Nat.lt_succ_of_le (member (fun v : Dim × Boundary => nodes v.2)
+      (List.mem_flatMap.mpr ⟨c,List.mem_of_getElem? look,hv⟩))
+  cases k with
+  | zero => simp [earlier]
+  | succ k =>
+    rw [earlier,Nat.pow_succ,Nat.mul_comm (_ ^ k)]
+    exact Nat.mul_lt_mul_of_pos_right low (Nat.pow_pos (positive W _))
 
 /-- A step follows either a selected boundary or an input on which
 an inductive method obtains a recursive result. -/
@@ -180,14 +211,16 @@ inductive Step (W : World) : Term → Term → Prop where
       j < c.branches.length → Step W (c.branchAt xs j) (.intro d k xs rs)
 
 private theorem decreases {W : World} (valid : W.Valid) {x y : Term} (h : Step W y x) :
-    Lt (rank W y) (rank W x) := by
+    rank W y < rank W x := by
   cases h with
   | input eq sub =>
-    rw [rank.eq_1,eq]
-    exact under (member (List.mem_of_mem_take sub))
-  | link _ _ | branch _ _ =>
-    rw [rank.eq_1]
-    exact under (Nat.zero_le _)
+    rw [rank_intro eq]
+    exact Nat.lt_of_le_of_lt (member _ (List.mem_of_mem_take sub))
+      (Nat.lt_add_of_pos_right (Nat.pow_pos (positive _ _)))
+  | link eq _ | branch eq _ =>
+    rw [rank_intro eq]
+    exact Nat.lt_of_le_of_lt (Nat.zero_le _)
+      (Nat.lt_add_of_pos_right (Nat.pow_pos (positive _ _)))
   | @boundary d k xs ds y eq =>
     cases d <;> try contradiction
     simp only [Term.boundary?,Term.constructor?,Constructor.atFace?,Option.bind_eq_bind,
@@ -199,7 +232,7 @@ private theorem decreases {W : World} (valid : W.Valid) {x y : Term} (h : Step W
 restrictions on the dimensions applied to the constructor. -/
 theorem wellFounded {W : World} (valid : W.Valid) : WellFounded (Step W) :=
   Subrelation.wf (fun h => decreases valid h)
-    (InvImage.wf (rank W) (Prod.lex Nat.lt_wfRel Nat.lt_wfRel).wf)
+    (InvImage.wf (rank W) Nat.lt_wfRel.wf)
 
 end Descent
 end Jihoo.Higher

@@ -267,9 +267,13 @@ of children whose domain depends on its label.
 
 A boundary can select a recursive point, apply a recursive path to
 a coordinate, apply a recursive function to an ordinary argument or
-use an earlier constructor. In the last case parameters are implicit
-and recursive arguments select inputs of the current constructor.
-The checker compares branch domains after substituting the ordinary
+use an earlier constructor. In the last case parameters are implicit.
+The point arguments of a constructor may themselves be boundaries.
+For example, with a binary constructor `node`, one can give an
+associativity path the faces `(node (node x y) z)` and
+`(node x (node y z))`. A recursive path or function argument must
+select a matching input. The checker tracks the point endpoints of
+each path and compares branch domains after substituting the ordinary
 arguments.
 
 Recursive paths can express set truncation.
@@ -368,7 +372,9 @@ Run each file separately so it can choose its own names.
 - [Fields and recursion](../../kernel/samples/fields.sexp). A square
   carries a dependent pair of fields. A recursive tree has a path
   swapping the children of a node. A fold supplies a commutativity
-  proof to account for that path.
+  proof to account for that path. The final example rebuilds a square
+  whose boundary nests constructors, branch applications and a
+  recursive path.
 
 The [universal properties](../../kernel/lib/Universal.sexp) are
 equivalences of mapping types. Functions from a pushout correspond
@@ -486,7 +492,13 @@ The [closed-cell theorem](../../kernel/Kernel/Higher/Cell.lean)
 proves confluence of face selection after dimension substitutions.
 [Structural descent](../../kernel/Kernel/Higher/Descent.lean) proves
 well-foundedness of boundary and recursive-input steps for registered
-signatures. The default budgets are 256 levels of term nesting and
+signatures. The proof assigns weight `B^k` to a constructor with
+tag `k`. The base `B` exceeds the number of constructor applications
+in any one of its type's boundaries. Only the heaviest chain of recursive
+inputs counts towards the rank. Each face can duplicate inputs and
+nest earlier constructors while strictly decreasing this rank.
+
+The default budgets are 256 levels of term nesting and
 512 levels of reduction and conversion depth. Exhaustion and
 unsupported conversions are inconclusive.
 

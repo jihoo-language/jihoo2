@@ -114,4 +114,11 @@ private def badApplication : Constructor :=
 #guard !(Theory.empty.signature 0 [] [negative]).isOk
 #guard !(Theory.empty.signature 0 [] [badApplication]).isOk
 
+-- A nested point may be used only after its own boundary has been
+-- validated. The body gains a single additional input.
+private def boundFace (e : Boundary) : Constructor := ⟨[],1,[],[],[(e,.input 0)]⟩
+#guard (Theory.empty.signature 0 [] [boundFace (.letPoint (.input 0) (.input 1))]).isOk
+#guard !(Theory.empty.signature 0 [] [boundFace (.letPoint (.input 1) (.input 0))]).isOk
+#guard !(Theory.empty.signature 0 [] [boundFace (.letPoint (.input 0) (.input 2))]).isOk
+
 end Jihoo.Tests.Higher

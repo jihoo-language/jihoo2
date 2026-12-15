@@ -41,7 +41,7 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
 #guard output hubs == some ["ok","ok","ok","ok"]
 #guard output branches == some ["on","off","ok","ok","ok"]
-#guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
+#guard output fields == some (["ok","ok","base"] ++ List.replicate 10 "ok")
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
 #guard [circle,equivalences,winding,surfaces,glue,families,pushout,truncation,
     branches,hubs,fields,quotient,specialization].all fun src =>
@@ -174,8 +174,17 @@ private def overlapping := "
 #guard rejects "(hit Bad () (p ()) (q ()) (c () (i p p) (j p q)))" "incompatible constructor"
 #guard rejects "(hit Bad () (p ()) (q ((x self) (y self)) (i x x) (j y y)))"
   "incompatible constructor"
-#guard rejects "(hit Bad () (p ()) (f ((x self))) (c ((x self)) (i x (f p))))"
-  "must be a recursive input"
+#guard rejects "(hit Bad () (p ()) (f ((x self))) (c ((x self)) (i x (f (f (c x 1))))))"
+  "earlier constructor"
+#guard rejects "(hit Bad () (p ()) (f ((x self))) (c ((x self)) (i x (f (f z)))))"
+  "earlier constructor"
+#guard rejects "(hit Bad () (p ()) (f ((x self) (q (Path self x x))))
+  (c ((x self) (q (Path self x x))) (i x (f p q))))" "invalid recursive inputs"
+#guard rejects (fields.replace "(node (at p i) (f on))" "(node (at p i) (f off))")
+  "incompatible constructor boundaries"
+#guard rejects (fields.replace "(node a b))" "(node b a))") "path at zero"
+#guard rejects (fields.replace "(node (at p i) (f on))" "(node (at p i) (f base))")
+  "recursive function argument"
 #guard rejects "(data One (u)) (hit Bad () (f ((x One))) (c () (i (f One) (f u))))"
   "boundary of constructor"
 #guard rejects "(use hits) (data Bit (off) (on)) (def leak (-> ((@ Trunc 0) Bit) Bit)

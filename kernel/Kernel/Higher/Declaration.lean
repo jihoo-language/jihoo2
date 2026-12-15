@@ -43,7 +43,7 @@ private def fitBranches (c : Constructor) (vs : List Term) (offset : Nat)
 
 private def boundary (Γ : Ctx) (ps : List Term) (n : Nat) (links : List (Nat × Nat))
     (bs : List Term) (prior : List Constructor) :
-    Boundary → Result { b // End W Γ ps n links bs prior b }
+    Boundary → Result { b // End W Γ ps bs prior n links b }
   | .input j => do
     if h : j < n then return ⟨_,.input h⟩
     throw "unbound recursive input"
@@ -61,6 +61,10 @@ private def boundary (Γ : Ctx) (ps : List Term) (n : Nat) (links : List (Nat ×
         return ⟨_,.branch h v.property⟩
       | none => throw "unbound recursive function"
     throw "invalid recursive function"
+  | .letPoint a b => do
+    let x ← boundary Γ ps n links bs prior a
+    let y ← boundary Γ ps (n+1) (Boundary.shiftLinks links) bs prior b
+    return ⟨_,.letPoint x.property y.property⟩
   | .node k xs js ds => do
     match h : prior[k]? with
     | none => throw "a boundary must use an earlier constructor"
@@ -76,7 +80,7 @@ private def ends (Γ : Ctx) (ps : List Term) (n : Nat) (links : List (Nat × Nat
     (bs : List Term) (prior : List Constructor) :
     (raw : List (Boundary × Boundary)) → Result { es : List (Boundary × Boundary) //
       es.length = raw.length ∧ (∀ pair ∈ es,
-        End W Γ ps n links bs prior pair.1 ∧ End W Γ ps n links bs prior pair.2) }
+        End W Γ ps bs prior n links pair.1 ∧ End W Γ ps bs prior n links pair.2) }
   | [] => .ok ⟨[],by simp⟩
   | (lo,hi) :: tail => do
     let l ← p.boundary depth Γ ps n links bs prior lo

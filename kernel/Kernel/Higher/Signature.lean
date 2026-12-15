@@ -90,6 +90,9 @@ def value (d : Term) (xs recs : List Term) (ds : List Dim) : Boundary → Term
   | .node tag fs js rs =>
     let p := Point.subst (Point.env ⟨0,ds⟩) ⟨tag,rs⟩
     .intro d tag (.args (payload d xs ds fs ++ select recs js)) p.args
+  | .letPoint a b =>
+    let v := value d xs recs ds a
+    value d xs (v :: recs) ds b
 
 /-- Compute a boundary in the motive. Recursive inputs become their
 induction hypotheses. Earlier constructors invoke earlier methods. -/
@@ -101,6 +104,13 @@ def image? (d w : Term) (xs recs ih : List Term) (ds : List Dim) : Boundary → 
   | .node tag fs js rs =>
     let p := Point.subst (Point.env ⟨0,ds⟩) ⟨tag,rs⟩
     w.runMethod? tag (payload d xs ds fs ++ select recs js ++ select ih js) p.args
+  | .letPoint a b => do
+    let v := value d xs recs ds a
+    let h ← image? d w xs recs ih ds a
+    image? d w xs (v :: recs) (h :: ih) ds b
+
+/-- A fresh point is inserted before all the old recursive inputs. -/
+def shiftLinks (links : List (Nat × Nat)) := links.map fun (x,y) => (x+1,y+1)
 
 end Boundary
 
