@@ -28,7 +28,7 @@ def openSlots (body : Term) (xs : List Term) (ds : List Dim) : Term :=
     match vs[i-n]? with
     | some x => x.raise n m
     | none => var (i - vs.length))
-    (fun m i =>
+    (fun m => if rs.isEmpty then id else Dim.subst fun i =>
       if i < m then Dim.var i else
       match rs[i-m]? with
       | some r => r.subst (fun k => Dim.var (k+m))

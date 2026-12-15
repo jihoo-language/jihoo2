@@ -268,9 +268,26 @@ variable (ρ : Env) (d e : Dim)
 private def rebuild (inv : Bool) (f : Literal → Dim) : Tree → Dim
   | .leaf x => endpoint (if inv then !x else x)
   | .node k l h =>
-    let a := rebuild inv f l
-    let b := rebuild inv f h
-    if inv then meet a (join (f k) b) else join a (meet (f k) b)
+    -- Most bound coordinates are single literals. Both dual forms
+    -- of the polynomial below reduce to the same substitution in this case.
+    if l = .leaf false ∧ h = .leaf true then f k
+    else
+      let a := rebuild inv f l
+      let b := rebuild inv f h
+      if inv then meet a (join (f k) b) else join a (meet (f k) b)
+
+private theorem rebuild_node (inv : Bool) (f : Literal → Dim) (k l h) :
+    rebuild inv f (.node k l h) =
+      let a := rebuild inv f l
+      let b := rebuild inv f h
+      if inv then meet a (join (f k) b) else join a (meet (f k) b) := by
+  rw [rebuild]
+  split
+  · next e =>
+    obtain ⟨rfl,rfl⟩ := e
+    ext
+    cases inv <;> simp [rebuild]
+  · rfl
 
 private theorem eval_rebuild (inv : Bool) (f : Literal → Dim) {a : Tree} {n : Nat}
     (v : Tree.Valid n a) :
@@ -283,13 +300,13 @@ private theorem eval_rebuild (inv : Bool) (f : Literal → Dim) {a : Tree} {n : 
     let τ := fun i => (f i).eval ρ
     cases inv
     · have p := mono τ
-      simp only [rebuild, Bool.false_eq_true, ↓reduceIte, eval_join, eval_meet, il, ih, Tree.read]
+      simp only [rebuild_node, Bool.false_eq_true, ↓reduceIte, eval_join, eval_meet, il, ih, Tree.read]
       change (l.read τ || (τ k && h.read τ)) = if τ k then h.read τ else l.read τ
       cases e : τ k <;> simp
       exact p
     · let τ' := fun i => !τ i
       have p := mono τ'
-      simp only [rebuild, ↓reduceIte, eval_join, eval_meet, il, ih, Tree.read]
+      simp only [rebuild_node, ↓reduceIte, eval_join, eval_meet, il, ih, Tree.read]
       change ((!l.read τ') && (τ k || !h.read τ')) = !(if !τ k then h.read τ' else l.read τ')
       cases e : τ k <;> cases el : l.read τ' <;> cases eh : h.read τ' <;> simp_all
 

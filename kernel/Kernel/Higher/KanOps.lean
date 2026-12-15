@@ -12,7 +12,7 @@ private abbrev j := Dim.var 1
 length. This simultaneously changes the domain of that variable. -/
 private def replace (b x : Term) :=
   visit id (fun n m k => if k == n then x.raise n m else var k)
-    (fun _ => Dim.var) 0 0 b
+    (fun _ => id) 0 0 b
 
 /-- Take a subinterval with a free coordinate and a fresh binder. -/
 def segment (a : Term) (r : Dim) :=

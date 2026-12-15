@@ -46,15 +46,15 @@ namespace Term
 /-- A single traversal records which slots bind terms and which bind
 dimensions. Variable callbacks see both depths. In particular crossing
 a dimension abstraction also weakens any replacement term. -/
-def visit (l : Level → Level) (f : Nat → Nat → Nat → Term) (g : Nat → Nat → Dim) (n m : Nat) : Term → Term
+def visit (l : Level → Level) (f : Nat → Nat → Nat → Term) (g : Nat → Dim → Dim) (n m : Nat) : Term → Term
   | .var i => f n m i
   | .ref i us => .ref i (us.map l)
   | .univ i => .univ (l i)
   | .hit i => .hit i
-  | .cell i p => .cell i (p.subst (g m))
+  | .cell i p => .cell i ⟨p.tag,p.args.map (g m)⟩
   | .family i us ps => .family i (us.map l) (visit l f g n m ps)
   | .intro a k xs ds => .intro (visit l f g n m a) k (visit l f g n m xs)
-      (ds.map (Dim.subst (g m)))
+      (ds.map (g m))
   | .ind a b w x => .ind (visit l f g n m a) (visit l f g (n+1) m b)
       (visit l f g n m w) (visit l f g n m x)
   | .pi a b => .pi (visit l f g n m a) (visit l f g (n+1) m b)
@@ -66,26 +66,33 @@ def visit (l : Level → Level) (f : Nat → Nat → Nat → Term) (g : Nat → 
   | .snd u => .snd (visit l f g n m u)
   | .path a x y => .path (visit l f g n (m+1) a) (visit l f g n m x) (visit l f g n m y)
   | .line u => .line (visit l f g n (m+1) u)
-  | .atp p r x y => .atp (visit l f g n m p) (r.subst (g m)) (visit l f g n m x) (visit l f g n m y)
-  | .coe a r u => .coe (visit l f g n (m+1) a) (r.subst (g m)) (visit l f g n m u)
-  | .fill a w u r => .fill (visit l f g n (m+1) a) (visit l f g n m w) (visit l f g n m u) (r.subst (g m))
-  | .hfill a w u r => .hfill (visit l f g n m a) (visit l f g n m w) (visit l f g n m u) (r.subst (g m))
+  | .atp p r x y => .atp (visit l f g n m p) (g m r) (visit l f g n m x) (visit l f g n m y)
+  | .coe a r u => .coe (visit l f g n (m+1) a) (g m r) (visit l f g n m u)
+  | .fill a w u r => .fill (visit l f g n (m+1) a) (visit l f g n m w) (visit l f g n m u) (g m r)
+  | .hfill a w u r => .hfill (visit l f g n m a) (visit l f g n m w) (visit l f g n m u) (g m r)
   | .glue a w => .glue (visit l f g n m a) (visit l f g n m w)
   | .pack a w u => .pack (visit l f g n m a) (visit l f g n m w) (visit l f g n m u)
   | .unglue a u => .unglue (visit l f g n m a) (visit l f g n m u)
   | .elim i a w u => .elim i (visit l f g (n+1) m a) (visit l f g n m w) (visit l f g n m u)
   | .nil => .nil
-  | .cons r u w => .cons (r.subst (g m)) (visit l f g n m u) (visit l f g n m w)
+  | .cons r u w => .cons (g m r) (visit l f g n m u) (visit l f g n m w)
   | .ann a u => .ann (visit l f g n m a) (visit l f g n m u)
+
+/-- Ordinary term and level substitution can share each dimension
+unchanged. This agrees with substituting every variable by itself. -/
+theorem visit_fixed (l : Level → Level) (f : Nat → Nat → Nat → Term) :
+    visit l f (fun _ => id) = visit l f (fun _ => Dim.subst Dim.var) := by
+  have e : (id : Dim → Dim) = Dim.subst Dim.var := funext fun r => (Dim.subst_id r).symm
+  rw [e]
 
 /-- Specialize all the universe parameters simultaneously. -/
 def levels (us : List Level) (u : Term) : Term :=
-  visit (Level.inst us) (fun _ _ i => var i) (fun _ => Dim.var) 0 0 u
+  visit (Level.inst us) (fun _ _ i => var i) (fun _ => id) 0 0 u
 
 def raise (n m : Nat) (u : Term) :=
   if n == 0 && m == 0 then u
   else visit id (fun a _ i => var (if i < a then i else i+n))
-    (fun b j => Dim.var (if j < b then j else j+m)) 0 0 u
+    (fun b => if m == 0 then id else Dim.subst fun j => Dim.var (if j < b then j else j+m)) 0 0 u
 
 abbrev wk := raise 1 0
 abbrev dwk := raise 0 1
@@ -93,10 +100,10 @@ abbrev dwk := raise 0 1
 def inst (b x : Term) :=
   visit id (fun n m i =>
     if i < n then var i else if i == n then x.raise n m else var (i-1))
-    (fun _ => Dim.var) 0 0 b
+    (fun _ => id) 0 0 b
 
 def dsub (σ : Nat → Dim) (u : Term) :=
-  visit id (fun _ _ i => var i) (fun m j =>
+  visit id (fun _ _ i => var i) (fun m => Dim.subst fun j =>
     if j < m then Dim.var j else if m == 0 then σ j
     else (σ (j-m)).subst fun k => Dim.var (k+m)) 0 0 u
 
