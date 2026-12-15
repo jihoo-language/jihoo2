@@ -135,3 +135,34 @@
       (hcomp loops t
         (((rev k) (line j base)) (k (at observed t)))
         (observe (at h k)))))))
+
+-- Two paths of algebras can agree on their carriers and still differ.
+-- The algebra has a seed and a constant operation, both at base.
+(use structures)
+(def Alg (U 1) ((@ Algebra 0 0) One))
+(def reset Alg (pair Circle (pair base (lam a x base))))
+(def AEq (U 0) ((@ AlgebraEquiv 0 0) One reset reset))
+(def AP (U 1) (Path Alg reset reset))
+(def correspondence (Equiv AEq AP) ((@ algebraIdentity 0 0) One reset reset))
+(def fixed AEq (pair self (pair (line i base) (lam a x (line i base)))))
+(def moving AEq (pair self (pair (line i (loop i)) (lam a x (line i base)))))
+(def stable AP ((fst correspondence) fixed))
+(def drift AP ((fst correspondence) moving))
+
+(same auto (line i (fst (at stable i))) (line i (fst (at drift i))))
+(same loops
+  ((@ uaProject 0) Circle Circle self base base (line i (fst (snd (at drift i)))))
+  (line j (loop j)))
+
+-- Walk back along the preservation of reset, then forward along
+-- preservation of the seed. The two paths start at the same image.
+(def probe (-> AEq Bit)
+  (lam u (transp i (cover (at (fst (snd u)) i)) 0
+    (transp j (cover (at ((snd (snd u)) unit base) (rev j))) 0 off))))
+(same Bit (probe fixed) off)
+(same Bit (probe moving) on)
+
+(def distinctAlgebraPaths (-> (Path AP stable drift) Empty)
+  (lam h
+    (with (p) ((@ equivInjective 0 1) AEq AP correspondence fixed moving h)
+      (transp i (detect (probe (at p i))) 0 unit))))

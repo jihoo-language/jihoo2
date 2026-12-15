@@ -27,7 +27,7 @@ private def quotient := include_str "../samples/quotient.sexp"
 private def histogram := include_str "../samples/histogram.sexp"
 private def specialization := include_str "../samples/specialize.sexp"
 
-#guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
+#guard output circle == some (["on","off","off"] ++ List.replicate 11 "ok")
 #guard output equivalences == some (List.replicate 6 "ok")
 #guard output winding == some (List.replicate 12 "ok")
 #guard output surfaces == some ["ok","ok","ok","ok"]
@@ -44,7 +44,7 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output branches == some ["on","off","ok","ok","ok"]
 #guard output fields == some (["ok","ok","base"] ++ List.replicate 10 "ok")
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
-#guard output histogram == some (List.replicate 7 "ok")
+#guard output histogram == some (List.replicate 12 "ok")
 #guard [circle,equivalences,winding,surfaces,glue,families,pushout,truncation,
     branches,hubs,fields,quotient,histogram,specialization].all fun src =>
   match run src with
@@ -176,6 +176,11 @@ private def overlapping := "
 -- transport used to detect the nonconstant surface.
 #guard rejects (circle.replace "(at (rotate x) j)" "x") "cannot convert"
 #guard rejects (circle ++ "(same squares flat generator)") "cannot convert"
+#guard rejects (circle ++ "(same AP stable drift)") "cannot convert"
+#guard rejects (circle.replace "(pair self (pair (line i (loop i)) (lam a x (line i base))))"
+  "(pair self (pair (line i (loop i)) (lam a x (line i (loop i)))))") "cannot convert"
+#guard output "(use structures) (use equivalences) (use fibers) (use structures)
+  (check (U 4) ((@ Algebra 2 3) (U 1)))" == some ["ok"]
 #guard rejects (circle ++ "(same (Path auto trivialAuto trivialAuto) (line j trivialAuto) uaSpin)")
   "cannot convert"
 
@@ -282,6 +287,10 @@ private def chain := "(hit Chain ()
 
 -- Counting forgets permutations, preserves duplicates and returns the
 -- canonical expansion. Different orders are related by the swap path.
+#guard rejects (histogram.replace "(line i (bump a (histogram x)))"
+  "(line i (bump on (histogram x)))") "implementation"
+#guard rejects (histogram.replace "(step on (step off (step on seed)))"
+  "(step off (step on (step on seed)))") "cannot convert"
 #guard rejects (histogram ++ "(same B sample sorted)") "cannot convert"
 #guard rejects (histogram ++ "(same Counts (transport representation sample) (pair two one))")
   "different constructors"

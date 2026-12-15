@@ -102,3 +102,32 @@
   ((@ bagUniversal 0 0) Bit Counts countsSet (pair zero zero) bump commute))
 (same (-> B Counts) (fst (fst uniqueFold)) histogram)
 (same Counts ((fst (fst uniqueFold)) sample) result)
+
+-- Lift the change of carrier to a path preserving the whole interface.
+(use structures)
+(def Alg (U 1) ((@ Algebra 0 0) Bit))
+(def multisets Alg (pair B (pair empty put)))
+(def counters Alg (pair Counts (pair (pair zero zero) bump)))
+(def implementation ((@ AlgebraEquiv 0 0) Bit multisets counters)
+  (pair classify (pair (line i (pair zero zero))
+    (lam a x (line i (bump a (histogram x)))))))
+(def change (Path Alg multisets counters)
+  ((fst ((@ algebraIdentity 0 0) Bit multisets counters)) implementation))
+(same (Path (U 0) B Counts)
+  (line i (fst (at change i))) representation)
+
+-- One polymorphic client of both representations.
+(def client (pi (a Alg) (fst a))
+  (lam a
+    (with (seed) (fst (snd a))
+    (with (step) (snd (snd a))
+      (step on (step off (step on seed)))))))
+(same B (client multisets) sample)
+(same Counts (client counters) result)
+(def trace (PathP i (at representation i) sample result)
+  (line i (client (at change i))))
+(same (Path Counts result result)
+  ((@ uaProject 0) B Counts classify sample result trace)
+  (line i result))
+(same (PathP i (at representation i) sample result)
+  trace ((@ uaLine 0) B Counts classify sample result (line i result)))

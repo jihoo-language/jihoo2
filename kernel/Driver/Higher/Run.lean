@@ -80,11 +80,15 @@ private def command (s : Session) (f : Form) : Higher.Result Session := do
 
 def loadLibrary (s : Session) (name : String) : Higher.Result Session := do
   let univalence := ("univalence", librarySource)
+  let induction := ("induction", inductionSource)
+  let fibers := ("fibers", fiberSource)
   let hits := ("hits", hitSource)
   let sets := ("sets", setSource)
   let modules ← match name with
     | "univalence" => pure [univalence]
-    | "equivalences" => pure [univalence,("equivalences",equivSource)]
+    | "equivalences" => pure [univalence,induction,("equivalences",equivSource)]
+    | "fibers" => pure [univalence,fibers]
+    | "structures" => pure [univalence,induction,fibers,("structures",structureSource)]
     | "hits" => pure [hits]
     | "sets" => pure [sets]
     | "naturals" => pure [sets,("naturals",natSource)]

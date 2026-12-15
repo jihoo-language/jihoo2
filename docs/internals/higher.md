@@ -47,7 +47,9 @@ the file and the one-based form number for a failed command.
 | Command | Meaning |
 | --- | --- |
 | `(use univalence)` | Check the [univalence library](../../kernel/lib/Univalence.sexp). |
-| `(use equivalences)` | Load univalence and check [equivalence induction and composition](../../kernel/lib/Equivalences.sexp). |
+| `(use equivalences)` | Load univalence and check [equivalence induction](../../kernel/lib/Induction.sexp), its [computation law and composition](../../kernel/lib/Equivalences.sexp). |
+| `(use fibers)` | Load univalence and check [maps of families and paths over ua](../../kernel/lib/Fibers.sexp). |
+| `(use structures)` | Load fibers and equivalence induction and check [structure identity](../../kernel/lib/Structures.sexp). |
 | `(use hits)` | Check [propositional truncation, pushouts and hubs with spokes](../../kernel/lib/HIT.sexp). |
 | `(use sets)` | Check [set truncation and set quotients](../../kernel/lib/Sets.sexp). |
 | `(use naturals)` | Load sets and check [natural numbers and their path codes](../../kernel/lib/Naturals.sexp). |
@@ -130,6 +132,66 @@ uses `equivJ` to reindex a dependent sum. Given `e : A ≃ B` and
 a construction is the identity, where the two sums are the same.
 The example also checks that reflecting the circle twice determines
 a path of types equal to the constant path.
+
+## Paths of data and operations
+
+Suppose `e : Equiv A B`, `x : A` and `y : B`. The theorem `uaPaths`
+in `(use fibers)` supplies an equivalence
+
+```text
+PathP (λ i → ua e i) x y   ≃   Path B (e x) y
+```
+
+Here `e x` abbreviates `((fst e) x)`. The forward map `uaProject`
+uses `unglue` at each coordinate. The reverse map `uaLine` glues the
+path on the right along its two endpoints. The two inverse laws are
+`uaProjectBeta` and `uaProjectEta`. Similarly, given endomorphisms
+`f` of `A` and `g` of `B` and a path from `e (f x)` to `g (e x)` for
+every `x`, `uaEndo` lifts the operations along `ua e`.
+
+The proof uses a general result about families. For `P Q` over a type
+`X` and maps `f x : P x → Q x`, consider the map
+`(x, u) ↦ (x, f x u)` between the dependent sums. The theorem
+`fiberwise` proves that if this map is an equivalence, so is every
+`f x`. A fiber of `f x` is a retract of the corresponding fiber of
+the total map. The retraction transports the reflexive witness along
+a path of pairs. In particular, if both sums are contractible, any
+such family of maps gives a family of equivalences.
+
+### Structure identity
+
+`(use structures)` handles structures of the form `(X, u)` with
+`u : S X`. A structured equivalence consists of an equivalence of
+carriers and evidence `R X Y e u v` that it preserves the structure.
+The criterion `Standard` requires that for each fixed `X, u` the
+space of pairs `(v, proof of R X X id u v)` is contractible.
+Equivalence induction extends this property to any `Y, e`.
+The result `structuredTargets` contracts the total space of target
+structures and structured equivalences from a fixed source.
+
+Given this criterion, `structureIdentity` proves that any uniform
+construction of a path from a structured equivalence is an equivalence.
+The other total space used in the proof consists of paths starting at
+a fixed structure. It contracts by taking initial segments.
+
+For example, an `Algebra` for inputs in `A` has a carrier `X`, a seed
+in `X` and a step function `A → X → X`. The theorem `algebraIdentity`
+gives an equivalence from seed- and step-preserving equivalences to
+paths of algebras. Its forward map uses `ua`, `uaLine` and `uaEndo`.
+Two examples exercise different parts of this construction.
+
+- The [histogram client](../../kernel/samples/histogram.sexp) starts
+  at the seed and applies three steps. Its path goes from a multiset
+  to a pair of counters. Projecting the carrier path gives the original
+  univalence path. Projecting the result throughout gives the constant
+  path at the computed histogram.
+- On [the circle](../../kernel/samples/circle.sexp) take a seed at
+  the base point and a constant operation returning that same point.
+  Two paths of this algebra have identical carrier paths. In one,
+  preservation of the seed traces the generating loop. Following
+  preservation of the operation backwards and then that of the
+  seed forwards distinguishes the paths by their action on a bit.
+  `distinctAlgebraPaths` maps any proposed equality to `Empty`.
 
 ## Terms and dimensions
 
