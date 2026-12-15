@@ -335,6 +335,7 @@ library. Set `CC` or `JIHOO_LLVM` to select a local installation.
 ```sh
 ./kernel/bench --check-only
 ./kernel/bench
+CC="cc -march=native" ./kernel/bench
 ./kernel/bench --llvm
 ```
 
@@ -347,18 +348,22 @@ an independent bit-by-bit oracle, plus the loop results for short and
 odd lengths, full arrays, in-place updates and partial overlaps.
 The reversible case checks each direction independently and then both
 round trips on separate arrays. It also compares 340 overlapping layouts
-in each direction with C at both 65 and 277 words, where stores can affect
-later inputs. The lengths include the switch to AVX at 256 iterations
-on supported x86-64 hosts and both packed and scalar remainders.
+in each direction with C at 65, 277 and 1,029 words, where stores can
+affect later inputs. Disjoint arrays cover all 64 combinations of word
+offsets within a 32-byte vector. The lengths exercise the switch to AVX
+at 256 iterations on supported x86-64 hosts, the alignment threshold at
+1,024 iterations and both packed and scalar remainders.
 
 Each timing is the median of 11 measurements of 512 calls on the same
 4,096-word arrays, alternating the order of Jihoo and
 [handwritten C](../../kernel/native/reference.c). Both compilers use
-`-O3` by default. Pass `-O2` to change both. The ratio divides Jihoo
-time by C time. The first four rows report time per output word.
-The last alternates forward and inverse calls, reporting time per
-transformation of three words in place. This measures reuse of compiled
-code on these loops.
+`-O3` by default. Pass `-O2` to change both. Flags in `CC` affect the
+C compiler alone. The ratio divides Jihoo time by C time. The first
+four rows report time per output word. The final two alternate forward
+and inverse calls and report time per transformation of three words in
+place. The `routes` row keeps the offsets fixed. The `layouts` row
+cycles through all 64 layouts with four round trips per layout in each
+measurement. This measures reuse of compiled code on these loops.
 It excludes proof checking, expression search, compilation and linking.
 The test exercises the printer, ABI and machine code beyond the scope
 of the proof.

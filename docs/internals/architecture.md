@@ -70,6 +70,14 @@ The emitter keeps every result live and preserves store order. For
 each pair of streams with at least one writer it checks for disjoint
 ranges or identical unit-stride addresses. Shifted overlaps, loads
 after stores, unsupported ranges and tails use the scalar loop.
+
+For long loops with multiple outputs, tinyasm can run the first one
+to three scalar iterations to align a stream to 32 bytes. If two
+streams have the same offset modulo 32 it prefers their common
+alignment. This reduces accesses that cross cache lines. The guard
+requires at least 1,024 iterations after alignment and checks the
+remaining ranges before starting packed operations.
+
 Packed operations use SSE2 by default. Copies, eligible double operations
 and bitwise loops with multiple outputs can use AVX for at least 256
 iterations. Shorter loops skip the feature check. The first eligible

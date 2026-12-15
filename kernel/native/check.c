@@ -81,7 +81,8 @@ static void check_tables(void) {
 
 static const int lengths[] = {
     0, 1, 2, 3, 7, 8, 15, 16, 17, 63, 64, 65,
-    255, 256, 257, 259, 260, 271, 272, 273, words-1, words
+    255, 256, 257, 259, 260, 271, 272, 273,
+    1023, 1024, 1025, 1026, 1027, 1028, words-1, words
 };
 
 static void check_loop(size_t k) {
@@ -103,12 +104,13 @@ static void check_loop(size_t k) {
 
 // Keep guards around every array and check all three results before
 // applying the inverse. Round trips alone would allow two identities.
-typedef uint64_t block[3][words+2];
-static block work, expected, original;
+enum { stride = words+6 };
+typedef uint64_t block[3][stride];
+static _Alignas(32) block work, expected, original;
 
 static void init_block(int n) {
     for (int k = 0; k < 3; ++k)
-        for (int i = 0; i < words+2; ++i)
+        for (int i = 0; i < stride; ++i)
             original[k][i] = sentinel;
     memcpy(original[0]+1, a, n*sizeof *a);
     memcpy(original[1]+1, b, n*sizeof *b);
@@ -151,10 +153,11 @@ static void check_routes(void) {
 // With overlap the scalar store order determines the next input.
 // Compare with the handwritten loops, including cases where only two
 // of the streams overlap. The third can be any of the three arrays.
-enum { max_overlap = 277, padding = 8 };
+enum { max_overlap = 1029, padding = 8, span = max_overlap+2*padding };
+_Static_assert(3*span <= words, "test data must cover all three streams");
 
 static void check_layout(int n, int x, int y, int z) {
-    uint64_t got[2*(max_overlap+2*padding)], want[2*(max_overlap+2*padding)];
+    _Alignas(32) uint64_t got[3*span], want[3*span];
     transform *generated[2] = {jihoo_forward, jihoo_backward};
     transform *reference[2] = {c_forward, c_backward};
     for (int dir = 0; dir < 2; ++dir) {
@@ -179,6 +182,14 @@ static void check_route_overlaps(int n) {
         check_layout(n, j, separate, padding);
         check_layout(n, padding, j, separate);
     }
+}
+
+// Include every combination of word offsets within a 32-byte vector.
+static void check_alignments(void) {
+    for (int x = 0; x < 4; ++x)
+        for (int y = 0; y < 4; ++y)
+            for (int z = 0; z < 4; ++z)
+                check_layout(max_overlap, x, span+y, 2*span+z);
 }
 
 static uint64_t now(void) {
@@ -223,12 +234,17 @@ static void benchmark(size_t k) {
     printf("%-10s Jihoo %.3f ns/word   C %.3f ns/word   Jihoo/C %.2fx\n", cases[k].name, t, u, t/u);
 }
 
-static double measure_routes(transform *forward, transform *backward) {
+static double measure_routes(transform *forward, transform *backward, int vary_offsets) {
+    _Static_assert(repeats % 128 == 0, "each layout must get the same number of round trips");
     init_block(words);
     uint64_t start = now();
     for (int i = 0; i < repeats/2; ++i) {
-        apply(forward, words);
-        apply(backward, words);
+        int layout = vary_offsets ? i : 0;
+        uint64_t *x = work[0]+1+(layout & 3);
+        uint64_t *y = work[1]+1+((layout >> 2) & 3);
+        uint64_t *z = work[2]+1+((layout >> 4) & 3);
+        forward(x, y, z, words);
+        backward(x, y, z, words);
     }
     uint64_t elapsed = now() - start;
     if (memcmp(work, original, sizeof work)) {
@@ -238,15 +254,16 @@ static double measure_routes(transform *forward, transform *backward) {
     return (double)elapsed / (words * repeats);
 }
 
-static void benchmark_routes(void) {
+static void benchmark_routes(int vary_offsets) {
     double jh[samples], cc[samples];
     for (int i = 0; i < samples; ++i) {
-        if (i % 2) cc[i] = measure_routes(c_forward, c_backward);
-        jh[i] = measure_routes(jihoo_forward, jihoo_backward);
-        if (!(i % 2)) cc[i] = measure_routes(c_forward, c_backward);
+        if (i % 2) cc[i] = measure_routes(c_forward, c_backward, vary_offsets);
+        jh[i] = measure_routes(jihoo_forward, jihoo_backward, vary_offsets);
+        if (!(i % 2)) cc[i] = measure_routes(c_forward, c_backward, vary_offsets);
     }
     double t = median(jh), u = median(cc);
-    printf("routes     Jihoo %.3f ns/triple C %.3f ns/triple Jihoo/C %.2fx\n", t, u, t/u);
+    printf("%-10s Jihoo %.3f ns/triple C %.3f ns/triple Jihoo/C %.2fx\n",
+           vary_offsets ? "layouts" : "routes", t, u, t/u);
 }
 
 int main(int argc, char **argv) {
@@ -269,8 +286,13 @@ int main(int argc, char **argv) {
     }
     check_routes();
     check_route_overlaps(65);
+    check_route_overlaps(277);
     check_route_overlaps(max_overlap);
-    if (!check_only) benchmark_routes();
+    check_alignments();
+    if (!check_only) {
+        benchmark_routes(0);
+        benchmark_routes(1);
+    }
     printf("Passed 256 truth tables on 128 u64 triples and 17 overlaps, "
            "plus %zu loops and reversible transforms on %zu lengths with overlap checks.\n",
            sizeof cases / sizeof *cases, sizeof lengths / sizeof *lengths);

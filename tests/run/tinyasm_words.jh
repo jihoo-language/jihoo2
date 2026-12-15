@@ -85,21 +85,29 @@ export fn update_words(a: *u64, b: *u64, n: i64) {
 }
 
 fn long_loops() {
-    var x: [u64; 279] = [0; 279]
-    var y: [u64; 279] = [0; 279]
-    for i in 0..279 {
+    var x: [u64; 1033] = [0; 1033]
+    var y: [u64; 1033] = [0; 1033]
+    for i in 0..1033 {
         x[i] = i as u64
         y[i] = i as u64 * 13
     }
-    update_words(&x[1], &y[1], 277)
-    for i in 1..278 {
+    var z: [u64; 1033] = [6; 1033]
+    var w: [u64; 1033] = [7; 1033]
+    cycle_words(&x[1], &y[2], &z[0], &w[1], 1031)
+    for i in 0..1031 {
+        assert(x[i + 1] == 7 && y[i + 2] == i as u64 + 1, "long permutation")
+        assert(z[i] == (i as u64 + 2) * 13 && w[i + 1] == 6, "long permutation")
+    }
+    cycle_words(&w[1], &z[0], &y[2], &x[1], 1031)
+    update_words(&x[1], &y[1], 1031)
+    for i in 1..1032 {
         let a = i as u64 | 256
         let b = i as u64 * 13 ^ !(i as u64)
         assert(x[i] == (a ^ b) && y[i] == (a & b), "two long loops")
     }
     assert(x[0] == 0 && y[0] == 0, "leading guard")
-    assert(x[278] == 278 && y[278] == 278 * 13, "trailing guard")
-    assert(mixed(277) == 277 * 271, "wide doubles and narrow words")
+    assert(x[1032] == 1032 && y[1032] == 1032 * 13, "trailing guard")
+    assert(mixed(1031) == 1031 * 271, "wide doubles and narrow words")
 }
 
 // With identical pointers a later load must see the updated value.

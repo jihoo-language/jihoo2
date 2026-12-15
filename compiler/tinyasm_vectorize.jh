@@ -548,6 +548,40 @@ fn last_read(q: Plan, id: i64, at: i64) -> bool {
     true
 }
 
+// The scalar latch returns to this guard. Peel at most three words
+// to align as many streams as possible to a 32-byte boundary. The
+// unrounded trip count in R11 includes the eventual scalar tail.
+fn align_streams(inout a: assembler.Assembler, count: i64, label: str, tail: str) {
+    let minimum: i32 = 1024
+    let aligned = label + "_aligned"
+    let chosen = label + "_chosen"
+    a.add_instruction(Ins.Cmp(N, Arg.Imm32(minimum)))
+    a.add_instruction(Ins.JccLabel(Cond.Below, aligned.clone()))
+    // With at most four streams, any matching pair is optimal.
+    // Default to the first address if all the others differ.
+    for i in 1..count {
+        for j in i + 1..count {
+            a.add_instruction(Ins.Mov(A, Arg.Reg(POINTERS[i])))
+            a.add_instruction(Ins.Xor(A, Arg.Reg(POINTERS[j])))
+            a.add_instruction(Ins.Test(A, Arg.Imm32(24)))
+            a.add_instruction(Ins.Mov(A, Arg.Reg(POINTERS[i])))
+            a.add_instruction(Ins.JccLabel(Cond.Equal, chosen.clone()))
+        }
+    }
+    a.add_instruction(Ins.Mov(A, Arg.Reg(POINTERS[0])))
+    a.add_instruction(Ins.Label(chosen))
+    a.add_instruction(Ins.And(A, Arg.Imm32(24)))
+    a.add_instruction(Ins.JccLabel(Cond.Equal, aligned.clone()))
+    // A nonzero offset s needs 32 - s bytes of scalar work. Require
+    // 1024 iterations left after alignment to avoid stopping midway.
+    a.add_instruction(Ins.Lea(Reg.RAX, Addr {
+        base: Some(Reg.RAX), index: Some(Reg.R11), scale: 8, disp: -32,
+    }))
+    a.add_instruction(Ins.Cmp(A, Arg.Imm32(minimum * 8)))
+    a.add_instruction(Ins.JccLabel(Cond.AboveOrEqual, String.from(tail)))
+    a.add_instruction(Ins.Label(aligned))
+}
+
 pub fn emit(
     inout a: assembler.Assembler,
     q: Plan,
@@ -569,6 +603,7 @@ pub fn emit(
     a.add_instruction(Ins.Cmp(D, N))
     a.add_instruction(Ins.JccLabel(Cond.AboveOrEqual, tail.clone()))
     a.add_instruction(Ins.Sub(N, D))
+    if q.stores.len() > 1 { a.add_instruction(Ins.Mov(TWICE, N)) }
     a.add_instruction(Ins.And(N, Arg.Imm32(-4)))
     a.add_instruction(Ins.JccLabel(Cond.Equal, tail.clone()))
 
@@ -605,6 +640,8 @@ pub fn emit(
             base: Some(r), index: Some(Reg.RAX), scale: 8, disp: 0,
         }))
     }
+
+    if q.stores.len() > 1 { align_streams(&a, q.addresses.len(), label.as_str(), tail.as_str()) }
 
     a.add_instruction(Ins.Mov(BYTES, N))
     a.add_instruction(Ins.Shl(BYTES, Arg.Imm32(3)))
