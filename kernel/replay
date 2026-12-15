@@ -14,6 +14,8 @@ lake env leanexport Examples -- \
     Jihoo.checkPath_iff Jihoo.HasPath.dsub Jihoo.HasPath.refl Jihoo.HasPath.reverse \
     Jihoo.HasPath.ap Jihoo.Examples.sweep_path Jihoo.Examples.distinct_ends \
     Jihoo.Tm.erase_dsub Jihoo.HasPath.same_code Jihoo.HasPath.execute_eq Jihoo.execute_correct \
+    Jihoo.Word.canonical Jihoo.Word.compile_iff Jihoo.Word.compile_word Jihoo.Word.compile_path \
+    Jihoo.Examples.select_same_code \
     Jihoo.evaluate_dsub Jihoo.HasType.dsub \
     Jihoo.HasType.normalizes Jihoo.HasType.unique Jihoo.HasType.preserve \
     Jihoo.normalForm_unique Jihoo.Steps.confluent \

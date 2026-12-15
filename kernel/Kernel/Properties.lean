@@ -94,54 +94,46 @@ inductive Value : Tm → Prop where
   | line (a : Tm) : Value (.line a)
   | dlam (t : Tm) : Value (.dlam t)
 
-/-- If the only parameters are types, a weak-head form cannot be a
-    stuck elimination. A variable in this context has a universe type. -/
+/-- In a context of types and elements of those types there is no
+    variable to head a stuck application or projection. -/
+def Atomic (Γ : Ctx) :=
+  ∀ {i b}, Lookup Γ i b → headStep b = none ∧ (b.head = .sort ∨ b.head = .index)
+
 private def Canonical (t a : Tm) : Prop :=
   match t with
-  | .lam .. => ∃ x y, Conv (.pi x y) a
-  | .pair .. => ∃ x y, Conv (.sigma x y) a
-  | .dlam .. => ∃ b, Conv (.line b) a
+  | .var _ => headStep a = none → a.head = .sort ∨ a.head = .index
+  | .lam .. => headStep a = none → a.head = .pi
+  | .pair .. => headStep a = none → a.head = .sigma
+  | .dlam .. => headStep a = none → a.head = .line
   | .app .. | .fst .. | .snd .. | .dapp .. => False
-  | _ => ∃ l, Conv (.univ l) a
+  | _ => headStep a = none → a.head = .sort
 
 private theorem functionValue (h : Canonical t (.pi a b)) : t.head = .lam := by
-  cases t <;> simp only [Canonical] at h <;> try contradiction
-  case lam => rfl
-  case pair => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
-  all_goals obtain ⟨_, c⟩ := h; cases c.head rfl rfl
+  cases t <;> simp [Canonical, headStep, head] at h ⊢
 
 private theorem pairValue (h : Canonical t (.sigma a b)) : t.head = .pair := by
-  cases t <;> simp only [Canonical] at h <;> try contradiction
-  case pair => rfl
-  case lam => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
-  all_goals obtain ⟨_, c⟩ := h; cases c.head rfl rfl
+  cases t <;> simp [Canonical, headStep, head] at h ⊢
 
 private theorem lineValue (h : Canonical t (.line a)) : t.head = .dlam := by
-  cases t <;> simp only [Canonical] at h <;> try contradiction
-  case dlam => rfl
-  case lam => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
-  case pair => obtain ⟨_, _, c⟩ := h; cases c.head rfl rfl
-  all_goals obtain ⟨_, c⟩ := h; cases c.head rfl rfl
+  cases t <;> simp [Canonical, headStep, head] at h ⊢
 
-private theorem canonical (types : ∀ {i b}, Lookup Γ i b → ∃ j, b = .univ j)
+private theorem canonical (types : Atomic Γ)
     (typed : HasType Γ t a) (halt : headStep t = none) : Canonical t a := by
   induction t generalizing a with
   | var =>
     obtain ⟨_, p, e⟩ := premises typed
-    obtain ⟨_, rfl⟩ := types p
-    exact ⟨_, e⟩
+    obtain ⟨done, tag⟩ := types p
+    intro ha
+    rwa [← e.head done ha]
   | univ =>
     obtain ⟨_, rfl, e⟩ := premises typed
-    exact ⟨_, e⟩
-  | pi | sigma =>
+    exact fun ha => (e.head rfl ha).symm
+  | pi | sigma | lam =>
     obtain ⟨_, ⟨_, _, _, _, rfl⟩, e⟩ := premises typed
-    exact ⟨_, e⟩
-  | lam =>
-    obtain ⟨_, ⟨_, _, _, _, rfl⟩, e⟩ := premises typed
-    exact ⟨_, _, e⟩
+    exact fun ha => (e.head rfl ha).symm
   | pair =>
     obtain ⟨_, ⟨_, _, _, _, _, rfl⟩, e⟩ := premises typed
-    exact ⟨_, _, e⟩
+    exact fun ha => (e.head rfl ha).symm
   | app f x ih _ =>
     obtain ⟨_, ⟨_, _, hf, _, _⟩, _⟩ := premises typed
     obtain ⟨done, no⟩ := app_halt.mp halt
@@ -156,11 +148,20 @@ private theorem canonical (types : ∀ {i b}, Lookup Γ i b → ∃ j, b = .univ
     exact (no (pairValue (ih hp done))).elim
   | line | dlam =>
     obtain ⟨_, ⟨_, _, rfl⟩, e⟩ := premises typed
-    exact ⟨_, e⟩
+    exact fun ha => (e.head rfl ha).symm
   | dapp p _ ih =>
     obtain ⟨_, ⟨_, hp, _⟩, _⟩ := premises typed
     obtain ⟨done, no⟩ := dapp_halt.mp halt
     exact (no (lineValue (ih hp done))).elim
+
+theorem Atomic.function {b : Tm} (ctx : Atomic Γ) (h : HasType Γ t (.pi a b))
+    (d : t.normal) : t.head = .lam :=
+  functionValue (canonical ctx h (normal_halt d))
+
+theorem Atomic.element (ctx : Atomic Γ) (h : HasType Γ t (.var i)) (d : t.normal) :
+    t.head = .index := by
+  have shape := canonical ctx h (normal_halt d)
+  cases t <;> simp [Canonical, headStep, head] at shape ⊢
 
 theorem progress (typed : HasType [] t a) (halt : headStep t = none) : Value t := by
   have h := canonical (by intro i b l; cases l) typed halt
@@ -180,15 +181,18 @@ theorem consistency (i : Nat) (t : Tm) : ¬ HasType [] t (.pi (.univ i) (.var 0)
     .app (a := .univ i) (b := .var 0) h.weaken (.var .here)
   have wf : WellFormed [.univ i] := .cons .nil (.univ i)
   obtain ⟨u, p, done⟩ := term.normalizes wf
-  have types : ∀ {k b}, Lookup [.univ i] k b → ∃ j, b = .univ j := by
+  have types : Atomic [.univ i] := by
     intro k b l
     cases l with
-    | here => exact ⟨i, rfl⟩
+    | here => exact ⟨rfl, .inl rfl⟩
     | there v => cases v
-  have c := canonical types (term.preserveSteps wf p) (Tm.normal_halt done)
-  cases u <;> simp only [Canonical] at c <;> try contradiction
-  case lam => obtain ⟨_, _, r⟩ := c; cases r.head rfl rfl
-  case pair => obtain ⟨_, _, r⟩ := c; cases r.head rfl rfl
-  all_goals obtain ⟨_, r⟩ := c; cases r.head rfl rfl
+  have hu := term.preserveSteps wf p
+  have e := types.element hu done
+  cases u <;> cases e
+  obtain ⟨_, l, c⟩ := premises hu
+  simp only [Premises] at l
+  cases l with
+  | here => cases c.head rfl rfl
+  | there l => cases l
 
 end Jihoo

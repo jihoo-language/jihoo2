@@ -179,6 +179,29 @@ differ. For example, `sample 0` and `sample 1` both erase to the identity
 function. This result applies to the current calculus. Any extension
 that can compute on paths must revisit the erasure proof.
 
+## From Booleans to words
+
+[`Word.compile`](../../kernel/Word.lean) takes a closed function of three
+Church Booleans. It verifies the type before running the erased evaluator
+on all eight inputs. [Canonicity](../../kernel/Word/Boolean.lean) proves
+that every normal Boolean chooses its first or second argument. The eight
+results therefore specify a truth table.
+
+[The expression search](../../kernel/Word/Gate.lean) uses constants,
+the three inputs, AND, OR and XOR. It keeps a small expression for each
+table it finds. The compiler checks the table of the proposed expression
+against a direct expansion of the source function. It falls back to the
+expansion if the lookup or comparison fails. The proof needs no
+assumption about the quality or completeness of the search.
+
+`compile_word` proves that each bit of the resulting expression, at
+any word width, gives the Boolean to which the original application
+reduces. `compile_path` proves that functions connected by a checked
+path compile to identical expressions. For example, `selectAt 0` and
+`selectAt 1` both compile to `z ^ (x & (y ^ z))`. The tests generate
+source terms for all 256 truth tables and check the resulting bits and
+expression sizes.
+
 ## Guarantees and scope
 
 - [Soundness and completeness](../../kernel/Kernel/Decision.lean).

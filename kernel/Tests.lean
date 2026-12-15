@@ -194,6 +194,29 @@ example : execute sampleType start = execute sampleType finish := sweep_path.exe
 #guard (execute (univ 1) (fst (pair (univ 0) (univ 0) (var 0)))).isOk == false
 end
 
+section
+open Jihoo.Examples Jihoo.Word
+
+private def compiledMask (t : Tm) := (Word.compile t).toOption.map Gate.mask
+#guard (checkPath ternary.dwk (selectAt Dim.zero) (selectAt Dim.one) (chooseUsing.ap sweep)).isOk
+#guard compiledMask (selectAt Dim.zero) == some 0xca#8
+#guard compiledMask (selectAt Dim.one) == some 0xca#8
+#guard compiledMask majority == some 0xe8#8
+#guard compiledMask parity == some 0x96#8
+#guard !(Word.compile yes).isOk
+#guard !(Word.compile (app (lam (univ 1) parity) (univ 1))).isOk
+
+private def operations : Gate → Nat
+  | .and a b | .or a b | .xor a b => operations a + operations b + 1
+  | _ => 0
+
+-- All three-input functions, including the constants and projections.
+#guard (List.range 256).all fun n =>
+  match Word.compile (fromTable n) with
+  | .ok g => g.mask.toNat == n && operations g ≤ 7
+  | .error _ => false
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do
@@ -208,6 +231,10 @@ run_cmd do
                ``Jihoo.Examples.sweep_path, ``Jihoo.Examples.distinct_ends, ``Jihoo.Examples.wrong_end_rejected,
                ``Jihoo.Tm.erase_dsub, ``Jihoo.Par.erase, ``Jihoo.HasType.erase_normal,
                ``Jihoo.HasPath.same_code, ``Jihoo.HasPath.execute_eq, ``Jihoo.execute_correct,
+               ``Jihoo.Word.canonical, ``Jihoo.Word.read,
+               ``Jihoo.Word.Gate.bit_word, ``Jihoo.Word.Gate.mask_complete, ``Jihoo.Word.Gate.synthesize,
+               ``Jihoo.Word.compile_iff, ``Jihoo.Word.compile_word, ``Jihoo.Word.compile_path,
+               ``Jihoo.Examples.select_same_code,
                ``Jihoo.evaluate, ``Jihoo.evaluate_iff, ``Jihoo.evaluate_dsub, ``Jihoo.progress,
                ``Jihoo.HasType.dsub, ``Jihoo.HasType.subst, ``Jihoo.HasType.preserve, ``Jihoo.HasType.unique,
                ``Jihoo.Steps.confluent, ``Jihoo.no_self_universe,

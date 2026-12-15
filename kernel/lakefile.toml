@@ -9,6 +9,9 @@ warningAsError = true
 name = "Kernel"
 
 [[lean_lib]]
+name = "Word"
+
+[[lean_lib]]
 name = "Tests"
 
 [[lean_lib]]

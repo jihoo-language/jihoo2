@@ -1,18 +1,11 @@
-import Kernel
+import Word
 
 /-! Objects built from the core alone. Each declaration below is ordinary
     Lean data. Only the explicit calls to the checker certify these terms. -/
 namespace Jihoo.Examples
 open Tm
 
--- A Boolean chooses one of two inputs of the same type.
-def bit := pi (univ 0) (pi (var 0) (pi (var 1) (var 2)))
-def yes := lam (univ 0) (lam (var 0) (lam (var 1) (var 1)))
-def no := lam (univ 0) (lam (var 0) (lam (var 1) (var 0)))
-
--- λ b A x y. b A y x
-def flip := lam bit (lam (univ 0) (lam (var 0) (lam (var 1)
-  (app (app (app (var 3) (var 2)) (var 0)) (var 1)))))
+export Word (bit yes no flip)
 
 -- Leibniz equality. A proof transports evidence for every predicate
 -- on bits from the left endpoint to the right endpoint.
@@ -119,5 +112,47 @@ theorem bent_rejected : (checkCube sampleType tile bent).isOk = false := by
   simp only [tile, bentEdge, sample_subst, Dim.subst_meet, Dim.subst_rev, horizontal, vertical,
     Dim.subst_var, θ, Dim.single, Dim.cons, Dim.zero_meet] at eq
   exact (Dim.interior 0).1 (Tm.dapp.inj (Tm.lam.inj eq).2).2.symm
+
+-- Each function has the form λ x y z A t f. body. Inside body the
+-- arguments have indices 5, 4, 3 and the two choices have indices 1, 0.
+private def boolean3 (body : Tm) :=
+  lam bit (lam bit (lam bit (lam (univ 0) (lam (var 0) (lam (var 1) body)))))
+
+private def choose (b t f : Tm) := app (app (app b (var 2)) t) f
+private def testBit (i : Nat) := choose (var i) (var 1) (var 0)
+
+-- Take x from a constant line at the coordinate selected by the given
+-- function, then use x to select y or z.
+def chooseUsing :=
+  lam sampleType (boolean3
+    (choose (app (var 6) (dlam (var 5))) (testBit 4) (testBit 3)))
+
+def selectAt (r : Dim) := app chooseUsing (sample r)
+
+theorem select_path :
+    HasPath [] Word.ternary.dwk (selectAt Dim.zero) (selectAt Dim.one) (chooseUsing.ap sweep) := by
+  have h : HasType [] chooseUsing (.pi sampleType Word.ternary) := (check_iff _ _).mp (by cbv)
+  exact HasPath.ap .nil h sweep_path
+
+theorem select_same_code :
+    Word.compile (selectAt Dim.zero) = Word.compile (selectAt Dim.one) :=
+  Word.compile_path select_path
+
+def majority :=
+  let z := testBit 3
+  boolean3 (choose (var 5) (choose (var 4) (var 1) z) (choose (var 4) z (var 0)))
+
+def parity :=
+  let z := testBit 3
+  let nz := choose (var 3) (var 0) (var 1)
+  boolean3 (choose (var 5) (choose (var 4) z nz) (choose (var 4) nz z))
+
+-- Build a source term for a table whose bit 4*x + 2*y + z is the
+-- answer on (x, y, z). The checker still verifies the generated term.
+def fromTable (table : Nat) : Tm :=
+  let leaf := fun i => if table.testBit i then var 1 else var 0
+  let onZ := fun i => choose (var 3) (leaf (i+1)) (leaf i)
+  let onY := fun i => choose (var 4) (onZ (i+2)) (onZ i)
+  boolean3 (choose (var 5) (onY 4) (onY 0))
 
 end Jihoo.Examples
