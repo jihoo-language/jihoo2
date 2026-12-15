@@ -1,4 +1,5 @@
 import Word
+import Word.Higher
 import Examples.Kan
 import Examples.Routes
 import Examples.Reversible

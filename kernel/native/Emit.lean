@@ -1,5 +1,6 @@
 import Examples
 import Driver.Command
+import Driver.Higher.Run
 
 /-! Print checked bitwise expressions as ordinary Jihoo code for the
     native test. The proofs end at the expression trees. -/
@@ -36,7 +37,12 @@ private def emitRoutes : IO Unit := do
   let some program := result.code | throw (IO.userError "no generated program")
   unless program == Driver.emitPair (p.trans q) do
     throw (IO.userError "the path file and the embedded program disagree")
-  IO.println program
+  let .ok higher := Driver.Cubical.run (← IO.FS.readFile "samples/specialize.sexp") |
+    throw (IO.userError "rejected the circle classifier")
+  let some loops := higher.code | throw (IO.userError "no specialized universe loop")
+  unless loops == program do
+    throw (IO.userError "transport in the higher fragment and the route disagree")
+  IO.println loops
 
 private def emitTables : IO Unit := do
   for n in [:256] do

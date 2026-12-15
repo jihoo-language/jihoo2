@@ -6,7 +6,7 @@ open Jihoo.Driver.Cubical
 private def usage :=
   "usage: higher [--agda] [FILE|- ...]\n" ++
   "Check definitions and higher paths in order. With no files, read standard input.\n" ++
-  "Use --agda to emit the checked session as Replay.agda."
+  "With (emit Bit path) write Jihoo code. Use --agda for replay as Replay.agda."
 
 def main (args : List String) : IO UInt32 := do
   try
@@ -21,6 +21,9 @@ def main (args : List String) : IO UInt32 := do
       | .ok t => s := t
       | .error issue => IO.eprintln s!"{path} / {issue}"; return 1
     if exportAgda then IO.print (← IO.ofExcept (Agda.replay s))
+    else if let some code := s.code then
+      (messages s).forM IO.eprintln
+      IO.print code
     else (messages s).forM IO.println
     return 0
   catch e =>

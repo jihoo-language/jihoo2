@@ -19,6 +19,7 @@ private def pushout := include_str "../samples/pushout.sexp"
 private def truncation := include_str "../samples/truncation.sexp"
 private def fields := include_str "../samples/fields.sexp"
 private def quotient := include_str "../samples/quotient.sexp"
+private def specialization := include_str "../samples/specialize.sexp"
 
 #guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
 #guard output surfaces == some ["ok","ok","ok","ok"]
@@ -30,7 +31,7 @@ private def quotient := include_str "../samples/quotient.sexp"
 #guard output truncation == some ["ok","ok","((@ inc 0) Bit off)","ok","ok","ok","ok","ok","ok","ok"]
 #guard output fields == some ["ok","ok","base","ok","ok","ok","ok","ok","ok","ok","ok"]
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
-#guard [circle,surfaces,glue,families,pushout,truncation,fields,quotient].all fun src =>
+#guard [circle,surfaces,glue,families,pushout,truncation,fields,quotient,specialization].all fun src =>
   match (run src).bind Agda.replay with
   | .ok text => text.contains "--cubical --safe" && !text.contains "postulate"
   | .error _ => false
@@ -162,5 +163,15 @@ private def chain := "(hit Chain ()
   ((@ rel 0 0) Pair byFirst (pair off on) (pair on off) (line i off) 0))") "path at one"
 #guard rejects (quotient ++ "(check (Path (Path S star star) arc plain) (line i arc))")
   "path at one"
+
+#guard match run specialization with
+  | .ok s => (s.events.filter (fun e => e matches .witness ..)).size == 16 &&
+    s.code.any (fun code => code.contains "jihoo_forward" && code.contains "jihoo_backward" &&
+      code.contains "(x ^ (y & z))" && code.contains "(z ^ (x & y))")
+  | .error _ => false
+#guard rejects "(data Unit (pt)) (emit Unit (line i Unit))" "exactly two points"
+#guard rejects "(data Bit (off) (on)) (emit Bit (line i Bit))" "path at zero"
+#guard rejects (specialization ++ "(emit Bit journey)") "duplicate emit"
+#guard rejects (specialization ++ "(eval Bit base)") "cannot convert"
 
 end Jihoo.Tests.Cubical

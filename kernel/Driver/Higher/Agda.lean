@@ -80,7 +80,7 @@ private def dim (b : Binders) (r : Dim) :=
 private def point (b : Binders) (p : Point) (name : Nat → String) :=
   call (name p.tag) (p.args.map (dim b))
 
-private def system : Term → Result (List (Dim × Term))
+private def system : Term → Higher.Result (List (Dim × Term))
   | .nil => pure []
   | .cons r u w => return (r,u) :: (← system w)
   | _ => throw "expected a checked system"
@@ -88,8 +88,8 @@ private def system : Term → Result (List (Dim × Term))
 private def domain (b : Binders) (w : List (Dim × Term)) :=
   join "primIMax" "i0" (w.map fun (r,_) => dim b r)
 
-private def arms (b : Binders) (w : List (Dim × Term)) (print : Term → Result String) :
-    Result String := do
+private def arms (b : Binders) (w : List (Dim × Term)) (print : Term → Higher.Result String) :
+    Higher.Result String := do
   let mut items := []
   for (r, u) in w do
     for f in r.faces do
@@ -101,10 +101,10 @@ private def arms (b : Binders) (w : List (Dim × Term)) (print : Term → Result
   if items.isEmpty then return "(λ ())"
   return "(λ { " ++ String.intercalate " ; " items.reverse ++ " })"
 
-private abbrev Render := Binders → Term → Result String
+private abbrev Render := Binders → Term → Higher.Result String
 
 private def patches (go : Render) (b : Binders) (a w : Term) :
-    Result (String × String × String × String) := do
+    Higher.Result (String × String × String × String) := do
   let base ← go b a
   let ws ← system w
   let types ← arms b ws fun
@@ -115,7 +115,7 @@ private def patches (go : Render) (b : Binders) (a w : Term) :
     | _ => throw "invalid equivalence"
   return (base,domain b ws,types,maps)
 
-private def boxArgs (go : Render) (b : Binders) : Term → Result (Bool × List String)
+private def boxArgs (go : Render) (b : Binders) : Term → Higher.Result (Bool × List String)
   | .glue a w => do
     let (base,r,ts,es) ← patches go b a w
     return (false, [hidden "A" base, hidden "φ" r, hidden "T" ts, hidden "e" es])
@@ -129,7 +129,7 @@ private def boxArgs (go : Render) (b : Binders) : Term → Result (Bool × List 
       hidden "T" (lambda b.dim sides), hidden "A" (call "inS" [← go b a])])
   | _ => throw "expected a Glue type or universe composition"
 
-private def node (go : Render) (b : Binders) : Term → Result String
+private def node (go : Render) (b : Binders) : Term → Higher.Result String
   | .var i => pure (slot "x" (b.vars - 1 - i))
   | .ref i ls => pure (call (slot "f" i) (ls.map lvl))
   | .univ l => pure (call "Set" [lvl l])
@@ -224,7 +224,7 @@ private def dataType (i : Nat) (S : Shape) : String := Id.run do
     " (z : " ++ h ++ ") → P z"
   return String.intercalate "\n" (lines ++ ["",sig] ++ eqs)
 
-private def fieldBinders (ps : List Term) : Result (List String) :=
+private def fieldBinders (ps : List Term) : Higher.Result (List String) :=
   ps.zipIdx.mapM fun (a,j) => do
     let b : Binders := {vars := j}
     return arg b.var (← term 1024 b a)
@@ -238,7 +238,7 @@ private def etaMethod (c : Constructor) (k : Nat) : Term :=
   let b := (Term.coords c.arity).foldl (fun q r => .atp q r .nil .nil) f
   .lambdas n (.bindDims c.arity b)
 
-private def signature (i : Nat) (s : Signature) : Result String := do
+private def signature (i : Nat) (s : Signature) : Higher.Result String := do
   let h := slot "D" i
   let indName := slot "indD" i
   let levels := (List.range s.numLevels).map (slot "u")
@@ -280,13 +280,13 @@ private def signature (i : Nat) (s : Signature) : Result String := do
     " (z : " ++ ty ++ ") → " ++ b.var ++ " z"
   return String.intercalate "\n" (dataLines ++ ["",sig] ++ eqs)
 
-private def definition (name : String) (n : Nat) (a x : Term) : Result String := do
+private def definition (name : String) (n : Nat) (a x : Term) : Higher.Result String := do
   let us := (List.range n).map (slot "u")
   let params := if us.isEmpty then "" else "(" ++ String.intercalate " " us ++ " : Level) → "
   return name ++ " : " ++ params ++ (← render a) ++ "\n" ++
     String.intercalate " " (name :: us) ++ " = " ++ (← render x)
 
-def replay (s : Session) : Result String := do
+def replay (s : Session) : Higher.Result String := do
   let mut chunks := #[header]
   for e in s.events, k in [0:s.events.size] do
     let proof ← match e with
@@ -301,7 +301,7 @@ def replay (s : Session) : Result String := do
         let some S := s.theory.val.shapes[i]? | throw "missing shape"
         pure (dataType i S)
       | .check a x => definition (slot "check" k) 0 a x
-      | .eval a x y | .same a x y =>
+      | .eval a x y | .same a x y | .witness a x y =>
         definition (slot "equal" k) 0 (.eq a x y) (.line x.dwk)
     chunks := chunks.push proof
   return String.intercalate "\n\n" chunks.toList ++ "\n"

@@ -30,8 +30,10 @@ def emitLoop (name : String) (g : Gate) := emit name "dst: *u64, " [("dst",g)]
 
 def emitInPlace (name : String) (g : Circuit) := emit name "" [("a",g.x),("b",g.y),("c",g.z)]
 
+def emitCircuits (forward backward : Circuit) : String :=
+  emitInPlace "forward" forward ++ "\n" ++ emitInPlace "backward" backward
+
 def emitPair (p : Loop) : String :=
-  emitInPlace "forward" (Circuit.compile p) ++ "\n" ++
-    emitInPlace "backward" (Circuit.compile p.reverse)
+  emitCircuits (Circuit.compile p) (Circuit.compile p.reverse)
 
 end Jihoo.Driver

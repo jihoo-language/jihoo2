@@ -71,7 +71,7 @@ private def inputs : Table (Triple Bool) :=
   (Table.bool.prod (Table.bool.prod Table.bool)).reindex
     ⟨fun t => (t.x,t.y,t.z),fun t => ⟨t.1,t.2.1,t.2.2⟩,fun _ => rfl,fun _ => rfl⟩
 
-private def synthesize (f : Triple Bool → Triple Bool) : Circuit :=
+def synthesize (f : Triple Bool → Triple Bool) : Circuit :=
   let table := inputs.build f
   let gate := fun (get : Triple Bool → Bool) =>
     realize fun x y z => get (inputs.read table ⟨x,y,z⟩)
@@ -80,7 +80,7 @@ private def synthesize (f : Triple Bool → Triple Bool) : Circuit :=
 def eval (g : Circuit) (v : Triple Bool) : Triple Bool :=
   ⟨g.x.bitAt v.x v.y v.z, g.y.bitAt v.x v.y v.z, g.z.bitAt v.x v.y v.z⟩
 
-private theorem synthesize_eq (f : Triple Bool → Triple Bool) (v : Triple Bool) :
+theorem synthesize_eq (f : Triple Bool → Triple Bool) (v : Triple Bool) :
     eval (synthesize f) v = f v := by
   simp only [eval, synthesize, inputs.correct, realize_eq]
 
