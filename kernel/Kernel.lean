@@ -58,6 +58,13 @@ def execute (goal candidate : Tm) : Result Run := do
   let ⟨_, _, h⟩ ← check goal candidate
   return (candidate.erase.eval (h.erased_normalizes .nil)).val
 
+theorem execute_iff (a t : Tm) : (execute a t).isOk ↔ HasType [] t a := by
+  rw [← check_iff]
+  unfold execute
+  cases check a t with
+  | error => rfl
+  | ok v => cases v; rfl
+
 /-- Both pipelines return the same error or exactly the same erased value. -/
 theorem execute_correct (a t : Tm) :
     execute a t = (evaluate a t).map fun v => v.val.erase := by
@@ -93,6 +100,36 @@ theorem HasPath.execute_eq {a x y p : Tm} (h : HasPath [] a x y p) :
   have same : u = v := Run.embed_inj
     (eq.normal (by rw [Run.embed_normal]; exact pu.2) (by rw [Run.embed_normal]; exact pv.2))
   rw [left, right, same]
+
+theorem Kan.Code.read_evaluate (a : Kan.Code) (t : Tm) :
+    (a.read t).map Subtype.val = (evaluate a.ty t).map Subtype.val := by
+  unfold Kan.Code.read evaluate
+  cases check a.ty t with
+  | error => rfl
+  | ok h => cases h; rfl
+
+/-- Running the lowered transport erases dimensions and type annotations.
+    Its output is the erasure of the value specified by the path. -/
+theorem Kan.Route.execute_transport {a b : Kan.Code} (p : Kan.Route a b)
+    {t : Tm} {x : a.Elem} (h : a.read t = .ok x) :
+    execute b.ty (.app p.lower.term t) = .ok (Kan.Code.family.transport p.path x).val.erase := by
+  rw [execute_correct]
+  have e := b.read_evaluate (.app p.lower.term t)
+  rw [p.lower_correct h] at e
+  generalize evaluate b.ty (.app p.lower.term t) = result at e ⊢
+  cases result <;> simp [Except.map] at e ⊢
+  rw [e]
+
+theorem Kan.Route.execute_iff {a b : Kan.Code} (p : Kan.Route a b) (t : Tm) (r : Run) :
+    execute b.ty (.app p.lower.term t) = .ok r ↔
+      ∃ x, a.read t = .ok x ∧ (Kan.Code.family.transport p.path x).val.erase = r := by
+  constructor
+  · intro ok
+    have h := (p.lower.apply_iff t).mp ((Jihoo.execute_iff _ _).mp (by rw [ok]; rfl))
+    have e := (a.read_eq (a.reduce t h)).mpr ⟨h,(a.reduces h).conv⟩
+    exact ⟨_,e,Except.ok.inj ((p.execute_transport e).symm.trans ok)⟩
+  · rintro ⟨_,e,rfl⟩
+    exact p.execute_transport e
 
 theorem reject_false (i : Nat) (t : Tm) :
     (check (.pi (.univ i) (.var 0)) t).isOk = false :=

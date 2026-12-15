@@ -1,0 +1,87 @@
+import Kernel.Kan.Equivalence
+
+/-! Normal sections are precisely abstractions of normal bodies in
+    the extended dimension context. This construction binds dimension
+    zero of the code and of each value in its enumeration. -/
+namespace Jihoo.Kan
+open Tm
+
+namespace Code
+def lines (a : Code) : Code where
+  ty := line a.ty
+  level := a.level
+  typed := .line a.typed
+  normal := a.normal
+
+variable {a : Code}
+
+def bind (x : a.Elem) : a.lines.Elem :=
+  ⟨dlam x.val, .dlam x.property.1, x.property.2⟩
+
+private theorem body {t : Tm} (h : HasType [] (dlam t) a.lines.ty) :
+    HasType [] t a.ty := by
+  obtain ⟨_,ht,c⟩ := h.dlam_inv
+  exact ht.conv c.line_inv a.typed
+
+def unbind (p : a.lines.Elem) : a.Elem := by
+  obtain ⟨t,h,n⟩ := p
+  have e := Atomic.nil.line h n
+  cases t <;> cases e
+  exact ⟨_,body h,n⟩
+
+@[simp] theorem unbind_bind (x : a.Elem) : unbind (bind x) = x := rfl
+
+@[simp] theorem bind_unbind (p : a.lines.Elem) : bind (unbind p) = p := by
+  obtain ⟨t,h,n⟩ := p
+  have e := Atomic.nil.line h n
+  cases t <;> cases e
+  rfl
+
+def lineIso (a : Code) : Iso a.Elem a.lines.Elem :=
+  ⟨bind, unbind, unbind_bind, bind_unbind⟩
+
+end Code
+
+def Decoder.lines {a : Code} (d : Decoder a) : Decoder a.lines where
+  decode r := Code.bind <$> d.decode r
+  left p := by
+    have e : p.val.erase = (Code.unbind p).val.erase := by
+      conv => lhs; rw [← Code.bind_unbind p]
+      rfl
+    rw [e,d.left]
+    exact congrArg some (Code.bind_unbind p)
+
+def Enumeration.lines {a : Code} (xs : Enumeration a) : Enumeration a.lines where
+  values := xs.values.map Code.bind
+  decoder := xs.decoder.map Decoder.lines
+  covers p := List.mem_map.mpr ⟨_,xs.covers _,Code.bind_unbind p⟩
+
+variable {a : Code}
+
+/-- For a constant family, extending a value and sampling a section
+    both reduce to identity after erasure. -/
+def Program.extend (e : a.ty.dwk = a.ty) : Program a a.lines where
+  term := lam a.ty (dlam (var 0))
+  typed := by
+    apply HasType.lam a.typed
+    apply HasType.dlam
+    change HasType [a.ty.dwk] (var 0) a.ty.wk
+    rw [e]
+    exact .var .here
+
+def Program.sample (e : a.ty.dwk = a.ty) (r : Dim) : Program a.lines a where
+  term := lam a.lines.ty (dapp (var 0) r)
+  typed := by
+    apply HasType.lam a.lines.typed
+    have v : HasType [a.lines.ty] (var 0) (line a.ty.wk) := .var .here
+    have s := HasType.dapp (r := r) v
+    have eq : a.ty.dinst r = a.ty := by
+      simpa only [e] using dinst_dwk (t := a.ty) (r := r)
+    rw [← rename_dinst, eq] at s
+    exact s
+
+def Equivalence.sections (d : Decoder a) (e : a.ty.dwk = a.ty) (r : Dim) :
+    Equivalence a.lines a :=
+  .ofErasedId d.lines d (.sample e r) (.extend e) (.refl _) (.refl _)
+
+end Jihoo.Kan

@@ -19,6 +19,10 @@ open Jihoo Jihoo.Kan Jihoo.Examples
 #eval (Family.elements.transport changeType.reverse (some ()) : Bool)
 #eval Guard.fixed (Dim.var 0) (Dim.var 0).rev
 #eval Guard.fixed Dim.one ((Dim.var 0).meet (Dim.var 0).rev)
+#eval (Kan.Route.verify Word.bits Word.bits flip flip).isOk
+#eval (flipRoute.check no yes).isOk
+#eval (flipRoute.compare (.refl _) Word.bits).isOk
+#eval ((sampleRoute Dim.zero).trans flipRoute).check (Tm.dlam yes) no |>.isOk
 EOF_LEAN
 ```
 
@@ -29,6 +33,10 @@ none
 false
 true
 false
+true
+true
+false
+true
 ```
 
 ## Where the computation comes from
@@ -100,9 +108,58 @@ a family of lines takes a face on which the whole vertical diagram
 must be constant. On that face `Element.transp` preserves the input.
 For a line sampled at `r ∧ j`, `Guard.fixed φ r` checks whether
 `r` is zero wherever `φ = 1`. It tests a finite cover. `Guard.fixed_iff`
-proves the condition for every dimension substitution. The last two
+proves the condition for every dimension substitution. The two guard
 examples above check `~i` at `i = 1`, then reject `i ∧ ~i` on the
 whole cube. Endpoint tests alone would miss the latter case.
+
+## Checking paths between core types
+
+A [code](../../kernel/Kernel/Kan/Program.lean) names a checked type in
+normal form. Its elements are the closed normal terms of that type.
+They may still contain free dimensions. A program between codes is a
+core function with a typing proof.
+
+For a finite code, an enumeration includes a proof that every element
+occurs in the list. The [Boolean enumeration](../../kernel/Word/Value.lean)
+uses the canonicity theorem for Church Booleans. Enumerations extend to
+[products](../../kernel/Kernel/Kan/Product.lean) and
+[sections](../../kernel/Kernel/Kan/Lines.lean) by the canonical forms
+of pairs and dimension abstractions.
+
+[`Route.verify xs ys f g`](../../kernel/Kernel/Kan/Route.lean) checks
+the types of both functions, then both round trips. The first failure
+reports a typing error or the input and the incorrect answer.
+[`checkEquiv_iff`](../../kernel/Kernel/Kan/Equivalence.lean) gives the
+exact acceptance condition. Both composites must be convertible to
+the input on **every** typed term, including terms that still reduce.
+Normalization and confluence justify testing only normal inputs.
+A pair of programs with inverse proofs can also be used directly,
+without an enumeration.
+
+* `p.lower` is an ordinary core function. Reversing a path selects its
+  inverse and composition constructs a function in traversal order.
+  `Route.execute_transport` relates the erased result to transport in
+  `Code.family`. No path or inverse check is needed at runtime.
+* `p.check t u` decides whether the two terms are typed endpoints of
+  a dependent path over `p`. Both must type check, even if a reduction
+  would discard a bad argument.
+* `p.compare q xs` decides whether a square relates the paths. It
+  returns a distinguishing input with the two results on failure.
+
+A [decoder](../../kernel/Kernel/Kan/Decoder.lean) proves that the
+normal value can be recovered from its erasure. This lets the inverse
+checker use the runtime evaluator on decoded types. If both programs
+erase to the identity, injectivity of erasure on the input type proves
+that round trip without enumerating values. Other types can always
+use the full normalizer.
+
+In the [examples](../../kernel/Examples/Routes.lean), `flipRoute` maps
+`no` to `yes`. Composing it with itself gives a path homotopic to the
+identity. The type-changing `sampleRoute r` takes a Boolean line to
+its value at `r`. Its inverse makes a constant line. The two endpoint
+sampling functions are distinct normal forms, but the core path
+`sweep_path` between them induces the square `sweep_square` between
+their universe paths.
 
 ## Univalence and scope
 

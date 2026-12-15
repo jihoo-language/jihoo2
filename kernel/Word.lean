@@ -1,4 +1,4 @@
-import Word.Boolean
+import Word.Value
 import Word.Gate
 
 /-! A verified specialization pass from a closed, three-argument Boolean

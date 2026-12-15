@@ -154,6 +154,16 @@ private theorem canonical (types : Atomic Γ)
     obtain ⟨done, no⟩ := dapp_halt.mp halt
     exact (no (lineValue (ih hp done))).elim
 
+theorem Atomic.nil : Atomic [] := by intro i b l; cases l
+
+theorem Atomic.pair {b : Tm} (ctx : Atomic Γ) (h : HasType Γ t (.sigma a b))
+    (d : t.normal) : t.head = .pair :=
+  pairValue (canonical ctx h (normal_halt d))
+
+theorem Atomic.line (ctx : Atomic Γ) (h : HasType Γ t (.line a))
+    (d : t.normal) : t.head = .dlam :=
+  lineValue (canonical ctx h (normal_halt d))
+
 theorem Atomic.function {b : Tm} (ctx : Atomic Γ) (h : HasType Γ t (.pi a b))
     (d : t.normal) : t.head = .lam :=
   functionValue (canonical ctx h (normal_halt d))
@@ -164,7 +174,7 @@ theorem Atomic.element (ctx : Atomic Γ) (h : HasType Γ t (.var i)) (d : t.norm
   cases t <;> simp [Canonical, headStep, head] at shape ⊢
 
 theorem progress (typed : HasType [] t a) (halt : headStep t = none) : Value t := by
-  have h := canonical (by intro i b l; cases l) typed halt
+  have h := canonical Atomic.nil typed halt
   cases t <;> try constructor
   case var =>
     obtain ⟨_, p, _⟩ := premises typed

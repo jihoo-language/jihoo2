@@ -374,6 +374,49 @@ example : Path.Homotopic (changeType.trans changeType.reverse) (Path.refl Space.
   changeType.cancel
 end
 
+section
+open Jihoo.Kan Jihoo.Examples Jihoo.Word
+
+private def bitId := lam bit (var 0)
+private def slowBits : Enumeration bitCode := { bits with decoder := none }
+
+#guard (Code.ofType (aliasOf 1 bit)).toOption == some bitCode
+#guard !(Code.ofType no).isOk
+#guard !(execute bit (app flipRoute.lower.term (var 0))).isOk
+#guard (Route.verify bits bits flip flip).isOk
+#guard (Route.verify slowBits slowBits flip flip).isOk
+#guard (checkEquiv bits bits flip bitId).problem == some (.left no yes)
+#guard (checkEquiv slowBits bits flip bitId).problem == some (.left no yes)
+#guard (checkEquiv bits bits (lam bit no) (lam bit no)).problem == some (.left yes no)
+#guard (checkEquiv bits bits (var 0) bitId).problem == some (.forward (.unbound 0))
+#guard (checkEquiv bits bits bitId no).problem == some (.backward .mismatch)
+
+-- Duplicating a bit and projecting the first copy works in only one
+-- direction. The witness for the other direction has unequal fields.
+private def diag := lam bit (pair (var 0) (var 0) bit)
+private def firstBit := lam (sigma bit bit) (fst (var 0))
+#guard (checkEquiv bits (bits.prod bits) diag firstBit).problem ==
+    some (.right (pair no yes bit) (pair no no bit))
+
+#guard (flipRoute.check no yes).isOk
+#guard (flipRoute.check (app flip no) (app flip yes)).isOk
+#guard (flipRoute.check yes yes).problem == some (.output (.different yes no))
+#guard (flipRoute.check (var 0) no).problem == some (.input (.unbound 0))
+#guard (flipRoute.check yes (app (lam bit no) (univ 0))).problem ==
+    some (.output (.invalid .mismatch))
+#guard (flipRoute.compare (.refl _) bits).problem == some ⟨no,yes,no⟩
+#guard ((flipRoute.trans flipRoute).compare (.refl _) bits).isOk
+#guard (Route.verify bits.lines bits (sample i) (lam bit (dlam (var 0)))).isOk
+#guard (Route.verify slowBits.lines bits (sample j) (lam bit (dlam (var 0)))).isOk
+#guard ((sampleRoute i).compare (sampleRoute j) bits.lines).isOk
+#guard ((sampleRoute i).check (dlam (app flip yes)) no).isOk
+#guard ((sampleRoute i).reverse.check no (dlam no)).isOk
+#guard (((sampleRoute i).trans flipRoute).check (dlam yes) no).isOk
+#guard (execute bit (app ((sampleRoute i).trans flipRoute).lower.term (dlam no))).toOption ==
+    some yes.erase
+
+end
+
 -- Audit the transitive dependencies of the executable and its metatheory.
 open Lean in
 run_cmd do

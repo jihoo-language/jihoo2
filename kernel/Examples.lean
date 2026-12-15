@@ -1,5 +1,6 @@
 import Word
 import Examples.Kan
+import Examples.Routes
 
 /-! Objects built from the core alone. Each declaration below is ordinary
     Lean data. Only the explicit calls to the checker certify these terms. -/
@@ -115,6 +116,12 @@ theorem sweep_path :
   have h : HasPath [line bit] bit (dapp (var 0) Dim.zero) (dapp (var 0) Dim.one) (var 0) :=
     ⟨point, ⟨.dapp point, .refl _⟩, ⟨.dapp point, .refl _⟩⟩
   exact HasPath.funExt ht h
+
+-- Sampling the two endpoints gives distinct normal functions.
+-- The path of functions witnesses agreement of the induced transports.
+theorem sweep_square :
+    (sampleRoute Dim.zero).path.Homotopic (sampleRoute Dim.one).path :=
+  Kan.Route.homotopic_of_path _ _ Word.boolDecoder sweep_path
 
 theorem distinct_ends : ¬ Conv (sample Dim.zero) (sample Dim.one) := by
   intro h
