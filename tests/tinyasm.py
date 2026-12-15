@@ -369,7 +369,7 @@ def unused_functions(compile, directory):
 
 def release_optimizations(compile, directory):
     executable = directory / "release"
-    for case in ("recurrence", "stores", "reduction", "vectorize"):
+    for case in ("recurrence", "stores", "reduction", "vectorize", "words"):
         source = Path(f"tests/run/tinyasm_{case}.jh")
         expected = b"".join(line[4:] + b"\n" for line in source.read_bytes().splitlines()
                             if line.startswith(b"//> "))
@@ -378,6 +378,33 @@ def release_optimizations(compile, directory):
         if platform.machine() == "x86_64" and case in ("reduction", "vectorize"):
             code = run(["objdump", "-d", executable]).stdout
             assert (b"psadbw" if case == "reduction" else b"addpd") in code, case
+        if platform.machine() == "x86_64" and case == "words":
+            raw = run(["objdump", "-d", "--disassemble=combine", executable]).stdout
+            checked = run(["objdump", "-d", "--disassemble=mixed", executable]).stdout
+            invert = run(["objdump", "-d", "--disassemble=invert", executable]).stdout
+            assert all(op in raw for op in (b"pand ", b"por ", b"pxor ")), case
+            assert b"pxor " in checked and b"addpd " in checked, case
+            assert b"pxor " in invert and b"pand " in invert, case
+
+    # A short input must still raise the original bounds error, whether
+    # the invalid read is in a packed group or in the scalar tail.
+    source = directory / "short_words.jh"
+    source.write_text("""\
+import std.env
+
+fn main() {
+    let n = env.args()[1].parse_int().unwrap()
+    var x = Vec(u64).filled(n, 7)
+    var dst = Vec(u64).filled(17, 0)
+    for i in 0..17 { dst[i] = x[i] ^ 1 }
+    println(dst[16])
+}
+""")
+    compile("build", "-O2", "--release", source, "-o", executable)
+    assert run([executable, "17"]).stdout == b"6\n"
+    for length in ("15", "16"):
+        failure = subprocess.run([executable, length], capture_output=True, check=False)
+        assert failure.returncode != 0 and b"index out of bounds" in failure.stderr, failure
 
     source = directory / "invalid_range.jh"
     source.write_text("""\

@@ -128,7 +128,7 @@ pub enum FloatOp {
 #[derive(Show)]
 pub enum PackedOp {
     AddDoubles, MulDoubles, UnpackLowDoubles, MoveDoubles,
-    SadBytes, AddQwords, UnpackHighQwords,
+    SadBytes, AddQwords, UnpackHighQwords, AndBits, OrBits, XorBits,
 }
 
 #[derive(Show)]
@@ -712,6 +712,9 @@ pub fn encode_into(inout bytes: Vec(u8), instruction: Instruction) -> Result((),
                 SadBytes => 0xF6
                 AddQwords => 0xD4
                 UnpackHighQwords => 0x6D
+                AndBits => 0xDB
+                OrBits => 0xEB
+                XorBits => 0xEF
             }
             emit_sse2(
                 &bytes,

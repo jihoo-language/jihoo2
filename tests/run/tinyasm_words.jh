@@ -1,0 +1,71 @@
+// Reuse both inputs, including one at its last read. A nonzero start and
+// a scalar tail leave the guard words on either side untouched.
+export fn combine(dst: *u64, a: *u64, b: *u64, start: i64, end: i64) {
+    for i in start..end {
+        unsafe {
+            let x = *(a + i)
+            let y = *(b + i)
+            *(dst + i) = ((x ^ y) & 255) | (x & y)
+        }
+    }
+}
+
+// The high bit of the mask must survive the conversion and broadcast.
+export fn invert(dst: *u64, a: *u64, n: i64) {
+    for i in 0..n {
+        unsafe {
+            let x = *(a + i)
+            *(dst + i) = !x & (!(0 as u64) ^ 255)
+        }
+    }
+}
+
+// A wide floating-point loop and a word loop in the same function
+// need independent decisions about the available instructions.
+export fn mixed(n: i64) -> u64 {
+    var a = Vec(f64).filled(n, 1.5)
+    var x = Vec(u64).filled(n, 256)
+    var y = Vec(u64).filled(n, 3)
+    for i in 0..n { a[i] = a[i] * 2.0 + 1.0 }
+    for i in 0..n { x[i] = (x[i] ^ y[i]) | 8 }
+    var sum: u64 = 0
+    for i in 0..n { sum += x[i] + a[i] as u64 }
+    sum
+}
+
+fn main() {
+    var x: [u64; 21] = [0; 21]
+    var y: [u64; 21] = [0; 21]
+    var out: [u64; 21] = [7; 21]
+    for i in 0..21 {
+        x[i] = i as u64 + 512
+        y[i] = i as u64 * 16 + 512
+    }
+    let a = &x[0]
+    let b = &y[0]
+    let dst = &out[0]
+    combine(dst, a, b, 2, 19)
+    println(out[1])
+    println(out[2])
+    println(out[18])
+    println(out[19])
+    combine(a, a, b, 1, 20)
+    println(x[9])
+    invert(dst, a, 19)
+    println(out[9])
+
+    // A shifted stream reads the result of the previous iteration.
+    var z: [u64; 21] = [0; 21]
+    let c = &z[0]
+    unsafe { combine(c + 1, c, b, 0, 17) }
+    println(z[17])
+    println(mixed(19))
+}
+//> 7
+//> 546
+//> 562
+//> 7
+//> 665
+//> 18446744073709550848
+//> 240
+//> 5149

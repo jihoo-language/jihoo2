@@ -61,9 +61,12 @@ stores and preserves the callee-saved registers with aligned stack space.
 In release mode, tinyasm can evaluate pure integer recurrences with fixed
 positive lags of up to eight using a rolling window. The transformation
 requires total arithmetic because it can evaluate intermediate indices
-the recursive version would skip. Counted stores, byte sums and affine
-floating-point loops have guarded x86-64 paths. They retain the original
-scalar loops for unsupported ranges and tails. Packed operations use SSE2.
+the recursive version would skip. Counted stores, byte sums, affine
+floating-point loops and bitwise operations on `u64` have guarded x86-64
+paths. The word loops support checked vector indexing and unit-stride
+raw pointers. Equal input and output streams can run in place. Partial
+overlaps, unsupported ranges and tails retain the original scalar loop.
+Packed operations use SSE2.
 For eligible four-lane double operations the function checks CPUID and
 XCR0 once before selecting AVX. Floating-point multiplication and addition
 remain separate. The loop passes are disabled for debug and sanitizer
