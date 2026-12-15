@@ -1,0 +1,109 @@
+import Kernel.Higher.Head
+
+/-! Equality testing follows heads on demand. Positive answers carry
+a conversion derivation. Failure can also mean that the implemented
+reductions did not suffice. -/
+namespace Jihoo.Higher
+
+abbrev Evidence (P : Prop) := { _u : Unit // P }
+
+private def proved {P : Prop} (h : P) : Result (Evidence P) := .ok ⟨(),h⟩
+
+def Term.kind : Term → String
+  | .var i => s!"variable {i}"
+  | .ref i => s!"definition {i}"
+  | .univ l => s!"U {l}"
+  | .hit i => s!"type {i}"
+  | .cell i p => s!"constructor {i}.{p.tag}"
+  | .pi .. => "Pi"
+  | .lam .. => "lambda"
+  | .app .. => "application"
+  | .sigma .. => "Sigma"
+  | .pair .. => "pair"
+  | .fst .. => "first projection"
+  | .snd .. => "second projection"
+  | .path .. => "PathP"
+  | .line .. => "path abstraction"
+  | .atp .. => "path application"
+  | .coe .. => "transport"
+  | .hfill .. => "filling"
+  | .glue .. => "Glue"
+  | .pack .. => "glue"
+  | .unglue .. => "unglue"
+  | .elim .. => "elimination"
+  | .nil => "empty system"
+  | .cons .. => "system"
+  | .ann .. => "annotation"
+
+abbrev Compare (W : World) := (x y : Term) → Result (Evidence (Conv W x y))
+
+private def compareHeads {W : World} (go : Compare W) : Compare W
+  | .pi a b, .pi c d => do
+    proved (.pi (← go a c).property (← go b d).property)
+  | .lam b, .lam d => do proved (.lam (← go b d).property)
+  | .app f x, .app g y => do proved (.app (← go f g).property (← go x y).property)
+  | .sigma a b, .sigma c d => do
+    proved (.sigma (← go a c).property (← go b d).property)
+  | .pair a b, .pair c d => do
+    proved (.pair (← go a c).property (← go b d).property)
+  | .fst x, .fst y => do proved (.fst (← go x y).property)
+  | .snd x, .snd y => do proved (.snd (← go x y).property)
+  | .path a x y, .path b u v => do
+    proved (.path (← go a b).property (← go x u).property (← go y v).property)
+  | .line x, .line y => do proved (.line (← go x y).property)
+  | .atp p r x y, .atp q s u v => do
+    if h : r = s then
+      proved (h ▸ Conv.atp (← go p q).property (← go x u).property (← go y v).property)
+    else throw "different path coordinates"
+  | .coe a r x, .coe b s y => do
+    if h : r = s then proved (h ▸ Conv.coe (← go a b).property (← go x y).property)
+    else throw "different transport extents"
+  | .hfill a w x r, .hfill b t y s => do
+    if h : r = s then
+      proved (h ▸ Conv.hfill (← go a b).property (← go w t).property (← go x y).property)
+    else throw "different filling coordinates"
+  | .glue a w, .glue b t => do proved (.glue (← go a b).property (← go w t).property)
+  | .pack w x, .pack t y => do proved (.pack (← go w t).property (← go x y).property)
+  | .unglue a x, .unglue b y => do proved (.unglue (← go a b).property (← go x y).property)
+  | .elim i a w x, .elim j b t y => do
+    if h : i = j then
+      proved (h ▸ Conv.elim (← go a b).property (← go w t).property (← go x y).property)
+    else throw "different elimination types"
+  | .cons r x w, .cons s y t => do
+    if e : r.faces = [] then return ⟨(), .skipLeft e (← go w (.cons s y t)).property⟩
+    if e : s.faces = [] then return ⟨(), .skipRight e (← go (.cons r x w) t).property⟩
+    if h : r = s then proved (h ▸ Conv.cons (← go x y).property (← go w t).property)
+    else throw "different faces"
+  | .cons r _ w, t => do
+    if e : r.faces = [] then proved (.skipLeft e (← go w t).property)
+    else throw "extra face"
+  | t, .cons r _ w => do
+    if e : r.faces = [] then proved (.skipRight e (← go t w).property)
+    else throw "missing face"
+  | .pair a b, t => do
+    proved (.pairEtaL (← go a (.fst t)).property (← go b (.snd t)).property)
+  | t, .pair a b => do
+    proved (.pairEtaR (← go (.fst t) a).property (← go (.snd t) b).property)
+  | .lam b, t => do proved (.funEtaL (← go b (.app t.wk (.var 0))).property)
+  | t, .lam b => do proved (.funEtaR (← go (.app t.wk (.var 0)) b).property)
+  | .line (.atp p r x y), t => do
+    if h : r = Dim.var 0 then
+      proved (h ▸ Conv.pathEtaL (Conv.atp (← go p t.dwk).property (Conv.refl (x := x)) (Conv.refl (x := y))))
+    else throw "path eta needs the bound dimension"
+  | t, .line (.atp p r x y) => do
+    if h : r = Dim.var 0 then
+      proved (h ▸ Conv.pathEtaR (Conv.atp (← go t.dwk p).property (Conv.refl (x := x)) (Conv.refl (x := y))))
+    else throw "path eta needs the bound dimension"
+  | x, y => throw s!"cannot convert {x.kind} to {y.kind}"
+
+def convert (W : World) : Nat → Compare W
+  | 0, _, _ => throw "conversion depth exceeded"
+  | n+1, x, y => do
+    if h : x = y then return ⟨(), h ▸ Conv.refl⟩
+    let ⟨a, hx⟩ ← head W (n+1) x
+    let ⟨b, hy⟩ ← head W (n+1) y
+    if h : a = b then return ⟨(), .heads hx hy (h ▸ Conv.refl)⟩
+    let c ← compareHeads (convert W n) a b
+    return ⟨(), .heads hx hy c.property⟩
+
+end Jihoo.Higher

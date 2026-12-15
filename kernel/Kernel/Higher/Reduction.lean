@@ -1,0 +1,105 @@
+import Kernel.Higher.Term
+
+/-! Oriented computation rules. Both conversion and evaluation must
+produce evidence of forward computation on their original inputs. -/
+namespace Jihoo.Higher
+namespace Term
+
+/-- The arms are ordered only for evaluation. The checker compares
+every pair of overlapping arms before using a system. -/
+def active? : Term → Option Term
+  | .cons r t w => if r = Dim.one then some t else w.active?
+  | _ => none
+
+def applyLine? : Term → Dim → Option Term
+  | .line t, r => some (t.dinst r)
+  | _, _ => none
+
+/-- A Glue with exactly the two disjoint endpoint faces has no
+wall extending through the transport dimension. Map to the base at
+zero, transport in the base, then take the center of the destination
+fiber. Even a nonconstant base and a reversed path work this way. -/
+def cross (base e f x : Term) : Term :=
+  .fst (.fst (.app (.snd (f.dinst Dim.one))
+    (.coe base Dim.zero (.app (.fst (e.dinst Dim.zero)) x))))
+
+def across? (a x : Term) : Option Term :=
+  match a with
+  | .glue b (.cons r (.pair _ e) (.cons s (.pair _ f) .nil)) =>
+    if r = (Dim.var 0).rev ∧ s = Dim.var 0 then some (cross b e f x)
+    else if r = Dim.var 0 ∧ s = (Dim.var 0).rev then some (cross b f e x)
+    else none
+  | _ => none
+
+end Term
+
+/-- Directed weak head reductions. In particular there is no general
+rule deleting transport in a syntactically constant family. -/
+inductive Red (W : World) : Term → Term → Prop where
+  | refl {t : Term} : Red W t t
+  | trans {u v w : Term} : Red W u v → Red W v w → Red W u w
+  | delta {i d} : W.defs[i]? = some d → Red W (.ref i) d.value
+  | ann {a x} : Red W (.ann a x) x
+  | app {u v x} : Red W u v → Red W (.app u x) (.app v x)
+  | beta {b x} : Red W (.app (.lam b) x) (b.inst x)
+  | fst {u v} : Red W u v → Red W (.fst u) (.fst v)
+  | snd {u v} : Red W u v → Red W (.snd u) (.snd v)
+  | first {x y} : Red W (.fst (.pair x y)) x
+  | second {x y} : Red W (.snd (.pair x y)) y
+  | atp {u v r x y} : Red W u v → Red W (.atp u r x y) (.atp v r x y)
+  | dbeta {b r x y} : Red W (.atp (.line b) r x y) (b.dinst r)
+  | left {p x y} : Red W (.atp p Dim.zero x y) x
+  | right {p x y} : Red W (.atp p Dim.one x y) y
+  | full {a x} : Red W (.coe a Dim.one x) x
+  | coe {a b r x} : Red W a b → Red W (.coe a r x) (.coe b r x)
+  | constant {h r x} : Red W (.coe (.hit h) r x) x
+  | cross {a x y} : a.across? x = some y → Red W (.coe a Dim.zero x) y
+  | cap {a w x} : Red W (.hfill a w x Dim.zero) x
+  | wall {a w x r t y} : w.active? = some t → t.applyLine? r = some y →
+      Red W (.hfill a w x r) y
+  | glue {a w t e} : w.active? = some (.pair t e) → Red W (.glue a w) t
+  | pack {w x t} : w.active? = some t → Red W (.pack w x) t
+  | unpack {a x y} : Red W x y → Red W (.unglue a x) (.unglue a y)
+  | unglue {a w x} : Red W (.unglue a (.pack w x)) x
+  | onFace {a w t e x} : w.active? = some (.pair t e) →
+      Red W (.unglue (.glue a w) x) (.app (.fst e) x)
+  | cell {i S p q} : W.shapes[i]? = some S → Shape.Steps S p q → Red W (.cell i p) (.cell i q)
+  | elim {i a w x y} : Red W x y → Red W (.elim i a w x) (.elim i a w y)
+  | method {i a w p b} : w.method? p = some b → Red W (.elim i a w (.cell i p)) b
+
+/-- Compare head reducts by the same constructor. A discarded
+annotation or endpoint can never stand in for a proof of typing. -/
+inductive Conv (W : World) : Term → Term → Prop where
+  | refl {x : Term} : Conv W x x
+  | heads {u v x y} : Red W u x → Red W v y → Conv W x y → Conv W u v
+  | pi {a b c d} : Conv W a c → Conv W b d → Conv W (.pi a b) (.pi c d)
+  | lam {a b} : Conv W a b → Conv W (.lam a) (.lam b)
+  | app {f g x y} : Conv W f g → Conv W x y → Conv W (.app f x) (.app g y)
+  | sigma {a b c d} : Conv W a c → Conv W b d → Conv W (.sigma a b) (.sigma c d)
+  | pair {a b c d} : Conv W a c → Conv W b d → Conv W (.pair a b) (.pair c d)
+  | fst {x y} : Conv W x y → Conv W (.fst x) (.fst y)
+  | snd {x y} : Conv W x y → Conv W (.snd x) (.snd y)
+  | path {a b x y u v} : Conv W a b → Conv W x u → Conv W y v →
+      Conv W (.path a x y) (.path b u v)
+  | line {a b} : Conv W a b → Conv W (.line a) (.line b)
+  | atp {p q r x y u v} : Conv W p q → Conv W x u → Conv W y v →
+      Conv W (.atp p r x y) (.atp q r u v)
+  | coe {a b r x y} : Conv W a b → Conv W x y → Conv W (.coe a r x) (.coe b r y)
+  | hfill {a b w t x y r} : Conv W a b → Conv W w t → Conv W x y →
+      Conv W (.hfill a w x r) (.hfill b t y r)
+  | glue {a b w t} : Conv W a b → Conv W w t → Conv W (.glue a w) (.glue b t)
+  | pack {w t x y} : Conv W w t → Conv W x y → Conv W (.pack w x) (.pack t y)
+  | unglue {a b x y} : Conv W a b → Conv W x y → Conv W (.unglue a x) (.unglue b y)
+  | elim {i a b w t x y} : Conv W a b → Conv W w t → Conv W x y →
+      Conv W (.elim i a w x) (.elim i b t y)
+  | cons {r x y w t} : Conv W x y → Conv W w t → Conv W (.cons r x w) (.cons r y t)
+  | skipLeft {r x w t} : r.faces = [] → Conv W w t → Conv W (.cons r x w) t
+  | skipRight {r x w t} : r.faces = [] → Conv W t w → Conv W t (.cons r x w)
+  | pairEtaL {a b t} : Conv W a (.fst t) → Conv W b (.snd t) → Conv W (.pair a b) t
+  | pairEtaR {t a b} : Conv W (.fst t) a → Conv W (.snd t) b → Conv W t (.pair a b)
+  | funEtaL {b t} : Conv W b (.app t.wk (.var 0)) → Conv W (.lam b) t
+  | funEtaR {t b} : Conv W (.app t.wk (.var 0)) b → Conv W t (.lam b)
+  | pathEtaL {b t x y} : Conv W b (.atp t.dwk (Dim.var 0) x y) → Conv W (.line b) t
+  | pathEtaR {t b x y} : Conv W (.atp t.dwk (Dim.var 0) x y) b → Conv W t (.line b)
+
+end Jihoo.Higher

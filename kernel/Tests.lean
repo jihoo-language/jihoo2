@@ -1,6 +1,7 @@
 import Examples
 import Tests.Kan
 import Tests.Driver
+import Tests.Higher
 import Audit
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
