@@ -66,6 +66,18 @@
       (rel a b r i (at (respects a b r) i))
       (squashQ x y p q u v h k i j (at (set u v h k) i j)))))
 
+-- Lift a path to any proposition-valued family with given endpoints.
+(def (propLine l m)
+  (pi (X (U l)) (P (-> X (U m)))
+      (prop (pi (x X) (u (P x)) (v (P x)) (Path (P x) u v)))
+      (x X) (y X) (p (Path X x y)) (u (P x)) (v (P y))
+    (PathP i (P (at p i)) u v))
+  (lam X P prop x y p u v
+    (line i
+      (with (left) (transp k (P (at p (meet i k))) (rev i) u)
+      (with (right) (transp k (P (at p (join i (rev k)))) i v)
+        (at (prop (at p i) left right) i))))))
+
 -- In a proposition-valued family, join a point in each intermediate
 -- fiber to all prescribed sides of a square.
 (def (propSquare l m)
@@ -108,10 +120,9 @@
     (ind ((@ SetQuot l m) A R) (w (P w)) z
       (class a (f a))
       (rel a b r i
-        (with (path k) ((@ rel l m) A R a b r k)
-        (with (left) (transp k (P (path (meet i k))) (rev i) (f a))
-        (with (right) (transp k (P (path (join i (rev k)))) i (f b))
-          (at (prop (path i) left right) i)))))
+        (at ((@ propLine (max l m) n) ((@ SetQuot l m) A R) P prop
+          ((@ class l m) A R a) ((@ class l m) A R b)
+          (line k ((@ rel l m) A R a b r k)) (f a) (f b)) i))
       (squashQ x y p q u v h g i j
         (at ((@ propSquare (max l m) n) ((@ SetQuot l m) A R) P prop x y p q
           ((@ quotSet l m) A R x y p q) u v h g) i j)))))

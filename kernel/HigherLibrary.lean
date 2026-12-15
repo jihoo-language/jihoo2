@@ -5,5 +5,7 @@ def librarySource := include_str "lib/Univalence.sexp"
 def equivSource := include_str "lib/Equivalences.sexp"
 def hitSource := include_str "lib/HIT.sexp"
 def setSource := include_str "lib/Sets.sexp"
+def natSource := include_str "lib/Naturals.sexp"
+def bagSource := include_str "lib/Bags.sexp"
 def universalSource := include_str "lib/Universal.sexp"
 end Jihoo.Higher

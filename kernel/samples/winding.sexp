@@ -1,9 +1,7 @@
 (use univalence)
+(use naturals)
 
 -- Integers with one zero. The constructor neg n represents -(1+n).
-(hit Nat ()
-  (zero ())
-  (suc ((n self))))
 (hit Int ()
   (pos ((n Nat)))
   (neg ((n Nat))))
@@ -170,35 +168,6 @@
 
 -- A constructor comparison returns a proposition and a way of
 -- turning a witness into a path. Matching signs compare magnitudes.
-(use sets)
-(data Empty)
-(data Unit (unit))
-(def Code (pi (A (U 0)) (x A) (y A) (U 1))
-  (lam A x y
-    (sigma (C (U 0)) (h (pi (u C) (v C) (Path C u v))) (-> C (Path A x y)))))
-(def matchPoint (pi (A (U 0)) (x A) (Code A x x))
-  (lam A x (pair Unit (pair
-    (lam u v (elim Unit (a (Path Unit a v)) u
-      (unit (elim Unit (b (Path Unit unit b)) v (unit (line i unit))))))
-    (lam u (line i x))))))
-(def mismatch (pi (A (U 0)) (x A) (y A) (Code A x y))
-  (lam A x y (pair Empty (pair
-    (lam u v (elim Empty (a (Path Empty a v)) u))
-    (lam u (elim Empty (a (Path A x y)) u))))))
-(def mapCode (pi (A (U 0)) (B (U 0)) (f (-> A B)) (x A) (y A)
-    (-> (Code A x y) (Code B (f x) (f y))))
-  (lam A B f x y c (pair (fst c)
-    (pair (fst (snd c)) (lam u (line i (f (at ((snd (snd c)) u) i))))))))
-(def natCode (pi (x Nat) (y Nat) (Code Nat x y))
-  (lam x (ind Nat (a (pi (b Nat) (Code Nat a b))) x
-    (zero (lam y (ind Nat (b (Code Nat zero b)) y
-      (zero (matchPoint Nat zero))
-      (suc n h (mismatch Nat zero (suc n))))))
-    (suc m ih (lam y (ind Nat (b (Code Nat (suc m) b)) y
-      (zero (mismatch Nat (suc m) zero))
-      (suc n h (mapCode Nat Nat (lam k (suc k)) m n (ih n)))))))))
-(def natRefl (pi (m Nat) (fst (natCode m m)))
-  (lam m (ind Nat (k (fst (natCode k k))) m (zero unit) (suc n h h))))
 (def intCode (pi (x Int) (y Int) (Code Int x y))
   (lam x y (ind Int (a (Code Int a y)) x
     (pos m (ind Int (b (Code Int (pos m) b)) y

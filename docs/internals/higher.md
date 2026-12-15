@@ -50,6 +50,8 @@ the file and the one-based form number for a failed command.
 | `(use equivalences)` | Load univalence and check [equivalence induction and composition](../../kernel/lib/Equivalences.sexp). |
 | `(use hits)` | Check [propositional truncation, pushouts and hubs with spokes](../../kernel/lib/HIT.sexp). |
 | `(use sets)` | Check [set truncation and set quotients](../../kernel/lib/Sets.sexp). |
+| `(use naturals)` | Load sets and check [natural numbers and their path codes](../../kernel/lib/Naturals.sexp). |
+| `(use bags)` | Load sets and univalence and check [finite multisets and their folds](../../kernel/lib/Bags.sexp). |
 | `(use universal)` | Load univalence, hits and sets and check their [mapping properties](../../kernel/lib/Universal.sexp). |
 | `(def name A t)` | Check the type `A` and then the definition `t`. |
 | `(def (name l m) A t)` | Abstract over two universe levels. Use `(@ name 0 1)` to instantiate them. |
@@ -328,6 +330,7 @@ Run each file separately so it can choose its own names.
 ./kernel/higher kernel/samples/pushout.sexp
 ./kernel/higher kernel/samples/truncation.sexp
 ./kernel/higher kernel/samples/quotient.sexp
+./kernel/higher kernel/samples/histogram.sexp
 ```
 
 - [Circle and sphere](../../kernel/samples/circle.sexp). Transporting
@@ -358,6 +361,13 @@ Run each file separately so it can choose its own names.
   pairs of bits by their first component. The quotient is equivalent
   to `Bit`, and univalence turns this classification into a computable
   type path.
+- [Histograms](../../kernel/samples/histogram.sexp). A finite multiset
+  has constructors for the empty multiset and insertion. A path swaps
+  adjacent insertions, and a square identifies parallel paths. The
+  example proves `Bag Bit ≃ ℕ × ℕ`. Transport along the corresponding
+  universe path counts the two kinds of bits. Transport back puts
+  all the `off` bits first. The proof `recover` relates this canonical
+  order to the input by a path, using one swap per crossed element.
 - [Hubs and spokes](../../kernel/samples/hubs.sexp). For each
   `f : S → Hubs S A` there is a hub and a path from the hub to
   `f t` for every `t : S`. With `S` the circle, the file proves
@@ -382,6 +392,13 @@ to a pair of maps and paths on the shared source. Maps from `Trunc`
 into a proposition and from `SetTrunc` into a set correspond to maps
 from the original type. Maps from `SetQuot` into a set correspond
 to functions together with proofs that they respect the relation.
+
+A fold on `Bag A` with values in a set `B` takes a seed `e : B` and
+an action `step : A → B → B`. The proof of `Commutes` must show that
+`step a (step b x)` equals `step b (step a x)`. The theorem
+`bagUniversal` proves contractibility of the type of folds paired with
+their equations at the empty multiset and each insertion. Its center
+is the recursive implementation `foldBag`.
 
 For `Hubs S A` the target `B` must be `S`-local, meaning that the
 constant function map `B → (S → B)` is an equivalence. The proof
@@ -456,6 +473,9 @@ the endpoints as well as the coordinate of a path application.
 Failure of that attempt resumes ordinary head reduction on the
 original terms. The computation law for `equivJ` exercises this
 case with two presentations of the same identity equivalence.
+For path eta under several binders the checker finds the original
+path application inside the term, verifies both projections of a
+pair and checks that removing a binder cannot capture a variable.
 
 ## Validation and scope
 

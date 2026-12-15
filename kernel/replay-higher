@@ -11,7 +11,7 @@ tmp=$(mktemp -d)
 trap 'rm -f -- "$tmp/Replay.agda" "$tmp/Replay.agdai"; rmdir -- "$tmp"' EXIT
 if [ "$#" -eq 0 ]; then
   set -- "$root"/samples/{circle,equivalences,winding,surfaces,glue,families}.sexp \
-    "$root"/samples/{pushout,truncation,branches,hubs,fields,quotient,specialize}.sexp
+    "$root"/samples/{pushout,truncation,branches,hubs,fields,quotient,histogram,specialize}.sexp
 fi
 for path in "$@"; do
   printf 'Replaying %s\n' "$path"

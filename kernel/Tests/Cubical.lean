@@ -24,6 +24,7 @@ private def hubs := include_str "../samples/hubs.sexp"
 private def branches := include_str "../samples/branches.sexp"
 private def fields := include_str "../samples/fields.sexp"
 private def quotient := include_str "../samples/quotient.sexp"
+private def histogram := include_str "../samples/histogram.sexp"
 private def specialization := include_str "../samples/specialize.sexp"
 
 #guard output circle == some ["on","off","off","ok","ok","ok","ok","ok","ok","ok"]
@@ -43,8 +44,9 @@ private def specialization := include_str "../samples/specialize.sexp"
 #guard output branches == some ["on","off","ok","ok","ok"]
 #guard output fields == some (["ok","ok","base"] ++ List.replicate 10 "ok")
 #guard output quotient == some ["on","on","off","ok","ok","ok","ok","ok","on","ok"]
+#guard output histogram == some (List.replicate 7 "ok")
 #guard [circle,equivalences,winding,surfaces,glue,families,pushout,truncation,
-    branches,hubs,fields,quotient,specialization].all fun src =>
+    branches,hubs,fields,quotient,histogram,specialization].all fun src =>
   match run src with
   | .ok s => s.recheck.isOk && (Agda.replay s).toOption.any (fun text =>
       text.contains "--cubical --safe" && !text.contains "postulate")
@@ -277,6 +279,22 @@ private def chain := "(hit Chain ()
   ((@ rel 0 0) Pair byFirst (pair off on) (pair on off) (line i off) 0))") "path at one"
 #guard rejects (quotient ++ "(check (Path (Path S star star) arc plain) (line i arc))")
   "path at one"
+
+-- Counting forgets permutations, preserves duplicates and returns the
+-- canonical expansion. Different orders are related by the swap path.
+#guard rejects (histogram ++ "(same B sample sorted)") "cannot convert"
+#guard rejects (histogram ++ "(same Counts (transport representation sample) (pair two one))")
+  "different constructors"
+#guard rejects (histogram ++ "(same B (transp i (at representation (rev i)) 0 result) sample)")
+  "cannot convert"
+#guard rejects (histogram.replace "(suc (fst x))" "(suc (snd x))") "commute"
+#guard rejects (histogram.replace "(line i ((@ swapB 0) Bit off on"
+  "(line i ((@ swapB 0) Bit on off") "slide"
+#guard rejects (histogram.replace "(prepend on (snd c) empty)"
+  "(prepend off (snd c) empty)") "expandBump"
+#guard output "(use bags) (use naturals) (use universal) (use bags)
+  (check ((@ IsSet 0) Nat) natSet)
+  (check (U 2) ((@ Bag 2) (U 1)))" == some ["ok","ok"]
 
 #guard match run specialization with
   | .ok s => (s.events.filter (fun e => e matches .witness ..)).size == 16 &&
